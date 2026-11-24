@@ -4099,20 +4099,18 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     await page.click(".bd-agent-toggle");
     await page.waitForSelector(".bd-chat-col");
     await page.waitForTimeout(350);
-    // New chat screen shows agent pills and recent chats.
+    // New chat screen shows recent chats and count badge.
     await picture(page, "agent-starts-dark");
     const startsInfo = await S(page, () => ({
-      pills: document.querySelectorAll(".ag-agent-pill").length,
       recent: document.querySelectorAll(".ag-recent .ag-crow").length,
       countBadge: document.querySelector(".ag-count")?.textContent ?? "",
     }));
-    // Open the Agents & chats list view.
+    // Open the Chats list view.
     await page.click(".ag-chats");
     await page.waitForSelector(".ag-list");
     await page.waitForTimeout(200);
     await picture(page, "agent-list-dark");
     const listInfo = await S(page, () => ({
-      cards: document.querySelectorAll(".ag-agent-card").length,
       chats: document.querySelectorAll(".ag-list .ag-crow").length,
       dels: document.querySelectorAll(".ag-list .ag-row-del").length,
     }));

@@ -198,14 +198,14 @@ export function AgentPanel() {
 function ChatHead() {
   const a = useAgent();
   const inList = a.view === "list";
-  const title = inList ? "Agents & chats" : (a.thread?.title ?? (a.open ? "…" : "New chat"));
+  const title = inList ? "Chats" : (a.thread?.title ?? (a.open ? "…" : "New chat"));
   const toggleList = () => {
     A.view = inList ? "chat" : "list";
     emit();
     if (!inList) refreshChats();
   };
   return html`<div class="ag-head">
-    <button class=${`ag-chats ${inList ? "on" : ""}`} title=${inList ? "Back to chat" : "Chats & agents"} onClick=${toggleList}>
+    <button class=${`ag-chats ${inList ? "on" : ""}`} title=${inList ? "Back to chat" : "Chats"} onClick=${toggleList}>
       ${inList
         ? html`<${Icon} n="left" s=${12} w=${2.2} />`
         : a.open && a.thread?.agent
@@ -220,34 +220,10 @@ function ChatHead() {
   </div>`;
 }
 
-/** The Chats & Agents list inside the panel: switch agents, reopen or delete any chat, start a new one. */
+/** The Chats list inside the panel: reopen or delete any chat, or start a new one. */
 function ChatsView() {
   const a = useAgent();
-  const agents = a.agents ?? [];
   return html`<div class="ag-list">
-    <div class="ag-sec">
-      <div class="ag-sec-head">
-        <span>Agents</span>
-        <span class="ag-sec-meta">${agents.length} installed</span>
-      </div>
-      <div class="ag-agent-grid">
-        ${agents.map(
-          (x) => html`<button
-            key=${x.id}
-            class=${`ag-agent-card ${a.pick === x.id ? "on" : ""}`}
-            title=${`Start a new chat with ${x.label}`}
-            onClick=${() => {
-              pickAgent(x.id);
-              openChat(null);
-            }}
-          >
-            <${AgentLogo} id=${x.id} s=${14} />
-            <span class="ag-agent-name">${x.label}</span>
-            ${a.pick === x.id && html`<${Icon} n="check" s=${11} w=${2.4} />`}
-          </button>`,
-        )}
-      </div>
-    </div>
     <div class="ag-sec grow">
       <div class="ag-sec-head">
         <span>Chats${a.chats.length ? ` (${a.chats.length})` : ""}</span>
@@ -268,7 +244,7 @@ function ChatsView() {
               </div>`,
             )}
           </div>`
-        : html`<div class="ag-empty">No chats on this board yet. Pick an agent above or ask something below.</div>`}
+        : html`<div class="ag-empty">No chats on this board yet. Ask anything below to start one.</div>`}
     </div>
   </div>`;
 }
@@ -291,27 +267,16 @@ function ideasNow() {
   return { ideas: ideas.map(([label, ask]) => ({ label, ask })), about };
 }
 
-/** An empty chat: who you're talking to, agents to switch between, recent chats, and ideas. */
+/** An empty chat: who you're talking to, recent chats, and a few things to ask. */
 function Starts() {
   const a = useAgent();
   const { ideas, about } = ideasNow();
-  const agents = a.agents ?? [];
   const recent = a.chats.slice(0, 3);
   return html`<div class="ag-starts">
     <div class="ag-hello">
       <i>${a.pick ? html`<${AgentLogo} id=${a.pick} s=${20} />` : html`<${Icon} n="spark" s=${18} />`}</i>
       <b>Design with ${a.pick ? agentLabel(a.pick) : "an agent"}</b>
       <span>${about}</span>
-      ${agents.length > 1 &&
-      html`<div class="ag-agent-pills">
-        ${agents.map(
-          (x) => html`<button
-            key=${x.id}
-            class=${`ag-agent-pill ${a.pick === x.id ? "on" : ""}`}
-            onClick=${() => pickAgent(x.id)}
-          ><${AgentLogo} id=${x.id} s=${12} /><span>${x.label}</span></button>`,
-        )}
-      </div>`}
     </div>
     ${recent.length > 0 &&
     html`<div class="ag-recent">
