@@ -147,6 +147,24 @@ const P = {
   user: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5c.8-3.6 3.5-5.5 7-5.5s6.2 1.9 7 5.5"/>',
   logout: '<path d="M9.5 4.5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h3.5"/><path d="M15.5 8l4 4-4 4"/><path d="M19.5 12H9.5"/>',
   cloud: '<path d="M7 18.5h10.5a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 9.2 3.8 3.8 0 0 0 7 18.5z"/>',
+  // Vector authoring & editing tools (Figma-style nib, pencil, bend, bucket, booleans, handle mirroring).
+  penNib: '<path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.6 7.6"/><circle cx="11" cy="11" r="2"/>',
+  pencil: '<path d="M17 3a2.8 2.8 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/><path d="M15 5l4 4"/>',
+  bend: '<path d="M4 18c0-8 4-12 8-12s8 4 8 12"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><path d="M7 6h10"/><rect x="10.2" y="4.2" width="3.6" height="3.6" rx=".6"/>',
+  bucket: '<path d="M19 11l-8-8-8.5 8.5a2.1 2.1 0 0 0 0 3l5 5a2.1 2.1 0 0 0 3 0L19 11z"/><path d="M5 2l5 5"/><path d="M2 13h15"/><path d="M20 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/>',
+  boolUnion: '<path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H14a1.5 1.5 0 0 1 1.5 1.5V9H19a1.5 1.5 0 0 1 1.5 1.5V19a1.5 1.5 0 0 1-1.5 1.5h-8.5A1.5 1.5 0 0 1 9 19v-3.5H5.5A1.5 1.5 0 0 1 4 14V9z" fill="currentColor" fill-opacity=".2"/>',
+  boolSubtract: '<rect x="4" y="4" width="11" height="11" rx="1.5" fill="currentColor" fill-opacity=".22"/><rect x="9" y="9" width="11" height="11" rx="1.5" stroke-dasharray="2.4 2"/>',
+  boolIntersect: '<rect x="4" y="4" width="11" height="11" rx="1.5" opacity=".45"/><rect x="9" y="9" width="11" height="11" rx="1.5" opacity=".45"/><rect x="9" y="9" width="6" height="6" rx=".8" fill="currentColor" fill-opacity=".35"/>',
+  boolExclude: '<rect x="4" y="4" width="11" height="11" rx="1.5" fill="currentColor" fill-opacity=".22"/><rect x="9" y="9" width="11" height="11" rx="1.5" fill="currentColor" fill-opacity=".22"/><rect x="9" y="9" width="6" height="6" rx=".6" fill="var(--panel)"/>',
+  mirrorNone: '<path d="M5 17L12 10l7 7"/><circle cx="12" cy="10" r="2.2"/><path d="M6 7l4.2 2.2M18 14l-4.2-2.2" opacity=".6"/>',
+  mirrorAngle: '<path d="M4 18c2-6 5-9 8-9s6 3 8 9"/><circle cx="12" cy="9" r="2.2"/><path d="M6 9h3.8M14.2 9H20"/>',
+  mirrorBoth: '<path d="M4 18c2-6 5-9 8-9s6 3 8 9"/><circle cx="12" cy="9" r="2.2"/><path d="M4.5 9h5.3M14.2 9h5.3"/>',
+  joinPath: '<path d="M4 17l5-5M20 7l-5 5"/><circle cx="12" cy="12" r="2.5"/><path d="M9 12h6" stroke-dasharray="1.5 1.5"/>',
+  reversePath: '<path d="M7 8h10"/><path d="M14 5l3 3-3 3"/><path d="M17 16H7"/><path d="M10 13l-3 3 3 3"/>',
+  closePath: '<path d="M5 15L12 5l7 10z"/><circle cx="5" cy="15" r="1.6"/><circle cx="19" cy="15" r="1.6"/>',
+  miterJoin: '<path d="M5 19V7h12"/><circle cx="10.5" cy="12.5" r="1.6" fill="currentColor" stroke="none"/>',
+  roundJoin: '<path d="M5 19v-7a5 5 0 0 1 5-5h7"/><circle cx="10.5" cy="12.5" r="1.6" fill="currentColor" stroke="none"/>',
+  bevelJoin: '<path d="M5 19v-7l5-5h7"/><circle cx="10.5" cy="12.5" r="1.6" fill="currentColor" stroke="none"/>',
 };
 
 export function Icon({ n, s = 16, w = 1.7, style, class: cls }) {

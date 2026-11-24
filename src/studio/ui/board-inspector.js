@@ -17,6 +17,22 @@ import { ShaderChooser, ShaderFill } from "./board-shaders.js";
 import { openGenerateImage } from "./image-gen.js";
 import { EffectsSection } from "./board-effects.js";
 import { noteTilt } from "./shapes.js";
+import {
+  canBooleanSelection,
+  enterVectorEdit,
+  exitVectorEdit,
+  isVectorEditable,
+  runBooleanSelection,
+  vecDeleteSelection,
+  vecJoinSelection,
+  vecReverse,
+  vecSetCornerRadius,
+  vecSetMirror,
+  vecSetVertexCoord,
+  vecToggleClose,
+  vecToggleSmoothSelected,
+} from "./board-vector.js";
+import { getVertex, hasClosedLoop, incidentSegments, isStraightSegment } from "./board-vector-math.js";
 
 /** What the panel doesn't draw from: the view and the pointer (it does show the words picked in a text). */
 const PANEL_SKIPS = CANVAS_ONLY.filter((k) => k !== "words");
@@ -64,6 +80,7 @@ const isAbsolute = (n) => n.style.position === "absolute" || n.style.position ==
 
 export function Inspector() {
   const b = useBoard(PANEL_SKIPS);
+  if (b.vecEdit) return html`<${VectorEditInspector} />`;
   const list = ids();
   if (!list.length) return b.tool === "frame" ? html`<${FramePresets} />` : html`<${BoardPanel} />`;
   const n = node(list[0]);
@@ -77,7 +94,7 @@ export function Inspector() {
       </div>
       <div class="panel-body bd-insp">
         ${parts === list.length
-          ? html`<${PartSection} />${!many && n.tag === "text" && html`<${PartTextSection} key=${n.id} />`}<${SelectionColors} />${!many && html`<${AttrsSection} key=${n.id} /><${CssSection} key=${"css" + n.id} />`}`
+          ? html`${many && canBooleanSelection(list) && html`<${BooleanSection} />`}<${PartSection} />${!many && n.tag === "text" && html`<${PartTextSection} key=${n.id} />`}<${SelectionColors} />${!many && html`<${AttrsSection} key=${n.id} /><${CssSection} key=${"css" + n.id} />`}`
           : html`<p class="bd-note bd-pad">Parts of a vector are edited on their own: pick only them, or only the other layers.</p>`}
       </div>`;
   }
@@ -90,6 +107,7 @@ export function Inspector() {
     </div>
     <div class="panel-body bd-insp">
       ${b.tool === "scale" && html`<${ScaleSection} />`}
+      ${many && canBooleanSelection(list) && html`<${BooleanSection} />`}
       ${!many && html`<${ComponentSection} />`}
       <${LayoutSection} />
       ${allFrames && (list.every((id) => isGrid(node(id))) ? html`<${GridSection} />` : html`<${FlexSection} />`)}
@@ -182,6 +200,7 @@ function PartSection() {
   const width = shared((m) => attrOf(m, "stroke-width") ?? "1");
   const dash = shared((m) => attrOf(m, "stroke-dasharray") ?? "");
   const cap = shared((m) => attrOf(m, "stroke-linecap") ?? "butt");
+  const join = shared((m) => attrOf(m, "stroke-linejoin") ?? "miter");
   const opacity = shared((m) => Number(attrOf(m, "opacity") ?? 1));
   return html`<${Section} title="Layout">
       ${canAlign() && html`<${AlignRow} many=${list.length > 2} />`}
@@ -192,6 +211,7 @@ function PartSection() {
         <${Num} label="H" value=${at.h} digits=${1} min=${0} onChange=${(v) => setBox("h", v)} />
       </div>`}
       ${n.tag === "rect" && one && html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" value=${Number(n.attrs?.rx ?? 0)} min=${0} onChange=${(v) => setAttrs({ rx: v ? String(v) : null, ry: null }, "rx")} />`}
+      ${one && isVectorEditable(id) && html`<button class="btn sm bd-vec-enter" title="Edit path vertices and curves (Enter)" onClick=${() => enterVectorEdit(id)}><${Icon} n="penNib" s=${13} />Edit path</button>`}
     <//>
     <${Section} title="Paint">
       ${n.tag !== "line" && n.tag !== "polyline" && html`<${Paint} label="Fill" prop="fill" />`}
@@ -200,10 +220,103 @@ function PartSection() {
         <${Num} label="W" title="Stroke width" value=${width === "mixed" ? undefined : parseFloat(width)} placeholder="—" min=${0} digits=${2} step=${0.5} onChange=${(v) => setAttrs({ "stroke-width": v === undefined ? null : String(v) }, "sw")} />
         <${Dropdown} value=${dash === "mixed" ? null : DASHES.some((d) => d.value === dash) ? dash : ""} placeholder="Mixed" options=${DASHES} onChange=${(v) => setAttrs({ "stroke-dasharray": v || null })} />
       </div>
-      <${Seg} value=${cap === "mixed" ? null : cap} options=${[{ value: "butt", label: "Flat ends" }, { value: "round", label: "Round" }, { value: "square", label: "Square" }]} onChange=${(v) => setAttrs({ "stroke-linecap": v === "butt" ? null : v })} />`}
+      <div class="row"><label>Cap</label><${Seg} value=${cap === "mixed" ? null : cap} options=${[{ value: "butt", label: "Flat" }, { value: "round", label: "Round" }, { value: "square", label: "Square" }]} onChange=${(v) => setAttrs({ "stroke-linecap": v === "butt" ? null : v })} /></div>
+      <div class="row"><label>Join</label><${Seg} value=${join === "mixed" ? null : join} options=${[{ value: "miter", icon: "miterJoin", label: "", title: "Miter join" }, { value: "round", icon: "roundJoin", label: "", title: "Round join" }, { value: "bevel", icon: "bevelJoin", label: "", title: "Bevel join" }]} onChange=${(v) => setAttrs({ "stroke-linejoin": v === "miter" ? null : v })} /></div>`}
       <${Num} label=${html`<${Icon} n="eye" s=${12} />`} title="Opacity" unit="%" value=${opacity === "mixed" ? undefined : Math.round(opacity * 100)} placeholder="—" min=${0} max=${100}
         onChange=${(v) => v !== undefined && setAttrs({ opacity: v >= 100 ? null : String(round(v / 100, 3)) }, "op")} />
     <//>`;
+}
+
+/** Figma-style Vector Edit Mode inspector: selected point coordinates, handle mirroring, corner radius, and path paint/stroke. */
+function VectorEditInspector() {
+  const ve = B.vecEdit;
+  if (!ve) return null;
+  const n = node(ve.id);
+  if (!n) return null;
+  const net = ve.net;
+  const selV = [...ve.selVerts].map((vid) => getVertex(net, vid)).filter(Boolean);
+  const oneV = selV.length === 1 ? selV[0] : null;
+  const mirrorVal = selV.length ? (selV.every((v) => v.mirror === selV[0].mirror) ? selV[0].mirror : null) : null;
+  const radVal = selV.length ? (selV.every((v) => Math.abs((v.radius ?? 0) - (selV[0].radius ?? 0)) < 0.05) ? round(selV[0].radius ?? 0, 1) : undefined) : undefined;
+  const canRound = selV.some((v) => {
+    const inc = incidentSegments(net, v.id);
+    return inc.length === 2 && isStraightSegment(inc[0].seg) && isStraightSegment(inc[1].seg);
+  });
+
+  const stroke = attrOf(n, "stroke") ?? "";
+  const hasStroke = Boolean(stroke && stroke !== "none");
+  const width = attrOf(n, "stroke-width") ?? "2";
+  const dash = attrOf(n, "stroke-dasharray") ?? "";
+  const cap = attrOf(n, "stroke-linecap") ?? "butt";
+  const join = attrOf(n, "stroke-linejoin") ?? "miter";
+  const fillRule = attrOf(n, "fill-rule") ?? "nonzero";
+  const opacity = Number(attrOf(n, "opacity") ?? 1);
+  const closed = hasClosedLoop(net);
+  const list = [ve.id];
+
+  return html`<div class="panel-head bd-ihead">
+      <span class="ico"><${Icon} n="penNib" s=${15} /></span>
+      <h2>Vector</h2>
+      <span class="sub">${net.vertices.length} pt${net.vertices.length === 1 ? "" : "s"}</span>
+    </div>
+    <div class="panel-body bd-insp">
+      <${Section} title=${selV.length ? `Point${selV.length > 1 ? ` (${selV.length})` : ""}` : "Point"}>
+        ${selV.length
+          ? html`${oneV && html`<div class="grid2">
+              <${Num} label="X" value=${round(oneV.x, 1)} digits=${1} onChange=${(v) => v !== undefined && vecSetVertexCoord("x", v)} />
+              <${Num} label="Y" value=${round(oneV.y, 1)} digits=${1} onChange=${(v) => v !== undefined && vecSetVertexCoord("y", v)} />
+            </div>`}
+            <div class="row"><label>Mirror</label><${Seg} value=${mirrorVal} options=${[
+              { value: "none", icon: "mirrorNone", label: "", title: "No mirroring" },
+              { value: "angle", icon: "mirrorAngle", label: "", title: "Mirror angle" },
+              { value: "angle-and-length", icon: "mirrorBoth", label: "", title: "Mirror angle & length" },
+            ]} onChange=${(v) => vecSetMirror(v)} /></div>
+            ${canRound && html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" value=${radVal} placeholder="Mixed" min=${0} digits=${1} onChange=${(v) => v !== undefined && vecSetCornerRadius(v)} />`}
+            <div class="bd-vec-actions">
+              <button class="btn sm" title="Toggle smooth / sharp corner (⌘-click)" onClick=${() => vecToggleSmoothSelected()}>Smooth</button>
+              ${selV.length >= 2 && html`<button class="btn sm" title="Join selected points (⌘J)" onClick=${() => vecJoinSelection()}>Join</button>`}
+              <button class="btn sm" title="Delete point and bridge neighbors (⇧⌫)" onClick=${() => vecDeleteSelection({ heal: true })}>Delete & heal</button>
+            </div>`
+          : html`<p class="bd-note">Click a point to edit handles, drag to marquee, press <b>P</b> to add points, or hold <b>⌘</b> to bend any curve.</p>`}
+      <//>
+      <${Section} title="Path">
+        <div class="bd-vec-actions">
+          <button class="btn sm" title=${closed ? "Open path" : "Close path"} onClick=${() => vecToggleClose()}><${Icon} n="closePath" s=${13} />${closed ? "Open" : "Close"}</button>
+          <button class="btn sm" title="Reverse path direction" onClick=${() => vecReverse()}><${Icon} n="reversePath" s=${13} />Reverse</button>
+        </div>
+        <div class="row"><label>Fill rule</label><${Seg} value=${fillRule} options=${[{ value: "nonzero", label: "Nonzero" }, { value: "evenodd", label: "Even-Odd" }]} onChange=${(v) => setAttrs({ "fill-rule": v === "nonzero" ? null : v }, null, list)} /></div>
+      <//>
+      <${Section} title="Paint">
+        <${Paint} label="Fill" prop="fill" />
+        <${Paint} label="Stroke" prop="stroke" />
+        ${hasStroke && html`<div class="grid2">
+          <${Num} label="W" title="Stroke width" value=${parseFloat(width)} placeholder="2" min=${0} digits=${2} step=${0.5} onChange=${(v) => setAttrs({ "stroke-width": v === undefined ? null : String(v) }, "sw", list)} />
+          <${Dropdown} value=${DASHES.some((d) => d.value === dash) ? dash : ""} options=${DASHES} onChange=${(v) => setAttrs({ "stroke-dasharray": v || null }, null, list)} />
+        </div>
+        <div class="row"><label>Cap</label><${Seg} value=${cap} options=${[{ value: "butt", label: "Flat" }, { value: "round", label: "Round" }, { value: "square", label: "Square" }]} onChange=${(v) => setAttrs({ "stroke-linecap": v === "butt" ? null : v }, null, list)} /></div>
+        <div class="row"><label>Join</label><${Seg} value=${join} options=${[{ value: "miter", icon: "miterJoin", label: "", title: "Miter join" }, { value: "round", icon: "roundJoin", label: "", title: "Round join" }, { value: "bevel", icon: "bevelJoin", label: "", title: "Bevel join" }]} onChange=${(v) => setAttrs({ "stroke-linejoin": v === "miter" ? null : v }, null, list)} /></div>`}
+        <${Num} label=${html`<${Icon} n="eye" s=${12} />`} title="Opacity" unit="%" value=${Math.round(opacity * 100)} min=${0} max=${100}
+          onChange=${(v) => v !== undefined && setAttrs({ opacity: v >= 100 ? null : String(round(v / 100, 3)) }, "op", list)} />
+      <//>
+      <div class="bd-vec-foot">
+        <button class="btn primary sm" onClick=${() => exitVectorEdit()}>Done editing</button>
+      </div>
+    </div>`;
+}
+
+/** Boolean operations bar (Union, Subtract, Intersect, Exclude) when 2+ shapes/vectors are selected. */
+function BooleanSection() {
+  const ops = [
+    { id: "union", icon: "boolUnion", label: "Union", kbd: "⌥⇧U" },
+    { id: "subtract", icon: "boolSubtract", label: "Subtract", kbd: "⌥⇧S" },
+    { id: "intersect", icon: "boolIntersect", label: "Intersect", kbd: "⌥⇧I" },
+    { id: "exclude", icon: "boolExclude", label: "Exclude", kbd: "⌥⇧E" },
+  ];
+  return html`<${Section} title="Boolean">
+    <div class="bd-bool-row">
+      ${ops.map((o) => html`<button class="icon-btn sm" data-bool=${o.id} title=${`${o.label} (${o.kbd})`} onClick=${() => runBooleanSelection(o.id)}><${Icon} n=${o.icon} s=${15} /></button>`)}
+    </div>
+  <//>`;
 }
 
 /** Words drawn in SVG: what they say and how. */
@@ -1132,6 +1245,7 @@ function ShapeSection() {
       ${note && html`<label class="bd-check"><input type="checkbox" checked=${sh.curl ?? true} onChange=${(e) => set({ curl: e.target.checked })} />Curled corner</label>`}
       <label class="bd-check"><input type="checkbox" checked=${sh.shadow ?? note} onChange=${(e) => set({ shadow: e.target.checked })} />Shadow</label>
     </div>
+    ${!words && html`<button class="btn sm bd-vec-enter" title="Convert shape into editable Bezier paths (Enter)" onClick=${() => enterVectorEdit(id)}><${Icon} n="penNib" s=${13} />Edit path</button>`}
   <//>`;
 }
 
@@ -1145,11 +1259,13 @@ function VectorSection() {
   return html`<${Section} title="Vector">
     ${tintable
       ? html`<div class="row"><label>Colour</label><${BoardColor} value=${n.style.color} auto="Inherited" onChange=${(c) => setStyle({ color: c ?? null }, "vc")} /></div>`
-      : html`<p class="bd-note">${inParts ? `In ${count} part${count === 1 ? "" : "s"}: pick one on the canvas (double-click, or ⌘-click) to change it.` : "Drawn in its own colours, as one piece. Filters below can still shift them."}</p>`}
-    ${list.length === 1 &&
-    (inParts
-      ? html`<button class="btn sm ghost" title="Make it one layer again (its parts become SVG markup)" onClick=${() => flattenVector(n.id)}>Make one piece</button>`
-      : html`<button class="btn sm ghost" title="A layer for each of its shapes, paths and groups" onClick=${() => splitVector(n.id)}>Split into layers</button>`)}
+      : html`<p class="bd-note">${inParts ? `In ${count} part${count === 1 ? "" : "s"}: double-click or press Enter to edit paths.` : "Drawn in its own colours, as one piece. Double-click or press Enter to edit paths."}</p>`}
+    ${list.length === 1 && html`<div class="bd-vec-actions">
+      <button class="btn sm" title="Edit vector paths and Bezier handles (Enter)" onClick=${() => enterVectorEdit(n.id)}><${Icon} n="penNib" s=${13} />Edit vector</button>
+      ${inParts
+        ? html`<button class="btn sm" title="Make it one layer again (its parts become SVG markup)" onClick=${() => flattenVector(n.id)}>Flatten</button>`
+        : html`<button class="btn sm" title="A layer for each of its shapes, paths and groups" onClick=${() => splitVector(n.id)}>Split</button>`}
+    </div>`}
   <//>`;
 }
 

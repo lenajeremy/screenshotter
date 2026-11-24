@@ -23,6 +23,7 @@ import { connectedAgents } from "../board/agents-live.js";
 import { installedAgents, type AgentId } from "../agent/agents.js";
 import { deleteThread, getThread, listThreads, send as sendChat, stop as stopChat } from "../agent/chat.js";
 import { VIDEO_EXT, readVideo } from "../board/video.js";
+import { runBooleanOp } from "../board/boolean.js";
 import type { Op } from "../board/core.js";
 import { createWelcomeBoard } from "../board/welcome.js";
 import { liveSessions } from "../board/agentman.js";
@@ -644,6 +645,15 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         if (isTeamBoard(b.id)) void pushTeamOps(b.id, changed.applied).catch((e) => console.error("[cloud] push", e));
       }
       return send(200, { rev: changed.board.rev, updatedAt: changed.board.updatedAt, stale: changed.stale || Boolean(changed.repaired) });
+    }
+    case "/api/board/boolean": {
+      const a = z
+        .object({
+          op: z.enum(["union", "subtract", "intersect", "exclude"]),
+          paths: z.array(z.object({ d: z.string(), fillRule: z.string().optional() })).min(1).max(64),
+        })
+        .parse(await json(req));
+      return send(200, await runBooleanOp(a.op, a.paths));
     }
     case "/api/cloud/signin/start": {
       const a = await json<{ serverUrl?: string }>(req);

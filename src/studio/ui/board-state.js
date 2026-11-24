@@ -32,6 +32,10 @@ export const B = {
   view: { x: 80, y: 80, z: 0.5 },
   /** The text layer being typed in. */
   editing: null,
+  /** Active Figma-style Vector Edit Mode session, or null. */
+  vecEdit: null,
+  /** Active Pencil freehand stroke being drawn on the canvas, or null. */
+  pencilDraft: null,
   renaming: null,
   past: [],
   future: [],
@@ -105,7 +109,7 @@ export function bset(patch) {
  * What (nearly) only the canvas draws from, changing many times a second as the pointer moves:
  * keys of B, and "words", the words picked in a text being typed in (for the inspector).
  */
-export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "spacing", "radius", "smart", "words", "presence", "peers", "following"];
+export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "spacing", "radius", "smart", "words", "presence", "peers", "following", "vecHover", "pencilDraft"];
 /**
  * Redraw the calling component whenever the board changes, except for changes to only the keys it
  * says it `ignore`s.
@@ -255,6 +259,7 @@ function keepSelection() {
   const sel = B.sel.filter((id) => b.nodes[id]);
   if (sel.length !== B.sel.length) B.sel = sel;
   if (B.editing && !b.nodes[B.editing]) B.editing = null;
+  if (B.vecEdit && (!b.nodes[B.vecEdit.id] || !b.nodes[B.vecEdit.svgId])) B.vecEdit = null;
   if (!b.pages.some((p) => p.id === B.page)) B.page = b.pages[0]?.id ?? null;
 }
 
@@ -715,7 +720,7 @@ export function closeBoard({ toLibrary = true, keepScreen = false } = {}) {
   clearInterval(poll);
   stopLiveStream();
   if (closingId && wasLive) api("/api/cloud/boards/close", { id: closingId }).catch(() => undefined);
-  Object.assign(B, { id: null, board: null, sel: [], editing: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
+  Object.assign(B, { id: null, board: null, sel: [], editing: null, vecEdit: null, pencilDraft: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
   // keepScreen: another board takes its place straight away (switchBoard), so Home never shows.
   if (keepScreen) return;
   try {
@@ -771,7 +776,8 @@ export function select(ids, { add = false, toggle = false } = {}) {
       n = node(n.parent);
     }
   }
-  bset({ sel, editing: B.editing && sel.includes(B.editing) ? B.editing : null, open });
+  const keepVec = B.vecEdit && (sel.includes(B.vecEdit.id) || sel.includes(B.vecEdit.svgId));
+  bset({ sel, editing: B.editing && sel.includes(B.editing) ? B.editing : null, vecEdit: keepVec ? B.vecEdit : null, open });
   if (B.live) sendLivePresence({ selection: sel, page: B.page }, { immediate: true });
 }
 

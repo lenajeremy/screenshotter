@@ -20,6 +20,7 @@ import { Icon } from "./icons.js";
 import { Avatar, TeamMark } from "./avatars.js";
 import { openMenu } from "./menu.js";
 import { gridShortcut, intoGridStyle, setLayout, wrapInGrid } from "./board-grid.js";
+import { VectorDock, canBooleanSelection, convertFrameToPath, enterVectorEdit, isVectorEditable, runBooleanSelection, vecDeleteSelection, vecOnKey } from "./board-vector.js";
 import { S, api, fail, native, set, toast, useStore } from "./store.js";
 
 const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
@@ -163,6 +164,8 @@ const TOOLS = [
   { id: "scale", icon: "scale", label: "Scale: handles scale everything inside, type and spacing too", key: "K" },
   { id: "frame", icon: "frame", label: "Frame", key: "F" },
   { id: "rect", icon: "square", label: "Rectangle", key: "R" },
+  { id: "pen", icon: "penNib", label: "Pen: click for corners, drag for curves", key: "P" },
+  { id: "pencil", icon: "pencil", label: "Pencil: freehand smooth vector path", key: "⇧P" },
   { id: "text", icon: "text", label: "Text", key: "T" },
   { id: "image", icon: "image", label: "Image or video", key: "⇧⌘K" },
   { id: "generate", icon: "wand", label: "Generate image", key: "⇧⌘P" },
@@ -216,10 +219,11 @@ function BoardHead() {
 /** The tools, floating at the bottom of the canvas, and the agent chat's switch. */
 function ToolDock() {
   const b = useBoard(CANVAS_ONLY);
+  if (b.vecEdit) return html`<${VectorDock} />`;
   const agentOpen = b.rightTab === "agent" || b.rightTab === "comments";
   return html`<div class="bd-dock">
     <div class="bd-tools" role="toolbar" aria-label="Tools">
-      ${TOOLS.map((t) => html`<button class="icon-btn ${b.tool === t.id ? "on" : ""}" title=${`${t.label} (${t.key})`} aria-pressed=${b.tool === t.id}
+      ${TOOLS.map((t) => html`<button class="icon-btn ${b.tool === t.id ? "on" : ""}" data-tool=${t.id} title=${`${t.label} (${t.key})`} aria-pressed=${b.tool === t.id}
           onClick=${() => (t.id === "image" ? pickImages() : t.id === "generate" ? openGenerateImage({ board: B.id }) : bset({ tool: t.id }))}><${Icon} n=${t.icon} s=${20} w=${1.4} /></button>`)}
       <span class="bd-dock-sep"></span>
       <button class="icon-btn bd-agent-toggle ${agentOpen ? "on" : ""}" title="Chat with an agent" aria-pressed=${agentOpen} onClick=${() => bset({ rightTab: agentOpen ? "design" : "agent" })}><${Icon} n="spark" s=${20} w=${1.4} /><${AgentDot} /></button>
@@ -1599,6 +1603,13 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     (frame || one?.tag === "g") && one.children?.length && { label: "Ungroup", icon: "layers", kbd: "⇧⌘G", run: ungroupSelection },
     one?.type === "svg" && one.svg && { label: "Split into layers", icon: "layers", run: () => splitVector(one.id) },
     one?.type === "svg" && !one.svg && { label: "Make one piece", icon: "vector", run: () => flattenVector(one.id) },
+    one && isVectorEditable(one.id) && { label: "Edit vector", icon: "penNib", kbd: "↵", run: () => enterVectorEdit(one.id) },
+    frame && !(one.children?.length) && { label: "Convert to path", icon: "vector", run: () => convertFrameToPath(one.id) },
+    canBooleanSelection(s) && "-",
+    canBooleanSelection(s) && { label: "Union selection", icon: "boolUnion", kbd: "⌥⇧U", run: () => runBooleanSelection("union") },
+    canBooleanSelection(s) && { label: "Subtract selection", icon: "boolSubtract", kbd: "⌥⇧S", run: () => runBooleanSelection("subtract") },
+    canBooleanSelection(s) && { label: "Intersect selection", icon: "boolIntersect", kbd: "⌥⇧I", run: () => runBooleanSelection("intersect") },
+    canBooleanSelection(s) && { label: "Exclude selection", icon: "boolExclude", kbd: "⌥⇧E", run: () => runBooleanSelection("exclude") },
     frame && (isFlex(one) ? { label: "Remove flex", icon: "freeLayout", kbd: "⌥⇧A", run: () => setFlex(one.id, false) } : { label: "Add flex", icon: "flexCol", kbd: "⇧A", run: () => (isGrid(one) ? setLayout([one.id], "flex") : setFlex(one.id, true)) }),
     frame && (isGrid(one) ? { label: "Remove grid", icon: "freeLayout", kbd: "⌥⇧G", run: () => setLayout([one.id], "free") } : { label: "Make a grid", icon: "grid", kbd: "⇧G", run: () => setLayout([one.id], "grid") }),
     any && "-",
@@ -1623,13 +1634,14 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
 // =============================================================================================
 // Keys
 
-const TOOL_KEYS = { v: "move", k: "scale", f: "frame", r: "rect", t: "text", c: "comment", h: "hand" };
+const TOOL_KEYS = { v: "move", k: "scale", f: "frame", r: "rect", p: "pen", t: "text", c: "comment", h: "hand" };
 
 function onKey(e) {
   if (!S.boardId || S.modal || S.menu) return;
   const m = e.metaKey || e.ctrlKey;
   const k = e.key.toLowerCase();
   if (typingNow()) return;
+  if (B.vecEdit && vecOnKey(e)) return;
   const take = () => {
     e.preventDefault();
     e.stopPropagation();
@@ -1667,6 +1679,11 @@ function onKey(e) {
     if (edge) return take(), alignSelection(edge);
   }
   if (e.altKey && e.shiftKey && (e.code === "KeyH" || e.code === "KeyV")) return take(), distributeSelection(e.code === "KeyH" ? "x" : "y");
+  if (e.altKey && e.shiftKey && canBooleanSelection(B.sel)) {
+    const bop = { KeyU: "union", KeyS: "subtract", KeyI: "intersect", KeyE: "exclude" }[e.code];
+    if (bop) return take(), runBooleanSelection(bop);
+  }
+  if (e.shiftKey && !e.altKey && (k === "p" || e.code === "KeyP")) return take(), bset({ tool: "pencil" });
   if (e.shiftKey && e.code === "Digit0") return take(), zoomTo(1, undefined, { animate: true });
   if (e.shiftKey && e.code === "Digit1") return take(), fit();
   if (e.shiftKey && e.code === "Digit2") return take(), fit(B.sel);
@@ -1686,9 +1703,13 @@ function onKey(e) {
   if (TOOL_KEYS[k] && !e.altKey) return take(), bset({ tool: TOOL_KEYS[k] });
   if (k === "backspace" || k === "delete") return take(), deleteSelection();
   if (k === "escape" && (B.thread || B.draft)) return take(), closeThread();
-  if (k === "escape" && B.tool === "comment") return take(), bset({ tool: "move", hover: null });
+  if (k === "escape" && (B.tool === "comment" || B.tool === "pen" || B.tool === "pencil")) return take(), bset({ tool: "move", hover: null });
   if (k === "escape") return take(), !B.dragging && selectParent();
-  if (k === "enter") return take(), e.shiftKey ? selectParent() : selectChildren();
+  if (k === "enter") {
+    take();
+    if (!e.shiftKey && B.sel.length === 1 && isVectorEditable(B.sel[0])) return enterVectorEdit(B.sel[0]);
+    return e.shiftKey ? selectParent() : selectChildren();
+  }
   if (k === "tab") return take(), selectNextSibling(e.shiftKey);
   const step = e.shiftKey ? 10 : 1;
   if (k === "arrowleft") return take(), nudge(-step, 0);
@@ -1707,7 +1728,7 @@ export function boardCommand(name) {
     fit: () => fit(),
     actual: () => zoomTo(1, undefined, { animate: true }),
     duplicate: () => !typingNow() && duplicateSelection(),
-    delete: () => !typingNow() && deleteSelection(),
+    delete: () => !typingNow() && (B.vecEdit ? vecDeleteSelection() : deleteSelection()),
     mask: () => !typingNow() && toggleMask(),
     exportImage: () => document.querySelector(".bd-topbar .btn.primary")?.click(),
     toggleLeft: () => bset({ leftOpen: !B.leftOpen }),

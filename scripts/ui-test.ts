@@ -4201,6 +4201,291 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     const ok = dedupCount === 2 && stillThereOnHover && goneAfterLeave && phantomToasts === 0;
     return ok ? "ok" : `dedupCount=${dedupCount}, stillThereOnHover=${stillThereOnHover}, goneAfterLeave=${goneAfterLeave}, phantomToasts=${phantomToasts}`;
   },
+  async "vector editing: Pen, Pencil, Vector Edit Mode, Bend, Delete & Heal, Join, and Booleans"(page) {
+    const t = await openTestBoard(page);
+    const stageId = boardCore.newId();
+    const r1 = boardCore.newId();
+    const r2 = boardCore.newId();
+    const fresh = boardCore.applyOps(boards.getBoard(t.id), [
+      {
+        op: "add",
+        parent: null,
+        page: boards.getBoard(t.id).pages[0].id,
+        ids: [stageId],
+        nodes: {
+          [stageId]: {
+            id: stageId,
+            type: "frame",
+            name: "Vector Stage",
+            parent: null,
+            style: { position: "relative", left: "1200px", top: "40px", width: "860px", height: "540px", backgroundColor: "#ffffff", overflow: "hidden" },
+            children: [r1, r2],
+          },
+          [r1]: {
+            id: r1,
+            type: "frame",
+            name: "Box A",
+            parent: stageId,
+            style: { position: "absolute", left: "520px", top: "90px", width: "130px", height: "130px", backgroundColor: "#3b82f6", borderRadius: "16px" },
+            children: [],
+          },
+          [r2]: {
+            id: r2,
+            type: "frame",
+            name: "Box B",
+            parent: stageId,
+            style: { position: "absolute", left: "585px", top: "155px", width: "130px", height: "130px", backgroundColor: "#f59e0b", borderRadius: "65px" },
+            children: [],
+          },
+        },
+      },
+    ]);
+    boards.changeBoard(t.id, [
+      { op: "add", parent: null, page: boards.getBoard(t.id).pages[0].id, ids: [stageId], nodes: { [stageId]: fresh.board.nodes[stageId], [r1]: fresh.board.nodes[r1], [r2]: fresh.board.nodes[r2] } },
+    ], "studio");
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), t.id);
+    await page.waitForSelector(`[data-bid="${stageId}"]`);
+    await S(page, async (id: string) => {
+      const c = await import("/ui/board-canvas.js" as string);
+      c.fit([id]);
+    }, stageId);
+    await page.waitForTimeout(300);
+
+    const sb = (await page.locator(`[data-bid="${stageId}"]`).boundingBox())!;
+    const k = sb.width / 860;
+    const pt = (x: number, y: number) => ({ x: sb.x + x * k, y: sb.y + y * k });
+
+    // 1. Pen tool (P): draw a closed 3-point shape with a smooth Bezier curve on vertex 3
+    await page.keyboard.press("p");
+    await page.waitForTimeout(100);
+    const penToolOn = await S(page, async () => (await import("/ui/board-state.js" as string)).B.tool === "pen");
+    const p1 = pt(120, 120);
+    const p2 = pt(320, 120);
+    const p3 = pt(220, 290);
+    await page.mouse.click(p1.x, p1.y);
+    await page.waitForTimeout(80);
+    await page.mouse.click(p2.x, p2.y);
+    await page.waitForTimeout(80);
+    // Drag on point 3 to pull smooth Bezier handles
+    await page.mouse.move(p3.x, p3.y);
+    await page.mouse.down();
+    await page.mouse.move(p3.x - 75 * k, p3.y + 10 * k, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+    // Hover over start point 1 for rubber-band & close ring screenshot
+    await page.mouse.move(p1.x, p1.y);
+    await page.waitForTimeout(120);
+    await picture(page, "vector-pen-rubberband");
+    const hasCloseRing = await S(page, () => Boolean(document.querySelector(".bd-vec-close-ring")));
+    // Click point 1 to close loop
+    await page.mouse.click(p1.x, p1.y);
+    await page.waitForTimeout(150);
+
+    const afterPen = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const ve = bs.B.vecEdit;
+      const d = ve ? bs.node(ve.id)?.attrs?.d ?? "" : "";
+      return {
+        inEdit: Boolean(ve),
+        verts: ve?.net?.vertices?.length ?? 0,
+        segs: ve?.net?.segments?.length ?? 0,
+        hasCubic: d.includes("C"),
+        closed: d.includes("Z"),
+        hasDock: Boolean(document.querySelector(".bd-vec-dock")),
+      };
+    });
+
+    // 2. Move subTool (V): select vertex 3 (curved), drag vertex 1, inspect handles + dark & light screenshots
+    await page.keyboard.press("v");
+    await page.waitForTimeout(80);
+    await page.mouse.click(p3.x, p3.y);
+    await page.waitForTimeout(120);
+    const handleCount = await S(page, () => document.querySelectorAll(".bd-vec-handle").length);
+    await picture(page, "vector-edit-dark");
+    const darkAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "vector-edit-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    // 3. Insert vertex on straight top segment (p1->p2) with Pen, then Delete & Heal (⇧⌫)
+    await page.keyboard.press("p");
+    await page.waitForTimeout(80);
+    const midTop = pt(220, 120);
+    await page.mouse.move(midTop.x, midTop.y);
+    await page.waitForTimeout(80);
+    const hasInsertDot = await S(page, () => Boolean(document.querySelector(".bd-vec-insert")));
+    await page.mouse.click(midTop.x, midTop.y);
+    await page.waitForTimeout(120);
+    const afterInsertVerts = await S(page, async () => (await import("/ui/board-state.js" as string)).B.vecEdit?.net?.vertices?.length ?? 0);
+    await page.keyboard.press("Shift+Backspace");
+    await page.waitForTimeout(150);
+    const afterHeal = await S(page, async () => {
+      const ve = (await import("/ui/board-state.js" as string)).B.vecEdit;
+      return { verts: ve?.net?.vertices?.length ?? 0, segs: ve?.net?.segments?.length ?? 0 };
+    });
+
+    // 4. Bend subTool (⇧B): pull top straight segment upward into an arch
+    await page.keyboard.press("Shift+B");
+    await page.waitForTimeout(80);
+    const bendToolOn = await S(page, async () => (await import("/ui/board-state.js" as string)).B.vecEdit?.subTool === "bend");
+    await page.mouse.move(midTop.x, midTop.y);
+    await page.mouse.down();
+    await page.mouse.move(midTop.x, midTop.y - 48 * k, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+
+    // 5. Paint Bucket (B): toggle fill on
+    await page.keyboard.press("b");
+    await page.waitForTimeout(60);
+    await page.mouse.click(pt(220, 190).x, pt(220, 190).y);
+    await page.waitForTimeout(120);
+    const fillAfterBucket = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      return bs.node(bs.B.vecEdit?.id)?.attrs?.fill ?? "none";
+    });
+
+    // 6. Exit Vector Edit Mode (Enter) -> refits bounds cleanly, then re-enter via Enter & test Undo in edit mode
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(200);
+    const afterExit = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const id = bs.B.sel[0];
+      const n = id ? bs.node(id) : null;
+      return { inEdit: Boolean(bs.B.vecEdit), selType: n?.type ?? null, vb: n?.attrs?.viewBox ?? "" };
+    });
+
+    // Re-enter via Enter, delete a segment, then Join (⌘J), then Undo (⌘Z) stays in edit mode
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(150);
+    const reentered = await S(page, async () => Boolean((await import("/ui/board-state.js" as string)).B.vecEdit));
+    await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const bv = await import("/ui/board-vector.js" as string);
+      const ve = bs.B.vecEdit;
+      const s0 = ve.net.segments[0];
+      ve.selVerts = new Set();
+      ve.selSegs = new Set([s0.id]);
+      bv.vecDeleteSelection({ heal: false });
+      ve.selVerts = new Set([s0.a, s0.b]);
+      ve.selSegs = new Set();
+    });
+    await page.waitForTimeout(100);
+    const segsAfterBreak = await S(page, async () => (await import("/ui/board-state.js" as string)).B.vecEdit?.net?.segments?.length ?? 0);
+    await page.keyboard.press("Meta+j");
+    await page.waitForTimeout(150);
+    const segsAfterJoin = await S(page, async () => (await import("/ui/board-state.js" as string)).B.vecEdit?.net?.segments?.length ?? 0);
+    await page.keyboard.press("Meta+z");
+    await page.waitForTimeout(180);
+    const afterUndoInEdit = await S(page, async () => {
+      const ve = (await import("/ui/board-state.js" as string)).B.vecEdit;
+      return { inEdit: Boolean(ve), segs: ve?.net?.segments?.length ?? 0 };
+    });
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(150);
+
+    // 7. Pencil tool (⇧P): freehand smooth wave stroke
+    await page.keyboard.press("Shift+P");
+    await page.waitForTimeout(80);
+    const pencilToolOn = await S(page, async () => (await import("/ui/board-state.js" as string)).B.tool === "pencil");
+    const wave0 = pt(90, 410);
+    await page.mouse.move(wave0.x, wave0.y);
+    await page.mouse.down();
+    for (let i = 1; i <= 24; i++) {
+      const wx = 90 + i * 13;
+      const wy = 410 + Math.sin((i / 24) * Math.PI * 2) * 34;
+      const wp = pt(wx, wy);
+      await page.mouse.move(wp.x, wp.y);
+    }
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    const pencilRes = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const id = bs.B.sel[0];
+      const n = id ? bs.node(id) : null;
+      const pathChild = n?.children?.[0] ? bs.node(n.children[0]) : null;
+      return { type: n?.type, name: n?.name, d: pathChild?.attrs?.d ?? "" };
+    });
+
+    // 8. Boolean Subtract via Skia PathKit on Box A + Box B
+    await page.keyboard.press("v");
+    await S(page, async (ids: string[]) => (await import("/ui/board-state.js" as string)).select(ids), [r1, r2]);
+    await page.waitForTimeout(180);
+    const boolButtons = await S(page, () => document.querySelectorAll(".bd-bool-row button").length);
+    await picture(page, "vector-boolean-dark");
+    await page.click('[data-bool="subtract"]');
+    await page.waitForTimeout(450);
+    await picture(page, "vector-boolean-result");
+    const afterBool = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const id = bs.B.sel[0];
+      const n = id ? bs.node(id) : null;
+      const p = n?.children?.[0] ? bs.node(n.children[0]) : null;
+      return { name: n?.name, type: n?.type, dLen: (p?.attrs?.d ?? "").length };
+    });
+
+    boards.deleteBoard(t.id);
+    const ok =
+      penToolOn &&
+      hasCloseRing &&
+      afterPen.inEdit &&
+      afterPen.verts === 3 &&
+      afterPen.segs === 3 &&
+      afterPen.hasCubic &&
+      afterPen.closed &&
+      afterPen.hasDock &&
+      handleCount >= 2 &&
+      darkAudit.length === 0 &&
+      lightAudit.length === 0 &&
+      hasInsertDot &&
+      afterInsertVerts === 4 &&
+      afterHeal.verts === 3 &&
+      afterHeal.segs === 3 &&
+      bendToolOn &&
+      fillAfterBucket !== "none" &&
+      !afterExit.inEdit &&
+      afterExit.selType === "svg" &&
+      afterExit.vb.startsWith("0 0 ") &&
+      reentered &&
+      segsAfterBreak === 2 &&
+      segsAfterJoin === 3 &&
+      afterUndoInEdit.inEdit &&
+      afterUndoInEdit.segs === 2 &&
+      pencilToolOn &&
+      pencilRes.type === "svg" &&
+      pencilRes.d.includes("C") &&
+      boolButtons === 4 &&
+      afterBool.name === "Subtract" &&
+      afterBool.type === "svg" &&
+      afterBool.dLen > 20;
+
+    return ok
+      ? "ok"
+      : JSON.stringify({
+          penToolOn,
+          hasCloseRing,
+          afterPen,
+          handleCount,
+          darkAudit,
+          lightAudit,
+          hasInsertDot,
+          afterInsertVerts,
+          afterHeal,
+          bendToolOn,
+          fillAfterBucket,
+          afterExit,
+          reentered,
+          segsAfterBreak,
+          segsAfterJoin,
+          afterUndoInEdit,
+          pencilToolOn,
+          pencilRes,
+          boolButtons,
+          afterBool,
+        });
+  },
 };
 
 const engines = { chromium, webkit } as const;

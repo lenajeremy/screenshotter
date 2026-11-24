@@ -16,6 +16,7 @@ import { CommentLayer, closeThread, layersIn, startDraft } from "./board-comment
 import { GridOverlay, gridAddPlace, gridDrop, gridDropOps, gridManyDrop, inGrid, intoGridStyle, leaveGridOps, patchStyle, resizeInGrid } from "./board-grid.js";
 import { ShaderCanvas } from "./board-shaders.js";
 import { detachElementEffects, syncElementEffects } from "./board-effects.js";
+import { VectorOverlay, enterVectorEdit, isVectorEditable, openVectorMenu, registerCanvasBridge, startPen, startPencil, vecDblClick, vecPointerDown, vecPointerMove } from "./board-vector.js";
 
 export const canvasEl = { current: null };
 
@@ -1050,9 +1051,9 @@ class Layer extends Component {
     this.el = null;
   }
   shouldComponentUpdate(next) {
-    return next.n !== this.props.n || next.editing !== this.props.editing || next.root !== this.props.root;
+    return next.n !== this.props.n || next.editing !== this.props.editing || next.root !== this.props.root || next.vecSvg !== this.props.vecSvg;
   }
-  render({ n, root, editing }) {
+  render({ n, root, editing, vecSvg }) {
     this.mipInfo = null;
     if (!n || n.hidden) return null;
     const id = n.id;
@@ -1098,27 +1099,29 @@ class Layer extends Component {
     if (n.type === "video") return html`<video ...${attrs} src=${n.src ? srcUrl(n.src) : undefined} poster=${n.poster ? srcUrl(n.poster) : undefined} preload="metadata" playsinline draggable=${false}></video>`;
     const nodes = B.board.nodes;
     if (n.type === "svg") {
+      const editingHere = vecSvg === id;
+      if (editingHere) style.overflow = "visible";
       // Its pictures (<image href>) load from the library as an image layer's do.
-      if (n.svg) return html`<div ...${attrs} dangerouslySetInnerHTML=${{ __html: svgMarkup(mapSvgImages(n.svg, srcUrl), n.style.overflow) }}></div>`;
+      if (n.svg) return html`<div ...${attrs} dangerouslySetInnerHTML=${{ __html: svgMarkup(mapSvgImages(n.svg, srcUrl), editingHere ? "visible" : n.style.overflow) }}></div>`;
       // A vector in parts: each part is drawn (and picked) as its own element.
-      const inner = { display: "block", width: "100%", height: "100%", ...(n.style.overflow ? { overflow: n.style.overflow } : {}) };
+      const inner = { display: "block", width: "100%", height: "100%", ...(editingHere ? { overflow: "visible" } : n.style.overflow ? { overflow: n.style.overflow } : {}) };
       return html`<div ...${attrs}><svg ...${svgProps(n.attrs)} style=${inner}>
         ${n.defs && html`<defs dangerouslySetInnerHTML=${{ __html: mapSvgImages(n.defs, srcUrl) }}></defs>`}
-        ${(n.children ?? []).map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} />`)}
+        ${(n.children ?? []).map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} vecSvg=${vecSvg} />`)}
       </svg></div>`;
     }
     if (n.type === "vector") {
       const Tag = vectorTag(n.tag);
       const props = { ...svgProps(svgImageAttrs(Tag, n.attrs, srcUrl)), "data-bid": id, style, ref: this.setRef };
       if (Tag !== "g") return html`<${Tag} ...${props} dangerouslySetInnerHTML=${{ __html: mapSvgImages(n.text ?? "", srcUrl) }}></${Tag}>`;
-      return html`<g ...${props}>${(n.children ?? []).map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} />`)}</g>`;
+      return html`<g ...${props}>${(n.children ?? []).map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} vecSvg=${vecSvg} />`)}</g>`;
     }
     // A shader fill: drawn by the shader runtime on a canvas behind the frame's layers (board-shaders.js).
     if (n.shader) {
       Object.assign(style, shaderBoxStyle(style));
-      return html`<div ...${attrs}><${ShaderCanvas} key=${"shader:" + id} n=${n} />${layersOf(n, nodes, editing)}</div>`;
+      return html`<div ...${attrs}><${ShaderCanvas} key=${"shader:" + id} n=${n} />${layersOf(n, nodes, editing, vecSvg)}</div>`;
     }
-    return html`<div ...${attrs}>${layersOf(n, nodes, editing)}</div>`;
+    return html`<div ...${attrs}>${layersOf(n, nodes, editing, vecSvg)}</div>`;
   }
 }
 
@@ -1195,11 +1198,11 @@ class LodRoot extends Component {
 }
 
 /** A frame's layers: those a mask masks are drawn inside the elements that mask them, as exports draw them. */
-function layersOf(n, nodes, editing) {
+function layersOf(n, nodes, editing, vecSvg) {
   const kids = n.children ?? [];
-  const one = (c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} />`;
+  const one = (c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} vecSvg=${vecSvg} />`;
   if (!kids.some((c) => nodes[c]?.mask)) return kids.map(one);
-  return maskRuns(B.board, kids).flatMap((r) => (r.mask ? [one(r.mask), html`<${MaskScope} key=${"mask:" + r.mask} mask=${r.mask} ids=${r.ids} editing=${editing} />`] : r.ids.map(one)));
+  return maskRuns(B.board, kids).flatMap((r) => (r.mask ? [one(r.mask), html`<${MaskScope} key=${"mask:" + r.mask} mask=${r.mask} ids=${r.ids} editing=${editing} vecSvg=${vecSvg} />`] : r.ids.map(one)));
 }
 
 /**
@@ -1207,13 +1210,13 @@ function layersOf(n, nodes, editing) {
  * on the mask's box carrying its look as CSS (maskCss in the core). It draws again when a web font
  * for a text mask arrives.
  */
-function MaskScope({ mask, ids, editing }) {
+function MaskScope({ mask, ids, editing, vecSvg }) {
   const [, redraw] = useState(0);
   useEffect(() => onMaskFonts(() => redraw((k) => k + 1)), []);
   // A token a vector or text mask uses is drawn into its picture: a change to the tokens draws it again.
   useBoard(CANVAS_ONLY);
   const nodes = B.board.nodes;
-  const kids = ids.map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} />`);
+  const kids = ids.map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} vecSvg=${vecSvg} />`);
   const css = ids.length && maskActive(B.board, mask) ? maskCss(B.board, mask, { src: srcUrl }) : null;
   if (!css) return kids;
   return html`<div data-mask-scope=${mask} style=${styleText(css.scope)}><div style=${styleText(css.box)}>${kids}</div></div>`;
@@ -1452,7 +1455,7 @@ export function BoardCanvas() {
     Object.assign(virtStats, { active: false, totalRoots: page.children.length, live: page.children.length, lod: 0, virtual: 0, totalNodes: virtInfo.totalNodes, liveNodes: virtInfo.totalNodes });
   }
   const tokens = Object.fromEntries(b.board.tokens.map((t) => [t.name, t.value]));
-  return html`<div class="bd-canvas tool-${b.tool} ${spaceDown && (!b.dragging || b.dragging === "pan") ? "panning" : ""}" ref=${ref}
+  return html`<div class="bd-canvas tool-${b.tool} ${b.vecEdit ? `vec-edit vec-${b.vecEdit.subTool}` : ""} ${spaceDown && (!b.dragging || b.dragging === "pan") ? "panning" : ""}" ref=${ref}
       onPointerDown=${down} onDblClick=${dblclick} onContextMenu=${contextMenu} onPointerMove=${hoverMove} onPointerLeave=${() => (B.hover && bset({ hover: null }), B.live && sendLivePresence({ cursor: null }, { immediate: true }))}
       onClickCapture=${(e) => e.target.closest("a") && e.preventDefault()}
       onDragOver=${(e) => e.preventDefault()} onDrop=${dropFiles}>
@@ -1468,7 +1471,7 @@ export function BoardCanvas() {
             const imgUrl = isFreshLod(b.board, id, entry) && entry.ready ? entry.url : "";
             return html`<${LodRoot} key=${id} n=${n} box=${rootBoxOf(b.board, id)} imgUrl=${imgUrl} />`;
           }
-          return html`<${Layer} key=${id} n=${n} root editing=${b.editing} />`;
+          return html`<${Layer} key=${id} n=${n} root editing=${b.editing} vecSvg=${b.vecEdit?.svgId ?? null} />`;
         })}
       </div>
     </div>
@@ -2075,23 +2078,23 @@ function Overlay() {
         ${writing && html`<div class="bd-working" style=${{ left: r.x - 2 + "px", top: r.y - 2 + "px", width: r.width + 4 + "px", height: r.height + 4 + "px", "--c": colourOf(agent.key) }}></div>`}`;
     })}
     <${GridOverlay} />
-    ${parentScopes.map(([id, r]) => html`<div key=${"ps" + id} class="bd-parent-scope" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
-    ${box && !busy && !altDown && !b.editing && html`<${ParentPins} id=${one} box=${box} />`}
-    ${hoverKids.map(([id, r]) => html`<div key=${"hk" + id} class="bd-hover-child" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
-    ${hover && !altDown && html`<div class="bd-hover" style=${{ left: hover.x + "px", top: hover.y + "px", width: hover.width + "px", height: hover.height + "px" }}></div>`}
-    ${sel.map(([id, r]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
-    ${!busy && html`<${MaskLines} />`}
-    ${box && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
-    ${box && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} box=${box} active=${b.radius} />`}
-    ${box && !locked && !b.editing && picking() && !busy &&
+    ${!b.vecEdit && parentScopes.map(([id, r]) => html`<div key=${"ps" + id} class="bd-parent-scope" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
+    ${!b.vecEdit && box && !busy && !altDown && !b.editing && html`<${ParentPins} id=${one} box=${box} />`}
+    ${!b.vecEdit && hoverKids.map(([id, r]) => html`<div key=${"hk" + id} class="bd-hover-child" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
+    ${!b.vecEdit && hover && !altDown && html`<div class="bd-hover" style=${{ left: hover.x + "px", top: hover.y + "px", width: hover.width + "px", height: hover.height + "px" }}></div>`}
+    ${!b.vecEdit && sel.map(([id, r]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
+    ${!b.vecEdit && !busy && html`<${MaskLines} />`}
+    ${!b.vecEdit && box && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
+    ${!b.vecEdit && box && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} box=${box} active=${b.radius} />`}
+    ${!b.vecEdit && box && !locked && !b.editing && picking() && !busy &&
     HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} onDblClick=${(e) => hugOrFitHandle(e, one, h)} style=${handleStyle(box, h)}></div>`)}
-    ${box && !b.editing && (!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 8 + "px" }}>${sizeLabel(one, box)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}
-    ${group && html`<div class="bd-group" style=${{ left: group.x + "px", top: group.y + "px", width: group.width + "px", height: group.height + "px" }}></div>
+    ${!b.vecEdit && box && !b.editing && (!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 8 + "px" }}>${sizeLabel(one, box)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}
+    ${!b.vecEdit && group && html`<div class="bd-group" style=${{ left: group.x + "px", top: group.y + "px", width: group.width + "px", height: group.height + "px" }}></div>
       ${picking() && (!busy || busy === "smart") && html`<${SmartHandles} ids=${movable} active=${b.smart} />`}
       ${picking() && !busy && HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} data-group="1" style=${handleStyle(group, h)}></div>`)}
       ${(!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size" style=${{ left: group.x + group.width / 2 + "px", top: group.y + group.height + 8 + "px" }}>${Math.round(group.width / b.view.z)} × ${Math.round(group.height / b.view.z)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}`}
-    ${box && !busy && !b.editing && node(one)?.type === "video" && html`<${VideoBadge} key=${one} id=${one} box=${box} />`}
-    ${altDown && one && !busy && html`<${Distances} from=${one} to=${b.hover && b.hover !== one ? b.hover : node(one)?.parent} />`}
+    ${!b.vecEdit && box && !busy && !b.editing && node(one)?.type === "video" && html`<${VideoBadge} key=${one} id=${one} box=${box} />`}
+    ${!b.vecEdit && altDown && one && !busy && html`<${Distances} from=${one} to=${b.hover && b.hover !== one ? b.hover : node(one)?.parent} />`}
     ${b.drop?.into && (() => {
       const r = screenBox(b.drop.into);
       const nm = node(b.drop.into)?.name;
@@ -2114,6 +2117,7 @@ function Overlay() {
         : html`<div key=${"g" + i} class="bd-guide ${g.axis}" style=${g.axis === "x" ? { left: g.at + "px", top: g.from + "px", height: Math.max(1, g.to - g.from) + "px" } : { top: g.at + "px", left: g.from + "px", width: Math.max(1, g.to - g.from) + "px" }}></div>
             ${g.pts?.map(([px, py], j) => html`<div key=${"gp" + i + "-" + j} class="bd-guide-pt" style=${{ left: px + "px", top: py + "px" }}></div>`)}`
     )}
+    <${VectorOverlay} />
     <${CommentLayer} />
   </div>`;
 }
@@ -2414,6 +2418,7 @@ function hoverMove(e) {
     const w = toWorld(e.clientX, e.clientY);
     sendLivePresence({ cursor: { x: Math.round(w.x), y: Math.round(w.y) }, page: B.page, tool: B.tool });
   }
+  if (B.vecEdit) return vecPointerMove(e);
   if (e.buttons || (!picking() && B.tool !== "comment") || spaceDown) return;
   const hit = e.target.closest?.("[data-bid]");
   const label = e.target.closest?.("[data-label]");
@@ -2626,6 +2631,9 @@ function down(e) {
   if (B.tool === "comment") return comment(e);
   // Working on the design closes a comment's thread.
   if (B.thread || B.draft) closeThread();
+  if (B.vecEdit) return vecPointerDown(e);
+  if (B.tool === "pen") return startPen(e);
+  if (B.tool === "pencil") return startPencil(e);
   if (B.tool === "frame" || B.tool === "rect" || B.tool === "text") return create(e);
   const space = e.target.closest?.("[data-space]");
   if (space && B.sel.length === 1) return spaceDrag(e, B.sel[0], space.dataset.space);
@@ -4216,6 +4224,7 @@ export function placeNew(layers, into, at, ev) {
 // Double-click and right-click
 
 function dblclick(e) {
+  if (B.vecEdit) return vecDblClick(e);
   if (!picking()) return;
   const hit = e.target.closest?.("[data-bid]");
   const label = e.target.closest?.("[data-label]");
@@ -4243,8 +4252,19 @@ function goDeeper(e, hitId) {
   const deepest = deepestFor(hitId);
   if (!deepest) return;
   const into = (id) => {
+    const n = node(id);
+    if (n?.type === "text") {
+      select(id);
+      return startTextEdit(id);
+    }
+    // Figma behavior: double-clicking a selected vector/part, a single-piece SVG, or a solo-path SVG enters Vector Edit Mode!
+    if (n?.type === "vector" && isVectorEditable(id) && (B.sel.includes(id) || (node(n.parent)?.type === "svg" && (node(n.parent)?.children?.length ?? 0) === 1))) {
+      return enterVectorEdit(id);
+    }
+    if (n?.type === "svg" && isVectorEditable(id) && (n.svg || (n.children?.length ?? 0) === 1 || B.sel.includes(id))) {
+      return enterVectorEdit(id);
+    }
     select(id);
-    if (node(id)?.type === "text") startTextEdit(id);
   };
   if (e.metaKey || e.ctrlKey || node(deepest).type === "text") return into(deepest);
   const chain = [deepest, ...ancestors(B.board, deepest)].filter((x) => x === deepest || !node(x)?.locked);
@@ -4257,6 +4277,7 @@ function goDeeper(e, hitId) {
 
 function contextMenu(e) {
   e.preventDefault();
+  if (B.vecEdit) return openVectorMenu(e.clientX, e.clientY);
   const hit = e.target.closest?.("[data-bid]");
   const label = e.target.closest?.("[data-label]");
   const id = label ? label.dataset.label : hit ? pickFor(e, hit.dataset.bid) : null;
@@ -4279,4 +4300,16 @@ async function dropFiles(e) {
   if (!files.length) return;
   addImages(files, { at: toWorld(e.clientX, e.clientY), into: frameAt(e.clientX, e.clientY), ev: e });
 }
+
+registerCanvasBridge({
+  canvasEl,
+  elOf,
+  toWorld,
+  worldBox,
+  frameAt,
+  placeNew,
+  placeOf,
+  drag,
+  isSpaceDown: () => spaceDown,
+});
 
