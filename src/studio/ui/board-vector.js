@@ -1711,23 +1711,137 @@ export function VectorOverlay() {
 }
 
 // =============================================================================================
+// Shape tools (Ellipse O, Line L, Arrow ⇧L, Star) -> native editable SVG + Path layers
+
+const SHAPE_LABEL = { ellipse: "Ellipse", line: "Line", arrow: "Arrow", star: "Star" };
+
+export function createVectorShape(kind, { x, y, width, height, p0, p1, into }) {
+  if (!bridge) return null;
+  let net;
+  let fill = "#d9d9de";
+  let stroke = null;
+  let strokeWidth = "2";
+  let ox = x;
+  let oy = y;
+
+  if (kind === "ellipse") {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    net = shapeToNetwork("ellipse", { cx: String(w / 2), cy: String(h / 2), rx: String(w / 2), ry: String(h / 2) });
+  } else if (kind === "star") {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    const cx = w / 2;
+    const cy = h / 2;
+    const rx = w / 2;
+    const ry = h / 2;
+    const pts = [];
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + (i * Math.PI) / 5;
+      const k = i % 2 === 0 ? 1 : 0.42;
+      pts.push(`${r2(cx + Math.cos(a) * rx * k)},${r2(cy + Math.sin(a) * ry * k)}`);
+    }
+    net = shapeToNetwork("polygon", { points: pts.join(" ") });
+  } else if (kind === "line" || kind === "arrow") {
+    fill = "none";
+    stroke = defaultStrokeColor(into);
+    const sx = p0 ? p0.x : x;
+    const sy = p0 ? p0.y : y;
+    const ex = p1 ? p1.x : x + Math.max(1, width);
+    const ey = p1 ? p1.y : y;
+    net = createNetwork();
+    const v0 = addVertex(net, sx, sy);
+    const v1 = addVertex(net, ex, ey);
+    addSegment(net, v0.id, v1.id);
+    if (kind === "arrow") {
+      const ang = Math.atan2(ey - sy, ex - sx);
+      const headLen = Math.max(10, Math.min(22, dist(sx, sy, ex, ey) * 0.22));
+      const spread = 0.48;
+      const vl = addVertex(net, ex - Math.cos(ang - spread) * headLen, ey - Math.sin(ang - spread) * headLen);
+      const vr = addVertex(net, ex - Math.cos(ang + spread) * headLen, ey - Math.sin(ang + spread) * headLen);
+      addSegment(net, vl.id, v1.id);
+      addSegment(net, vr.id, v1.id);
+    }
+    const nb = networkBounds(net);
+    ox = nb.x;
+    oy = nb.y;
+    for (const v of net.vertices) {
+      v.x -= nb.x;
+      v.y -= nb.y;
+    }
+  } else {
+    return null;
+  }
+
+  const nb = networkBounds(net);
+  const vw = Math.max(1, r2(nb.width));
+  const vh = Math.max(1, r2(nb.height));
+  const d = networkToSvgPath(net);
+  const svgId = newId();
+  const pathId = newId();
+  const svgNode = {
+    id: svgId,
+    type: "svg",
+    name: `${SHAPE_LABEL[kind] ?? "Vector"} ${++vecCounter}`,
+    parent: null,
+    attrs: { viewBox: `0 0 ${vw} ${vh}` },
+    style: { width: `${Math.max(1, round(vw, 1))}px`, height: `${Math.max(1, round(vh, 1))}px`, overflow: "visible", flexShrink: "0" },
+    children: [pathId],
+  };
+  const pathNode = {
+    id: pathId,
+    type: "vector",
+    tag: "path",
+    name: "Path",
+    parent: svgId,
+    attrs: {
+      d,
+      fill,
+      ...(stroke ? { stroke, "stroke-width": strokeWidth, "stroke-linecap": "round", "stroke-linejoin": "round" } : {}),
+    },
+    style: {},
+  };
+  if (placeVectorAt(svgNode, pathNode, into, { x: round(ox, 1), y: round(oy, 1) }, `Draw ${SHAPE_LABEL[kind]?.toLowerCase() ?? "shape"}`)) {
+    select(svgId);
+    return svgId;
+  }
+  return null;
+}
+
+// =============================================================================================
 // Contextual Vector Edit Mode Floating Toolbar (replaces normal tool dock while editing a path)
 
 const VEC_TOOLS = [
   { id: "move", icon: "pointer", label: "Move", key: "V" },
   { id: "pen", icon: "penNib", label: "Pen", key: "P" },
   { id: "bend", icon: "bend", label: "Bend", key: "⇧B or ⌘" },
-  { id: "bucket", icon: "bucket", label: "Paint bucket", key: "B" },
+  { id: "bucket", icon: "bucket", label: "Fill", key: "B" },
 ];
+
+function vecHintFor(ve) {
+  if (ve.subTool === "pen") {
+    return ve.activeVert
+      ? { tag: "Pen", text: "Click for corner · Drag for curve · Click start to close · ↵ Done" }
+      : { tag: "Pen", text: "Click edge to insert point · Click point to branch · V Move · ↵ Done" };
+  }
+  if (ve.subTool === "bend") return { tag: "Bend", text: "Drag any edge to curve · Click a point to toggle smooth/sharp" };
+  if (ve.subTool === "bucket") return { tag: "Fill", text: "Click inside the shape to toggle fill on or off" };
+  return { tag: "Edit path", text: "Drag points or ◆ handles · ⌘-drag edge to bend · ⇧⌫ delete & heal" };
+}
 
 export function VectorDock() {
   const b = useBoard();
   const ve = b.vecEdit;
   if (!ve) return null;
+  const hint = vecHintFor(ve);
   return html`<div class="bd-dock">
+    <div class="bd-dock-hint" role="status" aria-live="polite">
+      <span class="bd-hint-tag">${hint.tag}</span>
+      <span class="bd-hint-txt">${hint.text}</span>
+    </div>
     <div class="bd-tools bd-vec-dock" role="toolbar" aria-label="Vector editing tools">
-      ${VEC_TOOLS.map((t) => html`<button class="icon-btn ${ve.subTool === t.id ? "on" : ""}" data-vec-tool=${t.id} title=${`${t.label} (${t.key})`} aria-pressed=${ve.subTool === t.id}
-        onClick=${() => setVecSubTool(t.id)}><${Icon} n=${t.icon} s=${19} w=${1.45} /></button>`)}
+      ${VEC_TOOLS.map((t) => html`<button class="icon-btn bd-tbtn ${ve.subTool === t.id ? "on" : ""}" data-vec-tool=${t.id} title=${`${t.label} (${t.key})`} aria-pressed=${ve.subTool === t.id}
+        onClick=${() => setVecSubTool(t.id)}><${Icon} n=${t.icon} s=${18} w=${1.5} /></button>`)}
       <span class="bd-dock-sep"></span>
       <button class="btn primary sm bd-vec-done" data-vec-done="1" title="Finish editing vector (Enter)" onClick=${() => exitVectorEdit()}>Done</button>
     </div>

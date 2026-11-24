@@ -16,7 +16,7 @@ import { CommentLayer, closeThread, layersIn, startDraft } from "./board-comment
 import { GridOverlay, gridAddPlace, gridDrop, gridDropOps, gridManyDrop, inGrid, intoGridStyle, leaveGridOps, patchStyle, resizeInGrid } from "./board-grid.js";
 import { ShaderCanvas } from "./board-shaders.js";
 import { detachElementEffects, syncElementEffects } from "./board-effects.js";
-import { VectorOverlay, enterVectorEdit, isVectorEditable, openVectorMenu, registerCanvasBridge, startPen, startPencil, vecDblClick, vecPointerDown, vecPointerMove } from "./board-vector.js";
+import { VectorOverlay, createVectorShape, enterVectorEdit, isVectorEditable, openVectorMenu, registerCanvasBridge, startPen, startPencil, vecDblClick, vecPointerDown, vecPointerMove } from "./board-vector.js";
 
 export const canvasEl = { current: null };
 
@@ -2108,9 +2108,10 @@ function Overlay() {
     })}
     ${b.drop?.ghosts?.map((g, i) => html`<div key=${"gh" + i} class="bd-ghost ${b.drop.dup ? "dup" : ""}" style=${{ left: g.x + "px", top: g.y + "px", width: g.width + "px", height: g.height + "px", borderRadius: g.radius || undefined }}></div>`)}
     ${b.drop?.line && html`<div class="bd-drop-line ${b.drop.line.width > b.drop.line.height ? "h" : "v"}" style=${{ left: b.drop.line.x + "px", top: b.drop.line.y + "px", width: b.drop.line.width + "px", height: b.drop.line.height + "px" }}></div>`}
-    ${b.drop?.rect && html`<div class=${b.drop.kind === "marquee" ? "bd-marquee" : b.drop.kind === "comment" ? "bd-carea" : "bd-draw"} style=${{ left: b.drop.rect.x + "px", top: b.drop.rect.y + "px", width: b.drop.rect.width + "px", height: b.drop.rect.height + "px" }}>
+    ${b.drop?.rect && html`<div class=${`${b.drop.kind === "marquee" ? "bd-marquee" : b.drop.kind === "comment" ? "bd-carea" : "bd-draw"} ${b.drop.shape ? `shape-${b.drop.shape}` : ""}`} style=${{ left: b.drop.rect.x + "px", top: b.drop.rect.y + "px", width: b.drop.rect.width + "px", height: b.drop.rect.height + "px" }}>
       ${b.drop.label && html`<span class="bd-draw-size">${b.drop.label}</span>`}
     </div>`}
+    ${b.drop?.segment && html`<svg class="bd-vec-ov" aria-hidden="true"><line class="bd-vec-seg" x1=${b.drop.segment.x1} y1=${b.drop.segment.y1} x2=${b.drop.segment.x2} y2=${b.drop.segment.y2} /></svg>`}
     ${b.guides.map((g, i) =>
       g.kind === "dist"
         ? html`<div key=${"gd" + i} class="bd-snap-dist ${g.axis === "y" ? "v" : "h"}" style=${g.axis === "y" ? { left: g.x + "px", top: g.y + "px", height: Math.max(1, g.len) + "px" } : { left: g.x + "px", top: g.y + "px", width: Math.max(1, g.len) + "px" }}><span>${Math.round(g.v)}</span></div>`
@@ -2611,7 +2612,7 @@ function down(e) {
   if (B.editing && e.target.closest?.(`[data-bid="${B.editing}"]`)) return;
   if (B.editing) {
     finishText(B.editing, elOf(B.editing));
-    if (B.tool === "text" || B.tool === "frame" || B.tool === "rect") return;
+    if (["text", "frame", "rect", "ellipse", "line", "arrow", "star"].includes(B.tool)) return;
   }
   document.activeElement?.blur?.();
   // Pan: the hand tool, space held, or the middle button.
@@ -2634,7 +2635,7 @@ function down(e) {
   if (B.vecEdit) return vecPointerDown(e);
   if (B.tool === "pen") return startPen(e);
   if (B.tool === "pencil") return startPencil(e);
-  if (B.tool === "frame" || B.tool === "rect" || B.tool === "text") return create(e);
+  if (["frame", "rect", "ellipse", "line", "arrow", "star", "text"].includes(B.tool)) return create(e);
   const space = e.target.closest?.("[data-space]");
   if (space && B.sel.length === 1) return spaceDrag(e, B.sel[0], space.dataset.space);
   const rad = e.target.closest?.("[data-radius]");
@@ -4046,6 +4047,8 @@ function create(e) {
   let rect = null;
   let worldRect = null;
   let wrapPlan = { parent: startInto, wrap: [] };
+  const isLinear = tool === "line" || tool === "arrow";
+  let lineEnd = { ...w0 };
   const computeDraw = (ev) => {
     const curW = toWorld(ev.clientX, ev.clientY);
     if (spaceDown) {
@@ -4057,7 +4060,30 @@ function create(e) {
     lastClientY = ev.clientY;
     let dx = curW.x - w0.x;
     let dy = curW.y - w0.y;
-    // Shift locks Frame/Rectangle to 1:1 square (as in Figma).
+    if (isLinear) {
+      if (ev.shiftKey) {
+        const d = Math.hypot(dx, dy);
+        const a = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+        dx = Math.cos(a) * d;
+        dy = Math.sin(a) * d;
+      }
+      lineEnd = { x: w0.x + dx, y: w0.y + dy };
+      const { x: vx, y: vy, z } = B.view;
+      const wx1 = Math.min(w0.x, lineEnd.x);
+      const wy1 = Math.min(w0.y, lineEnd.y);
+      worldRect = { x: wx1, y: wy1, width: Math.abs(dx), height: Math.abs(dy) };
+      rect = { x: wx1 * z + vx, y: wy1 * z + vy, width: worldRect.width * z, height: worldRect.height * z };
+      bset({
+        drop: {
+          kind: "draw",
+          into: startInto,
+          segment: { x1: w0.x * z + vx, y1: w0.y * z + vy, x2: lineEnd.x * z + vx, y2: lineEnd.y * z + vy },
+          label: `${Math.round(Math.hypot(dx, dy))}`,
+        },
+      });
+      return;
+    }
+    // Shift locks Frame/Rectangle/Shapes to 1:1 square (as in Figma).
     if (ev.shiftKey && tool !== "text") {
       const m = Math.max(Math.abs(dx), Math.abs(dy));
       dx = (dx < 0 ? -1 : 1) * m;
@@ -4083,7 +4109,7 @@ function create(e) {
     const wPx = Math.round(worldRect.width);
     const hPx = Math.round(worldRect.height);
     const label = wrapPlan.wrap.length ? `${wPx} × ${hPx} · ${wrapPlan.wrap.length} ${wrapPlan.wrap.length === 1 ? "layer" : "layers"}` : `${wPx} × ${hPx}`;
-    bset({ drop: { kind: "draw", rect, into: wrapPlan.parent, willWrap: wrapPlan.wrap.length ? wrapPlan.wrap : null, label } });
+    bset({ drop: { kind: "draw", shape: tool === "ellipse" ? "ellipse" : undefined, rect, into: wrapPlan.parent, willWrap: wrapPlan.wrap.length ? wrapPlan.wrap : null, label } });
   };
   const onModKey = (ev) => {
     if (!rect || !B.dragging) return;
@@ -4152,6 +4178,19 @@ function create(e) {
         return;
       }
       const into = startInto;
+      if (tool === "ellipse" || tool === "star" || tool === "line" || tool === "arrow") {
+        const linearDrag = isLinear && moved && Math.hypot(lineEnd.x - w0.x, lineEnd.y - w0.y) * B.view.z > 3;
+        createVectorShape(tool, {
+          x: origin.x,
+          y: origin.y,
+          width: w ?? 120,
+          height: h ?? 120,
+          p0: linearDrag ? w0 : { x: origin.x, y: origin.y },
+          p1: linearDrag ? lineEnd : { x: origin.x + 140, y: origin.y },
+          into,
+        });
+        return;
+      }
       let layer;
       if (tool === "text") {
         layer = { id, type: "text", name: "Text", parent: null, style: { fontSize: "16px", ...(into ? {} : { color: "#111111", fontFamily: "Inter, system-ui, sans-serif" }), ...(w ? { width: `${w}px` } : {}) }, text: "Text" };

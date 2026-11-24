@@ -3,7 +3,7 @@
  * Every write lands in the person's Studio as they watch (the open board picks it up within a
  * second), marked as an agent's change so they can undo it.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -65,6 +65,10 @@ import { describeAnchor, getComments, keysOf, reply, sentOnly, startThread, thre
 import { SHADER_PRESETS, cleanShaderCode, cleanShaderParams, cleanShaderSpec, parseShaderParams, presetOf, shaderCatalog, shaderCode, shaderKey, shaderPresetName, shaderUsers, shaderValues, type ShaderSpec } from "./core.js";
 import { EFFECT_TYPES, cleanEffects, defaultEffect, effectsCatalog } from "./core.js";
 import { compileShaders, errorWords } from "./shader-check.js";
+import { runBooleanOp, type BooleanOp } from "./boolean.js";
+import { applyTransformCss, extractNodePathInBox, normalizePath, pointsToSvgPath, type RectBox } from "./vector-path.js";
+import { generateCloudImage, type CloudImageAspect } from "../cloud/client.js";
+import { ensureDir, timestamp } from "../util/files.js";
 
 type Content = CallToolResult["content"];
 const text = (value: unknown): Content[number] => ({ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) });
@@ -83,14 +87,16 @@ export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's b
 - The scratchpad: the person keeps one board, "scratchpad", for trying things out. When they say to use their scratchpad (or it's a quick experiment, not a design to keep), call board_create with scratchpad: true: it adds a page named for the try to the scratchpad instead of making a board. Pass that page's id as \`page\` when you write artboards.
 - board_edit changes layers in place (styles, words, names, order, duplicates, deletes, tokens, scale: a layer bigger or smaller with its type and spacing) without rewriting them; board_read shows the layer tree with ids (tree), the HTML (html) or the tokens.
 - Look before you call it done: board_screenshot an artboard (or one layer) after each meaningful change. Fix overflow and alignment it shows. When you've finished, call board_done.
-- Inline <svg> comes in as a vector layer with a layer for each part (groups, rects, circles, paths, lines, words), each with its SVG attributes; board_read tree lists them. board_edit vector sets a part's attributes (fill, stroke, d, cx…), text retypes an SVG <text>, and board_write_html with an svg layer (or a group in one) as the target adds SVG elements to it. split and flatten turn a vector drawn as one piece into parts and back.
+- Inline <svg> comes in as a vector layer with a layer for each part (groups, rects, circles, paths, lines, words), each with its SVG attributes; board_read tree lists them. board_edit vector sets a part's attributes (fill, stroke, d, stroke-linecap, stroke-linejoin, fill-rule…), text retypes an SVG <text>, and board_write_html with an svg layer (or a group in one) as the target adds SVG elements to it. split and flatten turn a vector drawn as one piece into parts and back.
+- Vector paths & booleans (Figma-style): board_edit { do: "path" } creates or updates an editable vector path layer from either an SVG \`d\` string or structured Bezier \`points\` ([{ x, y, handleIn, handleOut, radius }], closed), with automatic tight viewBox fitting and full stroke cap/join/dash & fill-rule controls (or pass \`convert: id\` to convert a frame/shape into an editable vector path). board_edit { do: "boolean", op: "union"|"subtract"|"intersect"|"exclude", ids } combines 2+ frames, shapes, SVGs, or paths using Skia PathKit into a single editable vector layer. board_edit { do: "transform", ids, rotate, rotateBy, flip } rotates or flips layers cleanly.
+- Optical & layer effects: any layer can carry live GPU/SVG optical effects via board_edit { do: "effects", id, add: { type: "glass", ... } } (glass, pattern-refraction, lens-distortion, warp, moving-blobs, slice-shift, pixel-stretch, gooey-merge, bloom, bokeh-blur, gradient-map, color-adjust, pixelate, crt-screen, outlines, chromatic-metal) or HTML attributes (<div data-glass> / <div data-effects='[...]'>). Call board_read with what: "effects" to inspect every effect's parameters.
 - A Figma design: board_import_figma brings a .fig file's frames (File › Save local copy in Figma), or a frame from a link, onto a board as layers.
 - An existing website: board_import_website brings a page onto a board as an artboard of ordinary layers (its layout, words, pictures and fonts, read as the browser draws it at the width you give), ready to change with board_edit like anything else. Use it to redesign or extend a real site from where it is, rather than rebuilding it by hand.
 - Tokens (board_edit token; rename renames one everywhere it's used) are CSS custom properties every layer can use as var(--name): set colours, radii and spacing once and use them everywhere.
 - Repeated pieces (a button, a list row, a card): build one, make it a component (board_edit component), and place copies of it (board_edit copy). Change the component to change them all; change a copy's words or colours for that copy alone.
 - Masks, as in Figma: a layer used as a mask isn't drawn; the layers above it in its frame (after it, up to the next mask) show only where it is. Write one with data-mask on the element, at the back, with the layers to mask after it: <div style="position:relative;width:320px;height:320px"><div data-mask style="position:absolute;left:0;top:0;width:320px;height:320px;border-radius:50%;background:#000"></div><img style="position:absolute;left:0;top:0;width:320px;height:320px;object-fit:cover" src="…"></div>. Any layer can be the mask: a frame (its corners and fills: a gradient to transparent fades what's above it), a picture (its see-through parts), an svg, or words (the photo shows through the letters). data-mask="vector" masks by its outline, data-mask="luminance" by its brightness (white shows, black hides); plain data-mask is alpha. A mask and what it masks are placed by hand (position:absolute, left, top, width, height): in a flex or grid frame they go in a frame of their own (a mask group), which is one item of the layout. board_edit mask makes one from existing layers (several ids: a new mask group, the one at the back masking the rest), changes its type, or removes it; board_read tree marks masks and what each masks; hiding a mask shows its layers whole.
 - Video: <video src="/path/to/clip.mp4" autoplay loop muted style="width:…;height:…"> puts in a video layer (MP4, MOV or WebM; the attributes are how it plays in Preview, as HTML has them). Like Figma, the canvas shows its first frame until the person presses play, and board_screenshot and exports show that frame too. The person's screen recordings and exported videos are in Screenshotter's library folder (recordings/ and videos/). board_edit image with a video file replaces a video layer's video.
-- Real photos & AI images: <img src="unsplash:ramen bowl"> (or url(unsplash:skatepark)) puts in the top free Unsplash photo shaped to the layer ("#2" for the second). <img src="gpt-image:minimalist ceramic mug on stone"> or <img src="nano-banana:isometric neon arcade"> generates an AI image through the Glassine API shaped to the layer.
+- Real photos & AI images: <img src="unsplash:ramen bowl"> (or url(unsplash:skatepark)) puts in the top free Unsplash photo shaped to the layer ("#2" for the second). <img src="gpt-image:minimalist ceramic mug on stone"> or <img src="nano-banana:isometric neon arcade"> generates an AI image shaped to the layer; use board_generate_image for full control over provider (openai / gemini), aspect ratio, quality, transparent cutouts, or iterative editing of an existing image layer (\`reference\`).
 - Screenshotter's own assets work here too: <img src="sticker:heart"> or "art:squiggle" for its stickers and illustrations; board_edit shape for its arrows, badges, laurels, ratings and sticky notes; board_edit device to show a screenshot, or one of the board's artboards, in Apple's device frame. Blur and filters are CSS (filter, backdrop-filter).
 - Sticky notes: board_edit shape with type "note" puts a handwritten note on the page, signed with your name. Leave one beside the work to say what you're doing or why ("Three hero variations below. B keeps the photo."), in a sentence or two. A note is a layer on the board, not a comment, and it stays until someone moves or deletes it: take yours away when it no longer applies. Answer the person's comments with board_comment, never with a note.
 - Shaders: live graphics drawn by the GPU (WebGL fragment shaders), as a frame's fill: a moving hero backdrop, a texture, or a finish laid over a picture. Any frame can have one, drawn over its CSS fills and behind its layers, so a shader frame lays out like any frame (a grid cell, an item in a stack) and holds words and pictures over its shader. Built-in presets: ${SHADER_PRESETS.map((p) => p.id).join(", ")} (film-grain is see-through: as a fill it blends as Overlay with the frame's fills under it, a photo say). In HTML: <section data-shader="aurora" data-params='{"intensity":1.3}' style="display:flex;flex-direction:column;justify-content:center;padding:64px;height:560px;border-radius:24px"><h1 style="color:#fff">…</h1></section>, or one with nothing in it as a layer of its own (<div data-shader="mesh-gradient" style="width:400px;height:300px"></div>; <canvas data-shader="…"> works too); data-blend="overlay" mixes it with the frame's own fills. board_edit { do: "shader", id: aFrame, preset: "mesh-gradient", params: { color1: "var(--brand)", warp: 1.2 } } gives a frame one (or changes it; remove: true takes it away); without id it adds a new frame with one (into, width, height). board_read what "shaders" lists every preset's params (numbers with their ranges, colours, choices). It plays on the canvas and in Preview; board_screenshot and exports show it frozen at its time (time / data-time, in seconds): pick a moment that looks good. Writing your own: board_edit { do: "shader", code } or <canvas data-shader="custom"><script type="x-shader/x-fragment">…</script></canvas>. It's GLSL ES 1.00 (or "#version 300 es" first): a main() that sets gl_FragColor (Shadertoy's mainImage, iTime and iResolution work too), given uniform float uTime (seconds), vec2 uRes (the size drawn, in pixels) and float uPx (pixels per design pixel: gl_FragCoord.xy / uPx is in the design's px); precision is set for you. Declare each parameter as a uniform with a comment and the person gets a slider, a colour picker (with the board's tokens) or a choice for it: "uniform float uWarp; // @param 0..2 = 1", "uniform float uSpacing; // @param 4..40 = 12 px" (a length in design px, given to you in drawn px), "uniform vec3 uTint; // @color = #ff5a1f", "uniform int uMode; // @choice soft|hard = soft"; its key in params is its name without the u (warp, tint). Your code is compiled as you write it and errors come back with their line numbers: fix them and send the code again (until then the layer shows the error). savePreset keeps a good one on the board to place again by name. Keep shaders light (a few noise octaves, short loops): one too slow to play is stopped at its still and says so.
@@ -308,6 +314,56 @@ const ChangeSchema = z.discriminatedUnion("do", [
     add: z.record(z.string(), z.unknown()).optional().describe('Append one effect (e.g. { type: "glass", refraction: 100, depth: 100, dispersion: 100, frost: 0 }).'),
     remove: z.boolean().optional().describe("Remove all effects from this layer."),
   }),
+  z.object({
+    do: z.literal("path"),
+    id: z.string().optional().describe("Existing vector <path> (or solo-path svg) to update in place. Omit to create a new editable vector path layer."),
+    convert: z.string().optional().describe("Convert an existing frame or parametric shape layer into an editable vector path layer (replaces it in place)."),
+    d: z.string().optional().describe("SVG path `d` string (M, L, C, S, Q, T, A, Z)."),
+    points: z
+      .array(
+        z.object({
+          x: z.number(),
+          y: z.number(),
+          handleIn: z.tuple([z.number(), z.number()]).optional().describe("Relative incoming Bezier tangent [dx, dy] from this point."),
+          handleOut: z.tuple([z.number(), z.number()]).optional().describe("Relative outgoing Bezier tangent [dx, dy] from this point."),
+          radius: z.number().min(0).optional().describe("Corner radius when adjacent segments are straight lines."),
+        }),
+      )
+      .min(2)
+      .optional()
+      .describe("Structured Figma-style Bezier points (alternative to raw `d`)."),
+    closed: z.boolean().optional().describe("With `points`: whether to close the loop back to the first point."),
+    fill: z.string().optional().describe('Fill colour (e.g. "#3b82f6", "none", "var(--brand)").'),
+    fillRule: z.enum(["nonzero", "evenodd"]).optional(),
+    stroke: z.string().optional().describe('Stroke colour (e.g. "#111111", "none").'),
+    strokeWidth: z.number().min(0).optional(),
+    strokeLinecap: z.enum(["butt", "round", "square"]).optional(),
+    strokeLinejoin: z.enum(["miter", "round", "bevel"]).optional(),
+    strokeDasharray: z.string().optional().describe('Dash pattern, e.g. "6 4" or "1 4".'),
+    width: z.number().positive().optional().describe("Optional display width in px (defaults to exact path bounds width)."),
+    height: z.number().positive().optional().describe("Optional display height in px (defaults to exact path bounds height)."),
+    into: z.string().optional().describe('A frame to put a new path in, or "page".'),
+    before: z.string().optional(),
+    after: z.string().optional(),
+    index: z.number().int().min(0).optional(),
+    x: z.number().optional().describe("Left edge: on the page, or inside a positioned frame."),
+    y: z.number().optional(),
+    name: z.string().optional(),
+  }),
+  z.object({
+    do: z.literal("boolean"),
+    op: z.enum(["union", "subtract", "intersect", "exclude"]).describe("Figma/PathKit boolean operation: union combines shapes, subtract cuts later shapes from the first (bottom-most), intersect keeps overlap, exclude XORs overlap."),
+    ids: z.array(z.string()).min(2).max(64).describe("2 or more frames, shapes, SVGs, or vector parts to combine."),
+    keep: z.boolean().optional().describe("Keep the original input layers instead of replacing them. Default false."),
+    name: z.string().optional(),
+  }),
+  z.object({
+    do: z.literal("transform"),
+    ids: z.array(z.string()).min(1).describe("Layers to rotate or flip."),
+    rotate: z.number().optional().describe("Set absolute rotation angle in degrees."),
+    rotateBy: z.number().optional().describe("Add relative rotation in degrees (e.g. 90, -90)."),
+    flip: z.enum(["x", "y"]).optional().describe("Flip horizontally (x) or vertically (y)."),
+  }),
   z.object({ do: z.literal("detach"), id: z.string().describe("A copy of a component, to make ordinary layers.") }),
   z.object({ do: z.literal("reset"), id: z.string().describe("A copy (or a layer in one) to make match its component again.") }),
 ]);
@@ -501,10 +557,10 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Read a board",
       description:
-        "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id on every element), \"tokens\", or \"shaders\" (the shader presets, built in and the board's own, with their params).",
+        "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id on every element), \"tokens\", \"shaders\" (the shader presets, built in and the board's own, with their params), or \"effects\" (all 16 optical & layer effects with their parameters).",
       inputSchema: {
         board: BoardRef,
-        what: z.enum(["overview", "tree", "html", "tokens", "shaders"]).optional(),
+        what: z.enum(["overview", "tree", "html", "tokens", "shaders", "effects"]).optional(),
         node: z.string().optional().describe("A layer's id, for tree and html. Default: every artboard on the page."),
         page: z.string().optional().describe("A page's id. Default: the first page."),
         depth: z.number().int().min(1).max(20).optional().describe("How many levels the tree goes down. Default 4."),
@@ -524,6 +580,7 @@ export function registerBoardTools(server: McpServer) {
           return [text({ id: b.id, name: b.name, rev: b.rev, pages: s.pages, tokens: b.tokens, ...(b.shaders?.length ? { shaderPresets: b.shaders.map((x) => x.name) } : {}), layers: s.layers, editedAt: b.updatedAt, lastEditBy: b.by })];
         }
         if (what === "tokens") return [text(b.tokens.length ? b.tokens : "No tokens yet. Add one with board_edit { do: \"token\", name, value }.")];
+        if (what === "effects") return [text(`Optical & layer effects (board_edit { do: "effects", id, add: { type: "glass", ... } }, or <div data-glass> / <div data-effects='[...]'>):\n${effectsCatalog()}`)];
         if (what === "shaders") return [text(`Shader presets (board_edit { do: "shader", preset, params }, or <div data-shader="…" data-params='{…}'>). Each param: its range and default, or "colour", or its words.\n${shaderCatalog(b.shaders ?? [])}\n\nOptical & layer effects (board_edit { do: "effects", id, add: { type: "glass", ... } }, or <div data-glass> / <div data-effects='[...]'>):\n${effectsCatalog()}`)];
         if (what === "html") return [text(ids.map((id) => nodeHtml(b, id, { ids: true })).join("\n\n") || "The page is empty.")];
         let out = ids.map((id) => treeText(b, id, a.depth ?? 4)).join("\n\n") || "The page is empty.";
@@ -663,7 +720,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Change layers on a board",
       description:
-        "Change a board in one go: a list of `changes`, applied together (the person can undo them as one step). Each is one of: style (set CSS on layers; null removes a property), text (a text layer's words, or an SVG <text>'s), vector (SVG attributes of a vector's parts: fill, stroke, d, cx…), scale (layers bigger or smaller with everything in them, type, padding, gaps, corners, borders and shadows too, as Figma's Scale tool does; style width/height only resizes the box; the top left stays put), split / flatten (a vector into a layer for each part, and back), rename, delete, duplicate (the copy goes right after the original; returns its id), move (into a frame or the page, or before/after a layer), visibility, lock, image (an image layer's picture), artboard (a new empty one, placed beside the others unless x/y), page (add a page, or rename/delete one by id), token (a CSS custom property for var(--name)), shape (one of Screenshotter's shapes, drawn to a box: arrows, stars, badges, laurels, ratings, ribbons…), component (make a frame a component), copy (a copy of a component, which follows it: change the component and every copy changes, except what was changed in that copy), detach (a copy becomes ordinary layers), reset (a copy matches its component again), mask (Figma's Use as mask: a layer masks the layers above it in its frame; several go into a mask group; remove undoes it), shader (a live GPU shader as a frame's fill: given to a frame with id, or a new frame with one; a preset or code of its own, or a change to its preset, code, params, speed, time, paused or blend; remove takes it away; its own code comes back compiled, errors by line). Layers inside a copy can be restyled, retyped or hidden, not added, moved or deleted. Returns what each change did.",
+        "Change a board in one go: a list of `changes`, applied together (the person can undo them as one step). Each is one of: style (set CSS on layers; null removes a property), text (a text layer's words, or an SVG <text>'s), path (create or update an editable vector path from SVG `d` or structured Bezier `points` with automatic viewBox fitting, or `convert` a frame/shape into an editable vector path), boolean (PathKit union, subtract, intersect, or exclude on 2+ shapes/frames/vectors), transform (rotate or flip layers cleanly), vector (SVG attributes of a vector's parts: fill, stroke, d, stroke-linecap, stroke-linejoin, fill-rule…), scale (layers bigger or smaller with everything in them, type, padding, gaps, corners, borders and shadows too, as Figma's Scale tool does), split / flatten (a vector into a layer for each part, and back), rename, delete, duplicate, move, visibility, lock, image, artboard, page, token, shape, component, copy, detach, reset, mask, shader (live GPU WebGL fragment shader fill), effects (16 live optical/layer effects such as glass, bloom, bokeh-blur, warp, crt-screen, chromatic-metal). Layers inside a copy can be restyled, retyped or hidden, not added, moved or deleted. Returns what each change did.",
       inputSchema: { board: BoardRef, changes: z.array(ChangeSchema).min(1).max(200) },
     },
     (a) =>
@@ -960,6 +1017,191 @@ export function registerBoardTools(server: McpServer) {
               results.push({ effects: n.id, count: cleaned.length, types: cleaned.map((e) => e.type) });
               break;
             }
+            case "path": {
+              // Convert an existing frame or parametric shape into an editable vector path layer
+              if (c.convert) {
+                const src = need(c.convert);
+                if (src.type === "svg" && src.svg) {
+                  const split = splitSvgOps(b, src.id);
+                  if (src.shape) ops.push({ op: "set", id: src.id, shape: null });
+                  ops.push(...split);
+                  touched.push(src.id);
+                  results.push({ converted: src.id, type: "svg" });
+                  break;
+                }
+                if (src.type !== "frame") throw new Error(`${src.name} can't be converted to a path (only frames and shapes).`);
+                const w = pxValue(src.style.width) ?? 120;
+                const h = pxValue(src.style.height) ?? 120;
+                const extracted = extractNodePathInBox(b, src.id, { x: 0, y: 0, width: w, height: h });
+                if (!extracted) throw new Error(`Couldn't build a path for ${src.name}.`);
+                const svgId = newId();
+                const pathId = newId();
+                const sibs = siblingsOf(b, src.id);
+                const idx = sibs.indexOf(src.id);
+                const style: Record<string, string> = {
+                  width: `${w}px`,
+                  height: `${h}px`,
+                  overflow: "visible",
+                  ...(src.style.position ? { position: src.style.position } : {}),
+                  ...(src.style.left !== undefined ? { left: src.style.left } : {}),
+                  ...(src.style.top !== undefined ? { top: src.style.top } : {}),
+                  ...(src.style.opacity !== undefined ? { opacity: src.style.opacity } : {}),
+                  ...(src.style.flexShrink !== undefined ? { flexShrink: src.style.flexShrink } : {}),
+                };
+                const attrs: Record<string, string> = {
+                  d: extracted.d,
+                  fill: c.fill ?? extracted.paint.fill,
+                  ...(c.fillRule ? { "fill-rule": c.fillRule } : {}),
+                  ...(c.stroke ?? extracted.paint.stroke ? { stroke: c.stroke ?? extracted.paint.stroke!, "stroke-width": String(c.strokeWidth ?? extracted.paint.strokeWidth ?? 2) } : {}),
+                  ...(c.strokeLinecap ? { "stroke-linecap": c.strokeLinecap } : {}),
+                  ...(c.strokeLinejoin ? { "stroke-linejoin": c.strokeLinejoin } : {}),
+                  ...(c.strokeDasharray ? { "stroke-dasharray": c.strokeDasharray } : {}),
+                };
+                const svgNode: BoardNode = { id: svgId, type: "svg", name: c.name ?? src.name, parent: src.parent, attrs: { viewBox: `0 0 ${w} ${h}` }, style, children: [pathId] };
+                const pathNode: BoardNode = { id: pathId, type: "vector", tag: "path", name: "Path", parent: svgId, attrs, style: {} };
+                ops.push(
+                  { op: "add", nodes: { [svgId]: svgNode, [pathId]: pathNode }, ids: [svgId], parent: src.parent, page: src.parent ? undefined : pageOf(b, src.id)?.id, index: idx >= 0 ? idx : undefined },
+                  { op: "delete", ids: [src.id] },
+                );
+                touched.push(svgId);
+                results.push({ converted: src.id, vector: svgId, path: pathId });
+                break;
+              }
+
+              const rawD = c.d ?? (c.points ? pointsToSvgPath(c.points, c.closed ?? false) : undefined);
+              // Update an existing path or solo-path svg in place
+              if (c.id) {
+                const target = need(c.id);
+                const partId = target.type === "svg" && !target.svg && target.children?.length === 1 ? target.children[0] : target.id;
+                const part = need(partId);
+                if (part.type !== "vector") throw new Error(`${target.name} isn't an editable vector path (split it first).`);
+                const attrs: Record<string, string | null> = {};
+                if (rawD !== undefined) attrs.d = rawD;
+                if (c.fill !== undefined) attrs.fill = c.fill;
+                if (c.fillRule !== undefined) attrs["fill-rule"] = c.fillRule === "nonzero" ? null : c.fillRule;
+                if (c.stroke !== undefined) attrs.stroke = c.stroke;
+                if (c.strokeWidth !== undefined) attrs["stroke-width"] = String(c.strokeWidth);
+                if (c.strokeLinecap !== undefined) attrs["stroke-linecap"] = c.strokeLinecap;
+                if (c.strokeLinejoin !== undefined) attrs["stroke-linejoin"] = c.strokeLinejoin;
+                if (c.strokeDasharray !== undefined) attrs["stroke-dasharray"] = c.strokeDasharray || null;
+                ops.push({ op: "set", id: partId, tag: "path", attrs, ...(c.name ? { name: c.name } : {}) });
+                touched.push(partId);
+                results.push({ path: partId, updated: true });
+                break;
+              }
+
+              if (!rawD) throw new Error("Provide `d` (SVG path string), `points` (Bezier points), or `convert` (layer id).");
+              const norm = normalizePath(rawD);
+              const w = c.width ?? norm.width;
+              const h = c.height ?? norm.height;
+              const where = placeFor(b, c, need);
+              const svgId = newId();
+              const pathId = newId();
+              const style: Record<string, string> = { width: `${Math.round(w * 10) / 10}px`, height: `${Math.round(h * 10) / 10}px`, overflow: "visible", flexShrink: "0" };
+              const holder = where.parent ? b.nodes[where.parent] : undefined;
+              const laidOut = isFlex(holder) || isGrid(holder);
+              const posX = c.x ?? norm.bounds.x;
+              const posY = c.y ?? norm.bounds.y;
+              if (!where.parent) {
+                Object.assign(style, { left: `${Math.round(c.x ?? freeSpot(b, where.page!, w).left)}px`, top: `${Math.round(c.y ?? 0)}px` });
+              } else if (!laidOut || c.x !== undefined || c.y !== undefined) {
+                Object.assign(style, { position: "absolute", left: `${Math.round(posX)}px`, top: `${Math.round(posY)}px` });
+                if (holder && !holder.style.position) ops.push({ op: "set", id: holder.id, style: { position: "relative" } });
+              }
+              const fill = c.fill ?? (c.closed ? "#d9d9de" : "none");
+              const stroke = c.stroke ?? (fill === "none" ? "#111111" : undefined);
+              const attrs: Record<string, string> = {
+                d: norm.d,
+                fill,
+                ...(c.fillRule && c.fillRule !== "nonzero" ? { "fill-rule": c.fillRule } : {}),
+                ...(stroke ? { stroke, "stroke-width": String(c.strokeWidth ?? 2) } : {}),
+                ...(c.strokeLinecap ? { "stroke-linecap": c.strokeLinecap } : stroke ? { "stroke-linecap": "round" } : {}),
+                ...(c.strokeLinejoin ? { "stroke-linejoin": c.strokeLinejoin } : stroke ? { "stroke-linejoin": "round" } : {}),
+                ...(c.strokeDasharray ? { "stroke-dasharray": c.strokeDasharray } : {}),
+              };
+              const svgNode: BoardNode = { id: svgId, type: "svg", name: c.name ?? "Vector", parent: where.parent, attrs: { viewBox: `0 0 ${norm.width} ${norm.height}` }, style, children: [pathId] };
+              const pathNode: BoardNode = { id: pathId, type: "vector", tag: "path", name: "Path", parent: svgId, attrs, style: {} };
+              ops.push({ op: "add", nodes: { [svgId]: svgNode, [pathId]: pathNode }, ids: [svgId], parent: where.parent, page: where.page, index: where.index, place: !where.parent && c.x === undefined });
+              touched.push(svgId);
+              results.push({ vector: svgId, path: pathId, viewBox: `0 0 ${norm.width} ${norm.height}` });
+              break;
+            }
+            case "boolean": {
+              for (const id of c.ids) need(id);
+              const baseNode = b.nodes[c.ids[0]];
+              const targetParent = baseNode.type === "vector" ? b.nodes[rootSvg(b, baseNode.id)]?.parent ?? null : baseNode.parent ?? null;
+              // Measure real layout boxes if any layer lacks explicit left/top/width/height
+              const needMeasure = c.ids.some((id) => {
+                const n = b.nodes[id];
+                return n.type === "vector" || pxValue(n.style.width) === undefined || pxValue(n.style.height) === undefined || (n.parent && inFlow(b, id));
+              });
+              let measured: Record<string, RectBox> = {};
+              if (needMeasure) {
+                const roots = [...new Set(c.ids.map((id) => rootOf(b, id)))];
+                const drawn = await drawLayers(b, roots, { scale: 0.25 });
+                measured = drawn.boxes;
+              }
+              const parentBox = targetParent ? measured[targetParent] ?? { x: 0, y: 0, width: pxValue(b.nodes[targetParent]?.style.width) ?? 0, height: pxValue(b.nodes[targetParent]?.style.height) ?? 0 } : { x: 0, y: 0, width: 0, height: 0 };
+              const boxFor = (id: string): RectBox => {
+                if (measured[id]) return measured[id];
+                const n = b.nodes[id];
+                return { x: pxValue(n.style.left) ?? 0, y: pxValue(n.style.top) ?? 0, width: pxValue(n.style.width) ?? 100, height: pxValue(n.style.height) ?? 100 };
+              };
+              const extracted = c.ids.map((id) => ({ id, data: extractNodePathInBox(b, id, boxFor(id)) })).filter((x) => x.data?.d);
+              if (extracted.length < 2) throw new Error("At least 2 layers with vector or frame geometry are needed for a boolean operation.");
+              const out = await runBooleanOp(c.op as BooleanOp, extracted.map((x) => ({ d: x.data!.d, fillRule: x.data!.fillRule })));
+              if (!out.d.trim()) throw new Error(`${c.op} produced an empty shape (no overlapping/remaining geometry).`);
+              const norm = normalizePath(out.d);
+              const svgId = newId();
+              const pathId = newId();
+              const paint = extracted[0].data!.paint;
+              const relX = Math.round((norm.bounds.x - (needMeasure ? parentBox.x : 0)) * 10) / 10;
+              const relY = Math.round((norm.bounds.y - (needMeasure ? parentBox.y : 0)) * 10) / 10;
+              const style: Record<string, string> = {
+                ...(targetParent ? { position: "absolute" } : {}),
+                left: `${relX}px`,
+                top: `${relY}px`,
+                width: `${norm.width}px`,
+                height: `${norm.height}px`,
+                overflow: "visible",
+                flexShrink: "0",
+              };
+              if (targetParent && !b.nodes[targetParent]?.style.position) ops.push({ op: "set", id: targetParent, style: { position: "relative" } });
+              const label = c.name ?? c.op.charAt(0).toUpperCase() + c.op.slice(1);
+              const svgNode: BoardNode = { id: svgId, type: "svg", name: label, parent: targetParent, attrs: { viewBox: `0 0 ${norm.width} ${norm.height}` }, style, children: [pathId] };
+              const pathNode: BoardNode = {
+                id: pathId,
+                type: "vector",
+                tag: "path",
+                name: "Path",
+                parent: svgId,
+                attrs: {
+                  d: norm.d,
+                  fill: paint.fill,
+                  ...(out.fillRule === "evenodd" ? { "fill-rule": "evenodd" } : {}),
+                  ...(paint.stroke ? { stroke: paint.stroke, "stroke-width": paint.strokeWidth ?? "1" } : {}),
+                },
+                style: {},
+              };
+              const sibs = targetParent ? b.nodes[targetParent]?.children ?? [] : pageOf(b, c.ids[0])?.children ?? [];
+              const indices = c.ids.map((id) => sibs.indexOf(id)).filter((i) => i >= 0);
+              const insertAt = indices.length ? Math.min(...indices) : undefined;
+              ops.push({ op: "add", nodes: { [svgId]: svgNode, [pathId]: pathNode }, ids: [svgId], parent: targetParent, page: targetParent ? undefined : pageOf(b, c.ids[0])?.id, index: insertAt });
+              if (!c.keep) ops.push({ op: "delete", ids: c.ids });
+              touched.push(svgId);
+              results.push({ boolean: c.op, vector: svgId, path: pathId, viewBox: `0 0 ${norm.width} ${norm.height}` });
+              break;
+            }
+            case "transform": {
+              for (const id of c.ids) {
+                const n = need(id);
+                const next = applyTransformCss(n.style.transform, { rotate: c.rotate, rotateBy: c.rotateBy, flip: c.flip });
+                ops.push({ op: "set", id, style: { transform: next } });
+              }
+              touched.push(...c.ids);
+              results.push({ transformed: c.ids.length });
+              break;
+            }
             case "detach":
               need(c.id);
               if (!b.nodes[c.id].instanceOf) throw new Error(`${b.nodes[c.id].name} isn't a copy of a component.`);
@@ -1201,6 +1443,100 @@ export function registerBoardTools(server: McpServer) {
         if (!a.reply?.trim()) throw new Error("Say something in `reply`. (Only the user resolves comments.)");
         const thread = reply(b.id, a.comment, { ...by, text: a.reply }).thread;
         return [text({ comment: a.comment, messages: thread.messages.length, note: "The user sees it on the board in the Studio, in the comment's thread, and resolves it when they're happy." })];
+      }),
+  );
+
+  server.registerTool(
+    "board_generate_image",
+    {
+      title: "Generate or edit an AI image on a board",
+      description:
+        "Generate an AI image (GPT Image or Gemini Nano Banana) or iteratively edit an existing image layer (`reference`) through Glassine's image studio API, save it to the library, and place or replace it on the board.",
+      inputSchema: {
+        board: BoardRef,
+        prompt: z.string().min(1).max(2000).describe("What to generate, or how to edit the reference image."),
+        provider: z.enum(["openai", "gemini"]).optional().describe("openai (GPT Image, default) or gemini (Nano Banana)."),
+        model: z.string().optional().describe("Optional specific model id."),
+        aspect: z.enum(["1:1", "4:3", "3:2", "16:9", "3:4", "2:3", "9:16"]).optional().describe("Aspect ratio (defaults from width/height or 1:1)."),
+        quality: z.enum(["fast", "balanced", "best"]).optional(),
+        background: z.enum(["auto", "transparent", "opaque"]).optional().describe('"transparent" produces an isolated PNG cutout (GPT Image).'),
+        reference: z.string().optional().describe("Existing image layer id or local image file path to edit iteratively."),
+        target: z.string().optional().describe("Existing image layer id whose picture to replace in place."),
+        into: z.string().optional().describe('Frame to place a new image layer in, or "page".'),
+        before: z.string().optional(),
+        after: z.string().optional(),
+        index: z.number().int().min(0).optional(),
+        x: z.number().optional(),
+        y: z.number().optional(),
+        width: z.number().positive().optional().describe("New layer width in px (default 480)."),
+        height: z.number().positive().optional().describe("New layer height in px (derived from aspect if omitted)."),
+        name: z.string().optional(),
+      },
+    },
+    (a) =>
+      guard(async () => {
+        const b = findBoard(a.board);
+        const need = (id: string) => {
+          if (!b.nodes[id]) throw new Error(`There's no layer ${id} on this board.`);
+          return b.nodes[id];
+        };
+        let reference: { data: string; mimeType: string } | undefined;
+        if (a.reference) {
+          const refPath = b.nodes[a.reference]?.src ?? resolveUserPath(a.reference);
+          const cleanPath = refPath.replace(/^file:\/\//, "");
+          if (!existsSync(cleanPath)) throw new Error(`Reference image not found: ${a.reference}`);
+          const ext = path.extname(cleanPath).toLowerCase();
+          const mimeType = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : "image/png";
+          reference = { data: readFileSync(cleanPath).toString("base64"), mimeType };
+        }
+        const provider = a.provider ?? "openai";
+        const aspectRatioMap: Record<CloudImageAspect, number> = { "1:1": 1, "4:3": 4 / 3, "3:2": 3 / 2, "16:9": 16 / 9, "3:4": 3 / 4, "2:3": 2 / 3, "9:16": 9 / 16 };
+        const aspect: CloudImageAspect =
+          a.aspect ??
+          (a.width && a.height
+            ? (Object.entries(aspectRatioMap).reduce((best, cur) => (Math.abs(Math.log(cur[1] / (a.width! / a.height!))) < Math.abs(Math.log(best[1] / (a.width! / a.height!))) ? cur : best))[0] as CloudImageAspect)
+            : "1:1");
+        const got = await generateCloudImage({
+          prompt: a.prompt,
+          provider,
+          model: a.model,
+          aspect,
+          quality: a.quality ?? "balanced",
+          background: a.background ?? "auto",
+          reference,
+        });
+        const ext = got.mimeType === "image/jpeg" ? ".jpg" : got.mimeType === "image/webp" ? ".webp" : ".png";
+        const dir = ensureDir(path.join(outputRoot(), "images"));
+        const file = path.join(dir, `ai-${slug(a.prompt.slice(0, 32)) || provider}-${timestamp()}${ext}`);
+        writeFileSync(file, got.bytes);
+        const adopted = adoptImage(file).src;
+
+        const ops: Op[] = [];
+        let layerId: string;
+        if (a.target) {
+          const t = need(a.target);
+          if (t.type !== "image") throw new Error(`${t.name} isn't an image layer.`);
+          ops.push({ op: "set", id: t.id, src: adopted });
+          layerId = t.id;
+        } else {
+          const where = placeFor(b, a, need);
+          const w = a.width ?? 480;
+          const h = a.height ?? Math.round(w / aspectRatioMap[aspect]);
+          layerId = newId();
+          const style: Record<string, string> = { width: `${w}px`, height: `${h}px`, objectFit: "cover", flexShrink: "0" };
+          const holder = where.parent ? b.nodes[where.parent] : undefined;
+          const laidOut = isFlex(holder) || isGrid(holder);
+          if (!where.parent) Object.assign(style, { left: `${Math.round(a.x ?? freeSpot(b, where.page!, w).left)}px`, top: `${Math.round(a.y ?? 0)}px` });
+          else if (!laidOut || a.x !== undefined || a.y !== undefined) {
+            Object.assign(style, { position: "absolute", left: `${Math.round(a.x ?? 0)}px`, top: `${Math.round(a.y ?? 0)}px` });
+            if (holder && !holder.style.position) ops.push({ op: "set", id: holder.id, style: { position: "relative" } });
+          }
+          const imgNode: BoardNode = { id: layerId, type: "image", name: a.name ?? a.prompt.slice(0, 36), parent: where.parent, src: adopted, style };
+          ops.push({ op: "add", nodes: { [layerId]: imgNode }, ids: [layerId], parent: where.parent, page: where.page, index: where.index, place: !where.parent && a.x === undefined });
+        }
+        const changed = changeBoard(b.id, ops, "agent");
+        changeBoard(b.id, workingOps(changed.board, [layerId], await whoAmI(), "write"), "agent");
+        return [text({ id: layerId, src: adopted, provider: got.provider, model: got.model, aspect })];
       }),
   );
 }

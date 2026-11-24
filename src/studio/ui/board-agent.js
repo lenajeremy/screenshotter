@@ -417,7 +417,7 @@ const secs = (a, b) => {
 };
 
 /** A step's icon, from the tool it used. */
-const STEP_ICON = { board_read: "eye", board_screenshot: "camera", board_write_html: "plus", board_edit: "sliders", board_done: "check", board_export: "export", board_import_website: "globe", board_import_figma: "frame", board_list: "grid", board_create: "plus", board_comment: "comment", board_comments: "comment", shell: "code", bash: "code", run_command: "code", read: "eye", read_file: "eye", web_search: "globe", search_web: "globe" };
+const STEP_ICON = { board_read: "eye", board_screenshot: "camera", board_write_html: "plus", board_edit: "sliders", board_generate_image: "wand", board_done: "check", board_export: "export", board_import_website: "globe", board_import_figma: "frame", board_list: "grid", board_create: "plus", board_comment: "comment", board_comments: "comment", shell: "code", bash: "code", run_command: "code", read: "eye", read_file: "eye", web_search: "globe", search_web: "globe" };
 const stepIcon = (name = "") => STEP_ICON[name.replace(/^(?:mcp__(?:screenshotter|glassine_canvas)__|mcp_(?:screenshotter|glassine_canvas)_|(?:screenshotter|glassine_canvas)[_.:]+)/i, "")] ?? "dots";
 
 /** An agent's words with the little formatting they use: paragraphs, lists, **bold** and `code`. */
@@ -452,7 +452,7 @@ function Reply({ m, last, onRetry }) {
   }, [live]);
   const shown = live ? steps.slice(-6) : steps;
   // The steps that changed the board, not the ones that only looked at it.
-  const changes = steps.filter((p) => p.kind === "tool" && /write_html|board_edit|import|board_create/.test(p.name ?? ""));
+  const changes = steps.filter((p) => p.kind === "tool" && /write_html|board_edit|board_generate_image|import|board_create/.test(p.name ?? ""));
   const [copied, setCopied] = useState(false);
   const copy = () => navigator.clipboard.writeText(answer ?? "").then(() => (setCopied(true), setTimeout(() => setCopied(false), 1400)));
   return html`<div class="ag-reply">

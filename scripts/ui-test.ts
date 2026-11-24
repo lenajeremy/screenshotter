@@ -4409,11 +4409,42 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       return { type: n?.type, name: n?.name, d: pathChild?.attrs?.d ?? "" };
     });
 
-    // 8. Boolean Subtract via Skia PathKit on Box A + Box B
+    // 8. Restyled Figma-style floating dock: grouped submenus, shape drawing (Ellipse & Star), contextual Edit path & Boolean dock controls!
     await page.keyboard.press("v");
+    await page.waitForTimeout(100);
+    // Open Shape submenu from chevron & capture dark + light visual screenshots
+    await page.click('[data-group-toggle="shape"]');
+    await page.waitForSelector(".bd-tmenu");
+    await page.waitForTimeout(140);
+    await picture(page, "dock-submenu-dark");
+    const shapeMenuCount = await S(page, () => document.querySelectorAll(".bd-tmenu .bd-tmenu-item").length);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(180);
+    await picture(page, "dock-submenu-light");
+    const dockLightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(140);
+    // Pick Star from submenu and draw a star on the canvas
+    await page.click('[data-menu-tool="star"]');
+    await page.waitForTimeout(80);
+    const hasStarHint = await S(page, () => Boolean(document.querySelector(".bd-dock-hint")));
+    const st0 = pt(600, 340);
+    await page.mouse.move(st0.x, st0.y);
+    await page.mouse.down();
+    await page.mouse.move(st0.x + 110 * k, st0.y + 110 * k, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    await page.keyboard.press("v");
+    await page.waitForTimeout(120);
+    // Selecting a single editable vector shows the contextual "Edit path" button right in the floating bar!
+    const hasDockEditVec = await S(page, () => Boolean(document.querySelector('[data-dock-edit-vec="1"]')));
+    await picture(page, "dock-edit-vec-dark");
+
+    // 9. Boolean Subtract via Skia PathKit on Box A + Box B (using contextual Boolean group in dock OR inspector!)
     await S(page, async (ids: string[]) => (await import("/ui/board-state.js" as string)).select(ids), [r1, r2]);
     await page.waitForTimeout(180);
     const boolButtons = await S(page, () => document.querySelectorAll(".bd-bool-row button").length);
+    const hasDockBool = await S(page, () => Boolean(document.querySelector('[data-group="bool"]')));
     await picture(page, "vector-boolean-dark");
     await page.click('[data-bool="subtract"]');
     await page.waitForTimeout(450);
@@ -4456,6 +4487,11 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       pencilToolOn &&
       pencilRes.type === "svg" &&
       pencilRes.d.includes("C") &&
+      shapeMenuCount === 5 &&
+      dockLightAudit.length === 0 &&
+      hasStarHint &&
+      hasDockEditVec &&
+      hasDockBool &&
       boolButtons === 4 &&
       afterBool.name === "Subtract" &&
       afterBool.type === "svg" &&
@@ -4482,6 +4518,11 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
           afterUndoInEdit,
           pencilToolOn,
           pencilRes,
+          shapeMenuCount,
+          dockLightAudit,
+          hasStarHint,
+          hasDockEditVec,
+          hasDockBool,
           boolButtons,
           afterBool,
         });

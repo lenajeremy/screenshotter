@@ -159,19 +159,59 @@ function keepLeftWidth(w) {
   } catch {}
 }
 
-const TOOLS = [
-  { id: "move", icon: "pointer", label: "Move", key: "V" },
-  { id: "scale", icon: "scale", label: "Scale: handles scale everything inside, type and spacing too", key: "K" },
-  { id: "frame", icon: "frame", label: "Frame", key: "F" },
-  { id: "rect", icon: "square", label: "Rectangle", key: "R" },
-  { id: "pen", icon: "penNib", label: "Pen: click for corners, drag for curves", key: "P" },
-  { id: "pencil", icon: "pencil", label: "Pencil: freehand smooth vector path", key: "⇧P" },
-  { id: "text", icon: "text", label: "Text", key: "T" },
-  { id: "image", icon: "image", label: "Image or video", key: "⇧⌘K" },
-  { id: "generate", icon: "wand", label: "Generate image", key: "⇧⌘P" },
-  { id: "comment", icon: "comment", label: "Comment", key: "C" },
-  { id: "hand", icon: "hand", label: "Pan", key: "H or Space" },
+const TOOL_GROUPS = [
+  {
+    id: "pointer",
+    items: [
+      { id: "move", icon: "pointer", label: "Move", key: "V" },
+      { id: "scale", icon: "scale", label: "Scale", key: "K" },
+    ],
+  },
+  { id: "frame", items: [{ id: "frame", icon: "frame", label: "Frame", key: "F" }] },
+  {
+    id: "shape",
+    items: [
+      { id: "rect", icon: "square", label: "Rectangle", key: "R" },
+      { id: "ellipse", icon: "ellipse", label: "Ellipse", key: "O" },
+      { id: "line", icon: "line", label: "Line", key: "L" },
+      { id: "arrow", icon: "arrow", label: "Arrow", key: "⇧L" },
+      { id: "star", icon: "star", label: "Star", key: "" },
+    ],
+  },
+  {
+    id: "draw",
+    items: [
+      { id: "pen", icon: "penNib", label: "Pen", key: "P" },
+      { id: "pencil", icon: "pencil", label: "Pencil", key: "⇧P" },
+    ],
+  },
+  { id: "text", items: [{ id: "text", icon: "text", label: "Text", key: "T" }] },
+  {
+    id: "media",
+    items: [
+      { id: "generate", icon: "wand", label: "Generate image", key: "⇧⌘P", run: () => openGenerateImage({ board: B.id }) },
+      { id: "image", icon: "image", label: "Image or video", key: "⇧⌘K", run: () => pickImages() },
+    ],
+  },
+  { id: "comment", items: [{ id: "comment", icon: "comment", label: "Comment", key: "C" }] },
+  { id: "hand", items: [{ id: "hand", icon: "hand", label: "Hand", key: "H" }] },
 ];
+
+const BOOL_ITEMS = [
+  { id: "union", icon: "boolUnion", label: "Union", key: "⌥⇧U" },
+  { id: "subtract", icon: "boolSubtract", label: "Subtract", key: "⌥⇧S" },
+  { id: "intersect", icon: "boolIntersect", label: "Intersect", key: "⌥⇧I" },
+  { id: "exclude", icon: "boolExclude", label: "Exclude", key: "⌥⇧E" },
+];
+
+const DOCK_HINTS = {
+  pen: { tag: "Pen", text: "Click for sharp points · Drag for smooth curves · Esc to exit" },
+  pencil: { tag: "Pencil", text: "Drag to sketch smoothly · Hold ⇧ for straight line · Double-click path to edit" },
+  ellipse: { tag: "Ellipse", text: "Drag to draw · Hold ⇧ for circle · ⌥ from centre" },
+  line: { tag: "Line", text: "Drag to draw · Hold ⇧ to snap 45° · Double-click to edit points" },
+  arrow: { tag: "Arrow", text: "Drag to draw · Hold ⇧ to snap 45° · Double-click to edit points" },
+  star: { tag: "Star", text: "Drag to draw · Hold ⇧ to lock proportion · Double-click to edit points" },
+};
 
 /** The zoom, as a percentage: redrawn when that number changes, not at every frame of a pan. */
 function ZoomLabel() {
@@ -216,17 +256,115 @@ function BoardHead() {
   </div>`;
 }
 
-/** The tools, floating at the bottom of the canvas, and the agent chat's switch. */
+/** The tools, floating at the bottom of the canvas (Figma-style grouped submenus + contextual actions). */
 function ToolDock() {
   const b = useBoard(CANVAS_ONLY);
+  const [openGroup, setOpenGroup] = useState(null);
+  const [remembered, setRemembered] = useState({ pointer: "move", shape: "rect", draw: "pen", media: "generate", bool: "union" });
+  const dockRef = useRef(null);
+
+  // Sync group memory whenever tool switches via keyboard shortcut (K, O, L, ⇧L, P, ⇧P)
+  useEffect(() => {
+    for (const g of TOOL_GROUPS) {
+      if (g.items.length > 1 && g.items.some((it) => it.id === b.tool)) {
+        setRemembered((r) => (r[g.id] === b.tool ? r : { ...r, [g.id]: b.tool }));
+      }
+    }
+  }, [b.tool]);
+
+  // Close open submenu on outside click or Escape
+  useEffect(() => {
+    if (!openGroup) return;
+    const onDown = (e) => {
+      if (!dockRef.current?.contains(e.target)) setOpenGroup(null);
+    };
+    const onEsc = (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpenGroup(null);
+      }
+    };
+    addEventListener("pointerdown", onDown, true);
+    addEventListener("keydown", onEsc, true);
+    return () => {
+      removeEventListener("pointerdown", onDown, true);
+      removeEventListener("keydown", onEsc, true);
+    };
+  }, [openGroup]);
+
   if (b.vecEdit) return html`<${VectorDock} />`;
+
   const agentOpen = b.rightTab === "agent" || b.rightTab === "comments";
-  return html`<div class="bd-dock">
+  const singleVec = b.tool === "move" && b.sel.length === 1 && isVectorEditable(b.sel[0]) ? b.sel[0] : null;
+  const canBool = b.tool === "move" && canBooleanSelection(b.sel);
+  const hint = DOCK_HINTS[b.tool] ?? null;
+
+  const activate = (groupId, item) => {
+    setOpenGroup(null);
+    if (groupId) setRemembered((r) => ({ ...r, [groupId]: item.id }));
+    if (item.run) item.run();
+    else bset({ tool: item.id });
+  };
+
+  const activeBool = BOOL_ITEMS.find((x) => x.id === remembered.bool) ?? BOOL_ITEMS[0];
+
+  return html`<div class="bd-dock" ref=${dockRef}>
+    ${hint && html`<div class="bd-dock-hint" role="status" aria-live="polite">
+      <span class="bd-hint-tag">${hint.tag}</span>
+      <span class="bd-hint-txt">${hint.text}</span>
+    </div>`}
     <div class="bd-tools" role="toolbar" aria-label="Tools">
-      ${TOOLS.map((t) => html`<button class="icon-btn ${b.tool === t.id ? "on" : ""}" data-tool=${t.id} title=${`${t.label} (${t.key})`} aria-pressed=${b.tool === t.id}
-          onClick=${() => (t.id === "image" ? pickImages() : t.id === "generate" ? openGenerateImage({ board: B.id }) : bset({ tool: t.id }))}><${Icon} n=${t.icon} s=${20} w=${1.4} /></button>`)}
+      ${TOOL_GROUPS.map((g) => {
+        if (g.items.length === 1) {
+          const t = g.items[0];
+          return html`<button key=${g.id} class="icon-btn bd-tbtn ${b.tool === t.id ? "on" : ""}" data-tool=${t.id} title=${`${t.label} (${t.key})`} aria-pressed=${b.tool === t.id}
+            onClick=${() => activate(null, t)}><${Icon} n=${t.icon} s=${19} w=${1.45} /></button>`;
+        }
+        const cur = g.items.find((it) => it.id === b.tool) ?? g.items.find((it) => it.id === remembered[g.id]) ?? g.items[0];
+        const isActive = g.items.some((it) => it.id === b.tool);
+        const isOpen = openGroup === g.id;
+        return html`<div key=${g.id} class="bd-tgroup ${isActive ? "on" : ""} ${isOpen ? "open" : ""}" data-group=${g.id}
+            onContextMenu=${(e) => (e.preventDefault(), setOpenGroup(isOpen ? null : g.id))}>
+          <button class="icon-btn bd-tbtn ${isActive ? "on" : ""}" data-tool=${cur.id} title=${cur.key ? `${cur.label} (${cur.key})` : cur.label} aria-pressed=${isActive}
+            onClick=${() => activate(g.id, cur)}><${Icon} n=${cur.icon} s=${19} w=${1.45} /></button>
+          <button class="bd-tchev ${isOpen ? "open" : ""}" data-group-toggle=${g.id} title=${`More ${g.id} tools`} aria-label=${`More ${g.id} tools`} aria-expanded=${isOpen}
+            onClick=${(e) => (e.stopPropagation(), setOpenGroup(isOpen ? null : g.id))}><${Icon} n="down" s=${10} w=${2.1} /></button>
+          ${isOpen && html`<div class="bd-tmenu" role="menu">
+            ${g.items.map((it) => {
+              const checked = it.id === cur.id;
+              return html`<button key=${it.id} role="menuitem" class="bd-tmenu-item ${checked ? "on" : ""}" data-menu-tool=${it.id}
+                onClick=${() => activate(g.id, it)}>
+                <span class="bd-tm-chk">${checked ? html`<${Icon} n="check" s=${12} w=${2.2} />` : null}</span>
+                <${Icon} n=${it.icon} s=${15} w=${1.6} />
+                <span class="bd-tm-lbl">${it.label}</span>
+                ${it.key && html`<kbd>${it.key}</kbd>`}
+              </button>`;
+            })}
+          </div>`}
+        </div>`;
+      })}
+      ${singleVec && html`<span class="bd-dock-sep"></span>
+        <button class="bd-dock-ctx" data-dock-edit-vec="1" title="Edit vector points & Bezier handles (Enter)" onClick=${() => enterVectorEdit(singleVec)}>
+          <${Icon} n="penNib" s=${14} w=${1.6} /><span>Edit path</span>
+        </button>`}
+      ${canBool && html`<span class="bd-dock-sep"></span>
+        <div class="bd-tgroup ${openGroup === "bool" ? "open" : ""}" data-group="bool">
+          <button class="icon-btn bd-tbtn" data-dock-bool=${activeBool.id} title=${`${activeBool.label} (${activeBool.key})`}
+            onClick=${() => runBooleanSelection(activeBool.id)}><${Icon} n=${activeBool.icon} s=${18} w=${1.5} /></button>
+          <button class="bd-tchev ${openGroup === "bool" ? "open" : ""}" data-group-toggle="bool" title="Boolean operations" aria-label="Boolean operations" aria-expanded=${openGroup === "bool"}
+            onClick=${(e) => (e.stopPropagation(), setOpenGroup(openGroup === "bool" ? null : "bool"))}><${Icon} n="down" s=${10} w=${2.1} /></button>
+          ${openGroup === "bool" && html`<div class="bd-tmenu" role="menu">
+            ${BOOL_ITEMS.map((it) => html`<button key=${it.id} role="menuitem" class="bd-tmenu-item ${it.id === activeBool.id ? "on" : ""}" data-menu-bool=${it.id}
+              onClick=${() => (setOpenGroup(null), setRemembered((r) => ({ ...r, bool: it.id })), runBooleanSelection(it.id))}>
+              <span class="bd-tm-chk">${it.id === activeBool.id ? html`<${Icon} n="check" s=${12} w=${2.2} />` : null}</span>
+              <${Icon} n=${it.icon} s=${15} w=${1.6} />
+              <span class="bd-tm-lbl">${it.label}</span>
+              <kbd>${it.key}</kbd>
+            </button>`)}
+          </div>`}
+        </div>`}
       <span class="bd-dock-sep"></span>
-      <button class="icon-btn bd-agent-toggle ${agentOpen ? "on" : ""}" title="Chat with an agent" aria-pressed=${agentOpen} onClick=${() => bset({ rightTab: agentOpen ? "design" : "agent" })}><${Icon} n="spark" s=${20} w=${1.4} /><${AgentDot} /></button>
+      <button class="icon-btn bd-tbtn bd-agent-toggle ${agentOpen ? "on" : ""}" title="Chat with an agent" aria-pressed=${agentOpen} onClick=${() => bset({ rightTab: agentOpen ? "design" : "agent" })}><${Icon} n="spark" s=${19} w=${1.45} /><${AgentDot} /></button>
     </div>
   </div>`;
 }
@@ -1634,7 +1772,7 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
 // =============================================================================================
 // Keys
 
-const TOOL_KEYS = { v: "move", k: "scale", f: "frame", r: "rect", p: "pen", t: "text", c: "comment", h: "hand" };
+const TOOL_KEYS = { v: "move", k: "scale", f: "frame", r: "rect", o: "ellipse", l: "line", p: "pen", t: "text", c: "comment", h: "hand" };
 
 function onKey(e) {
   if (!S.boardId || S.modal || S.menu) return;
@@ -1684,6 +1822,7 @@ function onKey(e) {
     if (bop) return take(), runBooleanSelection(bop);
   }
   if (e.shiftKey && !e.altKey && (k === "p" || e.code === "KeyP")) return take(), bset({ tool: "pencil" });
+  if (e.shiftKey && !e.altKey && (k === "l" || e.code === "KeyL")) return take(), bset({ tool: "arrow" });
   if (e.shiftKey && e.code === "Digit0") return take(), zoomTo(1, undefined, { animate: true });
   if (e.shiftKey && e.code === "Digit1") return take(), fit();
   if (e.shiftKey && e.code === "Digit2") return take(), fit(B.sel);
@@ -1703,7 +1842,7 @@ function onKey(e) {
   if (TOOL_KEYS[k] && !e.altKey) return take(), bset({ tool: TOOL_KEYS[k] });
   if (k === "backspace" || k === "delete") return take(), deleteSelection();
   if (k === "escape" && (B.thread || B.draft)) return take(), closeThread();
-  if (k === "escape" && (B.tool === "comment" || B.tool === "pen" || B.tool === "pencil")) return take(), bset({ tool: "move", hover: null });
+  if (k === "escape" && ["comment", "pen", "pencil", "ellipse", "line", "arrow", "star"].includes(B.tool)) return take(), bset({ tool: "move", hover: null });
   if (k === "escape") return take(), !B.dragging && selectParent();
   if (k === "enter") {
     take();
