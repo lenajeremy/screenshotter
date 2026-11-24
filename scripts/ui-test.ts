@@ -3944,38 +3944,46 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       // 1. Open from bottom dock's Generate image wand button.
       await page.click('.bd-tools button[title^="Generate image"]');
       await page.waitForSelector(".sheet.img-gen");
-      await page.waitForTimeout(200);
+      await page.waitForTimeout(220);
 
-      // Generate with GPT Image (16:9, transparent).
-      await page.locator(".ig-top .seg button", { hasText: "GPT Image" }).click();
-      await page.locator(".ig-aspect", { hasText: "16:9" }).click();
-      await page.fill(".ig-prompt", "Minimalist glass bottle on warm stone");
-      await page.click(".ig-trans .switch");
-      await page.locator(".sheet.img-gen .sheet-foot button.primary", { hasText: "Generate" }).click();
+      // Capture compact idle composer screenshot (dark).
+      await picture(page, "image-studio-empty-dark");
+
+      // Pick GPT Image, open visual Shape popover -> 16:9, toggle Transparent, type prompt, Generate.
+      await page.locator(".ig-prov-btn", { hasText: "GPT Image" }).click();
+      await page.locator('.ig-pill[title="Aspect ratio"]').click();
+      await page.waitForSelector(".ig-pop-aspects");
+      await page.waitForTimeout(150);
+      await picture(page, "image-studio-aspect-pop");
+      await page.locator(".ig-aspect-card", { hasText: "16:9" }).click();
+      await page.fill(".ig-input", "Minimalist glass bottle on warm travertine stone, morning sunlight");
+      await page.click(".ig-trans-pill");
+      await page.locator(".ig-go", { hasText: "Generate" }).click();
       await page.waitForSelector(".ig-preview");
-      await page.waitForTimeout(150);
+      await page.waitForTimeout(320);
 
-      // Capture dark-theme modal screenshot with generated preview.
-      await picture(page, "image-gen-dark");
+      // Capture dark-theme darkroom preview screenshot.
+      await picture(page, "image-studio-result-dark");
 
-      // Switch to Nano Banana, confirm transparent switch disables cleanly, generate a 2nd variation.
-      await page.locator(".ig-top .seg button", { hasText: "Nano Banana" }).click();
+      // Switch to Nano Banana, confirm transparent pill disables cleanly, generate a 2nd variation.
+      await page.locator(".ig-prov-btn", { hasText: "Nano Banana" }).click();
       await page.waitForTimeout(150);
-      const transDisabled = await S(page, () => Boolean(document.querySelector(".ig-trans.off")));
-      await page.locator(".sheet.img-gen .sheet-foot button", { hasText: "Regenerate" }).click();
+      const transDisabled = await S(page, () => Boolean(document.querySelector(".ig-trans-pill.off")));
+      await page.locator(".ig-go", { hasText: "Generate" }).click();
       await page.waitForSelector(".ig-history .ig-thumb");
+      await page.waitForTimeout(320);
       const thumbCount = await page.locator(".ig-history .ig-thumb").count();
 
-      // Switch to light theme briefly for a light-theme modal screenshot too!
+      // Switch to light theme briefly for a light-theme screenshot with result + filmstrip!
       if (process.env.UI_SHOTS) {
         await S(page, () => document.documentElement.setAttribute("data-theme", "light"));
-        await page.waitForTimeout(150);
-        await picture(page, "image-gen-light");
+        await page.waitForTimeout(180);
+        await picture(page, "image-studio-result-light");
         await S(page, () => document.documentElement.setAttribute("data-theme", "dark"));
       }
 
       // Add to board -> places new image layer!
-      await page.locator(".sheet.img-gen .sheet-foot button.primary", { hasText: "Add to board" }).click();
+      await page.locator(".ig-apply-btn", { hasText: "Add to board" }).click();
       await page.waitForTimeout(250);
       const placed = await S(page, async () => {
         const st = await import("/ui/board-state.js" as string);
@@ -3985,15 +3993,15 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       });
       if (!placed || placed.type !== "image" || placed.src !== png2) return `placed layer wrong: ${JSON.stringify(placed)}`;
 
-      // 2. Right Inspector on image layer: "Edit with AI…" pre-attaches reference & replaces layer!
+      // 2. Right Inspector on image layer: "Edit with AI…" pre-attaches reference shelf & replaces layer!
       await page.locator(".bd-right .bd-img-ai button", { hasText: "Edit with AI" }).click();
-      await page.waitForSelector(".sheet.img-gen .ig-ref-chip");
-      await page.waitForTimeout(150);
-      await picture(page, "image-gen-edit-dark");
-      await page.fill(".ig-prompt", "Add golden sunset reflections");
-      await page.locator(".sheet.img-gen .sheet-foot button.primary", { hasText: "Generate" }).click();
+      await page.waitForSelector(".sheet.img-gen .ig-ref-shelf");
+      await page.waitForTimeout(220);
+      await picture(page, "image-studio-edit-dark");
+      await page.fill(".ig-input", "Add golden sunset reflections");
+      await page.locator(".ig-go", { hasText: "Generate" }).click();
       await page.waitForSelector(".ig-preview");
-      await page.locator(".sheet.img-gen .sheet-foot button.primary", { hasText: "Replace image" }).click();
+      await page.locator(".ig-apply-btn", { hasText: "Replace image" }).click();
       await page.waitForTimeout(250);
       const editedSrc = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).node(id)?.src, placed.id);
 
