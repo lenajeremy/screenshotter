@@ -14,6 +14,7 @@ import { api, fail, fileUrl, toast } from "./store.js";
 import { areaRects, areasValid, gridOf, gridPatch, isGrid, parsePlacement, parseTracks, placementCss, placementSpan, trackArgs, trackKind, trackLabel } from "./board-core.js";
 import { AXES as GRID_AXES, changeGrids, gridGeometry, inGrid, insertTrackOps, layoutOf, moveTrackOps, removeTrackOps, setLayout, trackCountOps, trackSizeOps } from "./board-grid.js";
 import { ShaderChooser, ShaderFill } from "./board-shaders.js";
+import { openGenerateImage } from "./image-gen.js";
 import { EffectsSection } from "./board-effects.js";
 import { noteTilt } from "./shapes.js";
 
@@ -834,7 +835,7 @@ function FillSection() {
           : html`<${Seg} value=${f.kind} options=${FILL_KINDS} onChange=${(kind) => put(fills.map((x, j) => (j === i ? asKind(x, kind) : x)))} />
             ${f.kind === "solid" && html`<${BoardPicker} value=${f.color} onChange=${(c) => c && set({ color: c }, "c")} />`}
             ${f.stops && html`<${Gradient} f=${f} set=${set} />`}
-            ${f.kind === "image" && html`<${ImageFill} f=${f} set=${set} />`}`}
+            ${f.kind === "image" && html`<${ImageFill} f=${f} set=${set} targetId=${n.id} />`}`}
       <//>`;
     })}
   <//>`;
@@ -880,7 +881,7 @@ function Gradient({ f, set }) {
   </div>`;
 }
 
-function ImageFill({ f, set }) {
+function ImageFill({ f, set, targetId }) {
   const pick = () => {
     const input = document.createElement("input");
     input.type = "file";
@@ -897,7 +898,7 @@ function ImageFill({ f, set }) {
     };
     input.click();
   };
-  return html`<div class="bd-src"><span title=${f.url}>${(f.url ?? "").split("/").pop() || "No picture"}</span><button class="btn sm" onClick=${pick}>Choose…</button></div>
+  return html`<div class="bd-src"><span title=${f.url}>${(f.url ?? "").split("/").pop() || "No picture"}</span><button class="btn sm" onClick=${pick}>Choose…</button><button class="btn sm" title="Generate a fill image with AI" onClick=${() => openGenerateImage({ mode: "fill", targetId, onApply: (img) => set({ url: img.path }) })}><${Icon} n="wand" s=${12} />Generate</button></div>
     <${Seg} value=${f.size ?? "cover"} options=${[{ value: "cover", label: "Fill" }, { value: "contain", label: "Fit" }, { value: "auto", label: "Tile" }]} onChange=${(v) => set({ size: v })} />`;
 }
 
@@ -1271,6 +1272,10 @@ function ImageSection() {
   };
   return html`<${Section} title="Image">
     <div class="bd-src"><span title=${n.src}>${(n.src ?? "").split("/").pop() || "No picture"}</span><button class="btn sm" onClick=${replace}>Replace…</button></div>
+    <div class="grid2 bd-img-ai">
+      <button class="btn sm" onClick=${() => openGenerateImage({ targetId: id, mode: "replace" })}><${Icon} n="wand" s=${12} />Generate…</button>
+      <button class="btn sm" disabled=${!n.src} onClick=${() => openGenerateImage({ targetId: id, mode: "edit", referencePath: n.src, referenceName: n.name })}><${Icon} n="spark" s=${12} />Edit with AI…</button>
+    </div>
     <${Seg} value=${n.style.objectFit ?? "fill"} options=${[{ value: "cover", label: "Fill" }, { value: "contain", label: "Fit" }, { value: "fill", label: "Stretch" }]} onChange=${(v) => setStyle({ objectFit: v === "fill" ? null : v })} />
   <//>`;
 }

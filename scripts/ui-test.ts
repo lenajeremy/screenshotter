@@ -3887,6 +3887,170 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     await own.close();
     return c.length === 1 && d[0] > c[0] + 5 ? "ok" : `the copied page drew ${c} then ${d} frames`;
   },
+  async "AI image generation: GPT Image and Nano Banana generate, edit, replace, and fill layers through the cloud API"(page) {
+    const t = await openTestBoard(page);
+    // Prepare two real PNGs inside the library so generated previews & board layers load actual dimensions.
+    const pngDir = path.join(LIB, "images");
+    mkdirSync(pngDir, { recursive: true });
+    const png1 = path.join(pngDir, "ai-mock-gpt.png");
+    const png2 = path.join(pngDir, "ai-mock-nano.png");
+    const png3 = path.join(pngDir, "ai-mock-edit.png");
+    writeFileSync(png1, readFileSync(ipad));
+    writeFileSync(png2, readFileSync(shot));
+    writeFileSync(png3, readFileSync(ipad));
+
+    const calls: any[] = [];
+    await page.route("**/api/cloud/images/models", (r) =>
+      r.fulfill({
+        json: {
+          signedIn: true,
+          serverUrl: "https://glassine.thesunset.live",
+          providers: {
+            openai: {
+              available: true,
+              label: "GPT Image",
+              vendor: "OpenAI",
+              defaultModel: "gpt-image-2",
+              models: [
+                { id: "gpt-image-2", label: "GPT Image 2", hint: "Balanced" },
+                { id: "gpt-image-2.6-flare", label: "GPT Image 2.6 Flare", hint: "Fast" },
+              ],
+              supportsTransparent: true,
+            },
+            gemini: {
+              available: true,
+              label: "Nano Banana",
+              vendor: "Google Gemini",
+              defaultModel: "gemini-3.1-flash-image",
+              models: [
+                { id: "gemini-3.1-flash-image", label: "Nano Banana 2", hint: "Fast & crisp" },
+                { id: "gemini-3-pro-image", label: "Nano Banana Pro", hint: "Best quality" },
+              ],
+              supportsTransparent: false,
+            },
+          },
+          aspects: ["1:1", "4:3", "3:2", "16:9", "3:4", "2:3", "9:16"],
+        },
+      }),
+    );
+    await page.route("**/api/cloud/images/generate", async (r) => {
+      const body = JSON.parse(r.request().postData() || "{}");
+      calls.push(body);
+      const out = body.referencePath ? png3 : body.provider === "gemini" ? png2 : png1;
+      await r.fulfill({ json: { path: out, width: 1024, height: 1024, provider: body.provider, model: body.model || body.provider, mimeType: "image/png" } });
+    });
+
+    try {
+      // 1. Open from bottom dock's Generate image wand button.
+      await page.click('.bd-tools button[title^="Generate image"]');
+      await page.waitForSelector(".sheet.img-gen");
+      await page.waitForTimeout(200);
+
+      // Generate with GPT Image (16:9, transparent).
+      await page.locator(".ig-top .seg button", { hasText: "GPT Image" }).click();
+      await page.locator(".ig-aspect", { hasText: "16:9" }).click();
+      await page.fill(".ig-prompt", "Minimalist glass bottle on warm stone");
+      await page.click(".ig-trans .switch");
+      await page.locator(".sheet.img-gen .sheet-foot button.primary", { hasText: "Generate" }).click();
+      await page.waitForSelector(".ig-preview");
+      await page.waitForTimeout(150);
+
+      // Capture dark-theme modal screenshot with generated preview.
+      await picture(page, "image-gen-dark");
+
+      // Switch to Nano Banana, confirm transparent switch disables cleanly, generate a 2nd variation.
+      await page.locator(".ig-top .seg button", { hasText: "Nano Banana" }).click();
+      await page.waitForTimeout(150);
+      const transDisabled = await S(page, () => Boolean(document.querySelector(".ig-trans.off")));
+      await page.locator(".sheet.img-gen .sheet-foot button", { hasText: "Regenerate" }).click();
+      await page.waitForSelector(".ig-history .ig-thumb");
+      const thumbCount = await page.locator(".ig-history .ig-thumb").count();
+
+      // Switch to light theme briefly for a light-theme modal screenshot too!
+      if (process.env.UI_SHOTS) {
+        await S(page, () => document.documentElement.setAttribute("data-theme", "light"));
+        await page.waitForTimeout(150);
+        await picture(page, "image-gen-light");
+        await S(page, () => document.documentElement.setAttribute("data-theme", "dark"));
+      }
+
+      // Add to board -> places new image layer!
+      await page.locator(".sheet.img-gen .sheet-foot button.primary", { hasText: "Add to board" }).click();
+      await page.waitForTimeout(250);
+      const placed = await S(page, async () => {
+        const st = await import("/ui/board-state.js" as string);
+        const id = st.B.sel[0];
+        const n = id ? st.node(id) : null;
+        return n ? { id, type: n.type, src: n.src } : null;
+      });
+      if (!placed || placed.type !== "image" || placed.src !== png2) return `placed layer wrong: ${JSON.stringify(placed)}`;
+
+      // 2. Right Inspector on image layer: "Edit with AI…" pre-attaches reference & replaces layer!
+      await page.locator(".bd-right .bd-img-ai button", { hasText: "Edit with AI" }).click();
+      await page.waitForSelector(".sheet.img-gen .ig-ref-chip");
+      await page.waitForTimeout(150);
+      await picture(page, "image-gen-edit-dark");
+      await page.fill(".ig-prompt", "Add golden sunset reflections");
+      await page.locator(".sheet.img-gen .sheet-foot button.primary", { hasText: "Generate" }).click();
+      await page.waitForSelector(".ig-preview");
+      await page.locator(".sheet.img-gen .sheet-foot button.primary", { hasText: "Replace image" }).click();
+      await page.waitForTimeout(250);
+      const editedSrc = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).node(id)?.src, placed.id);
+
+      const ok =
+        calls.length === 3 &&
+        calls[0].provider === "openai" &&
+        calls[0].aspect === "16:9" &&
+        calls[0].background === "transparent" &&
+        calls[1].provider === "gemini" &&
+        calls[2].referencePath === png2 &&
+        transDisabled &&
+        thumbCount === 2 &&
+        editedSrc === png3;
+      return ok ? "ok" : `calls=${JSON.stringify(calls)}, transDisabled=${transDisabled}, thumbs=${thumbCount}, editedSrc=${editedSrc}`;
+    } finally {
+      await page.unroute("**/api/cloud/images/models");
+      await page.unroute("**/api/cloud/images/generate");
+    }
+  },
+  async "canvas edge auto-pan: drawing a frame past the viewport pans the camera smoothly and keeps the anchor locked"(page) {
+    await openTestBoard(page);
+    await S(page, async () => {
+      const st = await import("/ui/board-state.js" as string);
+      st.bset({ tool: "frame", view: { x: 120, y: 120, z: 1 } });
+    });
+    await page.waitForTimeout(150);
+    const stage = await S(page, () => {
+      const r = document.querySelector(".bd-canvas")!.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const startX = stage.left + stage.width * 0.65;
+    const startY = stage.top + stage.height * 0.65;
+    const viewBefore = await S(page, async () => ({ ...(await import("/ui/board-state.js" as string)).B.view }));
+    // Start drawing inside the canvas, then drag past the right & bottom edges!
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(stage.right + 40, stage.bottom + 30, { steps: 6 });
+    // Hold near/past the edge briefly so the rAF auto-pan glides the camera.
+    await page.waitForTimeout(320);
+    const viewMid = await S(page, async () => ({ ...(await import("/ui/board-state.js" as string)).B.view }));
+    await page.mouse.up();
+    await page.waitForTimeout(180);
+    const viewAfter = await S(page, async () => ({ ...(await import("/ui/board-state.js" as string)).B.view }));
+    const drawn = await S(page, async () => {
+      const st = await import("/ui/board-state.js" as string);
+      const id = st.B.sel[0];
+      const n = id ? st.node(id) : null;
+      return n ? { w: parseFloat(n.style.width), h: parseFloat(n.style.height), left: parseFloat(n.style.left), top: parseFloat(n.style.top) } : null;
+    });
+    const pannedRight = viewBefore.x - viewMid.x > 60;
+    const pannedDown = viewBefore.y - viewMid.y > 40;
+    const stoppedOnUp = Math.abs(viewAfter.x - viewMid.x) < 30 && Math.abs(viewAfter.y - viewMid.y) < 30;
+    const grewBeyondEdge = Boolean(drawn && drawn.w > stage.right + 40 - startX + 40 && drawn.h > stage.bottom + 30 - startY + 25);
+    return pannedRight && pannedDown && stoppedOnUp && grewBeyondEdge
+      ? "ok"
+      : `before=${JSON.stringify(viewBefore)}, mid=${JSON.stringify(viewMid)}, after=${JSON.stringify(viewAfter)}, drawn=${JSON.stringify(drawn)}`;
+  },
 };
 
 const engines = { chromium, webkit } as const;

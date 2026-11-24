@@ -13,6 +13,7 @@ import { Gate, onboarded } from "./gate.js";
 import { UpgradeModal } from "./plans.js";
 import { BoardsGrid, refreshBoards, useBoards } from "./board-library.js";
 import { ImportWebsite, looksLikeUrl, openImportWebsite } from "./web-import.js";
+import { GenerateImage, openGenerateImage } from "./image-gen.js";
 import { ConnectAgent, FigmaMark, ImportFigma, importFigFile, isFigFile, isFigmaClipboard, looksLikeFigma, openImportFigma, pasteFigma, saveFigmaToken } from "./imports.js";
 import { CreateTeamModal, MoveToTeamModal, SharedBoardsGrid, SignInModal, TeamBoardsGrid, TeamMembersModal, newTeamBoard, refreshAccount, refreshTeamBoards, signOutAccount } from "./cloud.js";
 import { S, answerConfirm, answerPrompt, api, dismiss, fail, native, restore, set, setTheme, themeNow, toast, touch, useStore } from "./store.js";
@@ -374,6 +375,7 @@ function Settings() {
               ["Rename", "⌘R"],
               ["Nudge (×10 with ⇧)", "← ↑ → ↓"],
               ["Comment", "C"],
+              ["Generate image", "⇧⌘P"],
               ["Hide the panels", "⌘\\"],
               ["New board", "⌘N"],
               ["All boards", "⇧⌘O"],
@@ -456,6 +458,7 @@ const MODALS = {
   prompt: Prompt,
   importWebsite: ImportWebsite,
   importFigma: ImportFigma,
+  generateImage: GenerateImage,
   signIn: () => html`<${SignInModal} Sheet=${Sheet} />`,
   upgrade: UpgradeModal,
   createTeam: () => html`<${CreateTeamModal} Sheet=${Sheet} />`,
@@ -527,6 +530,7 @@ const commands = {
   help: () => set({ modal: { kind: "settings", tab: "agents" } }),
   importWebsite: () => openImportWebsite({ board: S.boardId }),
   importFigma: () => openImportFigma({ board: S.boardId }),
+  generateImage: () => openGenerateImage({ board: S.boardId }),
   import: async () => {
     if (!S.boardId) {
       await newBoard("Untitled board");

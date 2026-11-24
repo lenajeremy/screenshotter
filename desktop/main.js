@@ -625,6 +625,7 @@ function buildMenu() {
           { type: "separator" },
           item("Import Website…", "importWebsite", "Cmd+Shift+I"),
           item("Import from Figma…", "importFigma", "Cmd+Shift+F"),
+          item("Generate Image…", "generateImage", "Cmd+Shift+P"),
           {
             label: "Import Images…",
             accelerator: "Cmd+O",

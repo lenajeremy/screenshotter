@@ -48,6 +48,19 @@ create table if not exists assets (
   created_at timestamptz not null default now(),
   primary key (team_id, hash)
 );
+
+-- AI image generations requested through the API, for usage tracking.
+create table if not exists image_generations (
+  id text primary key,
+  user_id text references "user"(id) on delete set null,
+  provider text not null,
+  model text not null,
+  aspect text not null,
+  quality text not null,
+  edited boolean not null default false,
+  created_at timestamptz not null default now()
+);
+create index if not exists image_generations_user on image_generations (user_id, created_at desc);
 `;
 
 /** Bring the database up to date: Better Auth's tables, then the server's own. */

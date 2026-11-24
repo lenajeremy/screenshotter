@@ -7,6 +7,7 @@
 //   npm test                      (DATABASE_URL=… uses that database instead: it must be empty)
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -55,8 +56,62 @@ if (!dbUrl) {
   };
 }
 
+// Local mock upstream for OpenAI GPT Image and Google Gemini Nano Banana.
+const PNG_OPENAI = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2S8AAAAASUVORK5CYII=", "base64");
+const PNG_THOUGHT = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+const PNG_GEMINI = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQzwAEjDAGACdaAwP8s/hDAAAAAElFTkSuQmCC", "base64");
+const upstreamCalls: Array<{ url: string; method: string; headers: http.IncomingHttpHeaders; body: string }> = [];
+const mockUpstream = http.createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  const raw = Buffer.concat(chunks).toString("utf8");
+  upstreamCalls.push({ url: req.url ?? "", method: req.method ?? "", headers: req.headers, body: raw });
+  if (req.url === "/v1/images/generations" || req.url === "/v1/images/edits") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ data: [{ b64_json: PNG_OPENAI.toString("base64") }] }));
+    return;
+  }
+  if (req.url === "/v1beta/models/gemini-3.1-flash-image:generateContent") {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "models/gemini-3.1-flash-image is not found" } }));
+    return;
+  }
+  if (req.url === "/v1beta/models/gemini-3.1-flash-image-preview:generateContent") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { thought: true, inlineData: { mimeType: "image/png", data: PNG_THOUGHT.toString("base64") } },
+                { text: "Generated." },
+                { inlineData: { mimeType: "image/png", data: PNG_GEMINI.toString("base64") } },
+              ],
+            },
+          },
+        ],
+      }),
+    );
+    return;
+  }
+  res.writeHead(404, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: { message: `Unhandled mock path ${req.url}` } }));
+});
+await new Promise<void>((ok) => mockUpstream.listen(0, "127.0.0.1", () => ok()));
+const mockPort = (mockUpstream.address() as net.AddressInfo).port;
+const mockBase = `http://127.0.0.1:${mockPort}`;
+
 const port = await freePort();
-const env = { DATABASE_URL: dbUrl, PORT: String(port), BASE_URL: `http://localhost:${port}` };
+const env = {
+  DATABASE_URL: dbUrl,
+  PORT: String(port),
+  BASE_URL: `http://localhost:${port}`,
+  OPENAI_API_KEY: "sk-test-openai",
+  OPENAI_BASE_URL: mockBase,
+  GEMINI_API_KEY: "AIza-test-gemini",
+  GEMINI_BASE_URL: mockBase,
+};
 let server = await startServer(readConfig(env));
 const base = `http://localhost:${port}`;
 
@@ -230,7 +285,91 @@ const hist = await call(`/api/boards/${boardId}/changes?since=0`, { token: alice
 check(hist.json.changes?.length === 3 && hist.json.changes[1].agent === "Claude", "and every change is kept, in order, with who (and which agent) made it");
 check((await call(`/api/boards/${boardId}`, { method: "DELETE", token: bob })).status === 403 && (await call(`/api/boards/${boardId}`, { method: "DELETE", token: alice })).status === 200, "a member who didn't make it can't delete a board; its owner can");
 
+// AI image generation (OpenAI GPT Image + Google Gemini Nano Banana).
+check((await call("/api/images/models")).status === 401, "signed-out clients can't read image models");
+check((await call("/api/images/generate", { body: { prompt: "a pear", provider: "openai" } })).status === 401, "signed-out clients can't generate images");
+const mods = await call("/api/images/models", { token: alice });
+check(
+  mods.status === 200 &&
+    mods.json?.providers?.openai?.available === true &&
+    mods.json?.providers?.gemini?.available === true &&
+    mods.json?.providers?.openai?.models?.some((m: any) => m.id === "gpt-image-2") &&
+    mods.json?.providers?.gemini?.models?.some((m: any) => m.id === "gemini-3.1-flash-image"),
+  "signed-in users get both GPT Image and Nano Banana model catalogs",
+);
+
+upstreamCalls.length = 0;
+const oaGen = await call("/api/images/generate", {
+  token: alice,
+  body: { prompt: "minimalist ceramic cup", provider: "openai", model: "gpt-image-2", aspect: "16:9", quality: "best", background: "transparent" },
+});
+const oaReq = upstreamCalls.at(-1);
+const oaBody = oaReq ? JSON.parse(oaReq.body) : null;
+check(
+  oaGen.status === 200 &&
+    oaGen.json?.data === PNG_OPENAI.toString("base64") &&
+    oaReq?.url === "/v1/images/generations" &&
+    oaReq?.headers?.authorization === "Bearer sk-test-openai" &&
+    oaBody?.model === "gpt-image-2" &&
+    oaBody?.size === "1536x864" &&
+    oaBody?.quality === "high" &&
+    oaBody?.background === "transparent",
+  "GPT Image generates via /v1/images/generations with exact size, quality, and transparency",
+);
+
+const oaEdit = await call("/api/images/generate", {
+  token: alice,
+  body: {
+    prompt: "add warm sunset lighting",
+    provider: "openai",
+    model: "gpt-image-2.6-flare",
+    aspect: "1:1",
+    quality: "fast",
+    reference: { data: PNG_OPENAI.toString("base64"), mimeType: "image/png" },
+  },
+});
+const oaEditReq = upstreamCalls.at(-1);
+check(
+  oaEdit.status === 200 &&
+    oaEditReq?.url === "/v1/images/edits" &&
+    String(oaEditReq?.headers?.["content-type"] ?? "").includes("multipart/form-data") &&
+    oaEditReq.body.includes("gpt-image-2.6-flare") &&
+    oaEditReq.body.includes("add warm sunset lighting"),
+  "GPT Image edits with a reference image via multipart /v1/images/edits",
+);
+
+const gemGen = await call("/api/images/generate", {
+  token: alice,
+  body: {
+    prompt: "neon cyberpunk bento box",
+    provider: "gemini",
+    model: "gemini-3.1-flash-image",
+    aspect: "3:4",
+    quality: "best",
+    reference: { data: PNG_OPENAI.toString("base64"), mimeType: "image/png" },
+  },
+});
+const gemCalls = upstreamCalls.filter((x) => x.url.includes("generateContent"));
+const gemFinalReq = gemCalls.at(-1);
+const gemBody = gemFinalReq ? JSON.parse(gemFinalReq.body) : null;
+check(
+  gemGen.status === 200 &&
+    gemGen.json?.data === PNG_GEMINI.toString("base64") &&
+    gemGen.json?.model === "gemini-3.1-flash-image-preview" &&
+    gemCalls.length === 2 &&
+    gemFinalReq?.headers?.["x-goog-api-key"] === "AIza-test-gemini" &&
+    gemBody?.generationConfig?.imageConfig?.aspectRatio === "3:4" &&
+    gemBody?.generationConfig?.imageConfig?.imageSize === "2K" &&
+    gemBody?.contents?.[0]?.parts?.[0]?.inlineData?.data === PNG_OPENAI.toString("base64"),
+  "Nano Banana falls back on 404 preview id, passes reference + 2K config, and skips thought draft images",
+);
+
+await new Promise((r) => setTimeout(r, 150));
+const genCount = await server.pool.query(`select count(*)::int as n from image_generations`);
+check(genCount.rows[0]?.n === 3, `generations are logged in Postgres (${genCount.rows[0]?.n})`);
+
 await server.close();
+mockUpstream.close();
 stopDb();
 if (failed) {
   console.log(`${failed} failed`);

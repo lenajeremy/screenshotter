@@ -11,7 +11,7 @@ import { run } from "../util/exec.js";
 import { cacheDir, ensureDir, outputRoot, slug, timestamp } from "../util/files.js";
 import { noteStudioFolder } from "../util/studio.js";
 import { boardFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, getBoard, getSyncMeta, isTeamBoard, listBoards, summarizeBoard, validBoardId, workingNow } from "../board/store.js";
-import { CloudError, cancelDeviceSignIn, cancelTeamInvitation, createTeam, createTeamBoard, deleteTeamBoard, deviceSignInStatus, downloadTeamAsset, getAccount, getTeamDetails, inviteToTeam, listTeamBoards, moveLocalBoardToTeam, renameTeamBoard, sendEmailCode, setServerUrl, signInWithEmailCode, signOut, startDeviceSignIn, updateProfile } from "../cloud/client.js";
+import { CloudError, cancelDeviceSignIn, cancelTeamInvitation, createTeam, createTeamBoard, deleteTeamBoard, deviceSignInStatus, downloadTeamAsset, generateCloudImage, getAccount, getImageGenModels, getTeamDetails, inviteToTeam, listTeamBoards, moveLocalBoardToTeam, renameTeamBoard, sendEmailCode, setServerUrl, signInWithEmailCode, signOut, startDeviceSignIn, updateProfile } from "../cloud/client.js";
 import { closeAllLiveRooms, closeLiveRoom, openTeamBoard, pushTeamOps, sendLivePresence, subscribeLive, type PeerPresence } from "../cloud/sync.js";
 import { scheduleBoardThumb } from "../board/thumbs.js";
 import { cachedLodFile, ensureLodFile, lodStatus, warmLodBatch } from "../board/lod.js";
@@ -486,6 +486,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     return;
   }
   if (req.method === "GET" && url.pathname === "/api/cloud/account") return send(200, await getAccount());
+  if (req.method === "GET" && url.pathname === "/api/cloud/images/models") return send(200, await getImageGenModels());
   if (req.method === "GET" && url.pathname === "/api/cloud/signin/status") return send(200, deviceSignInStatus(url.searchParams.get("consume") === "1"));
   if (req.method === "GET" && url.pathname === "/api/cloud/teams/boards") {
     const team = url.searchParams.get("team") ?? "";
@@ -719,6 +720,74 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       const a = await json<{ id: string; p: PeerPresence }>(req);
       if (a.id && a.p) sendLivePresence(a.id, a.p);
       return send(200, { ok: true });
+    }
+    case "/api/cloud/images/generate": {
+      const a = z
+        .object({
+          prompt: z.string().trim().min(1, "Describe the image you want.").max(4000),
+          provider: z.enum(["openai", "gemini"]),
+          model: z.string().trim().min(1).max(100).optional(),
+          aspect: z.enum(["1:1", "4:3", "3:2", "16:9", "3:4", "2:3", "9:16"]).optional(),
+          quality: z.enum(["fast", "balanced", "best"]).optional(),
+          background: z.enum(["auto", "opaque", "transparent"]).optional(),
+          referencePath: z.string().trim().optional(),
+          referenceDataUrl: z.string().optional(),
+        })
+        .parse(await json(req));
+      let reference: { data: string; mimeType: string } | undefined;
+      if (a.referenceDataUrl) {
+        const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(a.referenceDataUrl);
+        if (!m) throw new HttpError(400, "Reference images must be PNG, JPEG or WebP.");
+        reference = { mimeType: m[1].toLowerCase(), data: m[2].replace(/\s+/g, "") };
+      } else if (a.referencePath) {
+        let localPath = a.referencePath;
+        let mimeType = "";
+        const teamMatch = /^\/api\/assets\/([^/]+)\/([a-f0-9]{16,64})$/i.exec(localPath);
+        if (teamMatch) {
+          const hit = await downloadTeamAsset(teamMatch[1], teamMatch[2]);
+          localPath = hit.file;
+          mimeType = hit.mime;
+        } else {
+          if (!allowedFile(localPath) || !existsSync(localPath)) throw new HttpError(404, "That reference image couldn't be found.");
+        }
+        const ext = path.extname(localPath).toLowerCase();
+        mimeType = (mimeType || MIME[ext] || "").split(";")[0].trim().toLowerCase();
+        if (mimeType === "image/png" || mimeType === "image/jpeg" || mimeType === "image/webp") {
+          reference = { mimeType, data: readFileSync(localPath).toString("base64") };
+        } else if (/\.(gif|heic|tiff?|bmp)$/i.test(ext)) {
+          const tmp = path.join(cacheDir("tmp"), `ref-${timestamp()}.png`);
+          try {
+            await run("sips", ["-s", "format", "png", localPath, "--out", tmp]);
+            reference = { mimeType: "image/png", data: readFileSync(tmp).toString("base64") };
+          } finally {
+            rmSync(tmp, { force: true });
+          }
+        } else {
+          throw new HttpError(415, "Reference images must be PNG, JPEG or WebP.");
+        }
+      }
+      const ac = new AbortController();
+      const abort = () => !res.writableEnded && ac.abort();
+      res.on("close", abort);
+      try {
+        const out = await generateCloudImage({
+          prompt: a.prompt,
+          provider: a.provider,
+          model: a.model,
+          aspect: a.aspect,
+          quality: a.quality,
+          background: a.background,
+          reference,
+          signal: ac.signal,
+        });
+        const ext = out.mimeType === "image/jpeg" ? ".jpg" : out.mimeType === "image/webp" ? ".webp" : ".png";
+        const file = path.join(ensureDir(path.join(outputRoot(), "images")), `ai-${slug(a.prompt.slice(0, 32)) || a.provider}-${timestamp()}${ext}`);
+        writeFileSync(file, out.bytes);
+        const dim = await imageSize(file).catch(() => ({}));
+        return send(200, { path: file, ...dim, provider: out.provider, model: out.model, mimeType: out.mimeType });
+      } finally {
+        res.off("close", abort);
+      }
     }
     case "/api/board/import-website": {
       // A website onto a board (a new one, without `id`), as layers: it takes a while, so it says how far it's got.

@@ -2,6 +2,7 @@
 // layers on the left, the canvas in the middle, the layer's CSS (in words) on the right.
 import { Component } from "preact";
 import { looksLikeUrl, openImportWebsite } from "./web-import.js";
+import { openGenerateImage } from "./image-gen.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ancestors, canHold, cloneTree, componentOps, copyTree, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, resetOps, rootOf, siblingsOf, splitSvgOps, subtree, uncomponentOps } from "./board-core.js";
 import { maskGroupOps, maskOps, maskRuns } from "./board-core.js";
@@ -164,6 +165,7 @@ const TOOLS = [
   { id: "rect", icon: "square", label: "Rectangle", key: "R" },
   { id: "text", icon: "text", label: "Text", key: "T" },
   { id: "image", icon: "image", label: "Image or video", key: "⇧⌘K" },
+  { id: "generate", icon: "wand", label: "Generate image", key: "⇧⌘P" },
   { id: "comment", icon: "comment", label: "Comment", key: "C" },
   { id: "hand", icon: "hand", label: "Pan", key: "H or Space" },
 ];
@@ -218,7 +220,7 @@ function ToolDock() {
   return html`<div class="bd-dock">
     <div class="bd-tools" role="toolbar" aria-label="Tools">
       ${TOOLS.map((t) => html`<button class="icon-btn ${b.tool === t.id ? "on" : ""}" title=${`${t.label} (${t.key})`} aria-pressed=${b.tool === t.id}
-          onClick=${() => (t.id === "image" ? pickImages() : bset({ tool: t.id }))}><${Icon} n=${t.icon} s=${20} w=${1.4} /></button>`)}
+          onClick=${() => (t.id === "image" ? pickImages() : t.id === "generate" ? openGenerateImage({ board: B.id }) : bset({ tool: t.id }))}><${Icon} n=${t.icon} s=${20} w=${1.4} /></button>`)}
       <span class="bd-dock-sep"></span>
       <button class="icon-btn bd-agent-toggle ${agentOpen ? "on" : ""}" title="Chat with an agent" aria-pressed=${agentOpen} onClick=${() => bset({ rightTab: agentOpen ? "design" : "agent" })}><${Icon} n="spark" s=${20} w=${1.4} /><${AgentDot} /></button>
     </div>
@@ -1581,6 +1583,8 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     any && { label: "Copy", icon: "copy", kbd: "⌘C", run: () => document.execCommand("copy") },
     { label: "Paste", icon: "paste", kbd: "⌘V", run: () => navigator.clipboard?.readText?.().then((t) => t && onPaste({ preventDefault() {}, clipboardData: { files: [], getData: (k) => (k === "text/plain" ? t : "") } })).catch(() => toast({ kind: "info", title: "Press ⌘V to paste", timeout: 2400 })) },
     !any && { label: "Import a website…", icon: "globe", run: () => openImportWebsite({ board: B.id }) },
+    !any && { label: "Generate image…", icon: "wand", kbd: "⇧⌘P", run: () => openGenerateImage({ board: B.id }) },
+    one?.type === "image" && one.src && { label: "Edit image with AI…", icon: "wand", run: () => openGenerateImage({ board: B.id, targetId: one.id, mode: "edit", referencePath: one.src, referenceName: one.name }) },
     any && { label: "Duplicate", icon: "duplicate", kbd: "⌘D", run: duplicateSelection },
     any && { label: "Copy as HTML", icon: "code", run: () => copyHtml(outermost()) },
     any && { label: "Preview in browser", icon: "play", kbd: "⌥⌘P", run: () => previewFrame() },
@@ -1643,6 +1647,7 @@ function onKey(e) {
   if (m && e.shiftKey && k === "h") return take(), toggleAll("hidden");
   if (m && e.shiftKey && k === "l") return take(), toggleAll("locked");
   if (m && e.shiftKey && k === "k") return take(), pickImages();
+  if (m && e.shiftKey && k === "p") return take(), openGenerateImage({ board: B.id });
   if (m && !e.altKey && (k === "\\" || k === "|" || e.code === "Backslash")) return take(), togglePanels();
   if (m && e.altKey && (k === "p" || e.code === "KeyP")) return take(), previewFrame();
   if (m && e.altKey && (k === "c" || e.code === "KeyC")) return take(), copyStyles();
@@ -1709,6 +1714,7 @@ export function boardCommand(name) {
     // ⌘\ (the app's menu calls it Focus Mode): both side panels away, or back.
     focus: togglePanels,
     toggleRight: () => bset({ rightOpen: !B.rightOpen }),
+    generateImage: () => openGenerateImage({ board: B.id }),
     save: () => toast({ kind: "ok", icon: "check", title: "Boards save themselves", text: "Every change is on disk as you make it.", timeout: 2400 }),
   }[name];
   if (run) {

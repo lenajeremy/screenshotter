@@ -152,7 +152,7 @@ export class CloudError extends Error {
 /** Call the collaboration server with our Bearer token and Origin header. */
 export async function cloudFetch<T = any>(
   route: string,
-  opts: { method?: string; body?: unknown; raw?: Buffer | Uint8Array; contentType?: string; token?: string; base?: string; timeoutMs?: number } = {},
+  opts: { method?: string; body?: unknown; raw?: Buffer | Uint8Array; contentType?: string; token?: string; base?: string; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<T> {
   const base = opts.base ?? serverUrl();
   const token = opts.token ?? authToken();
@@ -167,14 +167,17 @@ export async function cloudFetch<T = any>(
     body = JSON.stringify(opts.body);
   }
   let res: Response;
+  const timeout = AbortSignal.timeout(opts.timeoutMs ?? 20_000);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
   try {
     res = await fetch(`${base}${route}`, {
       method: opts.method ?? (body !== undefined ? "POST" : "GET"),
       headers,
       body,
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 20_000),
+      signal,
     });
   } catch (e) {
+    if (opts.signal?.aborted) throw new CloudError(499, "Generation cancelled.");
     throw new CloudError(0, `Couldn't reach the server at ${base}.`);
   }
   const text = await res.text();
@@ -843,4 +846,138 @@ export async function ensureBoardTeamAssets(board: Board): Promise<Map<string, s
     }),
   );
   return resolved;
+}
+
+// ---------------------------------------------------------------------------------------------
+// AI image generation (through the Glassine cloud API: GPT Image + Gemini Nano Banana)
+
+export type CloudImageProvider = "openai" | "gemini";
+export type CloudImageQuality = "fast" | "balanced" | "best";
+export type CloudImageBackground = "auto" | "opaque" | "transparent";
+export type CloudImageAspect = "1:1" | "4:3" | "3:2" | "16:9" | "3:4" | "2:3" | "9:16";
+
+export interface CloudImageModelInfo {
+  id: string;
+  label: string;
+  hint: string;
+}
+
+export interface CloudImageProviderInfo {
+  available: boolean;
+  label: string;
+  vendor: string;
+  defaultModel: string;
+  models: CloudImageModelInfo[];
+  supportsTransparent: boolean;
+}
+
+export interface CloudImageCatalog {
+  signedIn: boolean;
+  serverUrl: string;
+  offline?: boolean;
+  error?: string;
+  providers: Record<CloudImageProvider, CloudImageProviderInfo>;
+  aspects: CloudImageAspect[];
+}
+
+const FALLBACK_CATALOG: Pick<CloudImageCatalog, "providers" | "aspects"> = {
+  providers: {
+    openai: {
+      available: false,
+      label: "GPT Image",
+      vendor: "OpenAI",
+      defaultModel: "gpt-image-2",
+      models: [
+        { id: "gpt-image-2", label: "GPT Image 2", hint: "Balanced quality and typography" },
+        { id: "gpt-image-2.6-flare", label: "GPT Image 2.6 Flare", hint: "Fast iteration" },
+        { id: "gpt-image-2.6-sunburst", label: "GPT Image 2.6 Sunburst", hint: "Highest detail" },
+        { id: "gpt-image-1.5", label: "GPT Image 1.5", hint: "Classic GPT Image" },
+      ],
+      supportsTransparent: true,
+    },
+    gemini: {
+      available: false,
+      label: "Nano Banana",
+      vendor: "Google Gemini",
+      defaultModel: "gemini-3.1-flash-image",
+      models: [
+        { id: "gemini-3.1-flash-image", label: "Nano Banana 2", hint: "Fast, crisp 2K output" },
+        { id: "gemini-3-pro-image", label: "Nano Banana Pro", hint: "Best detail and text" },
+        { id: "gemini-2.5-flash-image", label: "Nano Banana", hint: "Classic Flash Image" },
+      ],
+      supportsTransparent: false,
+    },
+  },
+  aspects: ["1:1", "4:3", "3:2", "16:9", "3:4", "2:3", "9:16"],
+};
+
+/** Available AI image models on the Glassine server (requires being signed in). */
+export async function getImageGenModels(): Promise<CloudImageCatalog> {
+  const base = serverUrl();
+  const token = authToken();
+  if (!token) {
+    return { signedIn: false, serverUrl: base, ...FALLBACK_CATALOG };
+  }
+  try {
+    const r = await cloudFetch<{ providers: Record<CloudImageProvider, CloudImageProviderInfo>; aspects: CloudImageAspect[] }>("/api/images/models", { token, base, timeoutMs: 10_000 });
+    return {
+      signedIn: true,
+      serverUrl: base,
+      providers: r.providers ?? FALLBACK_CATALOG.providers,
+      aspects: r.aspects?.length ? r.aspects : FALLBACK_CATALOG.aspects,
+    };
+  } catch (e) {
+    const err = e instanceof CloudError ? e : new CloudError(0, (e as Error).message);
+    if (err.status === 401) {
+      return { signedIn: false, serverUrl: base, ...FALLBACK_CATALOG };
+    }
+    return {
+      signedIn: true,
+      serverUrl: base,
+      offline: err.status === 0,
+      error: err.status === 404 ? "This server hasn't been updated for image generation yet." : err.message,
+      ...FALLBACK_CATALOG,
+    };
+  }
+}
+
+export interface GenerateCloudImageInput {
+  prompt: string;
+  provider: CloudImageProvider;
+  model?: string;
+  aspect?: CloudImageAspect;
+  quality?: CloudImageQuality;
+  background?: CloudImageBackground;
+  reference?: { data: string; mimeType: string };
+  signal?: AbortSignal;
+}
+
+/** Generate (or edit) an image through the Glassine cloud server. */
+export async function generateCloudImage(input: GenerateCloudImageInput): Promise<{ bytes: Buffer; mimeType: string; provider: CloudImageProvider; model: string }> {
+  const token = authToken();
+  if (!token) throw new CloudError(401, "Sign in to Glassine to generate images.");
+  const r = await cloudFetch<{ data: string; mimeType?: string; provider: CloudImageProvider; model: string }>("/api/images/generate", {
+    method: "POST",
+    token,
+    timeoutMs: 185_000,
+    signal: input.signal,
+    body: {
+      prompt: input.prompt,
+      provider: input.provider,
+      ...(input.model ? { model: input.model } : {}),
+      aspect: input.aspect ?? "1:1",
+      quality: input.quality ?? "balanced",
+      background: input.background ?? "auto",
+      ...(input.reference ? { reference: input.reference } : {}),
+    },
+  });
+  if (!r?.data) throw new CloudError(502, "The server returned no picture.");
+  const bytes = Buffer.from(r.data, "base64");
+  if (!bytes.length) throw new CloudError(502, "The server returned an empty picture.");
+  return {
+    bytes,
+    mimeType: (r.mimeType || "image/png").split(";")[0].trim().toLowerCase() || "image/png",
+    provider: r.provider ?? input.provider,
+    model: r.model ?? input.model ?? "",
+  };
 }

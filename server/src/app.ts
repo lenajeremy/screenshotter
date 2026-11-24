@@ -9,6 +9,7 @@ import { makeAuth } from "./auth.js";
 import { boardRoutes, sessionOf } from "./boards.js";
 import type { Config } from "./config.js";
 import { makePool, migrate } from "./db.js";
+import { imageRoutes } from "./images.js";
 import { attachLive } from "./live.js";
 import { pageRoutes } from "./pages.js";
 
@@ -32,6 +33,7 @@ export async function startServer(config: Config) {
       return c.json({ error: "There's no such board." }, 404);
     }
   });
+  app.route("/api/images", imageRoutes(auth, pool, config));
   app.route("/api", boardRoutes(auth, pool));
   app.route("/", pageRoutes(auth, config));
 

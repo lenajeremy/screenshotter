@@ -2,6 +2,7 @@
 // Click to add to the selected frame (or the middle of the view), or drag onto the canvas.
 import { useEffect, useState } from "preact/hooks";
 import { openImportWebsite } from "./web-import.js";
+import { openGenerateImage } from "./image-gen.js";
 import { htmlToNodes, instanceRootOf, newId, pxValue } from "./board-core.js";
 import { B, CANVAS_ONLY, commit, currentPage, node, useBoard } from "./board-state.js";
 import { canvasEl, placeNew, toWorld, worldBox } from "./board-canvas.js";
@@ -175,9 +176,13 @@ export function AssetsPanel() {
   const [tint, setTint] = useState(() => localStorage.getItem("board:tint") || "#ff3b30");
   const [pictures, setPictures] = useState([]);
   useEffect(() => {
-    api("/api/images")
-      .then((r) => setPictures(r.images ?? []))
-      .catch(() => undefined);
+    const loadPics = () =>
+      api("/api/images")
+        .then((r) => setPictures(r.images ?? []))
+        .catch(() => undefined);
+    loadPics();
+    window.addEventListener("glassine:images-changed", loadPics);
+    return () => window.removeEventListener("glassine:images-changed", loadPics);
   }, []);
   const pick = (c) => {
     setTint(c);
@@ -187,6 +192,10 @@ export function AssetsPanel() {
   };
   const mains = Object.values(b.board.nodes).filter((n) => n.isComponent);
   return html`<div class="bd-assets">
+    <${Section} title="AI image" collapsible id="bd-a-ai">
+      <p class="bd-note">Generate or edit images with GPT Image and Gemini Nano Banana.</p>
+      <button class="btn sm block" onClick=${() => openGenerateImage({ board: b.id })}><${Icon} n="wand" s=${13} />Generate image…</button>
+    <//>
     <${Section} title="Website" collapsible id="bd-a-web">
       <p class="bd-note">Bring a page in as layers to change: its layout, words, pictures and fonts.</p>
       <button class="btn sm block" onClick=${() => openImportWebsite({ board: b.id })}><${Icon} n="globe" s=${13} />Import a website…</button>

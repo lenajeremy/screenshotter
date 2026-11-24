@@ -2471,15 +2471,88 @@ function comment(e) {
   });
 }
 
+const EDGE_PAN_MARGIN = 22;
+const EDGE_PAN_MAX = 24; // screen px per 16.67ms frame
+
+/** Smooth edge auto-pan speed (screen px / 16.67ms) when a drag reaches or passes the canvas viewport rim. */
+function edgePanVelocity(clientX, clientY, startX, startY) {
+  const r = getCanvasRect();
+  if (!r || r.width < 100 || r.height < 100) return { vx: 0, vy: 0 };
+  const axis = (pos, start, min, max) => {
+    const pastLo = min - pos;
+    const pastHi = pos - max;
+    if (pastLo > 0) {
+      const t = Math.min(1, pastLo / 120);
+      return -(6 + (EDGE_PAN_MAX - 6) * (t * 0.65 + t * t * 0.35));
+    }
+    if (pastHi > 0) {
+      const t = Math.min(1, pastHi / 120);
+      return 6 + (EDGE_PAN_MAX - 6) * (t * 0.65 + t * t * 0.35);
+    }
+    const inLo = min + EDGE_PAN_MARGIN - pos;
+    if (inLo > 0 && start > min + EDGE_PAN_MARGIN && pos < start) {
+      return -6 * (inLo / EDGE_PAN_MARGIN);
+    }
+    const inHi = pos - (max - EDGE_PAN_MARGIN);
+    if (inHi > 0 && start < max - EDGE_PAN_MARGIN && pos > start) {
+      return 6 * (inHi / EDGE_PAN_MARGIN);
+    }
+    return 0;
+  };
+  return {
+    vx: axis(clientX, startX, r.left, r.right),
+    vy: axis(clientY, startY, r.top, r.bottom),
+  };
+}
+
 /** Follow a press until it lets go (or is cancelled by Escape / pointercancel / blur). */
-function drag(e, { move, up, cancel, threshold = 3, kind = null }) {
+function drag(e, { move, up, cancel, threshold = 3, kind = null, autoPan = kind === "draw" || kind === "move" || kind === "resize" || kind === "marquee" }) {
   const x0 = e.clientX;
   const y0 = e.clientY;
   const pid = e.pointerId;
   let live = threshold === 0;
   let done = false;
+  let panRaf = 0;
+  let panLast = 0;
+  let lastEv = null;
   if (live && kind) B.dragging = kind;
+  const stopPan = () => {
+    if (panRaf) cancelAnimationFrame(panRaf);
+    panRaf = 0;
+    panLast = 0;
+  };
+  const tickPan = (now) => {
+    panRaf = 0;
+    if (done || !live || !lastEv) return;
+    const { vx, vy } = edgePanVelocity(lastEv.clientX, lastEv.clientY, x0, y0);
+    if (!vx && !vy) {
+      panLast = 0;
+      return;
+    }
+    const dt = panLast ? Math.min(48, Math.max(4, now - panLast)) : 16.67;
+    panLast = now;
+    const step = dt / 16.67;
+    const dx = vx * step;
+    const dy = vy * step;
+    cancelAnimationFrame(glide);
+    gliding = null;
+    B.view = { ...B.view, x: B.view.x - dx, y: B.view.y - dy };
+    applyView();
+    invalidateWorldCache();
+    move(lastEv);
+    notify();
+    panRaf = requestAnimationFrame(tickPan);
+  };
+  const maybePan = () => {
+    if (!autoPan || done || !live || !lastEv || panRaf) return;
+    const { vx, vy } = edgePanVelocity(lastEv.clientX, lastEv.clientY, x0, y0);
+    if (vx || vy) {
+      panLast = performance.now();
+      panRaf = requestAnimationFrame(tickPan);
+    }
+  };
   const cleanup = () => {
+    stopPan();
     removeEventListener("pointermove", onMove);
     removeEventListener("pointerup", onUp);
     removeEventListener("pointercancel", onCancel);
@@ -2492,7 +2565,9 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null }) {
     if (!live && Math.hypot(ev.clientX - x0, ev.clientY - y0) < threshold) return;
     if (!live && kind) B.dragging = kind;
     live = true;
+    lastEv = { clientX: ev.clientX, clientY: ev.clientY, shiftKey: ev.shiftKey, altKey: ev.altKey, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey, pointerId: ev.pointerId };
     move(ev);
+    maybePan();
   };
   const onUp = (ev) => {
     if (done) return;
@@ -2511,6 +2586,7 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null }) {
     notify();
   };
   const onKey = (ev) => {
+    if (lastEv) lastEv = { ...lastEv, shiftKey: ev.shiftKey, altKey: ev.altKey, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey };
     if (ev.key === "Escape" && live) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -2600,13 +2676,10 @@ function down(e) {
 }
 
 function marquee(e, root, selectOnClick = false) {
-  const c = canvasEl.current.getBoundingClientRect();
   const keep = e.shiftKey ? B.sel.slice() : [];
   if (!e.shiftKey && (!root || !selectOnClick)) select([]);
-  let x0 = e.clientX;
-  let y0 = e.clientY;
-  let prevX = e.clientX;
-  let prevY = e.clientY;
+  const w0 = toWorld(e.clientX, e.clientY);
+  let prevW = { ...w0 };
   // Deep marquee (⌘ held): collect the deepest visible unlocked layers intersecting `r`.
   const deepHits = (ids, r, out) => {
     for (const id of ids) {
@@ -2627,14 +2700,17 @@ function marquee(e, root, selectOnClick = false) {
   drag(e, {
     kind: "marquee",
     move: (ev) => {
+      const curW = toWorld(ev.clientX, ev.clientY);
       // Holding Space mid-marquee slides the entire marquee box without releasing (as in Figma).
       if (spaceDown) {
-        x0 += ev.clientX - prevX;
-        y0 += ev.clientY - prevY;
+        w0.x += curW.x - prevW.x;
+        w0.y += curW.y - prevW.y;
       }
-      prevX = ev.clientX;
-      prevY = ev.clientY;
-      const r = { x: Math.min(x0, ev.clientX) - c.left, y: Math.min(y0, ev.clientY) - c.top, width: Math.abs(ev.clientX - x0), height: Math.abs(ev.clientY - y0) };
+      prevW = curW;
+      const { x: vx, y: vy, z } = B.view;
+      const wx1 = Math.min(w0.x, curW.x);
+      const wy1 = Math.min(w0.y, curW.y);
+      const r = { x: wx1 * z + vx, y: wy1 * z + vy, width: Math.abs(curW.x - w0.x) * z, height: Math.abs(curW.y - w0.y) * z };
       const candidates = root ? node(root).children ?? [] : currentPage().children;
       let hits;
       if (ev.metaKey || ev.ctrlKey) {
@@ -3569,14 +3645,16 @@ function resize(e, id, h, keep = false) {
   const parentRow = parent && isFlex(parent) && !(parent.style.flexDirection ?? "row").startsWith("column");
   const refs = snapRefsFor(n.parent ?? null, [id]);
   const allRefs = refs.parentBox ? [refs.parentBox, ...refs.sibs] : refs.sibs;
+  const grab = toWorld(e.clientX, e.clientY);
   const tol = SNAP / z;
   let ops = [];
   drag(e, {
     threshold: 0,
     kind: "resize",
     move: (ev) => {
-      const dx = (ev.clientX - e.clientX) / z;
-      const dy = (ev.clientY - e.clientY) / z;
+      const cur = toWorld(ev.clientX, ev.clientY);
+      const dx = cur.x - grab.x;
+      const dy = cur.y - grab.y;
       // ⌥ resizes symmetrically from the layer's centre (as in Figma).
       const center = Boolean(ev.altKey);
       const mult = center ? 2 : 1;
@@ -3698,14 +3776,16 @@ function resizeMany(e, ids, h, keep = false) {
   const p0 = base.nodes[list[0]]?.parent ?? null;
   const refs = list.every((id) => (base.nodes[id]?.parent ?? null) === p0) ? snapRefsFor(p0, list) : { parentBox: null, sibs: [] };
   const allRefs = refs.parentBox ? [refs.parentBox, ...refs.sibs] : refs.sibs;
+  const grab = toWorld(e.clientX, e.clientY);
   const tol = SNAP / z;
   let ops = [];
   drag(e, {
     threshold: 0,
     kind: "resize",
     move: (ev) => {
-      const dx = (ev.clientX - e.clientX) / z;
-      const dy = (ev.clientY - e.clientY) / z;
+      const cur = toWorld(ev.clientX, ev.clientY);
+      const dx = cur.x - grab.x;
+      const dy = cur.y - grab.y;
       const center = Boolean(ev.altKey);
       const mult = center ? 2 : 1;
       let w = Math.max(4, g.width + mult * (h.includes("e") ? dx : h.includes("w") ? -dx : 0));
@@ -3950,47 +4030,47 @@ function frameWrapTarget(startInto, wr) {
 
 function create(e) {
   const tool = B.tool;
-  const c = canvasEl.current.getBoundingClientRect();
-  let x0 = e.clientX;
-  let y0 = e.clientY;
-  let prevX = e.clientX;
-  let prevY = e.clientY;
+  const w0 = toWorld(e.clientX, e.clientY);
+  let prevW = { ...w0 };
+  let lastClientX = e.clientX;
+  let lastClientY = e.clientY;
   const startInto = frameAt(e.clientX, e.clientY);
   let rect = null;
   let worldRect = null;
   let wrapPlan = { parent: startInto, wrap: [] };
   const computeDraw = (ev) => {
+    const curW = toWorld(ev.clientX, ev.clientY);
     if (spaceDown) {
-      x0 += ev.clientX - prevX;
-      y0 += ev.clientY - prevY;
+      w0.x += curW.x - prevW.x;
+      w0.y += curW.y - prevW.y;
     }
-    prevX = ev.clientX;
-    prevY = ev.clientY;
-    let dx = ev.clientX - x0;
-    let dy = ev.clientY - y0;
+    prevW = curW;
+    lastClientX = ev.clientX;
+    lastClientY = ev.clientY;
+    let dx = curW.x - w0.x;
+    let dy = curW.y - w0.y;
     // Shift locks Frame/Rectangle to 1:1 square (as in Figma).
     if (ev.shiftKey && tool !== "text") {
       const m = Math.max(Math.abs(dx), Math.abs(dy));
       dx = (dx < 0 ? -1 : 1) * m;
       dy = (dy < 0 ? -1 : 1) * m;
     }
-    let sx1, sy1, sx2, sy2;
+    let wx1, wy1, wx2, wy2;
     // Option draws symmetrically from centre (as in Figma).
     if (ev.altKey && tool !== "text") {
-      sx1 = x0 - Math.abs(dx);
-      sy1 = y0 - Math.abs(dy);
-      sx2 = x0 + Math.abs(dx);
-      sy2 = y0 + Math.abs(dy);
+      wx1 = w0.x - Math.abs(dx);
+      wy1 = w0.y - Math.abs(dy);
+      wx2 = w0.x + Math.abs(dx);
+      wy2 = w0.y + Math.abs(dy);
     } else {
-      sx1 = Math.min(x0, x0 + dx);
-      sy1 = Math.min(y0, y0 + dy);
-      sx2 = Math.max(x0, x0 + dx);
-      sy2 = Math.max(y0, y0 + dy);
+      wx1 = Math.min(w0.x, w0.x + dx);
+      wy1 = Math.min(w0.y, w0.y + dy);
+      wx2 = Math.max(w0.x, w0.x + dx);
+      wy2 = Math.max(w0.y, w0.y + dy);
     }
-    rect = { x: sx1 - c.left, y: sy1 - c.top, width: sx2 - sx1, height: sy2 - sy1 };
-    const pA = toWorld(sx1, sy1);
-    const pB = toWorld(sx2, sy2);
-    worldRect = { x: pA.x, y: pA.y, width: pB.x - pA.x, height: pB.y - pA.y };
+    worldRect = { x: wx1, y: wy1, width: wx2 - wx1, height: wy2 - wy1 };
+    const { x: vx, y: vy, z } = B.view;
+    rect = { x: wx1 * z + vx, y: wy1 * z + vy, width: worldRect.width * z, height: worldRect.height * z };
     wrapPlan = tool === "frame" && rect.width > 3 && rect.height > 3 ? frameWrapTarget(startInto, worldRect) : { parent: startInto, wrap: [] };
     const wPx = Math.round(worldRect.width);
     const hPx = Math.round(worldRect.height);
@@ -3999,7 +4079,7 @@ function create(e) {
   };
   const onModKey = (ev) => {
     if (!rect || !B.dragging) return;
-    if (ev.key === "Shift" || ev.key === "Alt") computeDraw({ clientX: prevX, clientY: prevY, shiftKey: ev.shiftKey, altKey: ev.altKey });
+    if (ev.key === "Shift" || ev.key === "Alt") computeDraw({ clientX: lastClientX, clientY: lastClientY, shiftKey: ev.shiftKey, altKey: ev.altKey });
   };
   addEventListener("keydown", onModKey);
   addEventListener("keyup", onModKey);
@@ -4016,10 +4096,9 @@ function create(e) {
       cleanupMods();
       bset({ drop: null });
       const dragged = moved && rect && worldRect && rect.width > 3 && rect.height > 3;
-      const p0 = toWorld(x0, y0);
       const w = dragged ? Math.round(worldRect.width) : null;
       const h = dragged ? Math.round(worldRect.height) : null;
-      const origin = dragged ? { x: Math.round(worldRect.x), y: Math.round(worldRect.y) } : { x: Math.round(p0.x), y: Math.round(p0.y) };
+      const origin = dragged ? { x: Math.round(worldRect.x), y: Math.round(worldRect.y) } : { x: Math.round(w0.x), y: Math.round(w0.y) };
       const id = newId();
       // Drawing a Frame around existing layers: auto-adopt them into the new frame preserving visual position & z-order!
       if (tool === "frame" && dragged && wrapPlan.wrap.length) {

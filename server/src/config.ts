@@ -14,6 +14,15 @@ export interface Config {
   mail?: { resendKey: string; from: string };
   /** Origins the app's pages are opened from (the Mac app's local engine), allowed to call the API. */
   trustedOrigins: string[];
+  /** AI image generation providers configured on the server (GPT Image + Gemini Nano Banana). */
+  images: {
+    openaiKey?: string;
+    openaiBaseUrl: string;
+    openaiModel?: string;
+    geminiKey?: string;
+    geminiBaseUrl: string;
+    geminiModel?: string;
+  };
   production: boolean;
 }
 
@@ -25,6 +34,12 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!databaseUrl) throw new Error("DATABASE_URL isn't set: the server keeps accounts, teams and boards in Postgres.");
   const secret = env.AUTH_SECRET || env.BETTER_AUTH_SECRET || "";
   if (production && secret.length < 32) throw new Error("AUTH_SECRET must be at least 32 random characters in production.");
+  const openaiKey = env.OPENAI_API_KEY?.trim() || undefined;
+  const geminiKey =
+    env.GEMINI_API_KEY?.trim() ||
+    env.GOOGLE_API_KEY?.trim() ||
+    env.GOOGLE_GENERATIVE_AI_API_KEY?.trim() ||
+    undefined;
   return {
     port,
     baseUrl,
@@ -33,6 +48,14 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     google: env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET ? { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET } : undefined,
     mail: env.RESEND_API_KEY && env.MAIL_FROM ? { resendKey: env.RESEND_API_KEY, from: env.MAIL_FROM } : undefined,
     trustedOrigins: [baseUrl, ...(env.TRUSTED_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean)],
+    images: {
+      openaiKey,
+      openaiBaseUrl: (env.OPENAI_BASE_URL?.trim() || "https://api.openai.com").replace(/\/$/, ""),
+      openaiModel: env.OPENAI_IMAGE_MODEL?.trim() || undefined,
+      geminiKey,
+      geminiBaseUrl: (env.GEMINI_BASE_URL?.trim() || "https://generativelanguage.googleapis.com").replace(/\/$/, ""),
+      geminiModel: env.GEMINI_IMAGE_MODEL?.trim() || undefined,
+    },
     production,
   };
 }

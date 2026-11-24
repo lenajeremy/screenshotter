@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const from = path.resolve(here, "../../src/board");
 const to = path.resolve(here, "../src/shared");
-const files = ["core.ts", "shaders.ts"];
+const files = ["core.ts", "shaders.ts", "effects.ts"];
 const check = process.argv.includes("--check");
 mkdirSync(to, { recursive: true });
 let stale = [];
