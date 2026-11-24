@@ -16,7 +16,9 @@ import { ImportWebsite, looksLikeUrl, openImportWebsite } from "./web-import.js"
 import { GenerateImage, openGenerateImage } from "./image-gen.js";
 import { ConnectAgent, FigmaMark, ImportFigma, importFigFile, isFigFile, isFigmaClipboard, looksLikeFigma, openImportFigma, pasteFigma, saveFigmaToken } from "./imports.js";
 import { CreateTeamModal, MoveToTeamModal, SharedBoardsGrid, SignInModal, TeamBoardsGrid, TeamMembersModal, newTeamBoard, refreshAccount, refreshTeamBoards, signOutAccount } from "./cloud.js";
-import { S, answerConfirm, answerPrompt, api, dismiss, fail, native, restore, set, setTheme, themeNow, toast, touch, useStore } from "./store.js";
+import { S, answerConfirm, answerPrompt, api, dismiss, fail, native, pauseToast, restore, resumeToast, set, setTheme, themeNow, toast, touch, useStore } from "./store.js";
+import { openThread } from "./board-comments.js";
+import { showChat } from "./board-agent.js";
 
 const shortPath = (p) => (p ?? "").replace(/^\/Users\/[^/]+/, "~");
 const realBoards = (boards) => (boards ?? []).filter((b) => b.id !== "scratchpad" && !b.teamId);
@@ -440,14 +442,25 @@ function Prompt() {
 
 function Toasts() {
   const s = useStore();
-  const icons = { ok: "check", err: "alert", warn: "alert" };
-  return html`<div class="toasts">${s.toasts.slice(-2).map(
-    (t) => html`<div class="toast ${t.kind} ${t.leaving ? "leaving" : ""}" key=${t.id}>
-      <span class="ti"><${Icon} n=${t.icon ?? icons[t.kind] ?? "info"} s=${13} w=${2.2} /></span>
-      <div class="tb"><b>${t.title}</b>${t.text && html`<span class="d">${t.text}</span>`}
-        ${t.actions?.length > 0 && html`<div class="ta">${t.actions.map((a) => html`<button class="btn sm" onClick=${() => (a.run(), dismiss(t.id))}>${a.label}</button>`)}</div>`}
+  const icons = { ok: "check", err: "alert", warn: "alert", ai: "spark", info: "info" };
+  return html`<div class="toasts" aria-live="polite" aria-relevant="additions">${s.toasts.slice(-3).map(
+    (t) => html`<div
+      class="toast ${t.kind} ${t.text ? "has-sub" : ""} ${t.leaving ? "leaving" : ""}"
+      key=${t.id}
+      role=${t.kind === "err" ? "alert" : "status"}
+      onPointerEnter=${() => pauseToast(t.id)}
+      onPointerLeave=${() => resumeToast(t.id)}
+      onFocusIn=${() => pauseToast(t.id)}
+      onFocusOut=${() => resumeToast(t.id)}
+    >
+      <span class="ti"><${Icon} n=${t.icon ?? icons[t.kind] ?? "info"} s=${14} w=${2.1} /></span>
+      <div class="tb">
+        <b>${t.title}</b>
+        ${t.text && html`<span class="d">${t.text}</span>`}
       </div>
-      <button class="icon-btn sm x" onClick=${() => dismiss(t.id)}><${Icon} n="x" s=${12} /></button>
+      ${t.actions?.length > 0 &&
+      html`<div class="ta">${t.actions.map((a) => html`<button class="btn sm" onClick=${() => (a.run(), dismiss(t.id))}>${a.label}</button>`)}</div>`}
+      <button class="icon-btn xs x" aria-label="Dismiss" onClick=${() => dismiss(t.id)}><${Icon} n="x" s=${11} w=${2.2} /></button>
     </div>`,
   )}</div>`;
 }
@@ -560,6 +573,11 @@ const commands = {
   },
   // Before the app quits: the open board's last changes.
   flush: () => boardSaved(),
+  openNotification: (action) => {
+    if (!action) return;
+    if (action.kind === "thread" && action.id && S.boardId) openThread(action.id);
+    else if (action.kind === "chat" && action.id) showChat(action.id, action.board);
+  },
   error: (message) => toast({ kind: "err", title: "Something went wrong", text: message }),
 };
 // The Mac app's file picker asks which kinds of file the picker being opened takes (its accept

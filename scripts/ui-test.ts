@@ -4167,6 +4167,40 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       ? "ok"
       : `starts=${JSON.stringify(startsInfo)}, list=${JSON.stringify(listInfo)}, open=${JSON.stringify(openInfo)}, backToNew=${backToNew}, afterDel=${afterDel}, finalChats=${finalChats}, lightProblems=${JSON.stringify(lightProblems)}`;
   },
+  async "toasts: deduplicate, pause on hover, dismiss cleanly, and avoid phantom notifications on reopen"(page) {
+    const t = await openTestBoard(page);
+    // 1. Deduplication + max 3 visible
+    await S(page, async () => {
+      const st = await import("/ui/store.js" as string);
+      st.set({ toasts: [] });
+      st.toast({ kind: "ok", title: "Copied", timeout: 0 });
+      st.toast({ kind: "ok", title: "Copied", timeout: 0 });
+      st.toast({ kind: "info", title: "Hover me", text: "Stays open while hovered", timeout: 500 });
+    });
+    await page.waitForTimeout(80);
+    const dedupCount = await S(page, () => document.querySelectorAll(".toast").length);
+    // 2. Hover the timed toast past its 500ms timeout to verify pause-on-hover works
+    const box = await page.locator(".toast.info").boundingBox();
+    if (box) await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForTimeout(700);
+    const stillThereOnHover = await S(page, () => Boolean(document.querySelector(".toast.info")));
+    // Move away and let it auto-dismiss (resumes with min 1400ms + 180ms leave)
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(1800);
+    const goneAfterLeave = await S(page, () => !document.querySelector(".toast.info"));
+    // 3. Reopening a board with existing agent replies must NOT fire phantom comment notifications
+    talk.startThread(t.id, { layer: t.byName("Row One") }, { text: "Old question", by: "person" });
+    const th = talk.getComments(t.id).threads[0];
+    talk.reply(t.id, th.id, { text: "Old answer", by: AGENT, name: "Design agent" });
+    await S(page, async () => (await import("/ui/store.js" as string)).set({ toasts: [] }));
+    await S(page, async () => (await import("/ui/board-state.js" as string)).closeBoard());
+    await page.waitForTimeout(200);
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), t.id);
+    await page.waitForTimeout(1200);
+    const phantomToasts = await S(page, async () => (await import("/ui/store.js" as string)).S.toasts.length);
+    const ok = dedupCount === 2 && stillThereOnHover && goneAfterLeave && phantomToasts === 0;
+    return ok ? "ok" : `dedupCount=${dedupCount}, stillThereOnHover=${stillThereOnHover}, goneAfterLeave=${goneAfterLeave}, phantomToasts=${phantomToasts}`;
+  },
 };
 
 const engines = { chromium, webkit } as const;

@@ -415,30 +415,42 @@ async function reload({ quiet = false, agent = false } = {}) {
   if (!quiet && agent) set({});
 }
 
-/** Told (before, after) whenever the comments are loaded again. */
+/** Told (before, after, { initial }) whenever the comments are loaded again. */
 export const commentListeners = new Set();
 
+let commentReq = 0;
+let commentsLoadedFor = null;
 /** The board's comments and agents, which change apart from the design: the person's, or an agent's answer. */
 export async function loadComments() {
   const id = B.id;
   if (!id) return;
+  const seq = ++commentReq;
   try {
     const c = await api(`/api/board/comments?id=${encodeURIComponent(id)}`);
-    if (id !== B.id) return;
+    if (id !== B.id || seq !== commentReq) return;
     const before = B.comments;
+    const initial = commentsLoadedFor !== id;
+    commentsLoadedFor = id;
     const thread = B.thread && !c.threads.some((t) => t.id === B.thread) ? null : B.thread;
     bset({ comments: { rev: c.rev, threads: c.threads ?? [], agents: c.agents ?? {} }, thread });
-    for (const l of commentListeners) l(before, B.comments);
+    for (const l of commentListeners) l(before, B.comments, { initial });
   } catch {
     // The board went, or the engine is restarting: the next poll tries again.
   }
 }
 
 let poll = 0;
+let lastHiddenPoll = 0;
 function startPolling() {
   clearInterval(poll);
   poll = setInterval(async () => {
-    if (!B.id || document.visibilityState !== "visible" || saving() || Date.now() < mineUntil) return;
+    if (!B.id || saving() || Date.now() < mineUntil) return;
+    // When the window is in the background, still poll calmly every ~2.5s so comment replies
+    // and agent updates trigger native desktop notifications.
+    if (document.visibilityState !== "visible") {
+      if (Date.now() - lastHiddenPoll < 2500) return;
+      lastHiddenPoll = Date.now();
+    }
     try {
       const r = await api(`/api/board/rev?id=${encodeURIComponent(B.id)}`);
       const working = r.working ?? [];
@@ -636,6 +648,7 @@ function hydrateBoard(board, teamInfo) {
   try {
     localStorage.setItem("board:last", id);
   } catch {}
+  commentsLoadedFor = null;
   startPolling();
   loadComments();
   if (team) connectLive(id, team);

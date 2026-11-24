@@ -5,8 +5,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { html, Popover } from "./controls.js";
 import { Icon } from "./icons.js";
 import { AgentLogo } from "./agent-logos.js";
-import { B, currentPage, node, useBoard } from "./board-state.js";
-import { api, fail, when } from "./store.js";
+import { B, bset, currentPage, node, openBoard, useBoard } from "./board-state.js";
+import { api, fail, notifyDesktop, toast, when } from "./store.js";
 import { layerIcon } from "./board.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -57,6 +57,78 @@ export async function loadAgents() {
 export const agentLabel = (id) => A.agents?.find((a) => a.id === id)?.label ?? { claude: "Claude Code", codex: "Codex", opencode: "opencode", agy: "Antigravity" }[id] ?? id;
 
 let poll = 0;
+let watchPoll = 0;
+const watchingChats = new Set();
+
+/** Open the Agent panel directly to a specific chat (used by toast & desktop notification clicks). */
+export async function showChat(id, boardId) {
+  if (boardId && B.id !== boardId) await openBoard(boardId);
+  bset({ rightTab: "agent" });
+  if (id) openChat(id);
+}
+
+function summarizeReply(t) {
+  const last = t?.messages?.[t.messages.length - 1];
+  if (!last || last.role !== "agent") return "";
+  if (last.status === "error") return last.error || "The agent stopped.";
+  const lastTool = last.parts.map((p) => p.kind).lastIndexOf("tool");
+  const tail = last.parts.slice(lastTool + 1).filter((p) => p.kind === "text" && p.text.trim());
+  return tail.map((p) => p.text.trim()).join(" ").replace(/\s+/g, " ").slice(0, 110);
+}
+
+function notifyAgentDone(t) {
+  const last = t?.messages?.[t.messages.length - 1];
+  if (!last || last.role !== "agent" || last.status === "working" || last.status === "stopped") return;
+  const focused = document.hasFocus() && document.visibilityState === "visible";
+  const lookingAtIt = focused && B.rightTab === "agent" && A.view === "chat" && A.open === t.id;
+  if (lookingAtIt) return;
+  const who = agentLabel(t.agent);
+  const failed = last.status === "error";
+  const title = failed ? `${who} stopped` : `${who} finished`;
+  const body = summarizeReply(t) || t.title || "";
+  toast({
+    kind: failed ? "err" : "ok",
+    icon: failed ? "alert" : "spark",
+    title,
+    text: body,
+    timeout: failed ? 8000 : 6500,
+    actions: [{ label: "View", run: () => showChat(t.id, t.board) }],
+  });
+  notifyDesktop({ title, body, action: { kind: "chat", id: t.id, board: t.board } });
+}
+
+function pollWatching() {
+  clearTimeout(watchPoll);
+  if (!watchingChats.size) return;
+  const ids = [...watchingChats];
+  Promise.all(
+    ids.map((id) =>
+      api(`/api/chat?id=${id}`)
+        .then((t) => {
+          if (A.open === id && (!A.thread || A.thread.rev !== t.rev || A.thread.id !== t.id)) {
+            A.thread = t;
+            emit();
+          }
+          if (!working(t)) {
+            watchingChats.delete(id);
+            notifyAgentDone(t);
+            refreshChats();
+          }
+        })
+        .catch(() => watchingChats.delete(id)),
+    ),
+  ).finally(() => {
+    if (watchingChats.size) watchPoll = setTimeout(pollWatching, 1200);
+  });
+}
+
+function watchChat(id) {
+  if (!id) return;
+  watchingChats.add(id);
+  clearTimeout(watchPoll);
+  watchPoll = setTimeout(pollWatching, 1200);
+}
+
 /** Follow the open chat: quickly while the agent works, and stop when it's done. */
 function follow() {
   clearTimeout(poll);
@@ -65,6 +137,7 @@ function follow() {
   api(`/api/chat?id=${id}`)
     .then((t) => {
       if (A.open !== id) return;
+      const wasWorking = watchingChats.has(id) || (A.thread?.id === id && working(A.thread));
       const firstLoad = !A.thread || A.thread.id !== t.id;
       if (firstLoad || A.thread.rev !== t.rev) {
         A.thread = t;
@@ -76,8 +149,16 @@ function follow() {
         }
         emit();
       }
-      if (working(t)) poll = setTimeout(follow, 350);
-      else refreshChats();
+      if (working(t)) {
+        watchChat(id);
+        poll = setTimeout(follow, 350);
+      } else {
+        if (wasWorking) {
+          watchingChats.delete(id);
+          notifyAgentDone(t);
+        }
+        refreshChats();
+      }
     })
     .catch(() => {
       if (A.open === id) poll = setTimeout(follow, 1800);
@@ -125,6 +206,7 @@ function openChat(id) {
 /** Delete a chat from this board (stopping it first if it's still running). */
 async function deleteChat(id) {
   if (!id) return;
+  watchingChats.delete(id);
   const wasOpen = A.open === id;
   A.chats = A.chats.filter((c) => c.id !== id);
   if (wasOpen) {
@@ -166,6 +248,7 @@ async function sendMessage(text) {
     A.open = t.id;
     A.thread = t;
     remember(`chat:${B.id}`, t.id);
+    watchChat(t.id);
     emit();
     follow();
     refreshChats();

@@ -7,7 +7,7 @@
 // It takes over from the Swift shell in app/ (same behaviour, same calls), with Chromium drawing the
 // canvas: WebKit couldn't keep zooming and heavy boards at 60 fps (docs/perf) and capped high-zoom
 // text rasterization.
-import { app, autoUpdater, BrowserWindow, ClipboardItem, Menu, clipboard, dialog, ipcMain, nativeImage, nativeTheme, screen, shell } from "electron";
+import { app, autoUpdater, BrowserWindow, ClipboardItem, Menu, Notification, clipboard, dialog, ipcMain, nativeImage, nativeTheme, screen, shell } from "electron";
 import { execFile, spawn } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -332,9 +332,29 @@ function showStudio() {
 
 const command = (name, arg) => win?.webContents.executeJavaScript(`window.studio && window.studio.command(${JSON.stringify(name)}${arg === undefined ? "" : `, ${JSON.stringify(arg)}`})`).catch(() => undefined);
 
+const activeNotifications = new Set();
+
 const calls = {
   // The window is dragged by the page's own top bar (-webkit-app-region in styles.css).
   dragRegions: () => true,
+  notify: ({ title, body, silent, action }) => {
+    if (!Notification.isSupported()) return false;
+    const n = new Notification({
+      title: String(title || PRODUCT),
+      body: String(body || ""),
+      silent: Boolean(silent),
+    });
+    activeNotifications.add(n);
+    n.on("close", () => activeNotifications.delete(n));
+    n.on("click", () => {
+      activeNotifications.delete(n);
+      showStudio();
+      app.focus({ steal: true });
+      if (action) command("openNotification", action);
+    });
+    n.show();
+    return true;
+  },
   setTheme: ({ theme }) => {
     const t = theme === "light" || theme === "dark" ? theme : "system";
     saveSettings({ theme: t });

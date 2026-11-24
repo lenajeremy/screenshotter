@@ -170,23 +170,99 @@ export function touch(key) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Toasts and busy state
+// Toasts and notifications
 
 let toastId = 0;
+const toastTimers = new Map();
+
+function clearToastTimer(id) {
+  const rec = toastTimers.get(id);
+  if (!rec) return;
+  clearTimeout(rec.timer);
+  clearTimeout(rec.leaveTimer);
+  toastTimers.delete(id);
+}
+
+function scheduleToast(id, ms) {
+  if (!ms || ms <= 0) return;
+  const rec = toastTimers.get(id) ?? {};
+  clearTimeout(rec.timer);
+  rec.remaining = ms;
+  rec.startedAt = Date.now();
+  rec.timer = setTimeout(() => dismiss(id), ms);
+  toastTimers.set(id, rec);
+}
+
 export function toast(t) {
+  const kind = t.kind ?? "ok";
+  const timeout = t.timeout !== undefined ? t.timeout : kind === "err" ? 8000 : kind === "warn" ? 6000 : 4200;
+  // Deduplicate identical active plain toasts: refresh timer instead of stacking duplicates.
+  const same = !t.actions?.length && S.toasts.find((x) => !x.leaving && !x.actions?.length && x.kind === kind && x.title === t.title && (x.text ?? "") === (t.text ?? ""));
+  if (same) {
+    if (timeout) scheduleToast(same.id, timeout);
+    return same.id;
+  }
   const id = ++toastId;
-  const item = { id, kind: "ok", timeout: t.kind === "err" ? 9000 : 5200, ...t };
-  set({ toasts: [...S.toasts.slice(-3), item] });
-  if (item.timeout) setTimeout(() => dismiss(id), item.timeout);
+  const item = { id, kind, timeout, ...t };
+  const live = S.toasts.filter((x) => !x.leaving);
+  // Evict oldest active toast if more than 3 would show at once.
+  const drop = live.length >= 3 ? live.slice(0, live.length - 2) : [];
+  for (const d of drop) clearToastTimer(d.id);
+  const dropIds = new Set(drop.map((d) => d.id));
+  set({ toasts: [...S.toasts.filter((x) => !dropIds.has(x.id)), item] });
+  if (timeout) scheduleToast(id, timeout);
   return id;
 }
+
+export function pauseToast(id) {
+  const rec = toastTimers.get(id);
+  if (!rec?.timer) return;
+  clearTimeout(rec.timer);
+  rec.timer = 0;
+  rec.remaining = Math.max(1400, (rec.remaining ?? 2000) - (Date.now() - (rec.startedAt ?? Date.now())));
+}
+
+export function resumeToast(id) {
+  const rec = toastTimers.get(id);
+  if (!rec || rec.timer || !rec.remaining) return;
+  const item = S.toasts.find((x) => x.id === id);
+  if (!item || item.leaving) return;
+  scheduleToast(id, Math.max(1400, rec.remaining));
+}
+
 export function dismiss(id) {
   const t = S.toasts.find((x) => x.id === id);
   if (!t || t.leaving) return;
-  t.leaving = true;
-  set({ toasts: [...S.toasts] });
-  setTimeout(() => set({ toasts: S.toasts.filter((x) => x.id !== id) }), 200);
+  const rec = toastTimers.get(id) ?? {};
+  clearTimeout(rec.timer);
+  rec.timer = 0;
+  rec.remaining = 0;
+  set({ toasts: S.toasts.map((x) => (x.id === id ? { ...x, leaving: true } : x)) });
+  rec.leaveTimer = setTimeout(() => {
+    toastTimers.delete(id);
+    set({ toasts: S.toasts.filter((x) => x.id !== id) });
+  }, 180);
+  toastTimers.set(id, rec);
 }
+
+/** Native macOS notification when Glassine is in the background (no double alert while focused). */
+export function notifyDesktop({ title, body = "", silent = false, action } = {}) {
+  if (document.hasFocus() && document.visibilityState === "visible") return;
+  if (native) {
+    native.call("notify", { title, body, silent, action }).catch(() => undefined);
+    return;
+  }
+  if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+    try {
+      const n = new Notification(title, { body, silent });
+      n.onclick = () => {
+        window.focus();
+        if (action) window.studio?.command("openNotification", action);
+      };
+    } catch {}
+  }
+}
+
 export const fail = (e, title = "Something went wrong") => toast({ kind: "err", title, text: e?.message ?? String(e) });
 
 /** Run a long task with the activity pill showing. Only one at a time. */

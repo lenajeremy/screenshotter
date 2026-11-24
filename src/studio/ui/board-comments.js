@@ -10,7 +10,7 @@ import { canvasEl, centerOn, screenBox, worldBox } from "./board-canvas.js";
 import { Switch, html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { openMenu } from "./menu.js";
-import { S, api, fail, toast } from "./store.js";
+import { S, api, fail, notifyDesktop, toast } from "./store.js";
 import { Avatar } from "./avatars.js";
 import { AgentLogo, logoFor } from "./agent-logos.js";
 
@@ -118,21 +118,34 @@ const notSent = (t) => t.messages.some((m) => Object.values(m.delivery ?? {}).so
 const stale = (d) => Date.now() - Date.parse(d.at) > 45_000;
 
 let lastBoard = null;
-commentListeners.add((before, after) => {
+const notifiedMessages = new Set();
+commentListeners.add((before, after, meta = {}) => {
   if (B.id !== lastBoard) {
     lastBoard = B.id;
     loadSeen();
+  }
+  // Never fire notifications on the initial load for a board (even when reopening the same board).
+  if (meta.initial) {
+    for (const t of after.threads) for (const m of t.messages) notifiedMessages.add(m.id);
     return;
   }
-  // An agent's new answer: say so, unless its thread is open.
+  // An agent's new answer: notify once, unless its thread is already open and the window is focused.
   const had = new Set(before.threads.flatMap((t) => t.messages.map((m) => m.id)));
+  const focused = document.hasFocus() && document.visibilityState === "visible";
   for (const t of after.threads) {
-    if (B.thread === t.id) {
+    if (B.thread === t.id && focused) {
       markSeen(t);
+      for (const m of t.messages) notifiedMessages.add(m.id);
       continue;
     }
-    const m = t.messages.find((x) => !had.has(x.id) && x.by !== "person");
-    if (m) toast({ kind: "ok", icon: "comment", title: `${authorOf(m)} ${t.messages[0] === m ? "commented" : "replied"}`, text: plainWords(m.text).slice(0, 120), timeout: 8000, actions: [{ label: "Show", run: () => openThread(t.id) }] });
+    const m = t.messages.find((x) => !had.has(x.id) && !notifiedMessages.has(x.id) && x.by !== "person");
+    if (m) {
+      notifiedMessages.add(m.id);
+      const title = `${authorOf(m)} ${t.messages[0] === m ? "commented" : "replied"}`;
+      const body = plainWords(m.text).slice(0, 120);
+      toast({ kind: "ok", icon: "comment", title, text: body, timeout: 7000, actions: [{ label: "Show", run: () => openThread(t.id) }] });
+      notifyDesktop({ title, body, action: { kind: "thread", id: t.id } });
+    }
   }
 });
 
