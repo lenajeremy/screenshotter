@@ -17,11 +17,24 @@ import { AgentLogo, logoFor } from "./agent-logos.js";
 // ---------------------------------------------------------------------------------------------
 // Who's who
 
-const agents = () => Object.values(B.comments.agents ?? {}).sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+const agents = () => {
+  const sorted = Object.values(B.comments.agents ?? {}).sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+  // Built-in chats each register under chat:<id> with the same agent label (e.g. "Claude Code"):
+  // keep the most recent one per (kind, name) so pickers don't show indistinguishable duplicates.
+  const seenChat = new Set();
+  return sorted.filter((a) => {
+    if (!a.key?.startsWith("chat:")) return true;
+    const sig = `${a.kind ?? ""}:${(a.name ?? "").toLowerCase()}`;
+    if (seenChat.has(sig)) return false;
+    seenChat.add(sig);
+    return true;
+  });
+};
 const agentName = (key, fallback) => B.comments.agents?.[key]?.name ?? live.others.find((o) => o.key === key)?.name ?? fallback ?? "An agent";
 const KINDS = { claude: "Claude", codex: "Codex", "cursor-cli": "Cursor", opencode: "OpenCode", kiro: "Kiro", antigravity: "Antigravity", muse: "Muse", agent: "Agent" };
 const kindName = (k) => KINDS[k] ?? k;
 const authorOf = (m) => (m.by === "person" ? "You" : agentName(m.by, m.name));
+const AgentMark = ({ a, s = 13 }) => html`<span class="bd-agent-ico"><${AgentLogo} id=${logoFor(a?.kind, a?.name, a?.key)} s=${s} /></span>`;
 /** Who wrote it: your face, or the agent's mark. */
 const Face = ({ m }) => (m.by === "person" ? html`<${Avatar} user=${S.cloud?.user ?? { id: "you" }} cls="av" />` : html`<span class="av agent"><${AgentLogo} id=${logoFor(m.by, agentName(m.by, m.name))} s=${11} /></span>`);
 
@@ -570,14 +583,14 @@ function ToPop({ list, plan }) {
   };
   const row = (a, hint) => html`<button key=${a.key} role="menuitemcheckbox" aria-checked=${plan.to.includes(a.key)} class=${plan.to.includes(a.key) ? "on" : ""} onClick=${() => toggle(a.key)}>
     <span class="box">${plan.to.includes(a.key) && html`<${Icon} n="check" s=${11} w=${2.6} />`}</span>
-    <span class="av agent">${(a.name.trim()[0] ?? "A").toUpperCase()}</span>
-    <span class="nm">${a.name}</span><span class="k">${hint}</span>
+    <${AgentMark} a=${a} s=${13} />
+    <span class="bd-picker-info"><span class="nm">${a.name}</span><span class="k">${hint}</span></span>
   </button>`;
   const tagged = [...new Set(list.flatMap(({ m }) => m.to ?? []))];
   return html`<div class="bd-sendbar-pop bd-picker" role="menu">
     ${plan.untagged
-      ? html`${here.map((a) => row(a, a.artboards.some((x) => artboards.has(x)) ? "worked here" : "on this board"))}
-        ${others.length > 0 && html`<p class="bd-picker-head">Other agents in Agentman</p>${others.map((o) => row(o, [kindName(o.kind), o.folder].filter(Boolean).join(" · ")))}`}
+      ? html`${here.map((a) => row(a, a.artboards.some((x) => artboards.has(x)) ? "Worked here" : "On this board"))}
+        ${others.length > 0 && html`<p class=${`bd-picker-head ${here.length ? "sep" : ""}`}>Other agents</p>${others.map((o) => row(o, [kindName(o.kind), o.folder].filter(Boolean).join(" · ")))}`}
         ${!here.length && !others.length && html`<p class="bd-sent">${live.agentman ? "No agents to send to. Start one in Agentman." : "No agent has worked on this board, and Agentman isn't running."}</p>`}`
       : null}
     ${tagged.length > 0 && html`<p class="bd-sendbar-note">${plan.untagged ? "Comments that @ an agent go to it." : `Each comment goes to the agent it tags: ${tagged.map((k) => agentName(k)).join(", ")}.`}</p>`}
@@ -624,10 +637,11 @@ function ThreadCard({ t, at }) {
 
 /** An agent at work on the thread: its name, and three dots that keep time. */
 function Working({ w }) {
+  const a = B.comments.agents?.[w.key] ?? live.others.find((o) => o.key === w.key);
   const name = agentName(w.key);
   const say = { working: `${name} is working on it`, finishing: `${name} is finishing something else, then it's yours`, asking: `${name} is waiting for an answer in Agentman` }[w.doing];
   return html`<div class="bd-working-on ${w.doing}" aria-live="polite">
-    <span class="av agent">${(name.trim()[0] ?? "A").toUpperCase()}</span>
+    <${AgentMark} a=${a ?? { key: w.key, name }} s=${12} />
     <span class="t">${say}</span>
     ${w.doing !== "asking" && html`<span class="bd-dots" aria-hidden="true"><i></i><i></i><i></i></span>`}
   </div>`;
@@ -825,11 +839,13 @@ function Composer({ t, anchor }) {
     ${picking &&
     html`<div class="bd-picker" role="listbox">
       ${options.length
-        ? options.map((a, i) => html`${!a.here && (i === 0 || options[i - 1].here) && html`<p class="bd-picker-head">Other agents in Agentman</p>`}
+        ? options.map((a, i) => html`${!a.here && (i === 0 || options[i - 1].here) && html`<p class=${`bd-picker-head ${i > 0 ? "sep" : ""}`}>Other agents</p>`}
           <button key=${a.key} role="option" aria-selected=${i === active} class=${i === active ? "act" : ""} onPointerDown=${(e) => e.preventDefault()} onClick=${() => pick(a)}>
-            <span class="av agent">${(a.name.trim()[0] ?? "A").toUpperCase()}</span>
-            <span class="nm">${a.name}</span>
-            <span class="k">${a.here ? (anchor.artboard && a.artboards.includes(anchor.artboard) ? "worked here" : "on this board") : [kindName(a.kind), a.folder].filter(Boolean).join(" · ")}</span>
+            <${AgentMark} a=${a} s=${13} />
+            <span class="bd-picker-info">
+              <span class="nm">${a.name}</span>
+              <span class="k">${a.here ? (anchor.artboard && a.artboards.includes(anchor.artboard) ? "Worked here" : "On this board") : [kindName(a.kind), a.folder].filter(Boolean).join(" · ")}</span>
+            </span>
           </button>`)
         : html`<p class="bd-sent">${live.agentman ? "No agent called that." : "Agentman isn't running, so only this board's agents can be tagged."}</p>`}
     </div>`}
@@ -890,7 +906,7 @@ export function CommentsPanel() {
     html`<div class="bd-cagents">
       <div class="bd-head"><h3>Agents on this board</h3></div>
       ${list.map((a) => html`<div key=${a.key} class="bd-cagent" title=${a.session ? `${a.session}${a.how === "folder" ? " (found by its folder)" : ""}` : "Agentman didn't know this agent when it worked here"}>
-        <span class="av agent">${(a.name.trim()[0] ?? "A").toUpperCase()}</span>
+        <${AgentMark} a=${a} s=${12} />
         <span class="nm">${a.name}</span>
         <span class="k">${kindName(a.kind)} · ${ago(a.lastAt)}</span>
       </div>`)}

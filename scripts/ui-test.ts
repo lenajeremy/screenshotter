@@ -1986,8 +1986,12 @@ const CHECKS: Record<string, Check> = {
     const r = await boxOf(page, t.byName("Row One"));
     await page.mouse.click(r.x + r.width - 18, r.y + 8);
     await page.waitForSelector(".bd-thread textarea");
-    await page.keyboard.type("Hey @Hel");
+    await page.keyboard.type("Hey @");
     await page.waitForSelector(".bd-picker button", { timeout: 6000 });
+    await page.waitForTimeout(150);
+    await picture(page, "comment-at-picker");
+    await page.keyboard.type("Hel");
+    await page.waitForTimeout(100);
     const listed = await S(page, () => [...document.querySelectorAll(".bd-picker button .nm")].map((x) => x.textContent).join());
     if (listed !== "Helper") return `typing @Hel lists "${listed}", not Agentman's Helper`;
     await page.keyboard.press("Enter");

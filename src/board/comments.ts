@@ -288,8 +288,9 @@ export async function agentsNow(boardId: string): Promise<{ states: Record<strin
     if (s?.state) states[a.key] = s.state;
   }
   const taken = new Set(Object.values(board.agents ?? {}).flatMap((a) => [a.key, a.session]));
+  const isChatWork = (cwd?: string) => Boolean(cwd && /[\\/]\.studio[\\/]chats[\\/]work[\\/]/.test(cwd));
   const others = sessions
-    .filter((s) => s.state !== "ended" && !taken.has(s.id))
+    .filter((s) => s.state !== "ended" && !taken.has(s.id) && !isChatWork(s.cwd))
     .map((s) => ({ key: s.id, name: s.name || s.id, kind: s.kind, folder: s.cwd ? path.basename(s.cwd) : "", state: s.state }));
   return { states, others, agentman: true };
 }
