@@ -13,7 +13,7 @@ import { layerIcon } from "./board.js";
 // State: the agents on this Mac, the board's chats, the chat open, kept outside the panel so a
 // chat keeps running (and showing) when the panel closes.
 
-const A = { agents: null, pick: null, chats: [], thread: null, open: null, listeners: new Set() };
+const A = { agents: null, pick: null, chats: [], thread: null, open: null, view: "chat", listeners: new Set() };
 const emit = () => A.listeners.forEach((l) => l());
 function useAgent() {
   const [, force] = useState(0);
@@ -65,26 +65,33 @@ function follow() {
   api(`/api/chat?id=${id}`)
     .then((t) => {
       if (A.open !== id) return;
-      if (!A.thread || A.thread.rev !== t.rev || A.thread.id !== t.id) {
+      const firstLoad = !A.thread || A.thread.id !== t.id;
+      if (firstLoad || A.thread.rev !== t.rev) {
         A.thread = t;
+        // Keep the composer pointed at the agent that owns this thread when opening it,
+        // so follow-up messages resume cleanly unless the person explicitly switches agents.
+        if (firstLoad && t.agent && (!A.agents || A.agents.some((x) => x.id === t.agent))) {
+          A.pick = t.agent;
+          remember("agent:pick", t.agent);
+        }
         emit();
       }
-      if (working(t)) poll = setTimeout(follow, 450);
+      if (working(t)) poll = setTimeout(follow, 350);
       else refreshChats();
     })
     .catch(() => {
-      if (A.open === id) poll = setTimeout(follow, 2000);
+      if (A.open === id) poll = setTimeout(follow, 1800);
     });
 }
 const working = (t) => {
   const last = t?.messages?.[t.messages.length - 1];
   return last?.role === "agent" && last.status === "working";
 };
-export const agentWorking = () => working(A.thread);
+export const agentWorking = () => working(A.thread) || A.chats.some((c) => c.working);
 /** On the Agent tab: a dot while the agent works. */
 export function AgentDot() {
   const a = useAgent();
-  return working(a.thread) ? html`<i class="ag-dot"></i>` : null;
+  return working(a.thread) || a.chats.some((c) => c.working) ? html`<i class="ag-dot"></i>` : null;
 }
 
 async function refreshChats() {
@@ -98,11 +105,41 @@ async function refreshChats() {
 
 /** Open a chat (or none, for a new one) on this board. */
 function openChat(id) {
+  clearTimeout(poll);
+  A.view = "chat";
   A.open = id;
-  A.thread = null;
+  A.thread = id && A.thread?.id === id ? A.thread : null;
   remember(`chat:${B.id}`, id);
+  if (id) {
+    const listed = A.chats.find((c) => c.id === id);
+    if (listed?.agent && (!A.agents || A.agents.some((x) => x.id === listed.agent))) {
+      A.pick = listed.agent;
+      remember("agent:pick", listed.agent);
+    }
+  }
   emit();
   if (id) follow();
+  else setTimeout(() => composerEl?.focus(), 0);
+}
+
+/** Delete a chat from this board (stopping it first if it's still running). */
+async function deleteChat(id) {
+  if (!id) return;
+  const wasOpen = A.open === id;
+  A.chats = A.chats.filter((c) => c.id !== id);
+  if (wasOpen) {
+    clearTimeout(poll);
+    A.open = null;
+    A.thread = null;
+    remember(`chat:${B.id}`, null);
+  }
+  emit();
+  try {
+    await api("/api/chat/delete", { id });
+  } catch (e) {
+    fail(e, "Couldn't delete chat");
+  }
+  refreshChats();
 }
 
 /** When a board opens: its chats, and the one that was open last time. */
@@ -111,6 +148,7 @@ export function boardOpened(boardId) {
   A.chats = [];
   A.thread = null;
   A.open = null;
+  A.view = "chat";
   loadAgents();
   refreshChats().then(() => {
     if (B.id !== boardId) return;
@@ -124,6 +162,7 @@ async function sendMessage(text) {
   if (!A.pick) return;
   try {
     const t = await api("/api/chat/send", { thread: A.open ?? undefined, board: B.id, agent: A.pick, text, page: B.page, selection: B.sel });
+    A.view = "chat";
     A.open = t.id;
     A.thread = t;
     remember(`chat:${B.id}`, t.id);
@@ -151,31 +190,86 @@ export function AgentPanel() {
   const t = a.thread;
   return html`<div class="ag">
     <${ChatHead} />
-    ${t && t.messages.length ? html`<${Thread} t=${t} />` : html`<${Starts} />`}
+    ${a.view === "list" ? html`<${ChatsView} />` : t && t.messages.length ? html`<${Thread} t=${t} />` : html`<${Starts} />`}
     <${Composer} />
   </div>`;
 }
 
 function ChatHead() {
   const a = useAgent();
-  const [open, setOpen] = useState(false);
-  const btn = useRef();
-  const title = a.thread?.title ?? (a.open ? "…" : "New chat");
-  const has = a.chats.length > 0;
+  const inList = a.view === "list";
+  const title = inList ? "Agents & chats" : (a.thread?.title ?? (a.open ? "…" : "New chat"));
+  const toggleList = () => {
+    A.view = inList ? "chat" : "list";
+    emit();
+    if (!inList) refreshChats();
+  };
   return html`<div class="ag-head">
-    <button class="ag-chats" ref=${btn} disabled=${!has} title=${has ? "Earlier chats" : null} onClick=${() => setOpen(!open)}><span class="ag-title">${title}</span>${has && html`<${Icon} n="down" s=${10} w=${2} />`}</button>
-    <button class="icon-btn sm ag-new" title="New chat" disabled=${!a.open} onClick=${() => openChat(null)}><${Icon} n="plus" s=${14} /></button>
-    ${open &&
-    html`<${Popover} anchor=${btn.current} onClose=${() => setOpen(false)} width=${Math.max(220, btn.current?.offsetWidth ?? 240)} align="start">
-      <div class="ag-history">
-        ${a.chats.map(
-          (c) => html`<button class=${`ag-hrow ${c.id === a.open ? "on" : ""}`} onClick=${() => (openChat(c.id), setOpen(false))}>
-            <${AgentLogo} id=${c.agent} s=${13} />
-            <span class="grow"><b>${c.title}</b><small>${c.working ? "Working…" : when(c.updatedAt)}</small></span>
+    <button class=${`ag-chats ${inList ? "on" : ""}`} title=${inList ? "Back to chat" : "Chats & agents"} onClick=${toggleList}>
+      ${inList
+        ? html`<${Icon} n="left" s=${12} w=${2.2} />`
+        : a.open && a.thread?.agent
+          ? html`<${AgentLogo} id=${a.thread.agent} s=${12} />`
+          : html`<${Icon} n="history" s=${12} />`}
+      <span class="ag-title">${title}</span>
+      ${!inList && a.chats.length > 0 && html`<span class="ag-count">${a.chats.length}</span>`}
+      ${!inList && html`<${Icon} n="down" s=${10} w=${2} />`}
+    </button>
+    ${!inList && a.open && html`<button class="icon-btn sm ag-del" title="Delete chat" onClick=${() => deleteChat(a.open)}><${Icon} n="trash" s=${13} /></button>`}
+    <button class="icon-btn sm ag-new" title="New chat" disabled=${!a.open && !inList} onClick=${() => openChat(null)}><${Icon} n="plus" s=${14} /></button>
+  </div>`;
+}
+
+/** The Chats & Agents list inside the panel: switch agents, reopen or delete any chat, start a new one. */
+function ChatsView() {
+  const a = useAgent();
+  const agents = a.agents ?? [];
+  return html`<div class="ag-list">
+    <div class="ag-sec">
+      <div class="ag-sec-head">
+        <span>Agents</span>
+        <span class="ag-sec-meta">${agents.length} installed</span>
+      </div>
+      <div class="ag-agent-grid">
+        ${agents.map(
+          (x) => html`<button
+            key=${x.id}
+            class=${`ag-agent-card ${a.pick === x.id ? "on" : ""}`}
+            title=${`Start a new chat with ${x.label}`}
+            onClick=${() => {
+              pickAgent(x.id);
+              openChat(null);
+            }}
+          >
+            <${AgentLogo} id=${x.id} s=${14} />
+            <span class="ag-agent-name">${x.label}</span>
+            ${a.pick === x.id && html`<${Icon} n="check" s=${11} w=${2.4} />`}
           </button>`,
         )}
       </div>
-    <//>`}
+    </div>
+    <div class="ag-sec grow">
+      <div class="ag-sec-head">
+        <span>Chats${a.chats.length ? ` (${a.chats.length})` : ""}</span>
+        <button class="ag-sec-btn" onClick=${() => openChat(null)}><${Icon} n="plus" s=${11} w=${2.2} />New chat</button>
+      </div>
+      ${a.chats.length
+        ? html`<div class="ag-clist">
+            ${a.chats.map(
+              (c) => html`<div key=${c.id} class=${`ag-crow ${c.id === a.open ? "on" : ""}`}>
+                <button class="ag-crow-main" onClick=${() => openChat(c.id)}>
+                  <span class="ag-crow-ico"><${AgentLogo} id=${c.agent} s=${13} />${c.working && html`<i class="ag-dot"></i>`}</span>
+                  <span class="ag-crow-body">
+                    <b>${c.title}</b>
+                    <small>${agentLabel(c.agent)} · ${c.working ? "Working…" : c.status === "error" ? "Stopped" : when(c.updatedAt)}</small>
+                  </span>
+                </button>
+                <button class="icon-btn xs ag-row-del" title="Delete chat" aria-label=${`Delete ${c.title}`} onClick=${(e) => (e.stopPropagation(), deleteChat(c.id))}><${Icon} n="trash" s=${12} /></button>
+              </div>`,
+            )}
+          </div>`
+        : html`<div class="ag-empty">No chats on this board yet. Pick an agent above or ask something below.</div>`}
+    </div>
   </div>`;
 }
 
@@ -197,16 +291,49 @@ function ideasNow() {
   return { ideas: ideas.map(([label, ask]) => ({ label, ask })), about };
 }
 
-/** An empty chat: who you're talking to, what it will work on, and a few things to ask. */
+/** An empty chat: who you're talking to, agents to switch between, recent chats, and ideas. */
 function Starts() {
   const a = useAgent();
   const { ideas, about } = ideasNow();
+  const agents = a.agents ?? [];
+  const recent = a.chats.slice(0, 3);
   return html`<div class="ag-starts">
     <div class="ag-hello">
       <i>${a.pick ? html`<${AgentLogo} id=${a.pick} s=${20} />` : html`<${Icon} n="spark" s=${18} />`}</i>
       <b>Design with ${a.pick ? agentLabel(a.pick) : "an agent"}</b>
       <span>${about}</span>
+      ${agents.length > 1 &&
+      html`<div class="ag-agent-pills">
+        ${agents.map(
+          (x) => html`<button
+            key=${x.id}
+            class=${`ag-agent-pill ${a.pick === x.id ? "on" : ""}`}
+            onClick=${() => pickAgent(x.id)}
+          ><${AgentLogo} id=${x.id} s=${12} /><span>${x.label}</span></button>`,
+        )}
+      </div>`}
     </div>
+    ${recent.length > 0 &&
+    html`<div class="ag-recent">
+      <div class="ag-sec-head">
+        <span>Recent chats</span>
+        ${a.chats.length > 3 && html`<button class="ag-sec-btn" onClick=${() => ((A.view = "list"), emit())}>All (${a.chats.length})</button>`}
+      </div>
+      <div class="ag-clist">
+        ${recent.map(
+          (c) => html`<div key=${c.id} class="ag-crow">
+            <button class="ag-crow-main" onClick=${() => openChat(c.id)}>
+              <span class="ag-crow-ico"><${AgentLogo} id=${c.agent} s=${12} />${c.working && html`<i class="ag-dot"></i>`}</span>
+              <span class="ag-crow-body">
+                <b>${c.title}</b>
+                <small>${agentLabel(c.agent)} · ${c.working ? "Working…" : when(c.updatedAt)}</small>
+              </span>
+            </button>
+            <button class="icon-btn xs ag-row-del" title="Delete chat" aria-label=${`Delete ${c.title}`} onClick=${(e) => (e.stopPropagation(), deleteChat(c.id))}><${Icon} n="trash" s=${11} /></button>
+          </div>`,
+        )}
+      </div>
+    </div>`}
     <div class="ag-ideas">${ideas.map((t) => html`<button class="ag-idea" key=${t.label} title=${t.ask} onClick=${() => fillComposer(t.ask)}><${Icon} n="spark" s=${12} /><span>${t.label}</span></button>`)}</div>
   </div>`;
 }
@@ -242,8 +369,8 @@ const secs = (a, b) => {
 };
 
 /** A step's icon, from the tool it used. */
-const STEP_ICON = { board_read: "eye", board_screenshot: "camera", board_write_html: "plus", board_edit: "sliders", board_done: "check", board_export: "export", board_import_website: "globe", board_import_figma: "frame", board_list: "grid", board_create: "plus", board_comment: "comment", board_comments: "comment", shell: "code", bash: "code" };
-const stepIcon = (name = "") => STEP_ICON[name.replace(/^mcp__screenshotter__|^screenshotter[_.:]+/i, "")] ?? "dots";
+const STEP_ICON = { board_read: "eye", board_screenshot: "camera", board_write_html: "plus", board_edit: "sliders", board_done: "check", board_export: "export", board_import_website: "globe", board_import_figma: "frame", board_list: "grid", board_create: "plus", board_comment: "comment", board_comments: "comment", shell: "code", bash: "code", run_command: "code", read: "eye", read_file: "eye", web_search: "globe", search_web: "globe" };
+const stepIcon = (name = "") => STEP_ICON[name.replace(/^(?:mcp__(?:screenshotter|glassine_canvas)__|mcp_(?:screenshotter|glassine_canvas)_|(?:screenshotter|glassine_canvas)[_.:]+)/i, "")] ?? "dots";
 
 /** An agent's words with the little formatting they use: paragraphs, lists, **bold** and `code`. */
 function Prose({ text }) {
@@ -301,7 +428,7 @@ function Reply({ m, last, onRetry }) {
     ${m.status === "stopped" && html`<div class="ag-stopped">Stopped.</div>`}
     ${last &&
     !live &&
-    html`<div class="ag-actions">
+    html`<div class=${`ag-actions ${m.status === "error" || m.status === "stopped" ? "show" : ""}`}>
       ${answer && html`<button class="icon-btn sm" title=${copied ? "Copied" : "Copy"} onClick=${copy}><${Icon} n=${copied ? "check" : "copy"} s=${13} /></button>`}
       <button class="icon-btn sm" title="Try again" onClick=${onRetry}><${Icon} n="refresh" s=${13} /></button>
     </div>`}
@@ -389,6 +516,7 @@ function NoAgents() {
         ["claude", "Claude Code", "https://claude.com/claude-code"],
         ["codex", "Codex", "https://developers.openai.com/codex/cli"],
         ["opencode", "opencode", "https://opencode.ai"],
+        ["agy", "Antigravity", "https://antigravity.google"],
       ].map(([id, label, url]) => html`<a href=${url} target="_blank"><${AgentLogo} id=${id} s=${13} />${label}</a>`)}
     </div>
     <button class="btn sm" onClick=${() => ((A.agents = null), loadAgents())}>Look again</button>

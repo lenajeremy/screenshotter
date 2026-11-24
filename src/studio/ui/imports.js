@@ -242,6 +242,13 @@ export function agentSetups() {
   return [
     { id: "claude", label: "Claude Code", cmd: `claude mcp add ${name} --scope user -- ${line}`, how: "Run it in Terminal, then start a new Claude Code session." },
     { id: "codex", label: "Codex", cmd: `codex mcp add ${name} -- ${line}`, how: "Run it in Terminal, then start Codex again." },
+    { id: "agy", label: "Antigravity", cmd: `agy mcp add ${name} -- ${line}`, how: "Run it in Terminal, then start a new Antigravity session." },
+    {
+      id: "opencode",
+      label: "opencode",
+      cmd: JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: { [name]: { type: "local", command: [command, ...args], enabled: true } } }, null, 2),
+      how: "Put this in opencode.json in your project (or ~/.config/opencode/opencode.json).",
+    },
     {
       id: "cursor",
       label: "Cursor",

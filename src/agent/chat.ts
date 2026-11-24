@@ -44,12 +44,14 @@ export interface Thread {
 }
 
 const dir = () => path.join(libraryFolder(), ".studio", "chats");
-const file = (id: string) => path.join(dir(), `${id.replace(/[^a-z0-9]/gi, "")}.json`);
+const safeId = (id: string) => id.replace(/[^a-z0-9]/gi, "");
+const file = (id: string) => path.join(dir(), `${safeId(id)}.json`);
+const workDir = (id: string) => path.join(dir(), "work", safeId(id));
 const now = () => new Date().toISOString();
 const newId = () => randomBytes(6).toString("hex");
 
 /** Threads being run, kept in memory as they change (saved a moment later). */
-const live = new Map<string, { thread: Thread; child?: ChildProcess; saveTimer?: NodeJS.Timeout; stopped?: boolean }>();
+const live = new Map<string, { thread: Thread; child?: ChildProcess; saveTimer?: NodeJS.Timeout; stopped?: boolean; deleted?: boolean }>();
 
 function save(t: Thread) {
   mkdirSync(dir(), { recursive: true });
@@ -60,22 +62,40 @@ function save(t: Thread) {
 function saveSoon(t: Thread) {
   const l = live.get(t.id);
   if (!l) return save(t);
+  if (l.deleted) return;
   clearTimeout(l.saveTimer);
-  l.saveTimer = setTimeout(() => save(t), 400);
+  l.saveTimer = setTimeout(() => !l.deleted && save(t), 400);
+}
+
+/** A thread left in `working` after the app closed isn't running anymore: settle it cleanly. */
+function reconcile(t: Thread): Thread {
+  if (live.has(t.id)) return t;
+  const last = t.messages[t.messages.length - 1];
+  if (last?.role === "agent" && last.status === "working") {
+    last.status = "stopped";
+    last.endedAt = t.updatedAt || now();
+    t.rev = (t.rev ?? 0) + 1;
+    try {
+      save(t);
+    } catch {
+      // Best-effort repair on read.
+    }
+  }
+  return t;
 }
 
 export function getThread(id: string): Thread {
   const l = live.get(id);
   if (l) return l.thread;
   try {
-    return JSON.parse(readFileSync(file(id), "utf8")) as Thread;
+    return reconcile(JSON.parse(readFileSync(file(id), "utf8")) as Thread);
   } catch {
     throw new Error("That chat isn't there any more.");
   }
 }
 
 /** A board's chats, the newest first. */
-export function listThreads(board: string): Array<Pick<Thread, "id" | "agent" | "title" | "updatedAt"> & { working: boolean }> {
+export function listThreads(board: string): Array<Pick<Thread, "id" | "agent" | "title" | "updatedAt"> & { working: boolean; count: number; status: AgentMessage["status"] }> {
   let names: string[] = [];
   try {
     names = readdirSync(dir()).filter((f) => f.endsWith(".json"));
@@ -85,10 +105,20 @@ export function listThreads(board: string): Array<Pick<Thread, "id" | "agent" | 
   const out = [];
   for (const n of names) {
     try {
-      const t = live.get(n.slice(0, -5))?.thread ?? (JSON.parse(readFileSync(path.join(dir(), n), "utf8")) as Thread);
+      const id = n.slice(0, -5);
+      const t = live.get(id)?.thread ?? reconcile(JSON.parse(readFileSync(path.join(dir(), n), "utf8")) as Thread);
       if (t.board !== board) continue;
       const last = t.messages[t.messages.length - 1];
-      out.push({ id: t.id, agent: t.agent, title: t.title, updatedAt: t.updatedAt, working: last?.role === "agent" && last.status === "working" });
+      const status: AgentMessage["status"] = last?.role === "agent" ? last.status : "done";
+      out.push({
+        id: t.id,
+        agent: t.agent,
+        title: t.title,
+        updatedAt: t.updatedAt,
+        working: status === "working",
+        count: t.messages.filter((m) => m.role === "user").length,
+        status,
+      });
     } catch {
       // A chat half written: next time.
     }
@@ -97,22 +127,32 @@ export function listThreads(board: string): Array<Pick<Thread, "id" | "agent" | 
 }
 
 export function deleteThread(id: string) {
-  stop(id);
-  live.delete(id);
+  const l = live.get(id);
+  if (l) {
+    l.deleted = true;
+    clearTimeout(l.saveTimer);
+    stop(id);
+    live.delete(id);
+  }
   rmSync(file(id), { force: true });
+  rmSync(workDir(id), { recursive: true, force: true });
 }
 
 /** What the agent is told about where it is: the board, the page, what's selected. */
-function contextFor(board: string, page?: string, selection?: string[]): string {
+function contextFor(board: string, page?: string, selection?: string[]): { full: string; turn: string } {
   const b = getBoard(board);
   const pg = b.pages.find((p) => p.id === page) ?? b.pages[0];
   const sel = (selection ?? []).filter((id) => b.nodes[id]).slice(0, 12);
-  return [
-    `You're designing in Screenshotter, a canvas of artboards made of real HTML and CSS. The person is looking at the board "${b.name}" (id ${b.id}), on its page "${pg?.name}" (id ${pg?.id}).`,
+  const appName = process.env.SCREENSHOTTER_PRODUCT_NAME || process.env.SCREENSHOTTER_APP_NAME || "Glassine";
+  const selText = sel.length ? `Selected: ${sel.map((id) => `"${b.nodes[id].name ?? b.nodes[id].type}" (${id})`).join(", ")}.` : "Nothing is selected.";
+  const full = [
+    `You're designing in ${appName}, a canvas of artboards made of real HTML and CSS. The person is looking at the board "${b.name}" (id ${b.id}), on its page "${pg?.name}" (id ${pg?.id}).`,
     sel.length ? `They've selected: ${sel.map((id) => `"${b.nodes[id].name ?? b.nodes[id].type}" (${id})`).join(", ")}. "This" or "it" most likely means that.` : "Nothing is selected.",
-    "Use the screenshotter tools (board_read, board_write_html, board_edit, board_screenshot and the rest) to look at the board and change it: the person watches every change land on the canvas. Work on this board unless they ask for another. Don't change files on disk.",
+    "Use the board MCP tools (board_read, board_write_html, board_edit, board_screenshot and the rest) to look at the board and change it: the person watches every change land on the canvas. Work on this board unless they ask for another. Don't change files on disk.",
     "Look at your work with board_screenshot before you finish, and fix what's off. When you're done, call board_done, then answer in one or two short plain sentences: what you changed, and anything they should decide.",
   ].join("\n\n");
+  const turn = `[Canvas context — board "${b.name}" (${b.id}), page "${pg?.name}" (${pg?.id}). ${selText}]`;
+  return { full, turn };
 }
 
 export interface SendOptions {
@@ -152,14 +192,28 @@ export function send(o: SendOptions): Thread {
   t.rev++;
   live.set(t.id, { thread: t });
   save(t);
-  run(t, reply, { bin, prompt: text, context: contextFor(t.board, o.page, o.selection) });
+  const ctx = contextFor(t.board, o.page, o.selection);
+  run(t, reply, { bin, prompt: text, context: ctx.full, turnContext: ctx.turn });
   return t;
 }
 
-function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; context: string }) {
-  const cwd = path.join(dir(), "work", t.id);
-  const { args } = commandFor({ agent: t.agent, bin: o.bin, prompt: o.prompt, context: o.context, session: t.session, cwd, identity: { key: `chat:${t.id}`, name: AGENTS[t.agent].label, kind: t.agent === "agy" ? "antigravity" : t.agent } });
-  const child = spawn(o.bin, args, { cwd, env: { ...process.env, NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; context: string; turnContext: string }) {
+  const cwd = workDir(t.id);
+  const { args } = commandFor({
+    agent: t.agent,
+    bin: o.bin,
+    prompt: o.prompt,
+    context: o.context,
+    turnContext: o.turnContext,
+    session: t.session,
+    cwd,
+    identity: { key: `chat:${t.id}`, name: AGENTS[t.agent].label, kind: t.agent === "agy" ? "antigravity" : t.agent },
+  });
+  const env: NodeJS.ProcessEnv = { ...process.env, PWD: cwd, NO_COLOR: "1" };
+  // Never let a parent Claude Code terminal env block nested headless runs.
+  delete env.CLAUDECODE;
+  delete env.CLAUDE_CODE_ENTRYPOINT;
+  const child = spawn(o.bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
   const l = live.get(t.id)!;
   l.child = child;
   const state: Record<string, unknown> = {};
@@ -168,8 +222,10 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
   child.stdout.pipe(raw);
   let buf = "";
   let err = "";
+  let lastWarn = "";
   let ended = false;
   const changed = () => {
+    if (l.deleted) return;
     t.rev++;
     t.updatedAt = now();
     saveSoon(t);
@@ -177,6 +233,8 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
   const finish = (status: AgentMessage["status"], error?: string) => {
     if (ended) return;
     ended = true;
+    raw.end();
+    if (l.deleted) return;
     reply.status = status;
     if (error) reply.error = error;
     reply.endedAt = now();
@@ -189,6 +247,7 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
     }
   };
   const apply = (e: ReturnType<typeof readLine>[number]) => {
+    if (l.deleted) return;
     if (e.kind === "session") t.session = e.id;
     else if (e.kind === "text") {
       let p = reply.parts.find((x): x is Extract<Part, { kind: "text" }> => x.kind === "text" && x.id === e.part);
@@ -198,7 +257,7 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
       // The agent's own bookkeeping (finding its tools, its to-do list) isn't a step worth showing.
       const label = toolLabel(e.name, e.input);
       if (label) reply.parts.push({ kind: "tool", id: e.id, name: e.name, label });
-    }
+    } else if (e.kind === "warn") lastWarn = e.message;
     else if (e.kind === "done") finish("done");
     else if (e.kind === "error") finish("error", e.message.slice(0, 600));
     changed();
@@ -219,7 +278,7 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
     if (ended) return;
     if (signal || l.stopped) return finish("stopped");
     if (code === 0) return finish("done");
-    finish("error", explain(t.agent, err));
+    finish("error", explain(t.agent, err || lastWarn));
   });
 }
 

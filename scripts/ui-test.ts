@@ -4059,6 +4059,112 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       ? "ok"
       : `before=${JSON.stringify(viewBefore)}, mid=${JSON.stringify(viewMid)}, after=${JSON.stringify(viewAfter)}, drawn=${JSON.stringify(drawn)}`;
   },
+  async "agent panel: lists agents and chats, switches chats, deletes chats, and starts a new chat"(page) {
+    const t = await openTestBoard(page);
+    // Seed two chats on this board (one Codex, one Antigravity) into the temp library.
+    const chatsDir = path.join(tmp, "library", ".studio", "chats");
+    mkdirSync(chatsDir, { recursive: true });
+    const seed = [
+      {
+        id: "aaaa11112222",
+        board: t.id,
+        agent: "codex",
+        title: "Refine the pricing card spacing",
+        session: "sess-codex-1",
+        createdAt: "2026-11-24T10:00:00Z",
+        updatedAt: "2026-11-24T12:00:00Z",
+        rev: 2,
+        messages: [
+          { id: "u1", role: "user", text: "Refine the pricing card spacing", at: "2026-11-24T10:00:00Z" },
+          { id: "a1", role: "agent", agent: "codex", status: "done", startedAt: "2026-11-24T10:00:01Z", endedAt: "2026-11-24T10:00:08Z", parts: [{ kind: "tool", id: "t1", name: "board_edit", label: "Changed 2 things" }, { kind: "text", id: "p1", text: "Tightened card padding to 20px and balanced the feature row gap." }] },
+        ],
+      },
+      {
+        id: "bbbb33334444",
+        board: t.id,
+        agent: "agy",
+        title: "Explore a warm light palette",
+        session: "sess-agy-1",
+        createdAt: "2026-11-24T11:00:00Z",
+        updatedAt: "2026-11-24T13:00:00Z",
+        rev: 2,
+        messages: [
+          { id: "u2", role: "user", text: "Explore a warm light palette", at: "2026-11-24T11:00:00Z" },
+          { id: "a2", role: "agent", agent: "agy", status: "done", startedAt: "2026-11-24T11:00:01Z", endedAt: "2026-11-24T11:00:09Z", parts: [{ kind: "tool", id: "t2", name: "mcp_glassine_canvas_board_read", label: "Read the board" }, { kind: "text", id: "p2", text: "Added a soft paper surface and warm charcoal ink." }] },
+        ],
+      },
+    ];
+    for (const c of seed) writeFileSync(path.join(chatsDir, `${c.id}.json`), JSON.stringify(c));
+    await S(page, async (id: string) => (await import("/ui/board-agent.js" as string)).boardOpened(id), t.id);
+    await page.click(".bd-agent-toggle");
+    await page.waitForSelector(".bd-chat-col");
+    await page.waitForTimeout(350);
+    // New chat screen shows agent pills and recent chats.
+    await picture(page, "agent-starts-dark");
+    const startsInfo = await S(page, () => ({
+      pills: document.querySelectorAll(".ag-agent-pill").length,
+      recent: document.querySelectorAll(".ag-recent .ag-crow").length,
+      countBadge: document.querySelector(".ag-count")?.textContent ?? "",
+    }));
+    // Open the Agents & chats list view.
+    await page.click(".ag-chats");
+    await page.waitForSelector(".ag-list");
+    await page.waitForTimeout(200);
+    await picture(page, "agent-list-dark");
+    const listInfo = await S(page, () => ({
+      cards: document.querySelectorAll(".ag-agent-card").length,
+      chats: document.querySelectorAll(".ag-list .ag-crow").length,
+      dels: document.querySelectorAll(".ag-list .ag-row-del").length,
+    }));
+    // Open the Antigravity chat from the list.
+    await page.click('.ag-list .ag-crow:first-child .ag-crow-main');
+    await page.waitForSelector(".ag-thread");
+    await page.waitForTimeout(250);
+    await picture(page, "agent-thread-dark");
+    const openInfo = await S(page, () => ({
+      title: document.querySelector(".ag-title")?.textContent ?? "",
+      pick: document.querySelector(".ag-pick")?.textContent ?? "",
+      hasHeadDel: Boolean(document.querySelector(".ag-head .ag-del")),
+    }));
+    // Start a new chat via the + button.
+    await page.click(".ag-new");
+    await page.waitForSelector(".ag-starts");
+    await page.waitForTimeout(200);
+    const backToNew = await S(page, () => Boolean(document.querySelector(".ag-starts")) && !document.querySelector(".ag-thread"));
+    // Open list again, switch to light theme for visual check, and delete one chat.
+    await page.click(".ag-chats");
+    await page.waitForSelector(".ag-list");
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(250);
+    await picture(page, "agent-list-light");
+    const lightProblems = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+    await page.click('.ag-list .ag-crow:first-child .ag-row-del');
+    await page.waitForTimeout(250);
+    const afterDel = await S(page, () => document.querySelectorAll(".ag-list .ag-crow").length);
+    // Open the remaining chat and delete it from the header trash button.
+    await page.click('.ag-list .ag-crow:first-child .ag-crow-main');
+    await page.waitForSelector(".ag-thread");
+    await page.click(".ag-head .ag-del");
+    await page.waitForSelector(".ag-starts");
+    await page.waitForTimeout(200);
+    const finalChats = await S(page, () => document.querySelectorAll(".ag-recent .ag-crow").length);
+    const ok =
+      startsInfo.recent === 2 &&
+      startsInfo.countBadge === "2" &&
+      listInfo.chats === 2 &&
+      listInfo.dels === 2 &&
+      openInfo.title.includes("warm light palette") &&
+      openInfo.hasHeadDel &&
+      backToNew &&
+      afterDel === 1 &&
+      finalChats === 0 &&
+      lightProblems.length === 0;
+    return ok
+      ? "ok"
+      : `starts=${JSON.stringify(startsInfo)}, list=${JSON.stringify(listInfo)}, open=${JSON.stringify(openInfo)}, backToNew=${backToNew}, afterDel=${afterDel}, finalChats=${finalChats}, lightProblems=${JSON.stringify(lightProblems)}`;
+  },
 };
 
 const engines = { chromium, webkit } as const;

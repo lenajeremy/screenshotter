@@ -32,6 +32,7 @@ export function findBin(bin: string): string | undefined {
     path.join(home, ".bun/bin"),
     path.join(home, ".opencode/bin"),
     path.join(home, ".claude/local"),
+    "/Applications/Antigravity.app/Contents/Resources/app/bin",
   ].filter(Boolean);
   for (const d of dirs) {
     const p = path.join(d, bin);
@@ -48,12 +49,36 @@ export function installedAgents(): { id: AgentId; label: string; path: string }[
   });
 }
 
-/** This engine as an MCP server: the same Node, the built entry beside this file. */
+/** This engine as an MCP server: the same Node (or packaged Electron-as-Node), the built entry beside this file. */
 function mcpServer(identity: { key: string; name: string; kind: string }) {
   const here = fileURLToPath(import.meta.url);
   const entry = here.endsWith(".ts") ? path.resolve(path.dirname(here), "../../dist/index.js") : path.resolve(path.dirname(here), "../index.js");
-  const env: Record<string, string> = { SCREENSHOTTER_OUTPUT_DIR: libraryFolder(), SCREENSHOTTER_AGENT_IDENTITY: JSON.stringify(identity) };
-  for (const k of ["SCREENSHOTTER_STUDIO_FILE", "SCREENSHOTTER_AGENTMAN_SOCKET", "SCREENSHOTTER_CHROME_PATH", "SCREENSHOTTER_CACHE_DIR", "FIGMA_TOKEN", "UNSPLASH_ACCESS_KEY", "SCREENSHOTTER_NO_KEYCHAIN"]) {
+  const env: Record<string, string> = {
+    SCREENSHOTTER_OUTPUT_DIR: libraryFolder(),
+    SCREENSHOTTER_PIN_LIBRARY: "1",
+    SCREENSHOTTER_AGENT_IDENTITY: JSON.stringify(identity),
+  };
+  // Inside a packaged Electron .app, process.execPath is the app binary — child MCP servers spawned
+  // with an isolated env (Codex, opencode, Antigravity) MUST receive ELECTRON_RUN_AS_NODE=1 or the
+  // binary launches a GUI window instead of running the stdio MCP server.
+  if (process.env.ELECTRON_RUN_AS_NODE || /\.app\/Contents\/MacOS\/[^/]+$/.test(process.execPath)) {
+    env.ELECTRON_RUN_AS_NODE = "1";
+  }
+  for (const k of [
+    "SCREENSHOTTER_STUDIO_FILE",
+    "SCREENSHOTTER_AGENTMAN_SOCKET",
+    "SCREENSHOTTER_CHROME_PATH",
+    "SCREENSHOTTER_CACHE_DIR",
+    "SCREENSHOTTER_APP_NAME",
+    "SCREENSHOTTER_PRODUCT_NAME",
+    "SCREENSHOTTER_SERVER_URL",
+    "GLASSINE_SERVER_URL",
+    "GLASSINE_AUTH_TOKEN",
+    "FIGMA_TOKEN",
+    "UNSPLASH_ACCESS_KEY",
+    "SCREENSHOTTER_NO_KEYCHAIN",
+    "SCREENSHOTTER_NO_ACCOUNT",
+  ]) {
     if (process.env[k]) env[k] = process.env[k]!;
   }
   return { command: process.execPath, args: [entry], env };
@@ -62,10 +87,12 @@ function mcpServer(identity: { key: string; name: string; kind: string }) {
 export interface RunSpec {
   agent: AgentId;
   bin: string;
-  /** What the person wrote, with the context in front on a new conversation. */
+  /** What the person wrote. */
   prompt: string;
-  /** About the board and how to work (Claude Code takes it as its system prompt). */
+  /** Full context about the board and how to work (system prompt for Claude, first-turn prefix for others). */
   context: string;
+  /** Compact note about the current page and selection, prepended on resumed turns for agents without a per-turn system prompt. */
+  turnContext?: string;
   session?: string;
   /** The chat's own folder: agents keep their sessions by folder, so it stays the same. */
   cwd: string;
@@ -77,17 +104,21 @@ const toml = (s: string) => JSON.stringify(s);
 /** Screenshotter's MCP tools (the ones an agent may use without asking). */
 export const BOARD_TOOLS = ["board_list", "board_create", "board_read", "board_write_html", "board_edit", "board_screenshot", "board_export", "board_import_website", "board_import_figma", "board_comment", "board_comments", "board_done"];
 
+/** Unique workspace MCP server name for Antigravity so it never collides with a user's global screenshotter/glassine server. */
+const AGY_MCP_SERVER = "glassine_canvas";
+
 /** The command line for one turn. */
 export function commandFor(o: RunSpec): { args: string[] } {
   mkdirSync(o.cwd, { recursive: true });
   const server = mcpServer(o.identity);
-  const first = o.session ? o.prompt : `${o.context}\n\n${o.prompt}`;
+  const first = `${o.context}\n\n${o.prompt}`;
+  const resumed = o.turnContext ? `${o.turnContext}\n\n${o.prompt}` : o.prompt;
+  const promptForTurn = o.session ? resumed : first;
   switch (o.agent) {
     case "claude":
       return {
         args: [
           "-p",
-          o.prompt,
           "--output-format",
           "stream-json",
           "--verbose",
@@ -100,6 +131,8 @@ export function commandFor(o: RunSpec): { args: string[] } {
           "--append-system-prompt",
           o.context,
           ...(o.session ? ["--resume", o.session] : []),
+          "--",
+          o.prompt,
         ],
       };
     case "codex": {
@@ -109,26 +142,67 @@ export function commandFor(o: RunSpec): { args: string[] } {
         `mcp_servers.screenshotter.env={${Object.entries(server.env)
           .map(([k, v]) => `${k}=${toml(v)}`)
           .join(",")}}`,
+        `mcp_servers.screenshotter.enabled=true`,
+        `mcp_servers.screenshotter.startup_timeout_sec=30`,
+        `mcp_servers.screenshotter.tool_timeout_sec=180`,
         // Its own board tools need no asking; anything else stays read-only.
         `mcp_servers.screenshotter.default_tools_approval_mode="approve"`,
+        `sandbox_mode="read-only"`,
         `approval_policy="never"`,
       ].flatMap((c) => ["-c", c]);
-      const common = ["--json", "--skip-git-repo-check", "-s", "read-only", ...cfg];
-      return { args: o.session ? ["exec", "resume", ...common, o.session, o.prompt] : ["exec", ...common, "-C", o.cwd, first] };
+      // Note: `codex exec resume` rejects `-s` / `--sandbox`, so sandbox_mode is passed via `-c` above.
+      // `--trust` allows the stdio MCP server outside the workspace sandbox on both new and resumed turns.
+      const common = ["--json", "--skip-git-repo-check", "--trust", ...cfg];
+      return {
+        args: o.session
+          ? ["exec", "resume", ...common, "--all", "--", o.session, resumed]
+          : ["exec", ...common, "-C", o.cwd, "--", first],
+      };
     }
-    case "opencode":
+    case "opencode": {
       // Its MCP servers come from the folder's own config, kept beside the chat.
-      writeFileSync(
-        path.join(o.cwd, "opencode.json"),
-        JSON.stringify({ $schema: "https://opencode.ai/config.json", mcp: { screenshotter: { type: "local", command: [server.command, ...server.args], environment: server.env, enabled: true } } }, null, 2),
+      // Write both opencode.json and opencode.jsonc so any global `~/.config/opencode/opencode.jsonc`
+      // entry for `screenshotter` is cleanly overridden by this live app/library instance.
+      const ocConfig = JSON.stringify(
+        {
+          $schema: "https://opencode.ai/config.json",
+          mcp: {
+            screenshotter: { type: "local", command: [server.command, ...server.args], environment: server.env, enabled: true },
+          },
+        },
+        null,
+        2,
       );
-      // A server of its own (--standalone): the shared one doesn't read this folder's config.
-      return { args: ["run", "--standalone", "--format", "json", "--auto", ...(o.session ? ["--session", o.session] : []), first] };
+      writeFileSync(path.join(o.cwd, "opencode.json"), ocConfig);
+      writeFileSync(path.join(o.cwd, "opencode.jsonc"), ocConfig);
+      // `--standalone` MUST precede `run` (top-level global flag) so opencode starts a private
+      // server in `cwd` instead of connecting to the shared background service.
+      return { args: ["--standalone", "run", "--format", "json", "--auto", ...(o.session ? ["--session", o.session] : []), "--", promptForTurn] };
+    }
     case "agy": {
-      // Its MCP servers are the person's own (mcp_config.json); its board tools are allowed for
-      // this run only (settings passed here are never saved).
-      const allow = BOARD_TOOLS.map((t) => `mcp(screenshotter/${t})`);
-      return { args: ["-p", first, "--output-format", "stream-json", "--settings", JSON.stringify({ permissions: { allow } }), ...(o.session ? ["--conversation", o.session] : [])] };
+      // Configure this workspace's own MCP server in `<cwd>/.agents/mcp_config.json` with a
+      // dedicated server name so it never collides with a global server and always points at the
+      // active app/library. Mark board tools eager so Antigravity can call them on turn 1 without
+      // reading schema files from disk first.
+      const agyDir = path.join(o.cwd, ".agents");
+      mkdirSync(agyDir, { recursive: true });
+      const tools = Object.fromEntries(BOARD_TOOLS.map((t) => [t, { eager: true }]));
+      writeFileSync(
+        path.join(agyDir, "mcp_config.json"),
+        JSON.stringify({ mcpServers: { [AGY_MCP_SERVER]: { command: server.command, args: server.args, env: server.env, tools } } }, null, 2),
+      );
+      const allow = [`mcp(${AGY_MCP_SERVER}/*)`, "mcp(screenshotter/*)"];
+      return {
+        args: [
+          `--print=${promptForTurn}`,
+          "--output-format",
+          "stream-json",
+          "--disable-slash-commands",
+          "--settings",
+          JSON.stringify({ permissions: { allow } }),
+          ...(o.session ? ["--conversation", o.session] : []),
+        ],
+      };
     }
   }
 }
@@ -141,8 +215,13 @@ export type AgentEvent =
   /** Words as they come: `part` says which run of words (a new one starts after a tool). */
   | { kind: "text"; part: string; delta?: string; text?: string }
   | { kind: "tool"; id: string; name: string; input?: unknown }
+  /** Non-fatal notice (e.g. a transient reconnect); promoted to error only if the turn fails. */
+  | { kind: "warn"; message: string }
   | { kind: "done" }
   | { kind: "error"; message: string };
+
+/** Strip any agent-specific MCP prefix down to the bare board tool name. */
+const MCP_PREFIX = /^(?:mcp__(?:screenshotter|glassine_canvas)__|mcp_(?:screenshotter|glassine_canvas)_|(?:screenshotter|glassine_canvas)[_.:]+)/i;
 
 /** One line of output, as events. `state` carries what a reader needs between lines. */
 export function readLine(agent: AgentId, line: string, state: Record<string, unknown>): AgentEvent[] {
@@ -165,7 +244,7 @@ export function readLine(agent: AgentId, line: string, state: Record<string, unk
         state.streamed = true;
         out.push({ kind: "text", part: `${state.msg}:${e.index ?? 0}`, delta: e.delta.text });
       }
-    } else if (j.type === "assistant") {
+    } else if (j.type === "assistant" && !j.is_api_error_message) {
       const id = j.message?.id ?? "m";
       (j.message?.content ?? []).forEach((c: any, i: number) => {
         if (c.type === "tool_use") out.push({ kind: "tool", id: c.id ?? `${id}:${i}`, name: c.name, input: c.input });
@@ -176,31 +255,58 @@ export function readLine(agent: AgentId, line: string, state: Record<string, unk
       out.push(j.is_error || j.subtype !== "success" ? { kind: "error", message: String(j.result || j.subtype || "The agent stopped.") } : { kind: "done" });
     }
   } else if (agent === "codex") {
-    if (j.type === "thread.started" && j.thread_id) out.push({ kind: "session", id: j.thread_id });
+    if (j.type === "thread.started" && j.thread_id) {
+      state.session = j.thread_id;
+      out.push({ kind: "session", id: j.thread_id });
+    }
     const it = j.item;
-    if (it && (j.type === "item.started" || j.type === "item.completed")) {
-      if (it.type === "agent_message" && j.type === "item.completed") out.push({ kind: "text", part: it.id, text: it.text ?? "" });
-      else if (it.type === "mcp_tool_call" && j.type === "item.started") out.push({ kind: "tool", id: it.id, name: it.tool ?? it.name ?? "tool", input: it.arguments });
-      else if (it.type === "command_execution" && j.type === "item.started") out.push({ kind: "tool", id: it.id, name: "shell", input: it.command });
-      else if (it.type === "web_search" && j.type === "item.started") out.push({ kind: "tool", id: it.id, name: "web_search" });
+    if (it && (j.type === "item.started" || j.type === "item.updated" || j.type === "item.completed")) {
+      const tools = (state.tools as Set<string> | undefined) ?? ((state.tools = new Set<string>()) as Set<string>);
+      if (it.type === "agent_message" && (j.type === "item.updated" || j.type === "item.completed") && it.text != null) {
+        out.push({ kind: "text", part: it.id ?? "m", text: String(it.text) });
+      } else if (it.type === "mcp_tool_call" && !tools.has(it.id)) {
+        tools.add(it.id);
+        out.push({ kind: "tool", id: it.id ?? String(Math.random()), name: it.tool ?? it.name ?? "tool", input: it.arguments });
+      } else if (it.type === "command_execution" && !tools.has(it.id)) {
+        tools.add(it.id);
+        out.push({ kind: "tool", id: it.id ?? String(Math.random()), name: "shell", input: it.command });
+      } else if (it.type === "web_search" && !tools.has(it.id)) {
+        tools.add(it.id);
+        out.push({ kind: "tool", id: it.id ?? String(Math.random()), name: "web_search" });
+      }
     }
     if (j.type === "turn.completed") out.push({ kind: "done" });
-    if (j.type === "turn.failed" || j.type === "error") out.push({ kind: "error", message: String(j.error?.message ?? j.message ?? "Codex stopped.") });
+    if (j.type === "turn.failed") out.push({ kind: "error", message: String(j.error?.message ?? j.message ?? "Codex stopped.") });
+    else if (j.type === "error") {
+      // Codex emits transient reconnect/startup notices as `type: "error"` while continuing the turn;
+      // treat them as warnings so they don't abort a turn that succeeds, and surface them if it fails.
+      const msg = String(j.error?.message ?? j.message ?? "").trim();
+      if (msg) out.push({ kind: "warn", message: msg });
+    }
   } else if (agent === "opencode") {
     if (j.sessionID && !state.session) {
       state.session = j.sessionID;
       out.push({ kind: "session", id: j.sessionID });
     }
     const p = j.part ?? {};
-    if (j.type === "text" && p.text != null) out.push({ kind: "text", part: p.id ?? "t", text: p.text });
+    if (j.type === "text" && p.text != null) out.push({ kind: "text", part: p.id ?? p.partID ?? "t", text: p.text });
     else if (p.type === "tool" || j.type === "tool_use" || j.type === "tool") {
-      if (!(state.tools as Set<string> | undefined)?.has(p.id)) {
-        ((state.tools as Set<string>) ??= new Set()).add(p.id);
-        // opencode calls MCP tools from code (its execute tool): name the tool the code calls.
-        const code = String(p.state?.input?.code ?? "");
-        const called = /tools\.screenshotter\.(\w+)/.exec(code)?.[1];
-        if (p.tool === "execute" && !called) return out;
-        out.push({ kind: "tool", id: p.id ?? String(Math.random()), name: called ?? p.tool ?? p.name ?? "tool", input: p.state?.input });
+      const tid = String(p.id ?? p.partID ?? p.callID ?? `${j.timestamp ?? ""}:${p.tool ?? p.name ?? ""}`);
+      const tools = (state.tools as Set<string> | undefined) ?? ((state.tools = new Set<string>()) as Set<string>);
+      if (!tools.has(tid)) {
+        tools.add(tid);
+        const inp = p.state?.input ?? p.input ?? {};
+        // Internal reads of opencode's own spilled tool-output files aren't meaningful user steps.
+        if (p.tool === "read" && /\/opencode\/tool-output\//.test(String(inp.path ?? inp.filePath ?? ""))) return out;
+        // opencode calls MCP tools from code (its execute tool) or directly as glassine_canvas_<tool> / screenshotter_<tool>.
+        if (p.tool === "execute") {
+          const code = String(inp.code ?? "");
+          const calls = [...code.matchAll(/tools\.(?:glassine_canvas|screenshotter)\.(\w+)|tools\[["'](?:glassine_canvas|screenshotter)["']\]\[["'](\w+)["']\]/g)].map((m) => m[1] ?? m[2]);
+          if (!calls.length) return out;
+          calls.forEach((name, idx) => out.push({ kind: "tool", id: idx ? `${tid}:${idx}` : tid, name, input: inp }));
+        } else {
+          out.push({ kind: "tool", id: tid, name: p.tool ?? p.name ?? "tool", input: inp });
+        }
       }
     } else if (j.type === "error") out.push({ kind: "error", message: String(j.error?.data?.message ?? j.error?.message ?? j.message ?? "opencode stopped.") });
   } else if (agent === "agy") {
@@ -213,24 +319,40 @@ export function readLine(agent: AgentId, line: string, state: Record<string, unk
     if (s) {
       const step = `step${s.step_index}`;
       if (s.step_type === "agent_response") {
-        if (s.text_delta) out.push({ kind: "text", part: step, delta: s.text_delta });
-      } else if (s.step_type && s.step_type !== "user_input" && !(state.tools as Set<string> | undefined)?.has(step)) {
-        ((state.tools as Set<string>) ??= new Set()).add(step);
-        const params = s.tool_info?.parameters ?? {};
-        // Reading its own notes on a server's tools is how it finds them: not a step to show.
-        if (s.tool_name === "read_file" && /antigravity-cli\/mcp\//.test(String(params.Path ?? ""))) return out;
-        const name = s.tool_name === "call_mcp_tool" ? (params.ToolName ?? "tool") : (s.tool_name ?? s.step_type);
-        out.push({ kind: "tool", id: step, name, input: params.Arguments ?? params });
+        if (s.text_delta) {
+          state.hasText = true;
+          out.push({ kind: "text", part: step, delta: s.text_delta });
+        }
+      } else if (s.step_type === "tool") {
+        const tools = (state.tools as Set<string> | undefined) ?? ((state.tools = new Set<string>()) as Set<string>);
+        if (!tools.has(step)) {
+          tools.add(step);
+          const params = s.tool_info?.parameters ?? {};
+          // Reading its own notes on a server's tools is how it finds them: not a step to show.
+          if (s.tool_name === "read_file" && /antigravity-cli\/mcp\//.test(String(params.Path ?? ""))) return out;
+          const rawName = s.tool_name === "call_mcp_tool" ? (params.ToolName ?? "tool") : (s.tool_name ?? "tool");
+          const input = s.tool_name === "call_mcp_tool" ? params.Arguments : params;
+          out.push({ kind: "tool", id: step, name: String(rawName), input });
+        }
       }
     }
-    if (j.event === "result" && j.result) out.push(/SUCCESS/i.test(j.result.status ?? "") ? { kind: "done" } : { kind: "error", message: String(j.result.error ?? j.result.status ?? "Antigravity stopped.") });
+    if (j.event === "result" && j.result) {
+      if (/SUCCESS/i.test(j.result.status ?? "")) {
+        if (!state.hasText && typeof j.result.response === "string" && j.result.response.trim()) {
+          out.push({ kind: "text", part: "result", text: j.result.response });
+        }
+        out.push({ kind: "done" });
+      } else {
+        out.push({ kind: "error", message: String(j.result.error ?? j.result.status ?? "Antigravity stopped.") });
+      }
+    }
   }
   return out;
 }
 
 /** What a tool did, in a few words for the chat. */
 export function toolLabel(name: string, input?: any): string {
-  const n = name.replace(/^mcp__screenshotter__|^screenshotter[_.:]+/i, "");
+  const n = name.replace(MCP_PREFIX, "");
   const what = (s?: string) => (s ? ` ${s}` : "");
   switch (n) {
     case "board_read":
@@ -258,16 +380,22 @@ export function toolLabel(name: string, input?: any): string {
       return "Finished";
     case "shell":
     case "bash":
+    case "run_command":
       return "Ran a command";
     case "ToolSearch":
     case "TodoWrite":
+    case "list_mcp_resources":
+    case "list_mcp_resource_templates":
+    case "list_resources":
       return "";
     case "web_search":
     case "WebSearch":
+    case "search_web":
       return "Searched the web";
     case "WebFetch":
       return "Read a web page";
     case "Read":
+    case "read":
     case "read_file":
       return "Read a file";
     default:
