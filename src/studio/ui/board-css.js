@@ -41,6 +41,182 @@ export const RADIUS_KEYS = [
 export const PAD_KEYS = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"];
 export const MARGIN_KEYS = ["marginTop", "marginRight", "marginBottom", "marginLeft"];
 
+// ---------------------------------------------------------------------------------------------
+// Margins (px, negative px, or "auto")
+
+function parseMarginToken(v) {
+  if (v === undefined || v === null) return null;
+  const t = String(v).trim().toLowerCase();
+  if (!t) return null;
+  if (t === "auto") return "auto";
+  if (t === "0") return 0;
+  const n = pxValue(t);
+  return n !== undefined ? round(n, 2) : null;
+}
+
+export function parseMargins(style = {}) {
+  const s = style ?? {};
+  const parts = expandBox(splitSpace(s.margin ?? "")).map((tok) => parseMarginToken(tok) ?? 0);
+  const out = [...parts];
+  MARGIN_KEYS.forEach((k, i) => {
+    if (s[k] !== undefined) {
+      const p = parseMarginToken(s[k]);
+      if (p !== null) out[i] = p;
+    }
+  });
+  const hasAny = out.some((v) => v === "auto" || (typeof v === "number" && v !== 0));
+  const uneven = out[0] !== out[2] || out[1] !== out[3];
+  return { values: out, hasAny, uneven };
+}
+
+export function marginsToStyle(values) {
+  const fmt = (v) => (v === "auto" ? "auto" : `${round(Number(v) || 0, 2)}px`);
+  const [t, r, b, l] = values;
+  const zero = values.every((v) => v !== "auto" && (Number(v) || 0) === 0);
+  if (zero) return { margin: null, marginTop: null, marginRight: null, marginBottom: null, marginLeft: null };
+  const v = t === b && r === l ? (t === r ? fmt(t) : `${fmt(t)} ${fmt(r)}`) : `${fmt(t)} ${fmt(r)} ${fmt(b)} ${fmt(l)}`;
+  return { margin: v, marginTop: null, marginRight: null, marginBottom: null, marginLeft: null };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Min/Max dimensions (px or %)
+
+export function parseSizeConstraint(v) {
+  if (v === undefined || v === null) return null;
+  const t = String(v).trim();
+  if (!t || t === "none" || t === "auto") return null;
+  const pct = /^(-?[\d.]+)%$/.exec(t);
+  if (pct) return { num: round(Number(pct[1]), 2), unit: "%" };
+  const n = pxValue(t);
+  if (n !== undefined) return { num: round(n, 2), unit: "px" };
+  return { raw: t };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flexible typography units (line-height: px / unitless / %; letter-spacing: em / px)
+
+export function parseLineHeight(v) {
+  if (v === undefined || v === null) return { value: undefined, unit: "unitless" };
+  const t = String(v).trim().toLowerCase();
+  if (!t || t === "normal" || t === "auto") return { value: undefined, unit: "unitless" };
+  const pct = /^(-?[\d.]+)%$/.exec(t);
+  if (pct) return { value: round(Number(pct[1]), 1), unit: "%" };
+  if (/px$/i.test(t)) return { value: round(parseFloat(t), 1), unit: "px" };
+  const n = Number(t);
+  if (Number.isFinite(n)) return { value: round(n, 3), unit: "unitless" };
+  return { value: undefined, unit: "unitless" };
+}
+
+export function formatLineHeight(val, unit) {
+  if (val === undefined || val === null || val === "" || Number.isNaN(Number(val))) return null;
+  const n = Number(val);
+  if (n <= 0) return null;
+  if (unit === "px") return `${round(n, 1)}px`;
+  if (unit === "%") return `${round(n, 1)}%`;
+  return String(round(n, 3));
+}
+
+export function parseLetterSpacing(v) {
+  if (v === undefined || v === null) return { value: 0, unit: "em" };
+  const t = String(v).trim().toLowerCase();
+  if (!t || t === "normal" || t === "0") return { value: 0, unit: "em" };
+  if (/px$/i.test(t)) return { value: round(parseFloat(t), 2), unit: "px" };
+  if (/em$/i.test(t)) return { value: round(parseFloat(t), 3), unit: "em" };
+  const n = pxValue(t);
+  return { value: n ?? 0, unit: "px" };
+}
+
+export function formatLetterSpacing(val, unit) {
+  if (val === undefined || val === null || Number(val) === 0) return null;
+  const n = Number(val);
+  return unit === "px" ? `${round(n, 2)}px` : `${round(n, 3)}em`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text truncation & wrapping (white-space, text-overflow, -webkit-line-clamp, text-wrap)
+
+export function parseTextTruncation(style = {}) {
+  const s = style ?? {};
+  const clampLines = Number(s.WebkitLineClamp ?? s.webkitLineClamp ?? 0) || 0;
+  if (clampLines > 0) return { mode: "clamp", lines: clampLines };
+  if (s.textOverflow === "ellipsis" && s.whiteSpace === "nowrap") return { mode: "ellipsis", lines: 1 };
+  return { mode: "none", lines: 2 };
+}
+
+export function textTruncationToStyle(mode, lines = 2) {
+  if (mode === "ellipsis") {
+    return {
+      whiteSpace: "nowrap",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      display: null,
+      WebkitLineClamp: null,
+      webkitLineClamp: null,
+      WebkitBoxOrient: null,
+      webkitBoxOrient: null,
+    };
+  }
+  if (mode === "clamp") {
+    const n = Math.max(1, Math.round(lines || 2));
+    return {
+      display: "-webkit-box",
+      WebkitBoxOrient: "vertical",
+      webkitBoxOrient: null,
+      WebkitLineClamp: String(n),
+      webkitLineClamp: null,
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: null,
+    };
+  }
+  return {
+    textOverflow: null,
+    WebkitLineClamp: null,
+    webkitLineClamp: null,
+    WebkitBoxOrient: null,
+    webkitBoxOrient: null,
+    display: null,
+    overflow: null,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Object / Background focal position ("center", "top left", "50% 20%")
+
+const POS_X = { left: 0, center: 50, right: 100 };
+const POS_Y = { top: 0, center: 50, bottom: 100 };
+
+export function parseFocalPos(v) {
+  const raw = String(v ?? "").trim().toLowerCase();
+  if (!raw || raw === "center") return { x: 50, y: 50 };
+  const parts = splitSpace(raw);
+  const toPct = (tok, map, def) => {
+    if (!tok) return def;
+    if (tok in map) return map[tok];
+    const m = /^(-?[\d.]+)%$/.exec(tok);
+    return m ? round(Number(m[1]), 1) : def;
+  };
+  if (parts.length === 1) {
+    const p = parts[0];
+    if (p in POS_Y) return { x: 50, y: POS_Y[p] };
+    return { x: toPct(p, POS_X, 50), y: 50 };
+  }
+  const [a, b] = parts;
+  if ((a === "top" || a === "bottom") && (b === "left" || b === "right" || b === "center")) {
+    return { x: POS_X[b], y: POS_Y[a] };
+  }
+  return { x: toPct(a, POS_X, 50), y: toPct(b, POS_Y, 50) };
+}
+
+export function formatFocalPos(x, y) {
+  const rx = round(x ?? 50, 1);
+  const ry = round(y ?? 50, 1);
+  if (rx === 50 && ry === 50) return null;
+  const kx = rx === 0 ? "left" : rx === 50 ? "center" : rx === 100 ? "right" : `${rx}%`;
+  const ky = ry === 0 ? "top" : ry === 50 ? "center" : ry === 100 ? "bottom" : `${ry}%`;
+  return `${kx} ${ky}`;
+}
+
 /** Convert camelCase JS style key to CSS kebab-case (preserving --custom-properties and vendor prefixes). */
 export function kebabProp(k) {
   if (!k || k.startsWith("--")) return k;
@@ -473,20 +649,28 @@ export function claimedStyleKeys(n, board) {
   const inFlexParent = Boolean(parent && isFlex(parent));
   const inGridParent = Boolean(parent && isGrid(parent));
 
-  // LayoutSection
+  // LayoutSection (Phase 1 + Phase 2: margins, min/max, aspect-ratio, position, z-index, box-sizing, visibility)
   claimed.add("width");
   claimed.add("height");
+  claimed.add("minWidth");
+  claimed.add("maxWidth");
+  claimed.add("minHeight");
+  claimed.add("maxHeight");
+  claimed.add("aspectRatio");
+  claimed.add("zIndex");
+  claimed.add("position");
+  claimed.add("boxSizing");
+  claimed.add("visibility");
+  for (const k of ["margin", ...MARGIN_KEYS]) claimed.add(k);
   if (isSimpleTransform(s.transform)) claimed.add("transform");
-  const abs = s.position === "absolute" || s.position === "fixed";
-  if (!parent || abs || (!inFlexParent && !inGridParent)) {
+  const abs = s.position === "absolute" || s.position === "fixed" || s.position === "sticky";
+  if (!parent || abs || (!inFlexParent && !inGridParent) || s.right !== undefined || s.bottom !== undefined || s.inset !== undefined) {
     claimed.add("left");
     claimed.add("top");
     claimed.add("right");
     claimed.add("bottom");
     claimed.add("inset");
   }
-  if (s.position === "absolute" && (inFlexParent || inGridParent || !parent)) claimed.add("position");
-  else if (s.position === "relative" && n.type === "frame") claimed.add("position");
 
   if (n.type === "frame") {
     claimed.add("overflow");
@@ -496,14 +680,15 @@ export function claimedStyleKeys(n, board) {
     for (const k of ["padding", ...PAD_KEYS]) claimed.add(k);
   }
 
-  // Flex / Grid container
+  // Flex / Grid container (Phase 2 adds reverse directions, space-around/evenly, baseline, align-content)
   if (n.type === "frame") {
     if (isFlex(n)) {
       claimed.add("display");
-      if (!s.flexDirection || s.flexDirection === "row" || s.flexDirection === "column") claimed.add("flexDirection");
-      if (!s.justifyContent || /^(flex-start|start|center|flex-end|end|space-between)$/.test(s.justifyContent)) claimed.add("justifyContent");
-      if (!s.alignItems || /^(flex-start|start|center|flex-end|end|stretch)$/.test(s.alignItems)) claimed.add("alignItems");
-      if (!s.flexWrap || s.flexWrap === "wrap" || s.flexWrap === "nowrap") claimed.add("flexWrap");
+      claimed.add("flexDirection");
+      claimed.add("justifyContent");
+      claimed.add("alignItems");
+      claimed.add("alignContent");
+      claimed.add("flexWrap");
       claimed.add("gap");
       claimed.add("rowGap");
       claimed.add("columnGap");
@@ -530,15 +715,9 @@ export function claimedStyleKeys(n, board) {
     }
   }
 
-  // Flex child sizing (Fill mode only — flexShrink, order, non-stretch alignSelf stay visible in Other styles!)
+  // Flex child controls (Phase 2: full flexGrow, flexShrink, flexBasis, alignSelf, order)
   if (inFlexParent && !abs) {
-    const wMode = board ? sizeWord(board, n.id, "width") : "";
-    const hMode = board ? sizeWord(board, n.id, "height") : "";
-    if (wMode === "fill" || hMode === "fill") {
-      if (s.flexGrow === "1") claimed.add("flexGrow");
-      if (s.flexBasis === "0px" || s.flexBasis === "0") claimed.add("flexBasis");
-      if (s.alignSelf === "stretch") claimed.add("alignSelf");
-    }
+    for (const k of ["flexGrow", "flexShrink", "flexBasis", "alignSelf", "order"]) claimed.add(k);
   }
 
   // Grid child placement
@@ -560,9 +739,9 @@ export function claimedStyleKeys(n, board) {
     claimed.add("background");
     claimed.add("backgroundColor");
     claimed.add("backgroundImage");
-    if (!s.backgroundSize || /^(cover|contain|auto)(\s*,\s*(cover|contain|auto))*$/.test(s.backgroundSize.trim())) claimed.add("backgroundSize");
-    if (!s.backgroundPosition || /^center(\s*,\s*center)*$/.test(s.backgroundPosition.trim())) claimed.add("backgroundPosition");
-    if (!s.backgroundRepeat || /^(no-repeat|repeat)(\s*,\s*(no-repeat|repeat))*$/.test(s.backgroundRepeat.trim())) claimed.add("backgroundRepeat");
+    claimed.add("backgroundSize");
+    claimed.add("backgroundPosition");
+    claimed.add("backgroundRepeat");
   }
 
   // LineSection: Stroke (border) & Outline
@@ -578,15 +757,49 @@ export function claimedStyleKeys(n, board) {
   // FiltersSection
   for (const k of ["filter", "backdropFilter", "WebkitBackdropFilter", "webkitBackdropFilter"]) claimed.add(k);
 
-  // TypeSection
+  // TypeSection (Phase 2: italic, decoration details, truncation/wrapping, numeric/caps, word-spacing/indent)
   if (n.type === "text") {
-    for (const k of ["fontFamily", "fontWeight", "fontSize", "lineHeight", "letterSpacing", "textAlign", "color", "textTransform", "textDecoration", "textDecorationLine"])
+    for (const k of [
+      "fontFamily",
+      "fontWeight",
+      "fontStyle",
+      "fontSize",
+      "lineHeight",
+      "letterSpacing",
+      "wordSpacing",
+      "textIndent",
+      "textAlign",
+      "color",
+      "textTransform",
+      "textDecoration",
+      "textDecorationLine",
+      "textDecorationColor",
+      "textDecorationStyle",
+      "textDecorationThickness",
+      "textUnderlineOffset",
+      "whiteSpace",
+      "textOverflow",
+      "textWrap",
+      "wordBreak",
+      "overflowWrap",
+      "WebkitLineClamp",
+      "webkitLineClamp",
+      "WebkitBoxOrient",
+      "webkitBoxOrient",
+      "fontVariantNumeric",
+      "fontVariantCaps",
+    ])
       claimed.add(k);
+    if (s.WebkitLineClamp || s.webkitLineClamp || s.textOverflow === "ellipsis") {
+      claimed.add("overflow");
+      if (s.display === "-webkit-box") claimed.add("display");
+    }
   }
 
-  // Image / Video
+  // Image / Video (Phase 2: all objectFit values + objectPosition)
   if (n.type === "image" || n.type === "video") {
-    if (!s.objectFit || /^(cover|contain|fill)$/.test(s.objectFit)) claimed.add("objectFit");
+    claimed.add("objectFit");
+    claimed.add("objectPosition");
   }
 
   // Vector tint

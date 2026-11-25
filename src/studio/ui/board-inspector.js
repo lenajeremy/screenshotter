@@ -37,26 +37,38 @@ import {
   BORDER_SIDE_LABELS,
   BORDER_STYLES,
   CSS_PROP_SUGGESTIONS,
+  MARGIN_KEYS,
   PAD_KEYS,
   RADIUS_KEYS,
   bordersSummary,
   bordersToStyle,
   firstColorIn,
   formatDropShadow,
+  formatFocalPos,
+  formatLetterSpacing,
+  formatLineHeight,
   gapsToStyle,
   kebabProp,
+  marginsToStyle,
   overflowToStyle,
   parseBorders,
   parseDropShadowArgs,
+  parseFocalPos,
   parseGaps,
+  parseLetterSpacing,
+  parseLineHeight,
+  parseMargins,
   parseOutline,
   parseOverflow,
   parsePositionEdges,
   parseRadii,
+  parseSizeConstraint,
   parseTextDecorationLine,
+  parseTextTruncation,
   radiiToStyle,
   setPositionEdgeStyle,
   textDecorationLineToStyle,
+  textTruncationToStyle,
   unclaimedStyleEntries,
 } from "./board-css.js";
 import { getVertex, hasClosedLoop, incidentSegments, isStraightSegment } from "./board-vector-math.js";
@@ -547,14 +559,139 @@ const OVERFLOW_OPTIONS = [
   { value: "auto", label: "Auto" },
   { value: "scroll", label: "Scroll" },
 ];
+const POSITION_OPTIONS = [
+  { value: "static", label: "Static" },
+  { value: "relative", label: "Relative" },
+  { value: "absolute", label: "Absolute" },
+  { value: "sticky", label: "Sticky" },
+  { value: "fixed", label: "Fixed" },
+];
+const RATIO_PRESETS = [
+  { value: "", label: "Custom" },
+  { value: "16 / 9", label: "16 : 9" },
+  { value: "4 / 3", label: "4 : 3" },
+  { value: "1 / 1", label: "1 : 1" },
+  { value: "4 / 5", label: "4 : 5" },
+  { value: "9 / 16", label: "9 : 16" },
+];
+
+/** Compact "+" popover menu in a section header for adding optional CSS property groups. */
+function AddPropMenu({ items, title = "Add property", testId }) {
+  const ref = useRef();
+  const [open, setOpen] = useState(false);
+  const avail = items.filter((it) => !it.active);
+  if (!avail.length) return null;
+  return html`<button type="button" ref=${ref} class="icon-btn sm ${open ? "on" : ""}" data-add-prop=${testId} title=${title} onClick=${() => setOpen(!open)}><${Icon} n="plus" s=${14} /></button>
+    ${open &&
+    html`<${Popover} anchor=${ref.current} onClose=${() => setOpen(false)} width=${204} align="end">
+      <div class="bd-prop-menu" role="menu">
+        ${avail.map(
+          (it) => html`<button type="button" role="menuitem" class="bd-prop-item" data-prop-pick=${it.id} onClick=${() => (setOpen(false), it.onAdd())}>
+            <span>${it.label}</span>${it.hint && html`<small>${it.hint}</small>`}
+          </button>`,
+        )}
+      </div>
+    <//>`}`;
+}
+
+/** A size constraint field (min/max width or height): accepts px, %, auto/none, or raw number (→ px). */
+function LimitField({ label, title, value, onChange }) {
+  const [draft, setDraft] = useState(null);
+  const parsed = parseSizeConstraint(value);
+  const shown = parsed ? (parsed.raw ?? `${parsed.num}${parsed.unit}`) : "";
+  const done = (text) => {
+    setDraft(null);
+    const t = text.trim();
+    if (!t || t === "none" || t === "auto") return onChange(null);
+    if (/^-?[\d.]+$/.test(t)) return onChange(`${Math.max(0, Number(t))}px`);
+    onChange(t);
+  };
+  return html`<label class="num bd-css-in" title=${title}>
+    <span class="scrub">${label}</span>
+    <input value=${draft ?? shown} placeholder="none" spellcheck=${false}
+      onInput=${(e) => setDraft(e.target.value)} onBlur=${(e) => draft !== null && done(e.target.value)}
+      onKeyDown=${(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") e.target.blur();
+        if (e.key === "Escape") (setDraft(null), requestAnimationFrame(() => e.target.blur()));
+      }} />
+  </label>`;
+}
+
+/** A margin input that accepts numbers (including negative px) or "auto". */
+function MarginField({ label, title, value, onChange }) {
+  const [draft, setDraft] = useState(null);
+  const shown = value === "auto" ? "auto" : value === undefined ? "" : String(value);
+  const done = (text) => {
+    setDraft(null);
+    const t = text.trim().toLowerCase();
+    if (!t) return onChange(0);
+    if (t === "auto") return onChange("auto");
+    const n = Number(t.replace(/[^\d.+-]/g, ""));
+    if (Number.isFinite(n)) onChange(n);
+  };
+  return html`<label class="num bd-css-in" title=${title}>
+    <span class="scrub">${label}</span>
+    <input value=${draft ?? shown} placeholder="—" spellcheck=${false}
+      onInput=${(e) => setDraft(e.target.value)} onBlur=${(e) => draft !== null && done(e.target.value)}
+      onKeyDown=${(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") e.target.blur();
+        if (e.key === "Escape") (setDraft(null), requestAnimationFrame(() => e.target.blur()));
+      }} />
+  </label>`;
+}
+
+/** Reusable 9-dot focal pad + X%/Y% fields for object-position and background-position. */
+function FocalControl({ value, onChange }) {
+  const pos = parseFocalPos(value);
+  const spots = [0, 50, 100];
+  return html`<div class="bd-focal" data-focal-ctl="1">
+    <div class="bd-pad bd-focal-pad" role="group" aria-label="Focal point">
+      ${spots.map((y) =>
+        spots.map((x) => {
+          const on = Math.abs(pos.x - x) < 1 && Math.abs(pos.y - y) < 1;
+          return html`<button type="button" class=${on ? "on" : ""} title=${`${x}% ${y}%`} onClick=${() => onChange(formatFocalPos(x, y))}><i></i></button>`;
+        }),
+      )}
+    </div>
+    <div class="bd-flex-side">
+      <${Num} label="X" title="Horizontal position (%)" unit="%" value=${pos.x} min=${-50} max=${150} onChange=${(v) => onChange(formatFocalPos(v ?? 50, pos.y), "fx")} />
+      <${Num} label="Y" title="Vertical position (%)" unit="%" value=${pos.y} min=${-50} max=${150} onChange=${(v) => onChange(formatFocalPos(pos.x, v ?? 50), "fy")} />
+    </div>
+  </div>`;
+}
 
 function LayoutSection() {
   const list = ids();
   const n = node(list[0]);
+  const selKey = list.join();
   const free = list.every((id) => !inFlow(B.board, id));
   const edges = parsePositionEdges(n.style);
   const ov = parseOverflow(n.style);
-  const [ovSplit, toggleOvSplit] = useEach(ov.split, list.join());
+  const [ovSplit, toggleOvSplit] = useEach(ov.split, selKey);
+  const marg = parseMargins(n.style);
+  const [mFour, toggleMFour] = useEach(marg.uneven, selKey);
+  const [shownOpt, setShownOpt] = useState({});
+  useEffect(() => setShownOpt({}), [selKey]);
+  const openOpt = (k) => setShownOpt((prev) => ({ ...prev, [k]: true }));
+  const closeOpt = (k) => setShownOpt((prev) => ({ ...prev, [k]: false }));
+
+  const hasLimits = Boolean(n.style.minWidth || n.style.maxWidth || n.style.minHeight || n.style.maxHeight);
+  const hasRatio = Boolean(n.style.aspectRatio);
+  const hasPosOpt = Boolean(
+    n.style.zIndex !== undefined ||
+      n.style.position === "sticky" ||
+      n.style.position === "fixed" ||
+      (n.style.position === "relative" && (n.style.top || n.style.right || n.style.bottom || n.style.left)),
+  );
+  const hasBoxOpt = Boolean(n.style.boxSizing === "content-box" || n.style.visibility === "hidden");
+  const showMargin = marg.hasAny || shownOpt.margin;
+  const showLimits = hasLimits || shownOpt.minmax;
+  const showRatio = hasRatio || shownOpt.ratio;
+  const showPosOpt = hasPosOpt || shownOpt.pos;
+  const showBoxOpt = hasBoxOpt || shownOpt.box;
+
   const pos = (axis) => {
     const k = axis === "x" ? "left" : "top";
     return shared((m, id) => {
@@ -568,20 +705,35 @@ function LayoutSection() {
   const setPos = (k, v) =>
     commit(
       list.map((id) => ({ op: "set", id, style: { [k]: `${Math.round(v)}px`, ...(node(id).parent && !isAbsolute(node(id)) ? { position: "absolute" } : {}) } })),
-      { key: `pos:${k}:${list.join()}`, label: "Move" },
+      { key: `pos:${k}:${selKey}`, label: "Move" },
     );
   const setEdge = (edge, v) =>
     commit(
       list.map((id) => ({ op: "set", id, style: setPositionEdgeStyle(node(id).style, edge, v) })),
-      { key: `edge:${edge}:${list.join()}`, label: "Move" },
+      { key: `edge:${edge}:${selKey}`, label: "Move" },
     );
   const x = pos("x");
   const y = pos("y");
   const rot = shared(rotationOf);
   const flipX = shared((m) => transformOf(m).flipX);
   const flipY = shared((m) => transformOf(m).flipY);
-  const showPins = list.length === 1 && edges.hasOppositePins;
-  return html`<${Section} title="Layout">
+  const showPins = list.length === 1 && (edges.hasOppositePins || shownOpt.pins);
+  const mv = marg.values;
+  const autoCenterX = mv[1] === "auto" && mv[3] === "auto";
+
+  const addItems = [
+    { id: "margin", label: "Margin", hint: "outer space", active: showMargin, onAdd: () => openOpt("margin") },
+    { id: "minmax", label: "Min / Max size", hint: "constraints", active: showLimits, onAdd: () => openOpt("minmax") },
+    { id: "ratio", label: "Aspect ratio", hint: "16 / 9", active: showRatio, onAdd: () => (openOpt("ratio"), setStyle({ aspectRatio: "16 / 9" })) },
+    { id: "pos", label: "Position & Z-index", hint: "stacking", active: showPosOpt, onAdd: () => openOpt("pos") },
+    { id: "pins", label: "Edge pins", hint: "L / T / R / B", active: showPins, onAdd: () => openOpt("pins") },
+    ...(n.type === "frame" && !isFlex(n) && !isGrid(n) && !sides(n.style, "padding", PAD_KEYS).some((v) => v > 0)
+      ? [{ id: "padding", label: "Padding", hint: "inner space", active: false, onAdd: () => setStyle({ padding: "16px" }) }]
+      : []),
+    { id: "box", label: "Box sizing & visibility", active: showBoxOpt, onAdd: () => openOpt("box") },
+  ];
+
+  return html`<${Section} title="Layout" right=${html`<${AddPropMenu} testId="layout" title="Add layout property (margin, min/max, aspect ratio, z-index…)" items=${addItems} />`}>
     ${canAlign() && html`<${AlignRow} many=${list.length > 2} />`}
     ${showPins
       ? html`<div class="grid2" data-pos-pins="1">
@@ -599,12 +751,55 @@ function LayoutSection() {
       <${SizeField} axis="width" label="W" />
       <${SizeField} axis="height" label="H" />
     </div>
+    ${showLimits &&
+    html`<div class="bd-opt-block" data-opt-minmax="1">
+      <div class="bd-opt-head"><span>Min / Max</span><button type="button" class="icon-btn sm" title="Clear min/max constraints" onClick=${() => (closeOpt("minmax"), setStyle({ minWidth: null, maxWidth: null, minHeight: null, maxHeight: null }))}><${Icon} n="x" s=${11} /></button></div>
+      <div class="grid2">
+        <${LimitField} label="Min W" title="Minimum width (min-width)" value=${n.style.minWidth} onChange=${(v) => setStyle({ minWidth: v }, "minw")} />
+        <${LimitField} label="Max W" title="Maximum width (max-width)" value=${n.style.maxWidth} onChange=${(v) => setStyle({ maxWidth: v }, "maxw")} />
+        <${LimitField} label="Min H" title="Minimum height (min-height)" value=${n.style.minHeight} onChange=${(v) => setStyle({ minHeight: v }, "minh")} />
+        <${LimitField} label="Max H" title="Maximum height (max-height)" value=${n.style.maxHeight} onChange=${(v) => setStyle({ maxHeight: v }, "maxh")} />
+      </div>
+    </div>`}
+    ${showRatio &&
+    html`<div class="bd-opt-block" data-opt-ratio="1">
+      <div class="bd-opt-head"><span>Aspect ratio</span><button type="button" class="icon-btn sm" title="Remove aspect ratio" onClick=${() => (closeOpt("ratio"), setStyle({ aspectRatio: null }))}><${Icon} n="x" s=${11} /></button></div>
+      <div class="grid2">
+        <${Dropdown} value=${RATIO_PRESETS.some((p) => p.value === n.style.aspectRatio) ? n.style.aspectRatio : ""} options=${RATIO_PRESETS} onChange=${(v) => v && setStyle({ aspectRatio: v })} />
+        <${CssInput} label="Ratio" title="CSS aspect-ratio (e.g. 16 / 9)" value=${n.style.aspectRatio ?? ""} placeholder="16 / 9" prop="aspectRatio" onChange=${(v) => setStyle({ aspectRatio: v || null })} />
+      </div>
+    </div>`}
+    ${showMargin &&
+    html`<div class="bd-opt-block" data-opt-margin="1">
+      <div class="bd-opt-head">
+        <span>Margin</span>
+        <div class="hstack">
+          <button type="button" class="bd-mini-pill ${autoCenterX ? "on" : ""}" title="Center horizontally (margin-left/right: auto)" onClick=${() => setStyle(marginsToStyle([mv[0], autoCenterX ? 0 : "auto", mv[2], autoCenterX ? 0 : "auto"]))}>Auto X</button>
+          <button type="button" class="icon-btn sm" title="Clear margin" onClick=${() => (closeOpt("margin"), setStyle(marginsToStyle([0, 0, 0, 0])))}><${Icon} n="x" s=${11} /></button>
+        </div>
+      </div>
+      <div class="bd-pads ${mFour ? "four" : ""}">
+        ${mFour
+          ? ["Top", "Right", "Bottom", "Left"].map((s, i) => html`<${MarginField} label=${s[0]} title=${`${s} margin (px or auto)`} value=${mv[i]} onChange=${(v) => setStyle(marginsToStyle(mv.map((val, j) => (j === i ? v : val))), `m${i}`)} />`)
+          : html`<${MarginField} label=${html`<${Icon} n="padX" s=${13} />`} title="Margin left & right (px or auto)" value=${mv[1] === mv[3] ? mv[1] : undefined} onChange=${(v) => setStyle(marginsToStyle([mv[0], v, mv[2], v]), "mx")} />
+            <${MarginField} label=${html`<${Icon} n="padY" s=${13} />`} title="Margin top & bottom (px or auto)" value=${mv[0] === mv[2] ? mv[0] : undefined} onChange=${(v) => setStyle(marginsToStyle([v, mv[1], v, mv[3]]), "my")} />`}
+        <button class="icon-btn sm ${mFour ? "on" : ""}" title="Each side" onClick=${toggleMFour}><${Icon} n="sides" s=${14} /></button>
+      </div>
+    </div>`}
+    ${showPosOpt &&
+    html`<div class="bd-opt-block" data-opt-pos="1">
+      <div class="bd-opt-head"><span>Position & Z</span><button type="button" class="icon-btn sm" title="Reset position and z-index" onClick=${() => (closeOpt("pos"), setStyle({ position: null, zIndex: null }))}><${Icon} n="x" s=${11} /></button></div>
+      <div class="grid2">
+        <${Dropdown} value=${n.style.position ?? "static"} options=${POSITION_OPTIONS} title="CSS position" onChange=${(v) => setStyle({ position: v === "static" ? null : v })} />
+        <${Num} label="Z" title="Stacking order (z-index)" value=${n.style.zIndex !== undefined ? Number(n.style.zIndex) : undefined} placeholder="auto" onChange=${(v) => setStyle({ zIndex: v === undefined ? null : String(Math.round(v)) }, "z")} />
+      </div>
+    </div>`}
     <div class="grid2">
       <${Num} label=${html`<${Icon} n="rotate" s=${12} />`} title="Rotation" value=${rot === "mixed" ? undefined : rot} unit="°" placeholder="—"
         onChange=${(v) =>
           commit(
             list.map((id) => ({ op: "set", id, style: { transform: formatTransform({ ...transformOf(node(id)), deg: v || 0 }) } })),
-            { key: `rot:${list.join()}`, label: "Rotate" },
+            { key: `rot:${selKey}`, label: "Rotate" },
           )} />
       <div class="bd-xform" role="group" aria-label="Transform">
         <button type="button" data-xform="rotate90" title="Rotate 90° clockwise" onClick=${() => rotateBy90(list)}><${Icon} n="rotate90" s=${16} w=${1.55} /></button>
@@ -620,6 +815,14 @@ function LayoutSection() {
         : html`<span class="lbl">Overflow</span>
           <${Dropdown} value=${ov.x} options=${OVERFLOW_OPTIONS} title="Overflow on both axes" onChange=${(v) => setStyle(overflowToStyle(v, v))} />`}
       <button class="icon-btn sm ${ovSplit ? "on" : ""}" title=${ovSplit ? "Same overflow on both axes" : "Separate X and Y overflow"} onClick=${toggleOvSplit}><${Icon} n="sides" s=${13} /></button>
+    </div>`}
+    ${showBoxOpt &&
+    html`<div class="bd-opt-block" data-opt-box="1">
+      <div class="bd-opt-head"><span>Box & visibility</span><button type="button" class="icon-btn sm" title="Reset box sizing and visibility" onClick=${() => (closeOpt("box"), setStyle({ boxSizing: null, visibility: null }))}><${Icon} n="x" s=${11} /></button></div>
+      <div class="grid2">
+        <${Dropdown} value=${n.style.boxSizing ?? "border-box"} options=${[{ value: "border-box", label: "Border box" }, { value: "content-box", label: "Content box" }]} onChange=${(v) => setStyle({ boxSizing: v === "border-box" ? null : v })} />
+        <${Dropdown} value=${n.style.visibility ?? "visible"} options=${[{ value: "visible", label: "Visible" }, { value: "hidden", label: "Hidden" }]} onChange=${(v) => setStyle({ visibility: v === "visible" ? null : v })} />
+      </div>
     </div>`}
   <//>`;
 }
@@ -641,21 +844,60 @@ function AlignRow({ many }) {
   </div>`;
 }
 
-/** For a layer in a flex frame: whether it's placed by the frame or sits on its own. */
+const ALIGN_SELF_OPTS = [
+  { value: "auto", label: "Auto" },
+  { value: "flex-start", label: "Start" },
+  { value: "center", label: "Center" },
+  { value: "flex-end", label: "End" },
+  { value: "stretch", label: "Stretch" },
+  { value: "baseline", label: "Baseline" },
+];
+
+/** For a layer in a flex frame: absolute position toggle + auto-surfacing flex item controls (shrink, grow, basis, align-self, order). */
 function ChildSection() {
   const id = ids()[0];
   const n = node(id);
   const abs = isAbsolute(n);
+  const inFlex = Boolean(n.parent && isFlex(node(n.parent)));
+  const hasFlexItem = Boolean(
+    !abs &&
+      inFlex &&
+      (n.style.flexShrink !== undefined ||
+        n.style.order !== undefined ||
+        (n.style.alignSelf && n.style.alignSelf !== "auto" && n.style.alignSelf !== "stretch") ||
+        (n.style.flexGrow && n.style.flexGrow !== "1") ||
+        (n.style.flexBasis && n.style.flexBasis !== "0px" && n.style.flexBasis !== "0")),
+  );
+  const [open, setOpen] = useState(false);
+  useEffect(() => setOpen(false), [id]);
+  const showItem = !abs && inFlex && (hasFlexItem || open);
   const toggle = (on) => {
     if (on) {
-      // A hidden layer isn't drawn: it's placed at its frame's corner.
       const p = worldBox(n.parent) ?? { x: 0, y: 0 };
       const me = worldBox(id) ?? { ...p, width: 100 };
       return commit([{ op: "set", id, style: { position: "absolute", left: `${Math.round(me.x - p.x)}px`, top: `${Math.round(me.y - p.y)}px`, width: n.style.width ?? `${Math.round(me.width)}px` } }, ...(node(n.parent).style.position ? [] : [{ op: "set", id: n.parent, style: { position: "relative" } }])], { label: "Absolute position" });
     }
     commit([{ op: "set", id, style: { position: null, left: null, top: null, right: null, bottom: null } }], { label: "In the flow" });
   };
-  return html`<label class="bd-check" title=${abs ? "Placed by X and Y, over its frame's layout" : "Placed by its frame's flex layout; tick to place it by hand"}><input type="checkbox" checked=${abs} onChange=${(e) => toggle(e.target.checked)} />Absolute position</label>`;
+  return html`<div class="bd-child-sec">
+    <div class="bd-child-head">
+      <label class="bd-check" title=${abs ? "Placed by X and Y, over its frame's layout" : "Placed by its frame's flex layout; tick to place it by hand"}><input type="checkbox" checked=${abs} onChange=${(e) => toggle(e.target.checked)} />Absolute position</label>
+      ${!abs && inFlex && html`<button type="button" class="bd-mini-pill ${showItem ? "on" : ""}" data-flex-item-btn="1" title="Flex item: shrink, grow, align-self, order" onClick=${() => setOpen(!showItem)}>Flex item</button>`}
+    </div>
+    ${showItem &&
+    html`<div class="bd-flex-item" data-flex-item="1">
+      <div class="grid2">
+        <${Dropdown} value=${n.style.alignSelf ?? "auto"} options=${ALIGN_SELF_OPTS} title="Self alignment (align-self)" onChange=${(v) => setStyle({ alignSelf: v === "auto" ? null : v }, null, [id])} />
+        <${Num} label="Order" title="Visual order in flex container (order)" value=${n.style.order !== undefined ? Number(n.style.order) : undefined} placeholder="0" onChange=${(v) => setStyle({ order: v === undefined || v === 0 ? null : String(Math.round(v)) }, "ord", [id])} />
+        <${Num} label="Grow" title="Flex grow factor (flex-grow)" value=${n.style.flexGrow !== undefined ? Number(n.style.flexGrow) : undefined} placeholder="0" min=${0} step=${0.5} digits=${1} onChange=${(v) => setStyle({ flexGrow: v === undefined || v === 0 ? null : String(v) }, "fg", [id])} />
+        <${Num} label="Shrink" title="Flex shrink factor (0 prevents shrinking)" value=${n.style.flexShrink !== undefined ? Number(n.style.flexShrink) : undefined} placeholder="1" min=${0} step=${0.5} digits=${1} onChange=${(v) => setStyle({ flexShrink: v === undefined ? null : String(v) }, "fs", [id])} />
+      </div>
+      <div class="bd-opt-basis">
+        <${CssInput} label="Basis" title="Initial main size (flex-basis)" value=${n.style.flexBasis ?? ""} placeholder="auto" prop="flexBasis" onChange=${(v) => setStyle({ flexBasis: v || null }, null, [id])} />
+        <button type="button" class="icon-btn sm" title="Reset flex item overrides" onClick=${() => (setOpen(false), setStyle({ alignSelf: null, order: null, flexGrow: null, flexShrink: null, flexBasis: null }, null, [id]))}><${Icon} n="x" s=${11} /></button>
+      </div>
+    </div>`}
+  </div>`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -714,12 +956,16 @@ function FlexSection() {
       <p class="bd-note">${grid ? "Laid out as a CSS grid: edit it under CSS." : "Its layers sit where you put them. Flex lays them out in a row or a column; a grid in rows and columns."}</p>
     <//>`;
   }
-  const column = (n.style.flexDirection ?? "row").startsWith("column");
+  const dir = n.style.flexDirection ?? "row";
+  const column = dir.startsWith("column");
+  const reversed = dir.endsWith("-reverse");
   const justify = n.style.justifyContent ?? "flex-start";
   const items = n.style.alignItems ?? "stretch";
   const spread = /space-/.test(justify);
   const g = parseGaps(n.style);
   const splitGap = n.style.flexWrap === "wrap" || g.split;
+  const hasAdvanced = reversed || items === "baseline" || Boolean(n.style.alignContent && n.style.alignContent !== "normal") || justify === "space-around" || justify === "space-evenly";
+  const [moreFlex, toggleMoreFlex] = useEach(hasAdvanced, list.join());
   const cell = (r, c) => {
     // Rows of the pad are vertical positions, columns horizontal ones.
     const main = column ? r : c;
@@ -731,6 +977,10 @@ function FlexSection() {
     const k = column ? alignIndex(items) : alignIndex(justify);
     return !spread ? m === r && k === c : column ? alignIndex(items) === c : alignIndex(items) === r;
   };
+  const setDir = (base, rev) => {
+    const next = rev ? `${base}-reverse` : base === "row" ? null : "column";
+    set({ flexDirection: next });
+  };
   return html`<${Section} title="Auto layout" right=${html`<button class="icon-btn sm" title="Remove flex (⌥⇧A): keep each layer where it is" onClick=${() => list.forEach((id) => setFlex(id, false))}><${Icon} n="minus" s=${14} /></button>`}>
     <${LayoutKind} list=${list} />
     <div class="bd-flex">
@@ -738,7 +988,7 @@ function FlexSection() {
         ${[0, 1, 2].map((r) => [0, 1, 2].map((c) => html`<button class=${onCell(r, c) ? "on" : ""} title="Align" onClick=${() => set(cell(r, c))}><i></i></button>`))}
       </div>
       <div class="bd-flex-side">
-        <${Seg} value=${column ? "column" : "row"} options=${[{ value: "column", icon: "flexCol", label: "", title: "Column" }, { value: "row", icon: "flexRow", label: "", title: "Row" }]} onChange=${(v) => set({ flexDirection: v === "row" ? null : "column" })} />
+        <${Seg} value=${column ? "column" : "row"} options=${[{ value: "column", icon: "flexCol", label: "", title: "Column" }, { value: "row", icon: "flexRow", label: "", title: "Row" }]} onChange=${(v) => setDir(v, reversed)} />
         ${splitGap
           ? html`<div class="bd-gap-pair" data-split-gap="1">
               <${Num} label=${html`<${Icon} n="gapCols" s=${12} />`} title="Column gap (column-gap)" value=${g.col} min=${0} onChange=${(v) => set(gapsToStyle(g.row, v ?? 0), "cgap")} />
@@ -752,6 +1002,16 @@ function FlexSection() {
       <label class="bd-check"><input type="checkbox" checked=${n.style.flexWrap === "wrap"} onChange=${(e) => set({ flexWrap: e.target.checked ? "wrap" : null })} />Wrap</label>
     </div>
     ${padRow}
+    <button type="button" class="bd-more ${moreFlex ? "open" : ""}" onClick=${toggleMoreFlex} aria-expanded=${moreFlex}><${Icon} n="right" s=${11} w=${2} />Reverse, distribute & align</button>
+    ${moreFlex &&
+    html`<div class="bd-grid-more" data-flex-more="1">
+      <label class="bd-check"><input type="checkbox" checked=${reversed} onChange=${(e) => setDir(column ? "column" : "row", e.target.checked)} />Reverse order (${column ? "column-reverse" : "row-reverse"})</label>
+      <div class="bd-grid-content">
+        <span>Distribute</span><${Dropdown} value=${justify} options=${[{ value: "flex-start", label: "Start" }, { value: "center", label: "Center" }, { value: "flex-end", label: "End" }, { value: "space-between", label: "Space between" }, { value: "space-around", label: "Space around" }, { value: "space-evenly", label: "Space evenly" }]} onChange=${(v) => set({ justifyContent: v === "flex-start" ? null : v })} />
+        <span>Cross align</span><${Dropdown} value=${items} options=${[{ value: "stretch", label: "Stretch" }, { value: "flex-start", label: "Start" }, { value: "center", label: "Center" }, { value: "flex-end", label: "End" }, { value: "baseline", label: "Baseline" }]} onChange=${(v) => set({ alignItems: v === "stretch" ? null : v })} />
+        ${n.style.flexWrap === "wrap" && html`<span>Wrap lines</span><${Dropdown} value=${n.style.alignContent ?? "normal"} options=${CONTENT} onChange=${(v) => set({ alignContent: v === "normal" ? null : v })} />`}
+      </div>
+    </div>`}
   <//>`;
 }
 
@@ -919,7 +1179,14 @@ function fillsOf(style) {
   for (const l of layers) if (l && l !== "none") fills.push(parseFill(l));
   if (color && color !== "transparent") fills.push({ kind: "solid", color });
   const sizes = splitTop(style.backgroundSize ?? "");
-  fills.forEach((f, i) => f.kind === "image" && (f.size = sizes[i] || "cover"));
+  const positions = splitTop(style.backgroundPosition ?? "");
+  const repeats = splitTop(style.backgroundRepeat ?? "");
+  fills.forEach((f, i) => {
+    if (f.kind !== "image") return;
+    f.size = sizes[i] || "cover";
+    f.pos = positions[i] || "center";
+    f.repeat = repeats[i] || (f.size === "auto" ? "repeat" : "no-repeat");
+  });
   return fills;
 }
 
@@ -933,8 +1200,8 @@ function fillsStyle(fills) {
     backgroundColor: solidBottom ? bottom.color : null,
     backgroundImage: layers.length ? layers.map((f) => fillCss(f, true)).join(", ") : null,
     backgroundSize: images ? layers.map((f) => (f.kind === "image" ? f.size || "cover" : "auto")).join(", ") : null,
-    backgroundPosition: images ? layers.map(() => "center").join(", ") : null,
-    backgroundRepeat: images ? layers.map((f) => (f.kind === "image" && f.size === "auto" ? "repeat" : "no-repeat")).join(", ") : null,
+    backgroundPosition: images ? layers.map((f) => (f.kind === "image" ? f.pos || "center" : "center")).join(", ") : null,
+    backgroundRepeat: images ? layers.map((f) => (f.kind === "image" ? f.repeat || (f.size === "auto" ? "repeat" : "no-repeat") : "no-repeat")).join(", ") : null,
   };
 }
 
@@ -1076,8 +1343,18 @@ function ImageFill({ f, set, targetId }) {
     };
     input.click();
   };
+  const BG_REPEATS = [
+    { value: "no-repeat", label: "No repeat" },
+    { value: "repeat", label: "Tile" },
+    { value: "repeat-x", label: "Repeat X" },
+    { value: "repeat-y", label: "Repeat Y" },
+  ];
+  const stdSize = ["cover", "contain", "auto"].includes(f.size ?? "cover");
   return html`<div class="bd-src"><span title=${f.url}>${(f.url ?? "").split("/").pop() || "No picture"}</span><button class="btn sm" onClick=${pick}>Choose…</button><button class="btn sm" title="Generate a fill image with AI" onClick=${() => openGenerateImage({ mode: "fill", targetId, onApply: (img) => set({ url: img.path }) })}><${Icon} n="wand" s=${12} />Generate</button></div>
-    <${Seg} value=${f.size ?? "cover"} options=${[{ value: "cover", label: "Fill" }, { value: "contain", label: "Fit" }, { value: "auto", label: "Tile" }]} onChange=${(v) => set({ size: v })} />`;
+    <${Seg} value=${stdSize ? f.size ?? "cover" : "auto"} options=${[{ value: "cover", label: "Fill" }, { value: "contain", label: "Fit" }, { value: "auto", label: "Auto" }]} onChange=${(v) => set({ size: v, repeat: v === "auto" ? f.repeat || "repeat" : "no-repeat" })} />
+    <div class="row"><label>Repeat</label><${Dropdown} value=${f.repeat ?? (f.size === "auto" ? "repeat" : "no-repeat")} options=${BG_REPEATS} onChange=${(v) => set({ repeat: v })} /></div>
+    <div class="bd-sub">Position</div>
+    <${FocalControl} value=${f.pos ?? "center"} onChange=${(pos, k) => set({ pos: pos ?? "center" }, k)} />`;
 }
 
 const borderStyleOpts = (cur) => {
@@ -1432,22 +1709,111 @@ const WEIGHTS = [
 ].map(([v, l]) => ({ value: String(v), label: l, hint: String(v) }));
 const FONTS = ["Inter", "SF Pro", "Geist", "Manrope", "DM Sans", "Plus Jakarta Sans", "Space Grotesk", "IBM Plex Sans", "Work Sans", "Poppins", "Montserrat", "Playfair Display", "Fraunces", "Instrument Serif", "Newsreader", "Lora", "Gloria Hallelujah", "JetBrains Mono", "Geist Mono", "IBM Plex Mono"];
 
+const WRAP_MODES = [
+  { value: "normal", label: "Normal" },
+  { value: "nowrap", label: "No wrap" },
+  { value: "pre-wrap", label: "Pre-wrap" },
+  { value: "balance", label: "Balance" },
+  { value: "pretty", label: "Pretty" },
+  { value: "break-all", label: "Break all" },
+];
+const DECO_STYLES = [
+  { value: "solid", label: "Solid" },
+  { value: "dashed", label: "Dashed" },
+  { value: "dotted", label: "Dotted" },
+  { value: "wavy", label: "Wavy" },
+  { value: "double", label: "Double" },
+];
+const NUM_VARIANTS = [
+  { value: "normal", label: "Normal" },
+  { value: "tabular-nums", label: "Tabular" },
+  { value: "oldstyle-nums", label: "Oldstyle" },
+  { value: "lining-nums", label: "Lining" },
+  { value: "diagonal-fractions", label: "Fractions" },
+];
+const CAPS_VARIANTS = [
+  { value: "normal", label: "Normal" },
+  { value: "small-caps", label: "Small caps" },
+  { value: "all-small-caps", label: "All small" },
+];
+
+function wrapModeOf(style) {
+  if (style.wordBreak === "break-all") return "break-all";
+  if (style.whiteSpace === "nowrap") return "nowrap";
+  if (style.whiteSpace === "pre-wrap") return "pre-wrap";
+  if (style.textWrap === "balance") return "balance";
+  if (style.textWrap === "pretty") return "pretty";
+  return "normal";
+}
+
+function wrapModeStyle(v) {
+  return {
+    whiteSpace: v === "nowrap" || v === "pre-wrap" ? v : null,
+    textWrap: v === "balance" || v === "pretty" ? v : null,
+    wordBreak: v === "break-all" ? "break-all" : null,
+  };
+}
+
 function TypeSection() {
   const list = ids();
   const n = node(list[0]);
+  const selKey = list.join();
   const family = shared((m) => (m.style.fontFamily ?? "").split(",")[0].replace(/["']/g, "").trim());
   const [draft, setDraft] = useState(null);
+  const [shownOpt, setShownOpt] = useState({});
+  useEffect(() => setShownOpt({}), [selKey]);
+  const openOpt = (k) => setShownOpt((p) => ({ ...p, [k]: true }));
+  const closeOpt = (k) => setShownOpt((p) => ({ ...p, [k]: false }));
+
   const weight = shared((m) => m.style.fontWeight ?? "");
+  const italic = shared((m) => m.style.fontStyle === "italic" || m.style.fontStyle === "oblique");
   const size = shared((m) => px(m.style.fontSize));
-  const lh = n.style.lineHeight;
-  const ls = n.style.letterSpacing;
+  const fs = px(n.style.fontSize) ?? 16;
+  const lh = parseLineHeight(n.style.lineHeight);
+  const ls = parseLetterSpacing(n.style.letterSpacing);
   const align = shared((m) => m.style.textAlign ?? "left");
   const color = shared((m) => m.style.color);
+  const decoLine = parseTextDecorationLine(n.style);
+  const trunc = parseTextTruncation(n.style);
+  const wrapMode = wrapModeOf(n.style);
+
+  const hasWrapOpt = wrapMode !== "normal" || trunc.mode !== "none" || Boolean(n.style.overflowWrap);
+  const hasDecoOpt = Boolean(n.style.textDecorationColor || n.style.textDecorationStyle || n.style.textDecorationThickness || n.style.textUnderlineOffset);
+  const hasOpenType = Boolean((n.style.fontVariantNumeric && n.style.fontVariantNumeric !== "normal") || (n.style.fontVariantCaps && n.style.fontVariantCaps !== "normal"));
+  const hasSpacingOpt = Boolean(n.style.wordSpacing || n.style.textIndent);
+
+  const showWrap = hasWrapOpt || shownOpt.wrap;
+  const showDeco = hasDecoOpt || shownOpt.deco;
+  const showOpenType = hasOpenType || shownOpt.opentype;
+  const showSpacing = hasSpacingOpt || shownOpt.spacing;
+
+  // Cycle line-height unit: unitless (×) → px → %
+  const cycleLhUnit = () => {
+    const order = ["unitless", "px", "%"];
+    const next = order[(order.indexOf(lh.unit) + 1) % order.length];
+    const curPx = lh.value === undefined ? Math.round(fs * 1.4) : lh.unit === "px" ? lh.value : lh.unit === "%" ? (lh.value / 100) * fs : lh.value * fs;
+    const val = next === "px" ? Math.round(curPx) : next === "%" ? Math.round((curPx / fs) * 100) : round(curPx / fs, 2);
+    setStyle({ lineHeight: formatLineHeight(val, next) }, "lhu");
+  };
+  const toggleLsUnit = () => {
+    const next = ls.unit === "em" ? "px" : "em";
+    const val = next === "px" ? round(ls.value * fs, 1) : round(ls.value / fs, 3);
+    setStyle({ letterSpacing: formatLetterSpacing(val, next) }, "lsu");
+  };
+
   // A handwriting face falls back to a hand, not to a plain sans.
   const HANDS = ["Gloria Hallelujah"];
   const fontValue = (name) => (!name ? null : name === "SF Pro" ? "-apple-system, 'SF Pro Text', system-ui, sans-serif" : `${/\s/.test(name) ? `'${name}'` : name}, ${HANDS.includes(name) ? "'Bradley Hand', cursive" : "system-ui, sans-serif"}`);
   const typing = B.editing && list.includes(B.editing);
-  return html`<${Section} title="Text">
+
+  const typeMenu = [
+    { id: "wrap", label: "Wrapping & truncate", hint: "ellipsis / clamp", active: showWrap, onAdd: () => openOpt("wrap") },
+    { id: "deco", label: "Decoration style", hint: "colour, wavy, offset", active: showDeco, onAdd: () => (openOpt("deco"), decoLine === "none" && setStyle(textDecorationLineToStyle(n.style, "underline"))) },
+    { id: "opentype", label: "Numeric & small caps", hint: "tabular-nums", active: showOpenType, onAdd: () => openOpt("opentype") },
+    { id: "spacing", label: "Word spacing & indent", active: showSpacing, onAdd: () => openOpt("spacing") },
+  ];
+
+  return html`<${Section} title="Text" right=${html`<${AddPropMenu} testId="type" title="Add text property (truncate, underline style, tabular numbers…)" items=${typeMenu} />`}>
     ${typing && html`<${WordBar} />`}
     <div class="bd-font">
       <input class="input" list="bd-fonts" placeholder=${family === "mixed" ? "Mixed" : "Inherited"} value=${draft ?? (family === "mixed" ? "" : family)} spellcheck=${false}
@@ -1462,15 +1828,64 @@ function TypeSection() {
     <div class="grid2">
       <${Dropdown} value=${weight === "mixed" ? null : weight || "400"} placeholder="Mixed" options=${WEIGHTS} onChange=${(v) => setStyle({ fontWeight: v === "400" ? null : v })} />
       <${Num} label="Size" value=${size === "mixed" ? undefined : size} placeholder=${size === "mixed" ? "—" : "16"} min=${1} onChange=${(v) => v && setStyle({ fontSize: `${v}px` }, "fs")} />
-      <${Num} label="Line" title="Line height in px" value=${px(lh) ?? (lh && !isNaN(Number(lh)) ? Math.round(Number(lh) * (px(n.style.fontSize) ?? 16)) : undefined)} placeholder="auto" min=${0} onChange=${(v) => setStyle({ lineHeight: v ? `${v}px` : null }, "lh")} />
-      <${Num} label="Letter" title="Letter spacing, in em" digits=${3} step=${0.005} value=${ls ? (/em$/.test(ls) ? parseFloat(ls) : (px(ls) ?? 0) / (px(n.style.fontSize) ?? 16)) : 0} onChange=${(v) => setStyle({ letterSpacing: v ? `${round(v, 3)}em` : null }, "ls")} />
+      <div class="bd-unit-field">
+        <${Num} label="Line" title=${`Line height (${lh.unit === "unitless" ? "multiplier" : lh.unit})`} value=${lh.value} placeholder="auto" min=${0} step=${lh.unit === "unitless" ? 0.05 : 1} digits=${lh.unit === "unitless" ? 2 : 1}
+          onChange=${(v) => setStyle({ lineHeight: formatLineHeight(v, lh.unit) }, "lh")} />
+        <button type="button" class="bd-unit-btn" data-lh-unit="1" title="Switch line-height unit (× / px / %)" onClick=${cycleLhUnit}>${lh.unit === "unitless" ? "×" : lh.unit}</button>
+      </div>
+      <div class="bd-unit-field">
+        <${Num} label="Letter" title=${`Letter spacing (${ls.unit})`} digits=${ls.unit === "em" ? 3 : 1} step=${ls.unit === "em" ? 0.005 : 0.2} value=${ls.value}
+          onChange=${(v) => setStyle({ letterSpacing: formatLetterSpacing(v, ls.unit) }, "ls")} />
+        <button type="button" class="bd-unit-btn" data-ls-unit="1" title="Switch letter-spacing unit (em / px)" onClick=${toggleLsUnit}>${ls.unit}</button>
+      </div>
     </div>
-    <${Seg} value=${align} options=${[{ value: "left", icon: "alignL", label: "", title: "Left" }, { value: "center", icon: "alignC", label: "", title: "Centre" }, { value: "right", icon: "alignR", label: "", title: "Right" }, { value: "justify", icon: "alignJ", label: "", title: "Justify" }]} onChange=${(v) => setStyle({ textAlign: v === "left" ? null : v })} />
+    <div class="bd-type-align-row">
+      <${Seg} value=${align} options=${[{ value: "left", icon: "alignL", label: "", title: "Left" }, { value: "center", icon: "alignC", label: "", title: "Centre" }, { value: "right", icon: "alignR", label: "", title: "Right" }, { value: "justify", icon: "alignJ", label: "", title: "Justify" }]} onChange=${(v) => setStyle({ textAlign: v === "left" ? null : v })} />
+      <button type="button" class="icon-btn sm bd-italic-btn ${italic === true ? "on" : ""}" data-font-italic="1" aria-pressed=${italic === true} title="Italic (font-style)" onClick=${() => setStyle({ fontStyle: italic === true ? null : "italic" })}><${Icon} n="italic" s=${13} /></button>
+    </div>
     <${BoardColor} value=${color === "mixed" ? undefined : color} auto=${color === "mixed" ? "Mixed" : "Inherited"} onChange=${(c) => setStyle({ color: c ?? null }, "tc")} />
     <div class="grid2">
       <${Dropdown} value=${n.style.textTransform ?? "none"} options=${[{ value: "none", label: "As typed" }, { value: "uppercase", label: "UPPERCASE" }, { value: "lowercase", label: "lowercase" }, { value: "capitalize", label: "Title Case" }]} onChange=${(v) => setStyle({ textTransform: v === "none" ? null : v })} />
-      <${Dropdown} value=${parseTextDecorationLine(n.style)} options=${[{ value: "none", label: "No line" }, { value: "underline", label: "Underline" }, { value: "line-through", label: "Strikethrough" }, { value: "overline", label: "Overline" }]} onChange=${(v) => setStyle(textDecorationLineToStyle(n.style, v))} />
+      <${Dropdown} value=${decoLine} options=${[{ value: "none", label: "No line" }, { value: "underline", label: "Underline" }, { value: "line-through", label: "Strikethrough" }, { value: "overline", label: "Overline" }]} onChange=${(v) => setStyle(textDecorationLineToStyle(n.style, v))} />
     </div>
+    ${showDeco &&
+    html`<div class="bd-opt-block" data-opt-deco="1">
+      <div class="bd-opt-head"><span>Decoration</span><button type="button" class="icon-btn sm" title="Clear decoration style" onClick=${() => (closeOpt("deco"), setStyle({ textDecorationColor: null, textDecorationStyle: null, textDecorationThickness: null, textUnderlineOffset: null }))}><${Icon} n="x" s=${11} /></button></div>
+      <div class="grid2">
+        <${BoardColor} value=${n.style.textDecorationColor} auto="Text colour" onChange=${(c) => setStyle({ textDecorationColor: c ?? null, ...(decoLine !== "none" ? { textDecoration: null, textDecorationLine: decoLine } : {}) }, "dc")} />
+        <${Dropdown} value=${n.style.textDecorationStyle ?? "solid"} options=${DECO_STYLES} onChange=${(v) => setStyle({ textDecorationStyle: v === "solid" ? null : v, ...(decoLine !== "none" ? { textDecoration: null, textDecorationLine: decoLine } : {}) })} />
+        <${Num} label="Thick" title="Decoration thickness (px)" value=${px(n.style.textDecorationThickness)} placeholder="auto" min=${0.5} step=${0.5} digits=${1} onChange=${(v) => setStyle({ textDecorationThickness: v ? `${v}px` : null }, "dt")} />
+        <${Num} label="Offset" title="Underline offset (px)" value=${px(n.style.textUnderlineOffset)} placeholder="auto" step=${0.5} digits=${1} onChange=${(v) => setStyle({ textUnderlineOffset: v !== undefined ? `${v}px` : null }, "do")} />
+      </div>
+    </div>`}
+    ${showWrap &&
+    html`<div class="bd-opt-block" data-opt-wrap="1">
+      <div class="bd-opt-head"><span>Wrapping & truncate</span><button type="button" class="icon-btn sm" title="Reset wrapping and truncation" onClick=${() => (closeOpt("wrap"), setStyle({ ...wrapModeStyle("normal"), ...textTruncationToStyle("none"), overflowWrap: null }))}><${Icon} n="x" s=${11} /></button></div>
+      <div class="grid2">
+        <${Dropdown} value=${wrapMode} options=${WRAP_MODES} title="Text wrapping (white-space / text-wrap)" onChange=${(v) => setStyle(wrapModeStyle(v))} />
+        <${Dropdown} value=${trunc.mode} options=${[{ value: "none", label: "No truncate" }, { value: "ellipsis", label: "Single line (…)" }, { value: "clamp", label: "Clamp lines" }]} title="Text truncation" onChange=${(v) => setStyle(textTruncationToStyle(v, trunc.lines))} />
+      </div>
+      ${trunc.mode === "clamp" &&
+      html`<div class="grid2">
+        <${Num} label="Lines" title="Max visible lines (-webkit-line-clamp)" value=${trunc.lines} min=${1} max=${20} onChange=${(v) => v && setStyle(textTruncationToStyle("clamp", v), "lc")} />
+      </div>`}
+    </div>`}
+    ${showOpenType &&
+    html`<div class="bd-opt-block" data-opt-opentype="1">
+      <div class="bd-opt-head"><span>OpenType</span><button type="button" class="icon-btn sm" title="Reset numeric & caps" onClick=${() => (closeOpt("opentype"), setStyle({ fontVariantNumeric: null, fontVariantCaps: null }))}><${Icon} n="x" s=${11} /></button></div>
+      <div class="grid2">
+        <${Dropdown} value=${n.style.fontVariantNumeric ?? "normal"} options=${NUM_VARIANTS} title="Numeric figures (font-variant-numeric)" onChange=${(v) => setStyle({ fontVariantNumeric: v === "normal" ? null : v })} />
+        <${Dropdown} value=${n.style.fontVariantCaps ?? "normal"} options=${CAPS_VARIANTS} title="Capitals (font-variant-caps)" onChange=${(v) => setStyle({ fontVariantCaps: v === "normal" ? null : v })} />
+      </div>
+    </div>`}
+    ${showSpacing &&
+    html`<div class="bd-opt-block" data-opt-spacing="1">
+      <div class="bd-opt-head"><span>Word spacing & indent</span><button type="button" class="icon-btn sm" title="Clear word spacing and indent" onClick=${() => (closeOpt("spacing"), setStyle({ wordSpacing: null, textIndent: null }))}><${Icon} n="x" s=${11} /></button></div>
+      <div class="grid2">
+        <${Num} label="Word" title="Word spacing (px)" value=${px(n.style.wordSpacing) ?? 0} step=${0.5} digits=${1} onChange=${(v) => setStyle({ wordSpacing: v ? `${v}px` : null }, "ws")} />
+        <${Num} label="Indent" title="First-line indent (px)" value=${px(n.style.textIndent) ?? 0} onChange=${(v) => setStyle({ textIndent: v ? `${v}px` : null }, "ti")} />
+      </div>
+    </div>`}
   <//>`;
 }
 
@@ -1522,6 +1937,34 @@ function WordColor({ picked }) {
 // ---------------------------------------------------------------------------------------------
 // Image
 
+const OBJECT_FITS = [
+  { value: "cover", label: "Fill (cover)" },
+  { value: "contain", label: "Fit (contain)" },
+  { value: "fill", label: "Stretch" },
+  { value: "none", label: "Original size" },
+  { value: "scale-down", label: "Scale down" },
+];
+
+function MediaFitControls({ n }) {
+  const fit = n.style.objectFit ?? "fill";
+  const pos = n.style.objectPosition;
+  const focalRef = useRef();
+  const [open, setOpen] = useState(false);
+  const f = parseFocalPos(pos);
+  const customPos = f.x !== 50 || f.y !== 50;
+  return html`<div class="bd-media-fit">
+    <${Dropdown} value=${fit} options=${OBJECT_FITS} title="How the media fits its box (object-fit)" onChange=${(v) => setStyle({ objectFit: v === "fill" ? null : v })} />
+    <button type="button" ref=${focalRef} class="icon-btn sm ${customPos || open ? "on" : ""}" data-focal-btn="1" title=${`Focal point (${f.x}%, ${f.y}%)`} onClick=${() => setOpen(!open)}><${Icon} n="focal" s=${14} /></button>
+    ${open &&
+    html`<${Popover} anchor=${focalRef.current} onClose=${() => setOpen(false)} width=${232} align="end">
+      <div class="bd-pop-edit">
+        <div class="bd-opt-head"><span>Focal point</span>${customPos && html`<button type="button" class="bd-mini-pill" onClick=${() => setStyle({ objectPosition: null })}>Reset</button>`}</div>
+        <${FocalControl} value=${pos} onChange=${(next, k) => setStyle({ objectPosition: next }, k)} />
+      </div>
+    <//>`}
+  </div>`;
+}
+
 function ImageSection() {
   const id = ids()[0];
   const n = node(id);
@@ -1547,7 +1990,7 @@ function ImageSection() {
       <button class="btn sm" onClick=${() => openGenerateImage({ targetId: id, mode: "replace" })}><${Icon} n="wand" s=${12} />Generate…</button>
       <button class="btn sm" disabled=${!n.src} onClick=${() => openGenerateImage({ targetId: id, mode: "edit", referencePath: n.src, referenceName: n.name })}><${Icon} n="spark" s=${12} />Edit with AI…</button>
     </div>
-    <${Seg} value=${n.style.objectFit ?? "fill"} options=${[{ value: "cover", label: "Fill" }, { value: "contain", label: "Fit" }, { value: "fill", label: "Stretch" }]} onChange=${(v) => setStyle({ objectFit: v === "fill" ? null : v })} />
+    <${MediaFitControls} n=${n} />
   <//>`;
 }
 
@@ -1597,7 +2040,7 @@ function VideoSection() {
   const frac = dur ? t / dur : 0;
   return html`<${Section} title="Video">
     <div class="bd-src"><span title=${n.src}>${(n.src ?? "").split("/").pop() || "No video"}</span><button class="btn sm" onClick=${replace}>Replace…</button></div>
-    <${Seg} value=${n.style.objectFit ?? "fill"} options=${[{ value: "cover", label: "Fill" }, { value: "contain", label: "Fit" }, { value: "fill", label: "Stretch" }]} onChange=${(val) => setStyle({ objectFit: val === "fill" ? null : val })} />
+    <${MediaFitControls} n=${n} />
     <div class="bd-player">
       <button class="icon-btn sm bd-player-play" title=${playing ? "Pause" : "Play it on the canvas"} aria-label=${playing ? "Pause" : "Play"} disabled=${!v} onClick=${() => toggleVideo(id)}><${Icon} n=${playing ? "pause" : "play"} s=${13} /></button>
       <div class="bd-scrub ${drag ? "active" : ""} ${dur ? "" : "off"}" ref=${track}

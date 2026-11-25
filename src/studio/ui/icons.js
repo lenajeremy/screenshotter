@@ -171,6 +171,8 @@ const P = {
   borderRight: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5" opacity=".28"/><path d="M19.5 5.5v13" stroke-width="2.4"/>',
   borderBottom: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5" opacity=".28"/><path d="M5.5 19.5h13" stroke-width="2.4"/>',
   borderLeft: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5" opacity=".28"/><path d="M4.5 5.5v13" stroke-width="2.4"/>',
+  italic: '<path d="M10 5h7M7 19h7M14 5l-4 14"/>',
+  focal: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5" opacity=".4"/><circle cx="12" cy="12" r="2.5"/><path d="M12 6.5v2M12 15.5v2M6.5 12h2M15.5 12h2"/>',
 };
 
 export function Icon({ n, s = 16, w = 1.7, style, class: cls }) {
