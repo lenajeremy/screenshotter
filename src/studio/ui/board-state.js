@@ -36,6 +36,12 @@ export const B = {
   vecEdit: null,
   /** Active Pencil freehand stroke being drawn on the canvas, or null. */
   pencilDraft: null,
+  /** Whether the Version History panel is open on the right. */
+  historyOpen: false,
+  /** When true, opens the "Save checkpoint" inline form inside Version History. */
+  historySaving: false,
+  /** Read-only snapshot being previewed ({ entry, liveBoard, livePage }), or null. */
+  versionPreview: null,
   renaming: null,
   past: [],
   future: [],
@@ -187,6 +193,10 @@ let lastAt = 0;
  */
 export function commit(ops, { key = null, label } = {}) {
   if (!B.board || !ops.length) return;
+  if (B.versionPreview) {
+    toast({ kind: "info", icon: "history", title: "Viewing an older version", text: "Restore this version or click Done to make changes.", timeout: 3200 });
+    return false;
+  }
   let res;
   try {
     // Shapes are drawn to their new size, and components' copies follow, in the same step.
@@ -214,7 +224,22 @@ export function commit(ops, { key = null, label } = {}) {
   // A run of changes to one thing (a number scrubbed, a colour dragged) is saved a few times a
   // second, not at every step of the pointer.
   send(ops, { gather: Boolean(key) });
+  scheduleIdleAutoVersion();
   return true;
+}
+
+// Automatically capture an idle version snapshot 3 minutes after a burst of edits.
+let idleVerTimer = 0;
+function scheduleIdleAutoVersion() {
+  clearTimeout(idleVerTimer);
+  const bid = B.id;
+  if (!bid) return;
+  idleVerTimer = setTimeout(() => {
+    idleVerTimer = 0;
+    if (B.id === bid && !B.versionPreview && !saving()) {
+      api("/api/board/versions/auto", { id: bid, idle: true }).catch(() => undefined);
+    }
+  }, 3 * 60 * 1000);
 }
 
 /** Show a change without keeping it (a drag in progress): `commit` the final one from `base`. */
@@ -449,7 +474,7 @@ let lastHiddenPoll = 0;
 function startPolling() {
   clearInterval(poll);
   poll = setInterval(async () => {
-    if (!B.id || saving() || Date.now() < mineUntil) return;
+    if (!B.id || saving() || B.versionPreview || Date.now() < mineUntil) return;
     // When the window is in the background, still poll calmly every ~2.5s so comment replies
     // and agent updates trigger native desktop notifications.
     if (document.visibilityState !== "visible") {
@@ -539,7 +564,7 @@ function connectLive(boardId, teamInfo) {
         you: m.you ?? B.live?.you ?? null,
       };
       B.peers = Array.isArray(m.peers) ? m.peers : [];
-      if (m.board && (!B.board || m.board.rev > B.board.rev)) {
+      if (m.board && !B.versionPreview && (!B.board || m.board.rev > B.board.rev)) {
         B.board = m.board;
         keepSelection();
         notify();
@@ -551,7 +576,7 @@ function connectLive(boardId, teamInfo) {
       if (B.live) B.live = { ...B.live, status: m.status };
       notify(["live"]);
     } else if (m.t === "ops") {
-      if (!B.board || !Array.isArray(m.ops)) return;
+      if (!B.board || B.versionPreview || !Array.isArray(m.ops)) return;
       try {
         const res = applyOps(B.board, m.ops);
         B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: m.updatedAt || new Date().toISOString() };
@@ -565,7 +590,7 @@ function connectLive(boardId, teamInfo) {
         B.board = { ...B.board, rev: m.rev };
       }
     } else if (m.t === "reject" || m.t === "sync") {
-      if (m.board) {
+      if (m.board && !B.versionPreview) {
         B.board = m.board;
         B.future = [];
         keepSelection();
@@ -646,6 +671,9 @@ function hydrateBoard(board, teamInfo) {
     peers: [],
     live: null,
     following: null,
+    historyOpen: false,
+    historySaving: false,
+    versionPreview: null,
   });
   if (remembered?.view) B.view = remembered.view;
   else B.view = { ...B.view, fitPending: true };
@@ -716,11 +744,14 @@ export async function switchBoard(id) {
 export function closeBoard({ toLibrary = true, keepScreen = false } = {}) {
   const closingId = B.id;
   const wasLive = Boolean(B.live);
+  clearTimeout(idleVerTimer);
+  idleVerTimer = 0;
+  if (closingId && !B.versionPreview) api("/api/board/versions/auto", { id: closingId, idle: true }).catch(() => undefined);
   rememberView();
   clearInterval(poll);
   stopLiveStream();
   if (closingId && wasLive) api("/api/cloud/boards/close", { id: closingId }).catch(() => undefined);
-  Object.assign(B, { id: null, board: null, sel: [], editing: null, vecEdit: null, pencilDraft: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
+  Object.assign(B, { id: null, board: null, sel: [], editing: null, vecEdit: null, pencilDraft: null, historyOpen: false, historySaving: false, versionPreview: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
   // keepScreen: another board takes its place straight away (switchBoard), so Home never shows.
   if (keepScreen) return;
   try {

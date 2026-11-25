@@ -2084,14 +2084,14 @@ function Overlay() {
     ${!b.vecEdit && hover && !altDown && html`<div class="bd-hover" style=${{ left: hover.x + "px", top: hover.y + "px", width: hover.width + "px", height: hover.height + "px" }}></div>`}
     ${!b.vecEdit && sel.map(([id, r]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
     ${!b.vecEdit && !busy && html`<${MaskLines} />`}
-    ${!b.vecEdit && box && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
-    ${!b.vecEdit && box && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} box=${box} active=${b.radius} />`}
-    ${!b.vecEdit && box && !locked && !b.editing && picking() && !busy &&
+    ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
+    ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} box=${box} active=${b.radius} />`}
+    ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && !busy &&
     HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} onDblClick=${(e) => hugOrFitHandle(e, one, h)} style=${handleStyle(box, h)}></div>`)}
     ${!b.vecEdit && box && !b.editing && (!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 8 + "px" }}>${sizeLabel(one, box)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}
     ${!b.vecEdit && group && html`<div class="bd-group" style=${{ left: group.x + "px", top: group.y + "px", width: group.width + "px", height: group.height + "px" }}></div>
-      ${picking() && (!busy || busy === "smart") && html`<${SmartHandles} ids=${movable} active=${b.smart} />`}
-      ${picking() && !busy && HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} data-group="1" style=${handleStyle(group, h)}></div>`)}
+      ${!b.versionPreview && picking() && (!busy || busy === "smart") && html`<${SmartHandles} ids=${movable} active=${b.smart} />`}
+      ${!b.versionPreview && picking() && !busy && HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} data-group="1" style=${handleStyle(group, h)}></div>`)}
       ${(!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size" style=${{ left: group.x + group.width / 2 + "px", top: group.y + group.height + 8 + "px" }}>${Math.round(group.width / b.view.z)} × ${Math.round(group.height / b.view.z)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}`}
     ${!b.vecEdit && box && !busy && !b.editing && node(one)?.type === "video" && html`<${VideoBadge} key=${one} id=${one} box=${box} />`}
     ${!b.vecEdit && altDown && one && !busy && html`<${Distances} from=${one} to=${b.hover && b.hover !== one ? b.hover : node(one)?.parent} />`}
@@ -2632,6 +2632,22 @@ function down(e) {
   if (B.tool === "comment") return comment(e);
   // Working on the design closes a comment's thread.
   if (B.thread || B.draft) closeThread();
+  if (B.versionPreview) {
+    // Read-only version preview: select layers (so you can inspect or ⌘C copy them), no drag/edit.
+    const label = e.target.closest?.("[data-label]");
+    if (label) {
+      const id = label.dataset.label;
+      if (e.shiftKey) select(id, { toggle: true });
+      else select(id);
+      return;
+    }
+    const hit = e.target.closest?.("[data-bid]");
+    if (!hit) return marquee(e, null, false);
+    const id = pickFor(e, hit.dataset.bid);
+    if (!id) return select([]);
+    select(id, { toggle: e.shiftKey });
+    return;
+  }
   if (B.vecEdit) return vecPointerDown(e);
   if (B.tool === "pen") return startPen(e);
   if (B.tool === "pencil") return startPencil(e);
@@ -4291,6 +4307,7 @@ function goDeeper(e, hitId) {
   const deepest = deepestFor(hitId);
   if (!deepest) return;
   const into = (id) => {
+    if (B.versionPreview) return select(id);
     const n = node(id);
     if (n?.type === "text") {
       select(id);

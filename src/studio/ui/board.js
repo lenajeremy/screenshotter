@@ -21,6 +21,7 @@ import { Avatar, TeamMark } from "./avatars.js";
 import { openMenu } from "./menu.js";
 import { gridShortcut, intoGridStyle, setLayout, wrapInGrid } from "./board-grid.js";
 import { VectorDock, canBooleanSelection, convertFrameToPath, enterVectorEdit, isVectorEditable, runBooleanSelection, vecDeleteSelection, vecOnKey } from "./board-vector.js";
+import { VersionHistoryPanel, VersionPreviewBanner, exitVersionPreview, openVersionHistory, toggleVersionHistory } from "./board-versions.js";
 import { S, api, fail, native, set, toast, useStore } from "./store.js";
 
 const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
@@ -60,7 +61,7 @@ export function BoardApp() {
       ${b.leftTab === "assets" ? html`<${AssetsPanel} />` : html`<${PagesList} /><${LayersList} />`}
     </aside>`}
     ${b.leftOpen && html`<${LeftResizer} />`}
-    <main class="bd-stage"><${BoardCanvas} /><${ToolDock} /></main>
+    <main class="bd-stage"><${BoardCanvas} /><${VersionPreviewBanner} /><${ToolDock} /></main>
     ${chat && html`<aside class="panel bd-chat-col">
       <${EdgeResizer} name="chat" min=${264} max=${560} />
       <div class="bd-chat-bar">
@@ -73,8 +74,9 @@ export function BoardApp() {
     </aside>`}
     ${b.rightOpen && html`<aside class="panel bd-right">
       <${EdgeResizer} name="right" min=${232} max=${480} />
-      <${RightHead} />
-      ${b.designView === "code" ? html`<${CodePanel} />` : html`<${Inspector} />`}
+      ${b.historyOpen
+        ? html`<${VersionHistoryPanel} />`
+        : html`<${RightHead} />${b.designView === "code" ? html`<${CodePanel} />` : html`<${Inspector} />`}`}
     </aside>`}
   </div>`;
 }
@@ -225,8 +227,9 @@ function BoardTopbar() {
   const b = useBoard(CANVAS_ONLY);
   return html`<${TabBar} name=${b.board.name} right=${html`<div class="hstack" data-nodrag>
       ${b.working.length > 0 && html`<span class="bd-agent-pill" title="An agent is changing this board: you'll see each change as it lands"><i></i>Agent at work</span>`}
-      <button class="icon-btn" title="Undo (⌘Z)" disabled=${!b.past.length} onClick=${undo}><${Icon} n="undo" s=${16} /></button>
-      <button class="icon-btn" title="Redo (⇧⌘Z)" disabled=${!b.future.length} onClick=${redo}><${Icon} n="redo" s=${16} /></button>
+      <button class="icon-btn" title="Undo (⌘Z)" disabled=${!b.past.length || Boolean(b.versionPreview)} onClick=${undo}><${Icon} n="undo" s=${16} /></button>
+      <button class="icon-btn" title="Redo (⇧⌘Z)" disabled=${!b.future.length || Boolean(b.versionPreview)} onClick=${redo}><${Icon} n="redo" s=${16} /></button>
+      <button class="icon-btn ${b.historyOpen ? "on" : ""}" data-history-btn="1" title="Version history (⌥⌘H)" aria-pressed=${b.historyOpen} onClick=${toggleVersionHistory}><${Icon} n="history" s=${16} /></button>
       <span class="topbar-sep"></span>
       <button class="icon-btn ${b.leftOpen ? "on" : ""}" title="Pages and layers (⌥⌘S)" onClick=${() => bset({ leftOpen: !B.leftOpen })}><${Icon} n="sidebar" s=${16} /></button>
       <button class="icon-btn ${b.rightOpen ? "on" : ""}" title="Design (⌥⌘I)" onClick=${() => bset({ rightOpen: !B.rightOpen })}><${Icon} n="sidebarR" s=${16} /></button>
@@ -292,6 +295,7 @@ function ToolDock() {
     };
   }, [openGroup]);
 
+  if (b.versionPreview) return null;
   if (b.vecEdit) return html`<${VectorDock} />`;
 
   const agentOpen = b.rightTab === "agent" || b.rightTab === "comments";
@@ -1798,6 +1802,8 @@ function onKey(e) {
   if (m && e.shiftKey && k === "l") return take(), toggleAll("locked");
   if (m && e.shiftKey && k === "k") return take(), pickImages();
   if (m && e.shiftKey && k === "p") return take(), openGenerateImage({ board: B.id });
+  if (m && e.shiftKey && !e.altKey && (k === "s" || e.code === "KeyS")) return take(), openVersionHistory({ save: true });
+  if (m && e.altKey && (k === "h" || e.code === "KeyH")) return take(), toggleVersionHistory();
   if (m && !e.altKey && (k === "\\" || k === "|" || e.code === "Backslash")) return take(), togglePanels();
   if (m && e.altKey && (k === "p" || e.code === "KeyP")) return take(), previewFrame();
   if (m && e.altKey && (k === "c" || e.code === "KeyC")) return take(), copyStyles();
@@ -1841,6 +1847,7 @@ function onKey(e) {
   if (k === "[") return take(), restack("back");
   if (TOOL_KEYS[k] && !e.altKey) return take(), bset({ tool: TOOL_KEYS[k] });
   if (k === "backspace" || k === "delete") return take(), deleteSelection();
+  if (k === "escape" && B.versionPreview) return take(), exitVersionPreview();
   if (k === "escape" && (B.thread || B.draft)) return take(), closeThread();
   if (k === "escape" && ["comment", "pen", "pencil", "ellipse", "line", "arrow", "star"].includes(B.tool)) return take(), bset({ tool: "move", hover: null });
   if (k === "escape") return take(), !B.dragging && selectParent();
@@ -1875,7 +1882,7 @@ export function boardCommand(name) {
     focus: togglePanels,
     toggleRight: () => bset({ rightOpen: !B.rightOpen }),
     generateImage: () => openGenerateImage({ board: B.id }),
-    save: () => toast({ kind: "ok", icon: "check", title: "Boards save themselves", text: "Every change is on disk as you make it.", timeout: 2400 }),
+    save: () => toast({ kind: "ok", icon: "check", title: "Boards save themselves", text: "Press ⇧⌘S anytime to save a named version checkpoint.", timeout: 2800 }),
   }[name];
   if (run) {
     run();

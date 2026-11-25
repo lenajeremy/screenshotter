@@ -24,6 +24,7 @@ import { installedAgents, type AgentId } from "../agent/agents.js";
 import { deleteThread, getThread, listThreads, send as sendChat, stop as stopChat } from "../agent/chat.js";
 import { VIDEO_EXT, readVideo } from "../board/video.js";
 import { runBooleanOp } from "../board/boolean.js";
+import { deleteVersion, duplicateVersionAsBoard, getVersionSnapshot, listVersions, maybeAutoSnapshot, restoreVersion, saveVersion, updateVersion } from "../board/versions.js";
 import type { Op } from "../board/core.js";
 import { createWelcomeBoard } from "../board/welcome.js";
 import { liveSessions } from "../board/agentman.js";
@@ -532,6 +533,15 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     const b = getBoard(url.searchParams.get("id"));
     return send(200, { ...getComments(b.id), agents: b.agents ?? {} });
   }
+  if (req.method === "GET" && url.pathname === "/api/board/versions") {
+    const b = getBoard(url.searchParams.get("id"));
+    return send(200, { versions: listVersions(b.id), currentRev: b.rev });
+  }
+  if (req.method === "GET" && url.pathname === "/api/board/version") {
+    const id = url.searchParams.get("id") ?? "";
+    const ver = url.searchParams.get("version") ?? "";
+    return send(200, getVersionSnapshot(id, ver));
+  }
   if (req.method === "GET" && url.pathname === "/api/board/lod") {
     const id = url.searchParams.get("id") ?? "";
     const root = url.searchParams.get("root") ?? "";
@@ -642,9 +652,56 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       const changed = changeBoard(b.id, b.ops, "studio", b.base, { expand: false, reconcile: true });
       if (!b.ops.every((o) => o.op === "working" || o.op === "agent")) {
         scheduleBoardThumb(b.id);
+        maybeAutoSnapshot(b.id);
         if (isTeamBoard(b.id)) void pushTeamOps(b.id, changed.applied).catch((e) => console.error("[cloud] push", e));
       }
       return send(200, { rev: changed.board.rev, updatedAt: changed.board.updatedAt, stale: changed.stale || Boolean(changed.repaired) });
+    }
+    case "/api/board/versions/save": {
+      const a = z
+        .object({
+          id: z.string().min(1),
+          label: z.string().max(160).optional(),
+          note: z.string().max(1000).optional(),
+          kind: z.enum(["manual", "auto", "agent"]).optional(),
+        })
+        .parse(await json(req));
+      const entry = saveVersion(a.id, { kind: a.kind ?? "manual", label: a.label, note: a.note, by: "You", force: true });
+      return send(200, { entry, versions: listVersions(a.id) });
+    }
+    case "/api/board/versions/update": {
+      const a = z
+        .object({
+          id: z.string().min(1),
+          version: z.string().min(1),
+          label: z.string().max(160).optional(),
+          note: z.string().max(1000).optional(),
+        })
+        .parse(await json(req));
+      const entry = updateVersion(a.id, a.version, { label: a.label, note: a.note });
+      return send(200, { entry, versions: listVersions(a.id) });
+    }
+    case "/api/board/versions/delete": {
+      const a = z.object({ id: z.string().min(1), version: z.string().min(1) }).parse(await json(req));
+      const resDel = deleteVersion(a.id, a.version);
+      return send(200, { ...resDel, versions: listVersions(a.id) });
+    }
+    case "/api/board/versions/restore": {
+      const a = z.object({ id: z.string().min(1), version: z.string().min(1) }).parse(await json(req));
+      const out = restoreVersion(a.id, a.version, { by: "You" });
+      scheduleBoardThumb(a.id, 0);
+      return send(200, { ...out, versions: listVersions(a.id) });
+    }
+    case "/api/board/versions/duplicate": {
+      const a = z.object({ id: z.string().min(1), version: z.string().min(1), name: z.string().max(160).optional() }).parse(await json(req));
+      const created = duplicateVersionAsBoard(a.id, a.version, a.name);
+      scheduleBoardThumb(created.id, 0);
+      return send(200, { board: summarizeBoard(created), id: created.id });
+    }
+    case "/api/board/versions/auto": {
+      const a = z.object({ id: z.string().min(1), idle: z.boolean().optional() }).parse(await json(req));
+      const entry = maybeAutoSnapshot(a.id, { idle: a.idle !== false });
+      return send(200, { entry });
     }
     case "/api/board/boolean": {
       const a = z

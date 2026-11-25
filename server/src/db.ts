@@ -61,6 +61,22 @@ create table if not exists image_generations (
   created_at timestamptz not null default now()
 );
 create index if not exists image_generations_user on image_generations (user_id, created_at desc);
+
+-- Named checkpoints and periodic milestones for team boards.
+create table if not exists board_versions (
+  id text primary key,
+  board_id text not null references boards(id) on delete cascade,
+  rev integer not null,
+  kind text not null default 'manual',
+  label text,
+  note text,
+  by_user text references "user"(id) on delete set null,
+  by_name text not null default 'Member',
+  by_agent text,
+  doc jsonb not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists board_versions_board on board_versions (board_id, created_at desc);
 `;
 
 /** Bring the database up to date: Better Auth's tables, then the server's own. */

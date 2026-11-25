@@ -30,6 +30,7 @@ function useGlide(target, ms = 200) {
 }
 const BENEFITS = [
   ["pointer", "Live editing with cursors"],
+  ["history", "Unlimited version history"],
   ["comment", "Comments from teammates"],
   ["users", "Roles and team boards"],
   ["component", "Shared tokens and components"],

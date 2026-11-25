@@ -163,5 +163,87 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
     return new Response(r.rows[0].bytes, { headers: { "Content-Type": r.rows[0].mime, "Cache-Control": "private, max-age=31536000, immutable" } });
   });
 
+  // Version history for team boards: named checkpoints, previews, and non-destructive restores.
+  app.get("/boards/:id/versions", async (c) => {
+    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
+    const r = await pool.query(
+      `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", created_at as "createdAt" from board_versions where board_id = $1 order by created_at desc limit 120`,
+      [board.id],
+    );
+    return c.json({ versions: r.rows, currentRev: board.rev });
+  });
+
+  app.post("/boards/:id/versions", async (c) => {
+    const u = me(c);
+    const { board } = await boardFor(pool, u.id, c.req.param("id"));
+    const body = z
+      .object({
+        kind: z.enum(["manual", "auto", "agent"]).optional(),
+        label: z.string().trim().max(160).optional(),
+        note: z.string().trim().max(1000).optional(),
+        agent: z.string().max(40).optional(),
+      })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) throw new HttpError(400, "Invalid version metadata.");
+    const vid = newId(12);
+    const kind = body.data.kind ?? "manual";
+    const r = await pool.query(
+      `insert into board_versions (id, board_id, rev, kind, label, note, by_user, by_name, by_agent, doc)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       returning id, rev, kind, label, note, by_name as "by", by_agent as "agent", created_at as "createdAt"`,
+      [vid, board.id, board.rev, kind, body.data.label || null, body.data.note || null, u.id, u.name || u.email, body.data.agent || null, JSON.stringify(board.doc)],
+    );
+    return c.json({ entry: r.rows[0] }, 201);
+  });
+
+  app.get("/boards/:id/versions/:vid", async (c) => {
+    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
+    const r = await pool.query(
+      `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", created_at as "createdAt", doc from board_versions where board_id = $1 and id = $2`,
+      [board.id, c.req.param("vid")],
+    );
+    if (!r.rows[0]) throw new HttpError(404, "That version doesn't exist.");
+    const { doc, ...entry } = r.rows[0];
+    return c.json({ entry, board: doc });
+  });
+
+  app.patch("/boards/:id/versions/:vid", async (c) => {
+    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
+    const body = z.object({ label: z.string().trim().max(160).optional(), note: z.string().trim().max(1000).optional() }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) throw new HttpError(400, "Invalid version update.");
+    const r = await pool.query(
+      `update board_versions set label = coalesce($3, label), note = coalesce($4, note), kind = case when kind = 'auto' then 'manual' else kind end
+       where board_id = $1 and id = $2
+       returning id, rev, kind, label, note, by_name as "by", by_agent as "agent", created_at as "createdAt"`,
+      [board.id, c.req.param("vid"), body.data.label ?? null, body.data.note ?? null],
+    );
+    if (!r.rows[0]) throw new HttpError(404, "That version doesn't exist.");
+    return c.json({ entry: r.rows[0] });
+  });
+
+  app.delete("/boards/:id/versions/:vid", async (c) => {
+    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
+    const r = await pool.query(`delete from board_versions where board_id = $1 and id = $2 returning id`, [board.id, c.req.param("vid")]);
+    if (!r.rows[0]) throw new HttpError(404, "That version doesn't exist.");
+    return c.json({ deleted: r.rows[0].id });
+  });
+
+  app.post("/boards/:id/versions/:vid/restore", async (c) => {
+    const u = me(c);
+    const { board } = await boardFor(pool, u.id, c.req.param("id"));
+    const vr = await pool.query(`select id, label, rev, doc from board_versions where board_id = $1 and id = $2`, [board.id, c.req.param("vid")]);
+    if (!vr.rows[0]) throw new HttpError(404, "That version doesn't exist.");
+    const snap = vr.rows[0].doc as Board;
+    const backupId = newId(12);
+    await pool.query(
+      `insert into board_versions (id, board_id, rev, kind, label, by_user, by_name, doc) values ($1, $2, $3, 'restore', $4, $5, $6, $7)`,
+      [backupId, board.id, board.rev, `Before restoring ${vr.rows[0].label || `v${vr.rows[0].rev}`}`, u.id, u.name || u.email, JSON.stringify(board.doc)],
+    );
+    const nextRev = board.rev + 1;
+    const nextDoc: Board = { ...board.doc, pages: snap.pages, nodes: snap.nodes, tokens: snap.tokens ?? [], fonts: snap.fonts, shaders: snap.shaders, rev: nextRev, updatedAt: new Date().toISOString() };
+    await pool.query(`update boards set rev = $2, doc = $3, updated_at = now() where id = $1`, [board.id, nextRev, JSON.stringify(nextDoc)]);
+    return c.json({ board: nextDoc, rev: nextRev });
+  });
+
   return app;
 }

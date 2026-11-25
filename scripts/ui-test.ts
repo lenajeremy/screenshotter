@@ -4527,6 +4527,82 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
           afterBool,
         });
   },
+  async "version history: save checkpoint, preview read-only, copy from version, restore with backup, and dark/light audit"(page) {
+    const t = await openTestBoard(page);
+    const rowId = t.byName("Row One");
+    // 1. Open Version History from topbar History button and save a named checkpoint ("Initial layout")
+    await page.click('[data-history-btn="1"]');
+    await page.waitForSelector(".bd-vh");
+    await page.click('[data-vh-add="1"]');
+    await page.fill('[data-vh-title="1"]', "Initial layout");
+    await page.fill('[data-vh-note="1"]', "Clean baseline before hero experiment");
+    await page.click('[data-vh-save="1"]');
+    await page.waitForSelector('[data-vh-item]');
+    await page.waitForTimeout(200);
+    const cp1Id = await S(page, () => document.querySelector("[data-vh-item]")?.getAttribute("data-vh-item") ?? "");
+
+    // 2. Make an edit on the live board (change Row One's background color)
+    await S(page, async (id: string) => {
+      const bs = await import("/ui/board-state.js" as string);
+      bs.commit([{ op: "set", id, style: { backgroundColor: "#ef4444" } }], { label: "Red test" });
+    }, rowId);
+    await page.waitForTimeout(350);
+    const liveColorAfterEdit = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).node(id)?.style?.backgroundColor ?? "", rowId);
+
+    // 3. Click "Initial layout" in Version History -> enters read-only preview mode!
+    await page.click(`[data-vh-item="${cp1Id}"]`);
+    await page.waitForSelector(".bd-ver-banner");
+    await page.waitForTimeout(200);
+    const previewColor = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).node(id)?.style?.backgroundColor ?? "", rowId);
+    const dockHiddenInPreview = await S(page, () => !document.querySelector(".bd-dock"));
+    // Attempting a commit while previewing must be blocked!
+    const blockedEdit = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).commit([{ op: "set", id, style: { backgroundColor: "#00ff00" } }]) === false, rowId);
+    // Let the read-only toast settle past its 240ms entrance animation before auditing & screenshotting
+    await page.waitForTimeout(320);
+    // Capture dark & light screenshots and audit contrast!
+    await picture(page, "version-history-dark");
+    const darkAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "version-history-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    // 4. Click Restore on the floating preview banner -> restores Initial layout & auto-backs up Red state!
+    await page.click('[data-ver-restore="1"]');
+    await page.waitForTimeout(450);
+    const afterRestore = await S(page, async (id: string) => {
+      const bs = await import("/ui/board-state.js" as string);
+      return {
+        previewGone: !bs.B.versionPreview,
+        color: bs.node(id)?.style?.backgroundColor ?? "",
+        rows: document.querySelectorAll("[data-vh-item]").length,
+      };
+    }, rowId);
+
+    // Close history panel cleanly
+    await page.click('[data-vh-close="1"]');
+    await page.waitForTimeout(150);
+    const historyClosed = await S(page, () => !document.querySelector(".bd-vh"));
+    boards.deleteBoard(t.id);
+
+    const ok =
+      Boolean(cp1Id) &&
+      liveColorAfterEdit === "#ef4444" &&
+      previewColor !== "#ef4444" &&
+      dockHiddenInPreview &&
+      blockedEdit &&
+      darkAudit.length === 0 &&
+      lightAudit.length === 0 &&
+      afterRestore.previewGone &&
+      afterRestore.color !== "#ef4444" &&
+      afterRestore.rows >= 3 &&
+      historyClosed;
+    return ok
+      ? "ok"
+      : JSON.stringify({ cp1Id, liveColorAfterEdit, previewColor, dockHiddenInPreview, blockedEdit, darkAudit, lightAudit, afterRestore, historyClosed });
+  },
 };
 
 const engines = { chromium, webkit } as const;

@@ -10,6 +10,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { libraryFolder } from "../util/files.js";
 import { getBoard } from "../board/store.js";
+import { saveVersion } from "../board/versions.js";
 import { AGENTS, type AgentId, commandFor, findBin, readLine, toolLabel } from "./agents.js";
 
 export type Part = { kind: "text"; id: string; text: string } | { kind: "tool"; id: string; label: string; name: string };
@@ -224,6 +225,10 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
   let err = "";
   let lastWarn = "";
   let ended = false;
+  let startRev = 0;
+  try {
+    startRev = getBoard(t.board).rev;
+  } catch {}
   const changed = () => {
     if (l.deleted) return;
     t.rev++;
@@ -239,6 +244,21 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
     if (error) reply.error = error;
     reply.endedAt = now();
     changed();
+    // Automatically save a version milestone whenever an agent turn modified the board!
+    if (status === "done") {
+      try {
+        const curBoard = getBoard(t.board);
+        if (curBoard.rev > startRev) {
+          const snippet = o.prompt.replace(/\s+/g, " ").trim().slice(0, 56);
+          saveVersion(t.board, {
+            kind: "agent",
+            label: snippet || `${AGENTS[t.agent].label} changes`,
+            by: AGENTS[t.agent].label,
+            agent: t.agent,
+          });
+        }
+      } catch {}
+    }
     const cur = live.get(t.id);
     if (cur) {
       clearTimeout(cur.saveTimer);

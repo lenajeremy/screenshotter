@@ -66,6 +66,7 @@ import { SHADER_PRESETS, cleanShaderCode, cleanShaderParams, cleanShaderSpec, pa
 import { EFFECT_TYPES, cleanEffects, defaultEffect, effectsCatalog } from "./core.js";
 import { compileShaders, errorWords } from "./shader-check.js";
 import { runBooleanOp, type BooleanOp } from "./boolean.js";
+import { listVersions, restoreVersion, saveVersion } from "./versions.js";
 import { applyTransformCss, extractNodePathInBox, normalizePath, pointsToSvgPath, type RectBox } from "./vector-path.js";
 import { generateCloudImage, type CloudImageAspect } from "../cloud/client.js";
 import { ensureDir, timestamp } from "../util/files.js";
@@ -100,7 +101,8 @@ export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's b
 - Screenshotter's own assets work here too: <img src="sticker:heart"> or "art:squiggle" for its stickers and illustrations; board_edit shape for its arrows, badges, laurels, ratings and sticky notes; board_edit device to show a screenshot, or one of the board's artboards, in Apple's device frame. Blur and filters are CSS (filter, backdrop-filter).
 - Sticky notes: board_edit shape with type "note" puts a handwritten note on the page, signed with your name. Leave one beside the work to say what you're doing or why ("Three hero variations below. B keeps the photo."), in a sentence or two. A note is a layer on the board, not a comment, and it stays until someone moves or deletes it: take yours away when it no longer applies. Answer the person's comments with board_comment, never with a note.
 - Shaders: live graphics drawn by the GPU (WebGL fragment shaders), as a frame's fill: a moving hero backdrop, a texture, or a finish laid over a picture. Any frame can have one, drawn over its CSS fills and behind its layers, so a shader frame lays out like any frame (a grid cell, an item in a stack) and holds words and pictures over its shader. Built-in presets: ${SHADER_PRESETS.map((p) => p.id).join(", ")} (film-grain is see-through: as a fill it blends as Overlay with the frame's fills under it, a photo say). In HTML: <section data-shader="aurora" data-params='{"intensity":1.3}' style="display:flex;flex-direction:column;justify-content:center;padding:64px;height:560px;border-radius:24px"><h1 style="color:#fff">…</h1></section>, or one with nothing in it as a layer of its own (<div data-shader="mesh-gradient" style="width:400px;height:300px"></div>; <canvas data-shader="…"> works too); data-blend="overlay" mixes it with the frame's own fills. board_edit { do: "shader", id: aFrame, preset: "mesh-gradient", params: { color1: "var(--brand)", warp: 1.2 } } gives a frame one (or changes it; remove: true takes it away); without id it adds a new frame with one (into, width, height). board_read what "shaders" lists every preset's params (numbers with their ranges, colours, choices). It plays on the canvas and in Preview; board_screenshot and exports show it frozen at its time (time / data-time, in seconds): pick a moment that looks good. Writing your own: board_edit { do: "shader", code } or <canvas data-shader="custom"><script type="x-shader/x-fragment">…</script></canvas>. It's GLSL ES 1.00 (or "#version 300 es" first): a main() that sets gl_FragColor (Shadertoy's mainImage, iTime and iResolution work too), given uniform float uTime (seconds), vec2 uRes (the size drawn, in pixels) and float uPx (pixels per design pixel: gl_FragCoord.xy / uPx is in the design's px); precision is set for you. Declare each parameter as a uniform with a comment and the person gets a slider, a colour picker (with the board's tokens) or a choice for it: "uniform float uWarp; // @param 0..2 = 1", "uniform float uSpacing; // @param 4..40 = 12 px" (a length in design px, given to you in drawn px), "uniform vec3 uTint; // @color = #ff5a1f", "uniform int uMode; // @choice soft|hard = soft"; its key in params is its name without the u (warp, tint). Your code is compiled as you write it and errors come back with their line numbers: fix them and send the code again (until then the layer shows the error). savePreset keeps a good one on the board to place again by name. Keep shaders light (a few noise octaves, short loops): one too slow to play is stopped at its still and says so.
-- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Screenshotter)", with the board's and the comment's ids and the layers it's on. The person usually sends several at once, as one numbered list: make every change it asks for with the tools above, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.`;
+- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Screenshotter)", with the board's and the comment's ids and the layers it's on. The person usually sends several at once, as one numbered list: make every change it asks for with the tools above, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
+- Version history: board_read with what: "versions" lists named checkpoints, auto-saves, and agent milestones on the board. Call board_edit { do: "checkpoint", label, note } before major redesigns so the person can compare or revert cleanly, or board_edit { do: "restore", version } to non-destructively restore an earlier version (automatically backs up the current state first).`;
 
 const BoardRef = z.string().describe("The board's id (from board_list or board_create) or its name; \"scratchpad\" is the person's scratchpad.");
 
@@ -364,6 +366,15 @@ const ChangeSchema = z.discriminatedUnion("do", [
     rotateBy: z.number().optional().describe("Add relative rotation in degrees (e.g. 90, -90)."),
     flip: z.enum(["x", "y"]).optional().describe("Flip horizontally (x) or vertically (y)."),
   }),
+  z.object({
+    do: z.literal("checkpoint"),
+    label: z.string().max(160).optional().describe('Short title for this version checkpoint (e.g. "Before hero redesign").'),
+    note: z.string().max(1000).optional().describe("Optional longer description of what changed."),
+  }),
+  z.object({
+    do: z.literal("restore"),
+    version: z.string().describe("Version id (from board_read what: \"versions\") to non-destructively restore. Current state is backed up automatically first."),
+  }),
   z.object({ do: z.literal("detach"), id: z.string().describe("A copy of a component, to make ordinary layers.") }),
   z.object({ do: z.literal("reset"), id: z.string().describe("A copy (or a layer in one) to make match its component again.") }),
 ]);
@@ -557,10 +568,10 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Read a board",
       description:
-        "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id on every element), \"tokens\", \"shaders\" (the shader presets, built in and the board's own, with their params), or \"effects\" (all 16 optical & layer effects with their parameters).",
+        "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id on every element), \"tokens\", \"shaders\" (the shader presets, built in and the board's own, with their params), \"effects\" (all 16 optical & layer effects with their parameters), or \"versions\" (saved version checkpoints, auto-saves, and agent milestones).",
       inputSchema: {
         board: BoardRef,
-        what: z.enum(["overview", "tree", "html", "tokens", "shaders", "effects"]).optional(),
+        what: z.enum(["overview", "tree", "html", "tokens", "shaders", "effects", "versions"]).optional(),
         node: z.string().optional().describe("A layer's id, for tree and html. Default: every artboard on the page."),
         page: z.string().optional().describe("A page's id. Default: the first page."),
         depth: z.number().int().min(1).max(20).optional().describe("How many levels the tree goes down. Default 4."),
@@ -580,6 +591,7 @@ export function registerBoardTools(server: McpServer) {
           return [text({ id: b.id, name: b.name, rev: b.rev, pages: s.pages, tokens: b.tokens, ...(b.shaders?.length ? { shaderPresets: b.shaders.map((x) => x.name) } : {}), layers: s.layers, editedAt: b.updatedAt, lastEditBy: b.by })];
         }
         if (what === "tokens") return [text(b.tokens.length ? b.tokens : "No tokens yet. Add one with board_edit { do: \"token\", name, value }.")];
+        if (what === "versions") return [text({ currentRev: b.rev, versions: listVersions(b.id) })];
         if (what === "effects") return [text(`Optical & layer effects (board_edit { do: "effects", id, add: { type: "glass", ... } }, or <div data-glass> / <div data-effects='[...]'>):\n${effectsCatalog()}`)];
         if (what === "shaders") return [text(`Shader presets (board_edit { do: "shader", preset, params }, or <div data-shader="…" data-params='{…}'>). Each param: its range and default, or "colour", or its words.\n${shaderCatalog(b.shaders ?? [])}\n\nOptical & layer effects (board_edit { do: "effects", id, add: { type: "glass", ... } }, or <div data-glass> / <div data-effects='[...]'>):\n${effectsCatalog()}`)];
         if (what === "html") return [text(ids.map((id) => nodeHtml(b, id, { ids: true })).join("\n\n") || "The page is empty.")];
@@ -720,7 +732,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Change layers on a board",
       description:
-        "Change a board in one go: a list of `changes`, applied together (the person can undo them as one step). Each is one of: style (set CSS on layers; null removes a property), text (a text layer's words, or an SVG <text>'s), path (create or update an editable vector path from SVG `d` or structured Bezier `points` with automatic viewBox fitting, or `convert` a frame/shape into an editable vector path), boolean (PathKit union, subtract, intersect, or exclude on 2+ shapes/frames/vectors), transform (rotate or flip layers cleanly), vector (SVG attributes of a vector's parts: fill, stroke, d, stroke-linecap, stroke-linejoin, fill-rule…), scale (layers bigger or smaller with everything in them, type, padding, gaps, corners, borders and shadows too, as Figma's Scale tool does), split / flatten (a vector into a layer for each part, and back), rename, delete, duplicate, move, visibility, lock, image, artboard, page, token, shape, component, copy, detach, reset, mask, shader (live GPU WebGL fragment shader fill), effects (16 live optical/layer effects such as glass, bloom, bokeh-blur, warp, crt-screen, chromatic-metal). Layers inside a copy can be restyled, retyped or hidden, not added, moved or deleted. Returns what each change did.",
+        "Change a board in one go: a list of `changes`, applied together (the person can undo them as one step). Each is one of: style (set CSS on layers; null removes a property), text (a text layer's words, or an SVG <text>'s), path (create or update an editable vector path from SVG `d` or structured Bezier `points` with automatic viewBox fitting, or `convert` a frame/shape into an editable vector path), boolean (PathKit union, subtract, intersect, or exclude on 2+ shapes/frames/vectors), transform (rotate or flip layers cleanly), checkpoint / restore (save a named version history milestone, or non-destructively restore a prior version), vector (SVG attributes of a vector's parts: fill, stroke, d, stroke-linecap, stroke-linejoin, fill-rule…), scale (layers bigger or smaller with everything in them, type, padding, gaps, corners, borders and shadows too, as Figma's Scale tool does), split / flatten (a vector into a layer for each part, and back), rename, delete, duplicate, move, visibility, lock, image, artboard, page, token, shape, component, copy, detach, reset, mask, shader (live GPU WebGL fragment shader fill), effects (16 live optical/layer effects such as glass, bloom, bokeh-blur, warp, crt-screen, chromatic-metal). Layers inside a copy can be restyled, retyped or hidden, not added, moved or deleted. Returns what each change did.",
       inputSchema: { board: BoardRef, changes: z.array(ChangeSchema).min(1).max(200) },
     },
     (a) =>
@@ -1202,6 +1214,37 @@ export function registerBoardTools(server: McpServer) {
               results.push({ transformed: c.ids.length });
               break;
             }
+            case "checkpoint": {
+              // Flush any earlier ops in this batch to disk first so the checkpoint captures them!
+              if (ops.length) {
+                const saved = changeBoard(b.id, ops.splice(0), "agent");
+                b = saved.board;
+                applied = 0;
+              }
+              const me = await whoAmI();
+              const entry = saveVersion(b.id, {
+                kind: "manual",
+                label: c.label || `${me.name} checkpoint`,
+                note: c.note,
+                by: me.name,
+                agent: me.kind,
+                force: true,
+              });
+              results.push({ checkpoint: entry.id, rev: entry.rev, label: entry.label });
+              break;
+            }
+            case "restore": {
+              if (ops.length) {
+                const saved = changeBoard(b.id, ops.splice(0), "agent");
+                b = saved.board;
+                applied = 0;
+              }
+              const me = await whoAmI();
+              const out = restoreVersion(b.id, c.version, { by: me.name });
+              b = out.board;
+              results.push({ restored: c.version, rev: out.board.rev, backup: out.backup?.id ?? null });
+              break;
+            }
             case "detach":
               need(c.id);
               if (!b.nodes[c.id].instanceOf) throw new Error(`${b.nodes[c.id].name} isn't a copy of a component.`);
@@ -1221,8 +1264,8 @@ export function registerBoardTools(server: McpServer) {
             applied = ops.length;
           }
         }
-        const changed = changeBoard(b.id, ops, "agent");
-        changeBoard(b.id, workingOps(changed.board, touched, await whoAmI()), "agent");
+        const changed = ops.length ? changeBoard(b.id, ops, "agent") : { board: b };
+        if (touched.length) changeBoard(b.id, workingOps(changed.board, touched, await whoAmI()), "agent");
         return [text({ results, rev: changed.board.rev, photos: photos.length ? [...new Set(photos)] : undefined, warnings: photoWarnings.length ? photoWarnings : undefined })];
       }),
   );

@@ -9,6 +9,7 @@ import path from "node:path";
 import { ensureDir, resolveUserPath } from "../util/files.js";
 import { libraryFolder } from "../util/files.js";
 import { applyOps, emptyBoard, expandOps, mapCssUrls, mapSvgImages, newId, pxValue, reconcileOps, sizeWord, svgImageAttrs, upgradeBoard, type Board, type BoardNode, type Op } from "./core.js";
+import { deleteBoardHistory } from "./versions.js";
 
 const dir = () => ensureDir(path.join(libraryFolder(), ".studio", "boards"));
 export const boardFile = (id: string) => path.join(dir(), `${id}.json`);
@@ -430,6 +431,7 @@ export function deleteBoard(id: unknown) {
   });
   clearSyncMeta(id);
   rmSync(commentsFile(id), { force: true });
+  deleteBoardHistory(id);
 }
 
 /** A board's comments live beside it (comments/<id>.json), apart from the design and its undo. */
