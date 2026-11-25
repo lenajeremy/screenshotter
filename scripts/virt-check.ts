@@ -27,6 +27,7 @@ const env = {
   SCREENSHOTTER_CACHE_DIR: path.join(tmp, "cache"),
   SCREENSHOTTER_AGENTMAN_SOCKET: path.join(tmp, "none.sock"),
   SCREENSHOTTER_NO_KEYCHAIN: "1",
+  SCREENSHOTTER_NO_ACCOUNT: "1",
   SCREENSHOTTER_CHROME_PATH: chromium.executablePath(),
 };
 Object.assign(process.env, env);

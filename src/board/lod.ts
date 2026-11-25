@@ -21,11 +21,14 @@ import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, mapCssUrls, nodeHtml, 
 import { effectsScript, maskFontsFor, shaderScript } from "./render.js";
 import { getBoard } from "./store.js";
 
-const LOD_VERSION = "v1";
-const LOD_BUCKETS = [512, 768];
-const MAX_BATCH = 24;
+const LOD_VERSION = "v2";
+const LOD_BUCKETS = [256, 512, 768];
 const MAX_WORKERS = 2;
 const COALESCE_MS = 25;
+
+const maxLongForEdge = (edge: number) => (edge <= 256 ? 768 : edge <= 512 ? 1536 : 3072);
+const maxBatchForEdge = (edge: number) => (edge <= 256 ? 24 : edge <= 512 ? 16 : 12);
+const maxRowWForEdge = (edge: number) => (edge <= 256 ? 3200 : edge <= 512 ? 4000 : 4800);
 
 export function normalizeLodEdge(w: number | undefined): number {
   const n = Number(w) || 768;
@@ -183,7 +186,7 @@ export function ensureLodFile(boardId: string, rootId: string, requestedHash?: s
 export async function warmLodBatch(boardId: string, roots: string[], maxEdge = 768): Promise<Record<string, LodMeta>> {
   const edge = normalizeLodEdge(maxEdge);
   const board = getBoard(boardId);
-  const list = roots.slice(0, MAX_BATCH);
+  const list = roots.slice(0, 24);
   await Promise.all(list.map((rootId) => enqueueLod(board, rootId, edge)));
   return lodStatus(board, list, edge);
 }
@@ -194,8 +197,9 @@ async function runWorker() {
   try {
     while (pending.length) {
       const first = pending[0];
+      const limit = maxBatchForEdge(first.maxEdge);
       const batch: PendingJob[] = [];
-      for (let i = 0; i < pending.length && batch.length < MAX_BATCH; ) {
+      for (let i = 0; i < pending.length && batch.length < limit; ) {
         if (pending[i].boardId === first.boardId && pending[i].maxEdge === first.maxEdge) {
           batch.push(pending.splice(i, 1)[0]);
         } else {
@@ -307,44 +311,52 @@ async function renderBatch(batch: PendingJob[]) {
     });
     await page.evaluate("(async () => { if (window.BoardShaders) await BoardShaders.ready(); if (window.BoardEffects) await BoardEffects.ready(); })()");
 
-    // Pack scaled slots into a compact 2D grid (<= 3200px wide, well under Chromium's 16,384px
-    // GPU texture height limit) so none of the 24 slots ever clip out of bounds.
-    const layout = await page.evaluate((edge: number) => {
-      const MAX_ROW_W = 3200;
-      const GAP = 16;
-      const out: Array<{ hash: string; width: number; height: number; sw: number; sh: number; x: number; y: number }> = [];
-      let x = 0;
-      let y = 0;
-      let rowH = 0;
-      let maxW = 100;
-      for (const slot of Array.from(document.querySelectorAll<HTMLElement>(".lod-slot"))) {
-        const inner = slot.firstElementChild as HTMLElement | null;
-        const art = inner?.firstElementChild as HTMLElement | null;
-        if (!inner || !art) continue;
-        const r = art.getBoundingClientRect();
-        const width = Math.round(r.width * 100) / 100;
-        const height = Math.round(r.height * 100) / 100;
-        if (width < 0.5 || height < 0.5) continue;
-        const s = Math.min(1, edge / Math.max(width, height));
-        const sw = Math.max(1, Math.round(width * s));
-        const sh = Math.max(1, Math.round(height * s));
-        if (x > 0 && x + sw > MAX_ROW_W) {
-          x = 0;
-          y += rowH + GAP;
-          rowH = 0;
+    // Pack scaled slots into a compact 2D grid (always well under Chromium's 16,384px GPU texture
+    // limit). Scale artboards by their shorter edge up to `edge`, capping long edge per tier so
+    // overview LODs (w=256, maxLong=768) keep GPU RAM tiny across 160+ artboards while mid-zoom
+    // LODs (w=768, maxLong=3072) keep tall 1440×5500 web pages Retina-crisp through ~36% zoom.
+    const layout = await page.evaluate(
+      (edge: number, maxLong: number, maxRowW: number) => {
+        const GAP = 16;
+        const out: Array<{ hash: string; width: number; height: number; sw: number; sh: number; x: number; y: number }> = [];
+        let x = 0;
+        let y = 0;
+        let rowH = 0;
+        let maxW = 100;
+        for (const slot of Array.from(document.querySelectorAll<HTMLElement>(".lod-slot"))) {
+          const inner = slot.firstElementChild as HTMLElement | null;
+          const art = inner?.firstElementChild as HTMLElement | null;
+          if (!inner || !art) continue;
+          const r = art.getBoundingClientRect();
+          const width = Math.round(r.width * 100) / 100;
+          const height = Math.round(r.height * 100) / 100;
+          if (width < 0.5 || height < 0.5) continue;
+          const shortEdge = Math.min(width, height);
+          const longEdge = Math.max(width, height);
+          const s = Math.min(1, edge / shortEdge, maxLong / longEdge);
+          const sw = Math.max(1, Math.round(width * s));
+          const sh = Math.max(1, Math.round(height * s));
+          if (x > 0 && x + sw > maxRowW) {
+            x = 0;
+            y += rowH + GAP;
+            rowH = 0;
+          }
+          slot.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${sw}px;height:${sh}px;overflow:hidden`;
+          inner.style.cssText = `transform-origin:0 0;transform:scale(${s});width:${width}px;height:${height}px`;
+          out.push({ hash: slot.dataset.lodHash!, width, height, sw, sh, x, y });
+          x += sw + GAP;
+          maxW = Math.max(maxW, x);
+          rowH = Math.max(rowH, sh);
         }
-        slot.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${sw}px;height:${sh}px;overflow:hidden`;
-        inner.style.cssText = `transform-origin:0 0;transform:scale(${s});width:${width}px;height:${height}px`;
-        out.push({ hash: slot.dataset.lodHash!, width, height, sw, sh, x, y });
-        x += sw + GAP;
-        maxW = Math.max(maxW, x);
-        rowH = Math.max(rowH, sh);
-      }
-      const totalH = Math.max(100, y + rowH + GAP);
-      document.body.style.minWidth = `${maxW}px`;
-      document.body.style.minHeight = `${totalH}px`;
-      return { items: out, maxW, totalH };
-    }, maxEdge);
+        const totalH = Math.max(100, y + rowH + GAP);
+        document.body.style.minWidth = `${maxW}px`;
+        document.body.style.minHeight = `${totalH}px`;
+        return { items: out, maxW, totalH };
+      },
+      maxEdge,
+      maxLongForEdge(maxEdge),
+      maxRowWForEdge(maxEdge),
+    );
 
     // Resize viewport to encompass the compact 2D grid (always <= 3200x4800) so all clips capture cleanly.
     await page.setViewport({ width: Math.ceil(layout.maxW), height: Math.ceil(layout.totalH), deviceScaleFactor: 1 });

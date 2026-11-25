@@ -983,6 +983,8 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
    explode large blurred/masked artboards into hundreds of RenderPasses on every frame). */
 .bd-camera { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .bd-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+/* Isolate style & layout per root artboard so mounting/unmounting one artboard never forces Blink to re-layout siblings. */
+.bd-world > [data-bid] { contain: layout style; }
 /* Pixel grid at high zoom (800%+), pure CSS, updated in applyView without Preact redraws. */
 .bd-pxgrid { position: absolute; inset: 0; pointer-events: none; z-index: 1; display: none; background-image: linear-gradient(to right, rgb(var(--ink) / 0.1) 1px, transparent 1px), linear-gradient(to bottom, rgb(var(--ink) / 0.1) 1px, transparent 1px); }
 .bd-world, .bd-world * { box-sizing: border-box; }

@@ -275,24 +275,45 @@ function measureRoots() {
 // Transitions are deferred until gestures settle (with generous viewport & zoom hysteresis) so
 // panning and pinching never pay DOM mount/unmount costs mid-frame.
 
-const LOD_MAX_EDGE = 768;
-const LOD_ENTER_PX = 640;
-const LOD_LEAVE_PX = 768;
+const LOD_LOW_EDGE = 256;
+const LOD_LOW_LONG = 768;
+const LOD_HIGH_EDGE = 768;
+const LOD_HIGH_LONG = 3072;
+const LOD_LOW_ENTER_RATIO = 1.15;
+const LOD_LOW_LEAVE_RATIO = 1.38;
+const LOD_ENTER_RATIO = 1.45;
+const LOD_LEAVE_RATIO = 1.75;
+const LOD_MAX_ZOOM_ENTER = 0.36;
+const LOD_MAX_ZOOM_LEAVE = 0.42;
 const LOD_MIN_DESCENDANTS = 12;
-const COLD_LIVE_NODE_BUDGET = 4500;
-const VIRT_ENTER_PAD = 0.85;
-const VIRT_LEAVE_PAD = 1.45;
+const COLD_LIVE_NODE_BUDGET = 3600;
+const VIRT_ENTER_PAD = 0.35;
+const VIRT_LEAVE_PAD = 0.70;
 
 /** Measured world boxes of root artboards, kept across virtual/LOD transitions. */
 const knownRootBoxes = new Map();
-/** Server LOD metadata + client decode status per root artboard. */
-const lodEntries = new Map();
+/** Two-tier server LOD metadata + client decode status: edge (256 | 768) -> Map<rootId, entry>. */
+const lodTiers = new Map([
+  [LOD_LOW_EDGE, new Map()],
+  [LOD_HIGH_EDGE, new Map()],
+]);
+const lodSyncedTiers = new Set();
+const lodTierGen = new Map([
+  [LOD_LOW_EDGE, 0],
+  [LOD_HIGH_EDGE, 0],
+]);
 /** Current display mode per root artboard: "live" | "lod" | "virtual". */
 const rootModes = new Map();
+/** Active LOD tier edge (256 | 768) per root artboard when in "lod" mode. */
+const rootLodEdge = new Map();
 /** Roots explicitly pinned live (e.g. double-clicked while in LOD, or targeted by fit()). */
 const forceLiveRoots = new Set();
 const lodWarmQueue = [];
+const lodDecodeQueue = [];
+const decodedLodUrls = new Set();
 let lodWarmInFlight = 0;
+let lodDecodeInFlight = 0;
+let lodDecodeFlushSoon = 0;
 let lodMetaGen = 0;
 let lodMetaSoon = 0;
 let virtSoon = 0;
@@ -300,6 +321,16 @@ let lastReconcileView = null;
 let lastCatchupAt = 0;
 let virtListener = null;
 let virtPageKey = "";
+
+const lodEntry = (id, edge) => lodTiers.get(edge)?.get(id);
+function bestDecodedLodUrl(board, id, preferEdge) {
+  const first = lodEntry(id, preferEdge);
+  if (isFreshLod(board, id, first) && first.decoded) return first.url;
+  const fallbackEdge = preferEdge === LOD_HIGH_EDGE ? LOD_LOW_EDGE : LOD_HIGH_EDGE;
+  const fallback = lodEntry(id, fallbackEdge);
+  if (isFreshLod(board, id, fallback) && fallback.decoded) return fallback.url;
+  return "";
+}
 
 /** Read-only virtualization & LOD telemetry for diagnostics and tests. */
 export const virtStats = { active: false, totalRoots: 0, live: 0, lod: 0, virtual: 0, totalNodes: 0, liveNodes: 0 };
@@ -349,7 +380,7 @@ function rootBoxOf(board, id) {
   if (known && known.width > 0 && known.height > 0) {
     return { x: lx ?? known.x, y: ty ?? known.y, width: known.width, height: known.height, exact: true };
   }
-  const lod = lodEntries.get(id);
+  const lod = lodEntry(id, LOD_HIGH_EDGE) ?? lodEntry(id, LOD_LOW_EDGE);
   if (lod && lod.width > 0 && lod.height > 0) {
     return { x: lx ?? 0, y: ty ?? 0, width: lod.width, height: lod.height, exact: true };
   }
@@ -366,12 +397,16 @@ function rootBoxOf(board, id) {
 function resetVirtualization() {
   clearTimeout(lodMetaSoon);
   clearTimeout(virtSoon);
+  clearTimeout(lodDecodeFlushSoon);
   lodMetaGen++;
   knownRootBoxes.clear();
-  lodEntries.clear();
+  for (const m of lodTiers.values()) m.clear();
+  lodSyncedTiers.clear();
   rootModes.clear();
+  rootLodEdge.clear();
   forceLiveRoots.clear();
   lodWarmQueue.length = 0;
+  lodDecodeQueue.length = 0;
   lastReconcileView = null;
   pageVirtCache = null;
   virtPageKey = "";
@@ -383,19 +418,75 @@ function isFreshLod(board, id, entry) {
   return Boolean(n && entry.nodeRef === n && entry.tokensRef === board.tokens && entry.fontsRef === board.fonts && entry.shadersRef === board.shaders);
 }
 
-function applyLodMetaItems(snapBoard, items) {
+/** Pre-decode ready LOD WebPs off-DOM so mounting LodRoot never stalls Blink's paint/upload thread. */
+function queueLodDecode(entry) {
+  if (!entry || !entry.ready || !entry.url || entry.decoded || entry.decoding) return;
+  if (decodedLodUrls.has(entry.url)) {
+    entry.decoded = true;
+    return;
+  }
+  entry.decoding = true;
+  lodDecodeQueue.push(entry);
+  pumpLodDecode();
+}
+
+function scheduleDecodeFlush() {
+  if (lodDecodeFlushSoon) return;
+  lodDecodeFlushSoon = setTimeout(() => {
+    lodDecodeFlushSoon = 0;
+    if (performance.now() >= gestureUntil && !B.dragging) reconcileArtboardModes();
+    else {
+      clearTimeout(virtSoon);
+      virtSoon = setTimeout(() => reconcileArtboardModes(), 190);
+    }
+  }, 36);
+}
+
+function pumpLodDecode() {
+  while (lodDecodeInFlight < 4 && lodDecodeQueue.length) {
+    const entry = lodDecodeQueue.shift();
+    if (!entry || !entry.url || entry.decoded) continue;
+    const url = entry.url;
+    const gen = lodMetaGen;
+    lodDecodeInFlight++;
+    const im = new Image();
+    im.decoding = "async";
+    const finish = (ok) => {
+      lodDecodeInFlight--;
+      entry.decoding = false;
+      if (ok) {
+        decodedLodUrls.add(url);
+        entry.decoded = true;
+        if (gen === lodMetaGen) scheduleDecodeFlush();
+      }
+      pumpLodDecode();
+    };
+    im.onload = () => (im.decode ? im.decode().then(() => finish(true), () => finish(true)) : finish(true));
+    im.onerror = () => finish(false);
+    im.src = url;
+  }
+}
+
+function applyLodMetaItems(snapBoard, edge, items) {
+  const map = lodTiers.get(edge);
+  if (!map) return false;
   let updated = false;
   for (const [id, item] of Object.entries(items ?? {})) {
     const n = snapBoard.nodes[id];
     if (!n) continue;
-    const prev = lodEntries.get(id);
+    const prev = map.get(id);
     const sameHash = prev && prev.hash === item.hash;
+    const ready = Boolean(item.ready || (sameHash && prev.ready));
+    const decoded = Boolean(ready && (decodedLodUrls.has(item.url) || (sameHash && prev.decoded)));
     const next = {
       hash: item.hash,
       url: item.url,
+      edge,
       width: item.width ?? (sameHash ? prev.width : 0),
       height: item.height ?? (sameHash ? prev.height : 0),
-      ready: Boolean(item.ready || (sameHash && prev.ready)),
+      ready,
+      decoded,
+      decoding: Boolean(sameHash && prev.decoding && !decoded),
       warming: Boolean(sameHash && prev.warming && !item.ready),
       failed: false,
       nodeRef: n,
@@ -403,31 +494,36 @@ function applyLodMetaItems(snapBoard, items) {
       fontsRef: snapBoard.fonts,
       shadersRef: snapBoard.shaders,
     };
-    lodEntries.set(id, next);
+    map.set(id, next);
     if (next.width > 0 && next.height > 0 && !knownRootBoxes.has(id)) {
       knownRootBoxes.set(id, { x: pxValue(n.style?.left) ?? 0, y: pxValue(n.style?.top) ?? 0, width: next.width, height: next.height, nodeRef: n });
       updated = true;
     }
-    if (!sameHash || next.ready !== Boolean(prev?.ready)) updated = true;
+    if (ready && !decoded) queueLodDecode(next);
+    if (!sameHash || next.ready !== Boolean(prev?.ready) || next.decoded !== Boolean(prev?.decoded)) updated = true;
   }
   return updated;
 }
 
-function syncLodMeta(board, page) {
-  if (!board || !page) return;
+function syncLodMeta(board, page, edge, force = false) {
+  if (!board || !page || !lodTiers.has(edge)) return;
   const info = getPageVirtInfo(board, page);
   if (!info.active) return;
+  if (!force && lodSyncedTiers.has(edge)) return;
   const roots = page.children.filter((id) => {
     const n = board.nodes[id];
     return n && !n.hidden && n.type === "frame" && (info.descCount.get(id) ?? 0) >= LOD_MIN_DESCENDANTS;
   });
   if (!roots.length) return;
-  const gen = ++lodMetaGen;
+  lodSyncedTiers.add(edge);
+  const pageGen = lodMetaGen;
+  const tGen = (lodTierGen.get(edge) ?? 0) + 1;
+  lodTierGen.set(edge, tGen);
   const snapBoard = board;
-  api("/api/board/lod/meta", { id: board.id, roots, w: LOD_MAX_EDGE })
+  api("/api/board/lod/meta", { id: board.id, roots, w: edge })
     .then((res) => {
-      if (gen !== lodMetaGen || B.board !== snapBoard) return;
-      if (applyLodMetaItems(snapBoard, res.items)) {
+      if (pageGen !== lodMetaGen || lodTierGen.get(edge) !== tGen || B.board !== snapBoard) return;
+      if (applyLodMetaItems(snapBoard, edge, res.items)) {
         if (performance.now() >= gestureUntil && !B.dragging) reconcileArtboardModes();
         else {
           clearTimeout(virtSoon);
@@ -436,45 +532,52 @@ function syncLodMeta(board, page) {
       }
     })
     .catch(() => {
-      if (gen !== lodMetaGen || B.board !== snapBoard) return;
+      if (pageGen !== lodMetaGen || lodTierGen.get(edge) !== tGen || B.board !== snapBoard) return;
+      const map = lodTiers.get(edge);
       for (const id of roots) {
         const n = snapBoard.nodes[id];
         if (!n) continue;
-        lodEntries.set(id, { hash: "", url: "", width: 0, height: 0, ready: false, warming: false, failed: true, nodeRef: n, tokensRef: snapBoard.tokens, fontsRef: snapBoard.fonts, shadersRef: snapBoard.shaders });
+        map?.set(id, { hash: "", url: "", edge, width: 0, height: 0, ready: false, decoded: false, decoding: false, warming: false, failed: true, nodeRef: n, tokensRef: snapBoard.tokens, fontsRef: snapBoard.fonts, shadersRef: snapBoard.shaders });
       }
       reconcileArtboardModes(true);
     });
 }
 
-function queueLodWarm(id, entry) {
+function queueLodWarm(id, edge, entry) {
   if (!entry || entry.ready || entry.warming || entry.failed) return;
   entry.warming = true;
-  lodWarmQueue.push(id);
+  lodWarmQueue.push({ id, edge });
 }
 
 function pumpLodWarm() {
   if (performance.now() < gestureUntil || B.dragging || !B.board) return;
   while (lodWarmInFlight < 2 && lodWarmQueue.length) {
     const snapBoard = B.board;
-    const gen = lodMetaGen;
+    const pageGen = lodMetaGen;
+    const firstEdge = lodWarmQueue[0]?.edge;
+    const limit = firstEdge <= LOD_LOW_EDGE ? 24 : 12;
     const batch = [];
-    while (batch.length < 24 && lodWarmQueue.length) {
-      const id = lodWarmQueue.shift();
-      const entry = lodEntries.get(id);
+    for (let i = 0; i < lodWarmQueue.length && batch.length < limit; ) {
+      if (lodWarmQueue[i].edge !== firstEdge) {
+        i++;
+        continue;
+      }
+      const { id } = lodWarmQueue.splice(i, 1)[0];
+      const entry = lodEntry(id, firstEdge);
       if (entry && !entry.ready && !entry.failed && isFreshLod(snapBoard, id, entry)) batch.push(id);
     }
     if (!batch.length) continue;
     lodWarmInFlight++;
-    api("/api/board/lod/warm", { id: snapBoard.id, roots: batch, w: LOD_MAX_EDGE })
+    api("/api/board/lod/warm", { id: snapBoard.id, roots: batch, w: firstEdge })
       .then((res) => {
-        if (gen !== lodMetaGen || B.board !== snapBoard) return;
+        if (pageGen !== lodMetaGen || B.board !== snapBoard) return;
         const items = res.items ?? {};
         for (const id of batch) {
-          const e = lodEntries.get(id);
+          const e = lodEntry(id, firstEdge);
           if (e) e.warming = false;
           if (e && !items[id]?.ready) e.failed = true;
         }
-        applyLodMetaItems(snapBoard, items);
+        applyLodMetaItems(snapBoard, firstEdge, items);
         if (performance.now() >= gestureUntil && !B.dragging) reconcileArtboardModes();
         else {
           clearTimeout(virtSoon);
@@ -483,7 +586,7 @@ function pumpLodWarm() {
       })
       .catch(() => {
         for (const id of batch) {
-          const e = lodEntries.get(id);
+          const e = lodEntry(id, firstEdge);
           if (e) (e.warming = false), (e.failed = true);
         }
       })
@@ -510,8 +613,11 @@ function pinnedRootsFor(board) {
 /**
  * Recompute each root artboard's display mode ("live" | "lod" | "virtual"). Returns true when any
  * root's mode or displayed LOD bitmap state changed (meaning BoardCanvas should re-render).
+ *
+ * When `lodOnly` is true (mid-pan catchup), never mount heavy new "live" DOM subtrees mid-gesture:
+ * approaching artboards enter lightweight "lod" (or stay virtual) until the gesture settles.
  */
-function computeRootModes(board, page, view) {
+function computeRootModes(board, page, view, { lodOnly = false } = {}) {
   const info = getPageVirtInfo(board, page);
   if (!info.active || !board || !page) {
     const had = rootModes.size > 0;
@@ -532,6 +638,7 @@ function computeRootModes(board, page, view) {
   let changed = false;
   let liveCount = 0, lodCount = 0, virtCount = 0, liveNodes = 0;
   const activeIds = new Set();
+  const neededTiers = new Set();
   // On massive boards (> 1.5x live node budget), zoomed-out LOD artboards go straight to LOD
   // silhouettes while their server batches render — never mounting thousands of cold DOM nodes.
   const massive = info.totalNodes > COLD_LIVE_NODE_BUDGET * 1.5;
@@ -541,8 +648,10 @@ function computeRootModes(board, page, view) {
     if (!n || n.hidden) continue;
     activeIds.add(id);
     const prev = rootModes.get(id);
+    const prevEdge = rootLodEdge.get(id);
     const desc = info.descCount.get(id) ?? 1;
     let next = prev ?? "live";
+    let nextEdge = prevEdge ?? LOD_HIGH_EDGE;
 
     if (pinned.has(id) || n.type !== "frame") {
       next = "live";
@@ -565,20 +674,54 @@ function computeRootModes(board, page, view) {
       if (!onScreen && (box.exact || massive || liveNodes + desc > COLD_LIVE_NODE_BUDGET)) {
         next = "virtual";
       } else {
-        const maxScreenPx = Math.max(sw, sh) * dpr;
-        const lodLimit = prev === "lod" ? LOD_LEAVE_PX : LOD_ENTER_PX;
-        const entry = lodEntries.get(id);
-        const fresh = isFreshLod(board, id, entry);
-        if (desc >= LOD_MIN_DESCENDANTS && maxScreenPx <= lodLimit && fresh) {
-          if (entry.ready) {
+        // Two-tier scale- and aspect-aware Bitmap LOD:
+        //   - Tier 1 (w=256, maxLong=768): tiny GPU RAM (~0.6 MB/artboard) for Fit & overview zoom
+        //     where dozens/hundreds of artboards are visible at once.
+        //   - Tier 2 (w=768, maxLong=3072): crisp Retina mid-zoom (~9%–36%) for tall web pages
+        //     where ~8–20 artboards are visible.
+        const shortEdge = Math.max(1, Math.min(box.width, box.height));
+        const longEdge = Math.max(1, Math.max(box.width, box.height));
+        const lowScale = Math.min(1, LOD_LOW_EDGE / shortEdge, LOD_LOW_LONG / longEdge);
+        const highScale = Math.min(1, LOD_HIGH_EDGE / shortEdge, LOD_HIGH_LONG / longEdge);
+        const lowRatio = (view.z * dpr) / lowScale;
+        const highRatio = (view.z * dpr) / highScale;
+        const maxZ = prev === "lod" ? LOD_MAX_ZOOM_LEAVE : LOD_MAX_ZOOM_ENTER;
+        const maxLowRatio = prev === "lod" && prevEdge === LOD_LOW_EDGE ? LOD_LOW_LEAVE_RATIO : LOD_LOW_ENTER_RATIO;
+        const maxHighRatio = prev === "lod" ? LOD_LEAVE_RATIO : LOD_ENTER_RATIO;
+        let wantEdge = 0;
+        if (desc >= LOD_MIN_DESCENDANTS && view.z <= maxZ) {
+          if (lowRatio <= maxLowRatio) wantEdge = LOD_LOW_EDGE;
+          else if (highRatio <= maxHighRatio) wantEdge = LOD_HIGH_EDGE;
+        }
+        if (wantEdge > 0) {
+          nextEdge = wantEdge;
+          if (!view.fitPending) neededTiers.add(wantEdge);
+          const entry = lodEntry(id, wantEdge);
+          const fresh = isFreshLod(board, id, entry);
+          const hasAnyDecoded = Boolean(bestDecodedLodUrl(board, id, wantEdge));
+          if (fresh) {
+            if (entry.ready) {
+              if (!entry.decoded) queueLodDecode(entry);
+              next = hasAnyDecoded || prev === "lod" || massive || liveNodes + desc > COLD_LIVE_NODE_BUDGET ? "lod" : "live";
+            } else {
+              queueLodWarm(id, wantEdge, entry);
+              // Keep existing decoded tier or LOD silhouette on massive boards / mid-pan;
+              // small boards stay live while first LOD warms so there's zero blank flash.
+              next = hasAnyDecoded || massive || prev === "lod" || lodOnly || liveNodes + desc > COLD_LIVE_NODE_BUDGET ? "lod" : "live";
+            }
+          } else if (hasAnyDecoded || massive || prev === "lod" || lodOnly || liveNodes + desc > COLD_LIVE_NODE_BUDGET) {
             next = "lod";
           } else {
-            queueLodWarm(id, entry);
-            // Small/medium boards stay live while warming so there's zero blank flash; massive
-            // boards (or artboards already in LOD) stay in lightweight LOD silhouettes.
-            next = !massive && prev !== "lod" && liveNodes + desc <= COLD_LIVE_NODE_BUDGET ? "live" : "lod";
+            next = "live";
           }
-        } else if (desc >= LOD_MIN_DESCENDANTS && maxScreenPx <= lodLimit && !entry && (massive || liveNodes + desc > COLD_LIVE_NODE_BUDGET)) {
+        } else if (lodOnly && prev !== "live" && desc >= LOD_MIN_DESCENDANTS) {
+          // Mid-pan catchup: never mount a heavy live DOM tree while fingers are moving — show the
+          // cached LOD bitmap (or silhouette) immediately and hydrate cleanly when pan settles.
+          nextEdge = LOD_HIGH_EDGE;
+          const eHi = lodEntry(id, LOD_HIGH_EDGE);
+          const eLo = lodEntry(id, LOD_LOW_EDGE);
+          if (eHi?.ready && !eHi.decoded) queueLodDecode(eHi);
+          else if (eLo?.ready && !eLo.decoded) queueLodDecode(eLo);
           next = "lod";
         } else {
           next = "live";
@@ -591,11 +734,12 @@ function computeRootModes(board, page, view) {
       liveNodes += desc;
     } else if (next === "lod") {
       lodCount++;
+      rootLodEdge.set(id, nextEdge);
     } else {
       virtCount++;
     }
 
-    const lodReadyKey = next === "lod" ? (lodEntries.get(id)?.ready ? lodEntries.get(id).url : "") : "";
+    const lodReadyKey = next === "lod" ? bestDecodedLodUrl(board, id, nextEdge) : "";
     const prevKey = rootModes.get(`lod:${id}`);
     if (prev !== next || prevKey !== lodReadyKey) {
       rootModes.set(id, next);
@@ -612,8 +756,13 @@ function computeRootModes(board, page, view) {
       }
     } else if (!activeIds.has(k)) {
       rootModes.delete(k);
+      rootLodEdge.delete(k);
       changed = true;
     }
+  }
+
+  for (const edge of neededTiers) {
+    if (!lodSyncedTiers.has(edge)) syncLodMeta(board, page, edge);
   }
 
   lastReconcileView = { x: view.x, y: view.y, z: view.z };
@@ -628,12 +777,12 @@ function computeRootModes(board, page, view) {
   return changed;
 }
 
-function reconcileArtboardModes(force = false) {
+function reconcileArtboardModes(force = false, opts = {}) {
   if (!force && (B.dragging || performance.now() < gestureUntil)) return;
   const page = currentPage();
   if (!B.board || !page) return;
-  const changed = computeRootModes(B.board, page, B.view);
-  pumpLodWarm();
+  const changed = computeRootModes(B.board, page, B.view, opts);
+  if (!opts.lodOnly) pumpLodWarm();
   if (changed) virtListener?.();
 }
 
@@ -780,8 +929,8 @@ let drawn = null;
 let shown = null;
 let sharpenSoon = 0;
 /** How far .bd-camera scales the drawn world mid-pinch before re-rasterizing .bd-world. */
-const SOFTEST = 2.0;
-const SMALLEST = 0.45;
+const SOFTEST = 4.0;
+const SMALLEST = 0.25;
 const px = (v) => Math.round(v * (typeof devicePixelRatio === "number" ? devicePixelRatio : 1)) / (typeof devicePixelRatio === "number" ? devicePixelRatio : 1);
 
 function updatePixelGrid(v) {
@@ -800,15 +949,16 @@ function updatePixelGrid(v) {
 /** Draw the world at view `v`'s exact zoom, .bd-camera carrying only the delta. */
 function drawAtZoom(v) {
   if (!cam.world) return;
-  // At extreme zooms (> 64x) or huge pan offsets, center the transform around the viewport so
-  // coordinates stay near (0, 0) and never overflow Blink's 32-bit fixed-point LayoutUnit limit.
-  const huge = v.z > 64 || Math.abs(v.x) > 500_000 || Math.abs(v.y) > 500_000;
-  if (huge) {
-    const cr = getCanvasRect();
-    const cx = Math.round(cr.width / 2);
-    const cy = Math.round(cr.height / 2);
-    const wx = (cx - v.x) / v.z;
-    const wy = (cy - v.y) / v.z;
+  const cr = getCanvasRect();
+  const cx = Math.round(cr.width / 2);
+  const cy = Math.round(cr.height / 2);
+  const wx = (cx - v.x) / (v.z || 1);
+  const wy = (cy - v.y) / (v.z || 1);
+  // Center the world around the viewport at extreme zooms or on wide/tall boards (> 8,000px away
+  // from origin) so coordinates stay near (0, 0) and never hit Blink's 20,480px cull rect or
+  // 32-bit fixed-point LayoutUnit overflow.
+  const centered = v.z < 0.5 || v.z > 64 || Math.abs(v.x) > 8000 || Math.abs(v.y) > 8000 || Math.abs(wx) > 8000 || Math.abs(wy) > 8000;
+  if (centered) {
     drawn = { x: v.x, y: v.y, z: v.z, huge: true };
     cam.world.style.transform = `translate(${cx}px, ${cy}px) scale(${v.z}) translate(${-wx}px, ${-wy}px)`;
   } else {
@@ -816,10 +966,6 @@ function drawAtZoom(v) {
     drawn = { x: v.x - px(v.x), y: v.y - px(v.y), z: v.z, huge: false };
     cam.world.style.transform = `translate(${drawn.x}px, ${drawn.y}px) scale(${drawn.z})`;
   }
-  // Never set will-change: transform on .bd-camera: in Chromium's GPU compositor (cc),
-  // has_will_change_transform_hint locks PictureLayer raster scale to its initial ~1x scale and
-  // makes zoomed text & vectors blurry until repainted. translate3d() on .bd-camera already keeps
-  // the layer GPU-promoted for 120 fps pan/pinch while letting Blink re-rasterize crisp at any zoom.
   shown = null;
 }
 
@@ -831,9 +977,10 @@ export function applyView() {
   let s = drawn ? v.z / drawn.z : 0;
   const tx0 = drawn ? v.x - s * drawn.x : 0;
   const ty0 = drawn ? v.y - s * drawn.y : 0;
-  const needHuge = v.z > 64 || Math.abs(v.x) > 500_000 || Math.abs(v.y) > 500_000;
+  const extreme = v.z > 64 || Math.abs(v.x) > 500_000 || Math.abs(v.y) > 500_000;
+  const drifted = drawn?.huge && (Math.abs(tx0) > 16000 || Math.abs(ty0) > 16000 || Math.abs(tx0 / (v.z || 1)) > 14000 || Math.abs(ty0 / (v.z || 1)) > 14000);
   // A glide zooming out to where it's drawn already only grows sharper on the way.
-  if (!drawn || (s > SOFTEST && drawn.z !== gliding) || s < SMALLEST || drawn.huge !== needHuge || (drawn.huge && (Math.abs(tx0) > 16000 || Math.abs(ty0) > 16000))) {
+  if (!drawn || (s > SOFTEST && drawn.z !== gliding) || s < SMALLEST || (extreme && !drawn.huge) || drifted) {
     drawAtZoom(v);
     s = 1;
   }
@@ -841,27 +988,30 @@ export function applyView() {
   const tx = v.x - s * drawn.x;
   const ty = v.y - s * drawn.y;
   gestureUntil = performance.now() + 180;
-  // Keep .bd-camera permanently promoted (never toggle transform:none) so frame 1 of pan/pinch
-  // never stalls to allocate a new GPU backing layer.
+  // Lock GPU raster scale ONLY while actively pinch-scaling (s !== 1) so Chromium scales the
+  // existing composited tiles at 120fps without re-rasterizing or re-decoding images on every
+  // wheel tick. sharpen() clears will-change 130ms after pinch ends so settled text/vectors
+  // re-rasterize razor-sharp at native resolution.
+  if (s !== 1 && cam.el.style.willChange !== "transform") cam.el.style.willChange = "transform";
   cam.el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
   updatePixelGrid(v);
   clearTimeout(sharpenSoon);
   clearTimeout(virtSoon);
-  // Only re-rasterize .bd-world when the zoom actually changed (s !== 1), never after a pure pan.
-  if (s !== 1) sharpenSoon = setTimeout(sharpen, 130);
+  // Only re-rasterize .bd-world when the zoom actually changed (or pinch will-change is active), never after a pure pan.
+  if (s !== 1 || cam.el.style.willChange === "transform") sharpenSoon = setTimeout(sharpen, 130);
   else sharpenSoon = setTimeout(upgradeVisibleImages, 220);
   if (virtStats.active) {
-    // Reconcile virtual/LOD artboards after the gesture settles; also catch up during long
-    // continuous pans so we hydrate upcoming artboards before hitting the overscan edge.
+    // Reconcile virtual/LOD artboards after the gesture settles; during a long continuous pan,
+    // only hydrate lightweight LOD bitmaps (never mounting heavy live DOM trees mid-gesture, and
+    // never reconciling mid-pinch so zooming stays locked at 60–120fps on the GPU compositor).
     virtSoon = setTimeout(() => reconcileArtboardModes(), 190);
-    if (lastReconcileView && !B.dragging) {
+    if (lastReconcileView && !B.dragging && s === 1) {
       const cr = getCanvasRect();
       const span = Math.min(cr.width || 900, cr.height || 600);
-      const movedFar = Math.hypot(v.x - lastReconcileView.x, v.y - lastReconcileView.y) > span * 0.6;
-      const zoomedFar = v.z / (lastReconcileView.z || 1) > 2.2 || v.z / (lastReconcileView.z || 1) < 0.45;
-      if ((movedFar || zoomedFar) && performance.now() - lastCatchupAt > 320) {
+      const movedFar = Math.hypot(v.x - lastReconcileView.x, v.y - lastReconcileView.y) > span * 0.45;
+      if (movedFar && performance.now() - lastCatchupAt > 240) {
         lastCatchupAt = performance.now();
-        reconcileArtboardModes(true);
+        reconcileArtboardModes(true, { lodOnly: true });
       }
     }
   }
@@ -878,13 +1028,15 @@ const gridRef = (el) => {
 };
 
 function sharpen() {
+  if (cam.el && cam.el.style.willChange) cam.el.style.willChange = "";
   drawn = null;
   applyView();
+  clearTimeout(sharpenSoon);
+  gestureUntil = 0;
   upgradeVisibleImages();
   if (virtStats.active) {
     // Settling zoom commits cleanly: release temporary force-live pins and reconcile right away
     // instead of waiting another 190ms for the gesture timer.
-    gestureUntil = 0;
     clearTimeout(virtSoon);
     if (forceLiveRoots.size) forceLiveRoots.clear();
     if (!B.dragging) reconcileArtboardModes(true);
@@ -1351,10 +1503,12 @@ export function BoardCanvas() {
     if (moved) notify();
     if (switched) {
       setTimeout(upgradeVisibleImages, 260);
-      syncLodMeta(b.board, page);
     } else if (mutated && !B.dragging && getPageVirtInfo(b.board, page).active) {
       clearTimeout(lodMetaSoon);
-      lodMetaSoon = setTimeout(() => syncLodMeta(B.board, currentPage()), 750);
+      lodMetaSoon = setTimeout(() => {
+        const pg = currentPage();
+        for (const edge of [...lodSyncedTiers]) syncLodMeta(B.board, pg, edge, true);
+      }, 750);
     }
   });
   // A board opens fitted to its first page (computed before first paint when layout is ready,
@@ -1416,7 +1570,7 @@ export function BoardCanvas() {
     let loadedSoon = 0;
     const loaded = (e) => {
       const t = e.target;
-      if (!(t instanceof HTMLImageElement) || (t.style.width && t.style.height)) return;
+      if (!(t instanceof HTMLImageElement) || t.classList.contains("bd-lod-img") || (t.style.width && t.style.height)) return;
       clearTimeout(loadedSoon);
       loadedSoon = setTimeout(() => (invalidateWorldCache(), notify()), 50);
     };
@@ -1449,7 +1603,7 @@ export function BoardCanvas() {
     virtPageKey = pageKey;
   }
   const virtInfo = getPageVirtInfo(b.board, page);
-  if (virtInfo.active) computeRootModes(b.board, page, B.view);
+  if (virtInfo.active) computeRootModes(b.board, page, B.view, { lodOnly: rootModes.size > 0 && performance.now() < gestureUntil });
   else if (rootModes.size) {
     rootModes.clear();
     Object.assign(virtStats, { active: false, totalRoots: page.children.length, live: page.children.length, lod: 0, virtual: 0, totalNodes: virtInfo.totalNodes, liveNodes: virtInfo.totalNodes });
@@ -1467,8 +1621,7 @@ export function BoardCanvas() {
           const mode = virtInfo.active ? rootModes.get(id) ?? "live" : "live";
           if (mode === "virtual") return html`<${VirtualRoot} key=${id} n=${n} box=${rootBoxOf(b.board, id)} />`;
           if (mode === "lod") {
-            const entry = lodEntries.get(id);
-            const imgUrl = isFreshLod(b.board, id, entry) && entry.ready ? entry.url : "";
+            const imgUrl = bestDecodedLodUrl(b.board, id, rootLodEdge.get(id) ?? LOD_HIGH_EDGE);
             return html`<${LodRoot} key=${id} n=${n} box=${rootBoxOf(b.board, id)} imgUrl=${imgUrl} />`;
           }
           return html`<${Layer} key=${id} n=${n} root editing=${b.editing} vecSvg=${b.vecEdit?.svgId ?? null} />`;
@@ -2498,6 +2651,7 @@ function hoverMove(e) {
     sendLivePresence({ cursor: { x: Math.round(w.x), y: Math.round(w.y) }, page: B.page, tool: B.tool });
   }
   if (B.vecEdit) return vecPointerMove(e);
+  if (performance.now() < gestureUntil) return;
   if (e.buttons || (!picking() && B.tool !== "comment") || spaceDown) return;
   const hit = e.target.closest?.("[data-bid]");
   const label = e.target.closest?.("[data-label]");
