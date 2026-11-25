@@ -4607,7 +4607,7 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     const t = await openTestBoard(page);
     const listId = t.byName("List");
     const titleId = t.byName("Today");
-    // Give List a realistic mix of Phase-1 ghost styles + exotic unclaimed CSS (`cursor`, `userSelect`)
+    // Give List a realistic mix of Phase-1 ghost styles + exotic unclaimed CSS (`scrollSnapAlign`, `--card-accent`)
     boards.changeBoard(
       t.id,
       [
@@ -4623,8 +4623,8 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
             overflowX: "hidden",
             overflowY: "auto",
             filter: "drop-shadow(0px 4px 12px rgba(0, 0, 0, 0.25))",
-            cursor: "pointer",
-            userSelect: "none",
+            scrollSnapAlign: "start",
+            "--card-accent": "#4c8dff",
           },
         },
         {
@@ -4674,13 +4674,13 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     const afterBottom = boards.getBoard(t.id).nodes[listId].style;
     const addedBottom = afterBottom.borderTop === "1px solid #BACBDB" && afterBottom.borderBottom === "1px solid #BACBDB";
 
-    // 3. Edit `cursor` inline via Other styles -> updates node style cleanly!
-    const cInput = page.locator('[data-css-prop="cursor"] input');
-    await cInput.click();
-    await cInput.fill("grab");
-    await cInput.press("Enter");
+    // 3. Edit `scroll-snap-align` inline via Other styles -> updates node style cleanly!
+    const sInput = page.locator('[data-css-prop="scroll-snap-align"] input');
+    await sInput.click();
+    await sInput.fill("center");
+    await sInput.press("Enter");
     await page.waitForTimeout(350);
-    const cursorAfter = boards.getBoard(t.id).nodes[listId].style.cursor;
+    const snapAfter = boards.getBoard(t.id).nodes[listId].style.scrollSnapAlign;
 
     // 4. Audit dark & light screenshots with all Phase 1 controls visible!
     await picture(page, "css-phase1-dark");
@@ -4710,17 +4710,17 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       p1State.hasSplitGap &&
       p1State.ovSplit &&
       p1State.hasDropShadow &&
-      p1State.otherProps.includes("cursor") &&
-      p1State.otherProps.includes("user-select") &&
+      p1State.otherProps.includes("scroll-snap-align") &&
+      p1State.otherProps.includes("--card-accent") &&
       !p1State.otherProps.includes("border-top") &&
       addedBottom &&
-      cursorAfter === "grab" &&
+      snapAfter === "center" &&
       titleDeco &&
       darkAudit.length === 0 &&
       lightAudit.length === 0;
-    return ok ? "ok" : JSON.stringify({ p1State, addedBottom, cursorAfter, titleDeco, darkAudit, lightAudit });
+    return ok ? "ok" : JSON.stringify({ p1State, addedBottom, snapAfter, titleDeco, darkAudit, lightAudit });
   },
-  async "css inspector phase 2: margin, min/max, aspect-ratio, z-index, flex child, italic, line-height units, truncate, and dark/light audit"(page) {
+  async "css inspector phase 2: frequency-ordered primary panel + collapsible Advanced pills for margin, min/max, aspect-ratio, z-index, flex item, and typography"(page) {
     const t = await openTestBoard(page);
     const listId = t.byName("List");
     const titleId = t.byName("Today");
@@ -4732,6 +4732,7 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
           id: listId,
           style: {
             ...boards.getBoard(t.id).nodes[listId].style,
+            borderTop: "1px solid #BACBDB",
             margin: "12px auto",
             maxWidth: "360px",
             aspectRatio: "16 / 9",
@@ -4766,39 +4767,51 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     await sel(page, [listId]);
     await page.waitForTimeout(350);
 
-    // 1. Verify Layout auto-surfaced Margin (with Auto X lit), Min/Max, Aspect ratio, Position & Z, and Flex item
-    const layoutAuto = await S(page, () => {
-      const hasMargin = Boolean(document.querySelector('[data-opt-margin="1"]'));
-      const autoXOn = Boolean(document.querySelector('[data-opt-margin="1"] .bd-mini-pill.on'));
-      const hasMinMax = Boolean(document.querySelector('[data-opt-minmax="1"]'));
-      const hasRatio = Boolean(document.querySelector('[data-opt-ratio="1"]'));
-      const hasPos = Boolean(document.querySelector('[data-opt-pos="1"]'));
-      const hasFlexItem = Boolean(document.querySelector('[data-flex-item="1"]'));
+    // 1. Collapsed by default: primary Layout stays compact (no Margin/MinMax clutter at top), Advanced shows compact summary pills!
+    const collapsed = await S(page, () => {
+      const bodyHidden = !document.querySelector('[data-adv-body="1"]');
+      const pills = [...document.querySelectorAll('[data-adv-pill]')].map((el) => el.getAttribute("data-adv-pill"));
       const noOther = !document.querySelector('[data-other-styles="1"]');
-      return { hasMargin, autoXOn, hasMinMax, hasRatio, hasPos, hasFlexItem, noOther };
+      const strokeVisibleAboveFold = Boolean(document.querySelector('[data-border-side="top"]'));
+      return { bodyHidden, pills, noOther, strokeVisibleAboveFold };
     });
-    await picture(page, "css-phase2-layout-dark");
+    await picture(page, "css-phase2-collapsed-dark");
+
+    // 2. Click a summary pill -> expands Advanced with Margin, Min/Max, Aspect ratio, Position & Z, and Flex item!
+    await page.click('[data-adv-pill="margin"]');
+    await page.waitForTimeout(250);
+    const expanded = await S(page, () => ({
+      hasMargin: Boolean(document.querySelector('[data-opt-margin="1"]')),
+      autoXOn: Boolean(document.querySelector('[data-opt-margin="1"] .bd-mini-pill.on')),
+      hasMinMax: Boolean(document.querySelector('[data-opt-minmax="1"]')),
+      hasRatio: Boolean(document.querySelector('[data-opt-ratio="1"]')),
+      hasPos: Boolean(document.querySelector('[data-opt-pos="1"]')),
+      hasFlexItem: Boolean(document.querySelector('[data-flex-item="1"]')),
+    }));
     const layoutDarkAudit = await themeAudit(page);
 
-    // 2. Select Today (text) -> verify Italic lit, line-height unitless "×", letter-spacing "px", Decoration, Wrap/Clamp, OpenType all auto-surfaced!
+    // 3. Select Today (text) -> primary Text stays compact (Italic + Line × + Letter px), rare type props show as pills under Advanced!
     await sel(page, [titleId]);
-    await page.waitForTimeout(350);
-    const typeAuto = await S(page, () => {
-      const italicOn = document.querySelector('[data-font-italic="1"]')?.classList.contains("on") ?? false;
-      const lhUnit = document.querySelector('[data-lh-unit="1"]')?.textContent?.trim();
-      const lsUnit = document.querySelector('[data-ls-unit="1"]')?.textContent?.trim();
-      const hasDeco = Boolean(document.querySelector('[data-opt-deco="1"]'));
-      const hasWrap = Boolean(document.querySelector('[data-opt-wrap="1"]'));
-      const hasOpenType = Boolean(document.querySelector('[data-opt-opentype="1"]'));
-      const noOther = !document.querySelector('[data-other-styles="1"]');
-      const labelOverlaps = [...document.querySelectorAll(".bd-right .num")].filter((el) => {
+    await page.waitForTimeout(300);
+    const typeCollapsed = await S(page, () => ({
+      italicOn: document.querySelector('[data-font-italic="1"]')?.classList.contains("on") ?? false,
+      lhUnit: document.querySelector('[data-lh-unit="1"]')?.textContent?.trim(),
+      lsUnit: document.querySelector('[data-ls-unit="1"]')?.textContent?.trim(),
+      pills: [...document.querySelectorAll('[data-adv-pill]')].map((el) => el.getAttribute("data-adv-pill")),
+      noOther: !document.querySelector('[data-other-styles="1"]'),
+      labelOverlaps: [...document.querySelectorAll(".bd-right .num")].filter((el) => {
         const sc = el.querySelector(".scrub")!.getBoundingClientRect();
         const inp = el.querySelector("input")!.getBoundingClientRect();
         return sc.right > inp.left + 1;
-      }).length;
-      return { italicOn, lhUnit, lsUnit, hasDeco, hasWrap, hasOpenType, noOther, labelOverlaps };
-    });
-    // Toggle italic OFF and cycle line-height unit (× -> px)
+      }).length,
+    }));
+    await page.click('[data-adv-toggle="1"]');
+    await page.waitForTimeout(220);
+    const typeExpanded = await S(page, () => ({
+      hasDeco: Boolean(document.querySelector('[data-opt-deco="1"]')),
+      hasWrap: Boolean(document.querySelector('[data-opt-wrap="1"]')),
+      hasOpenType: Boolean(document.querySelector('[data-opt-opentype="1"]')),
+    }));
     await page.click('[data-font-italic="1"]');
     await page.click('[data-lh-unit="1"]');
     await page.waitForTimeout(300);
@@ -4816,26 +4829,122 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
 
     boards.deleteBoard(t.id);
     const ok =
-      layoutAuto.hasMargin &&
-      layoutAuto.autoXOn &&
-      layoutAuto.hasMinMax &&
-      layoutAuto.hasRatio &&
-      layoutAuto.hasPos &&
-      layoutAuto.hasFlexItem &&
-      layoutAuto.noOther &&
+      collapsed.bodyHidden &&
+      collapsed.strokeVisibleAboveFold &&
+      collapsed.noOther &&
+      ["margin", "minmax", "ratio", "pos", "flexItem"].every((k) => collapsed.pills.includes(k)) &&
+      expanded.hasMargin &&
+      expanded.autoXOn &&
+      expanded.hasMinMax &&
+      expanded.hasRatio &&
+      expanded.hasPos &&
+      expanded.hasFlexItem &&
       layoutDarkAudit.length === 0 &&
-      typeAuto.italicOn &&
-      typeAuto.lhUnit === "×" &&
-      typeAuto.lsUnit === "px" &&
-      typeAuto.hasDeco &&
-      typeAuto.hasWrap &&
-      typeAuto.hasOpenType &&
-      typeAuto.noOther &&
-      typeAuto.labelOverlaps === 0 &&
+      typeCollapsed.italicOn &&
+      typeCollapsed.lhUnit === "×" &&
+      typeCollapsed.lsUnit === "px" &&
+      typeCollapsed.noOther &&
+      typeCollapsed.labelOverlaps === 0 &&
+      ["deco", "wrap", "opentype"].every((k) => typeCollapsed.pills.includes(k)) &&
+      typeExpanded.hasDeco &&
+      typeExpanded.hasWrap &&
+      typeExpanded.hasOpenType &&
       typeEdited &&
       typeDarkAudit.length === 0 &&
       typeLightAudit.length === 0;
-    return ok ? "ok" : JSON.stringify({ layoutAuto, layoutDarkAudit, typeAuto, typeEdited, typeDarkAudit, typeLightAudit });
+    return ok ? "ok" : JSON.stringify({ collapsed, expanded, layoutDarkAudit, typeCollapsed, typeExpanded, typeEdited, typeDarkAudit, typeLightAudit });
+  },
+  async "css inspector phase 3: 3D transforms, clip-path, fade mask, gradient text, text stroke, and live canvas hover overlays"(page) {
+    const t = await openTestBoard(page);
+    const listId = t.byName("List");
+    const titleId = t.byName("Today");
+    boards.changeBoard(
+      t.id,
+      [
+        {
+          op: "set",
+          id: listId,
+          style: {
+            ...boards.getBoard(t.id).nodes[listId].style,
+            borderTop: "2px solid #BACBDB",
+            marginTop: "20px",
+            transform: "perspective(800px) rotateY(12deg) skewX(-4deg)",
+            transformOrigin: "top left",
+            clipPath: "inset(0% 0% 0% 0% round 12px)",
+            maskImage: "linear-gradient(to bottom, black 70%, transparent 100%)",
+            WebkitMaskImage: "linear-gradient(to bottom, black 70%, transparent 100%)",
+          },
+        },
+        {
+          op: "set",
+          id: titleId,
+          style: {
+            ...boards.getBoard(t.id).nodes[titleId].style,
+            backgroundImage: "linear-gradient(90deg, #4c8dff 0%, #d7ff3f 100%)",
+            backgroundClip: "text",
+            WebkitBackgroundClip: "text",
+            WebkitTextFillColor: "transparent",
+            WebkitTextStroke: "1px #111111",
+          },
+        },
+      ],
+      "agent",
+    );
+    await page.waitForTimeout(900);
+    await sel(page, [listId]);
+    await page.waitForTimeout(300);
+
+    // 1. Hover Top border button -> live border-edge canvas highlight appears!
+    await page.locator('[data-border-side="top"]').hover();
+    await page.waitForTimeout(150);
+    const hasBorderHoverOverlay = await S(page, () => Boolean(document.querySelector('[data-inspect-overlay="border"] .bd-ih-edge')));
+
+    // 2. Open Advanced -> verify Transform & 3D, Clip path, Fade mask, Margin all render with 0 Other styles, and hovering Margin draws amber canvas band!
+    await page.click('[data-adv-toggle="1"]');
+    await page.waitForTimeout(250);
+    await page.locator('[data-opt-margin="1"] input').first().hover();
+    await page.waitForTimeout(150);
+    const p3Frame = await S(page, () => ({
+      hasTransform: Boolean(document.querySelector('[data-opt-transform="1"]')),
+      hasClip: Boolean(document.querySelector('[data-opt-clip="1"]')),
+      hasFadeMask: Boolean(document.querySelector('[data-opt-fademask="1"]')),
+      hasMarginOverlay: Boolean(document.querySelector('[data-inspect-overlay="margin"] .bd-ih-band')),
+      noOther: !document.querySelector('[data-other-styles="1"]'),
+    }));
+    await picture(page, "css-phase3-dark");
+    const darkAudit = await themeAudit(page);
+
+    // 3. Select Today (text) -> open Advanced -> verify Gradient text & Text stroke render with 0 Other styles!
+    await sel(page, [titleId]);
+    await page.waitForTimeout(250);
+    await page.click('[data-adv-toggle="1"]');
+    await page.waitForTimeout(250);
+    const p3Text = await S(page, () => ({
+      hasTextGrad: Boolean(document.querySelector('[data-opt-textgrad="1"]')),
+      hasTextStroke: Boolean(document.querySelector('[data-opt-textstroke="1"]')),
+      noOther: !document.querySelector('[data-other-styles="1"]'),
+    }));
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "css-phase3-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    boards.deleteBoard(t.id);
+    const ok =
+      hasBorderHoverOverlay &&
+      p3Frame.hasTransform &&
+      p3Frame.hasClip &&
+      p3Frame.hasFadeMask &&
+      p3Frame.hasMarginOverlay &&
+      p3Frame.noOther &&
+      p3Text.hasTextGrad &&
+      p3Text.hasTextStroke &&
+      p3Text.noOther &&
+      darkAudit.length === 0 &&
+      lightAudit.length === 0;
+    return ok ? "ok" : JSON.stringify({ hasBorderHoverOverlay, p3Frame, p3Text, darkAudit, lightAudit });
   },
 };
 

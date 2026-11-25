@@ -217,6 +217,251 @@ export function formatFocalPos(x, y) {
   return `${kx} ${ky}`;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Phase 3: Full 2D/3D Transforms, Clip-path, CSS Gradient Masks, Gradient Text & Text Stroke
+
+export function parseTransformFull(style = {}) {
+  const s = style ?? {};
+  const t = String(s.transform ?? "");
+  const out = {
+    tx: 0,
+    ty: 0,
+    sx: 1,
+    sy: 1,
+    skewX: 0,
+    skewY: 0,
+    rot: 0,
+    rotX: 0,
+    rotY: 0,
+    perspective: 0,
+    origin: s.transformOrigin ?? "",
+    hasAdvanced: false,
+  };
+  const numOf = (re, str = t) => {
+    const m = re.exec(str);
+    return m ? Number(m[1]) : undefined;
+  };
+  // Standalone CSS transform properties (`translate`, `scale`, `rotate`)
+  if (s.translate && s.translate !== "none") {
+    const p = splitSpace(s.translate);
+    const x = pxValue(p[0]);
+    const y = p[1] !== undefined ? pxValue(p[1]) : 0;
+    if (x !== undefined) out.tx = round(x, 1);
+    if (y !== undefined) out.ty = round(y, 1);
+  }
+  if (s.scale && s.scale !== "none") {
+    const p = splitSpace(s.scale);
+    const x = Number(p[0]);
+    const y = p[1] !== undefined ? Number(p[1]) : x;
+    if (Number.isFinite(x)) out.sx = round(x, 3);
+    if (Number.isFinite(y)) out.sy = round(y, 3);
+  }
+  if (s.rotate && s.rotate !== "none") {
+    const r = /(-?[\d.]+)deg/i.exec(s.rotate);
+    if (r) out.rot = round(Number(r[1]), 1);
+  }
+
+  // transform() functions
+  const tr = /\btranslate\(\s*(-?[\d.]+)px(?:\s*,\s*(-?[\d.]+)px)?\s*\)/i.exec(t);
+  if (tr) {
+    out.tx = round(Number(tr[1]), 1);
+    out.ty = round(Number(tr[2] ?? 0), 1);
+  }
+  const trx = numOf(/\btranslateX\(\s*(-?[\d.]+)px\s*\)/i);
+  const tryy = numOf(/\btranslateY\(\s*(-?[\d.]+)px\s*\)/i);
+  if (trx !== undefined) out.tx = round(trx, 1);
+  if (tryy !== undefined) out.ty = round(tryy, 1);
+
+  const sc = /\bscale\(\s*(-?[\d.]+)(?:\s*,\s*(-?[\d.]+))?\s*\)/i.exec(t);
+  if (sc) {
+    out.sx = round(Number(sc[1]), 3);
+    out.sy = round(Number(sc[2] ?? sc[1]), 3);
+  }
+  const scx = numOf(/\bscaleX\(\s*(-?[\d.]+)\s*\)/i);
+  const scy = numOf(/\bscaleY\(\s*(-?[\d.]+)\s*\)/i);
+  if (scx !== undefined) out.sx = round(scx, 3);
+  if (scy !== undefined) out.sy = round(scy, 3);
+
+  const sk = /\bskew\(\s*(-?[\d.]+)deg(?:\s*,\s*(-?[\d.]+)deg)?\s*\)/i.exec(t);
+  if (sk) {
+    out.skewX = round(Number(sk[1]), 1);
+    out.skewY = round(Number(sk[2] ?? 0), 1);
+  }
+  const skx = numOf(/\bskewX\(\s*(-?[\d.]+)deg\s*\)/i);
+  const sky = numOf(/\bskewY\(\s*(-?[\d.]+)deg\s*\)/i);
+  if (skx !== undefined) out.skewX = round(skx, 1);
+  if (sky !== undefined) out.skewY = round(sky, 1);
+
+  const rot = numOf(/\brotateZ?\(\s*(-?[\d.]+)deg\s*\)/i);
+  if (rot !== undefined) out.rot = round(rot, 1);
+  const rx = numOf(/\brotateX\(\s*(-?[\d.]+)deg\s*\)/i);
+  const ry = numOf(/\brotateY\(\s*(-?[\d.]+)deg\s*\)/i);
+  if (rx !== undefined) out.rotX = round(rx, 1);
+  if (ry !== undefined) out.rotY = round(ry, 1);
+  const persp = numOf(/\bperspective\(\s*(-?[\d.]+)px\s*\)/i) ?? (s.perspective ? pxValue(s.perspective) : undefined);
+  if (persp !== undefined) out.perspective = round(Math.max(0, persp), 0);
+
+  out.hasAdvanced = Boolean(
+    out.tx !== 0 ||
+      out.ty !== 0 ||
+      Math.abs(out.sx) !== 1 ||
+      Math.abs(out.sy) !== 1 ||
+      out.skewX !== 0 ||
+      out.skewY !== 0 ||
+      out.rotX !== 0 ||
+      out.rotY !== 0 ||
+      out.perspective > 0 ||
+      (out.origin && out.origin !== "center" && out.origin !== "50% 50%") ||
+      s.translate ||
+      s.scale ||
+      s.rotate,
+  );
+  return out;
+}
+
+export function formatTransformFull(tf) {
+  const parts = [];
+  const p = round(Math.max(0, tf.perspective ?? 0), 0);
+  if (p > 0) parts.push(`perspective(${p}px)`);
+  const tx = round(tf.tx ?? 0, 1);
+  const ty = round(tf.ty ?? 0, 1);
+  if (tx || ty) parts.push(`translate(${tx}px, ${ty}px)`);
+  const rot = round(tf.rot ?? 0, 1);
+  if (rot) parts.push(`rotate(${rot}deg)`);
+  const rx = round(tf.rotX ?? 0, 1);
+  const ry = round(tf.rotY ?? 0, 1);
+  if (rx) parts.push(`rotateX(${rx}deg)`);
+  if (ry) parts.push(`rotateY(${ry}deg)`);
+  const skx = round(tf.skewX ?? 0, 1);
+  const sky = round(tf.skewY ?? 0, 1);
+  if (skx) parts.push(`skewX(${skx}deg)`);
+  if (sky) parts.push(`skewY(${sky}deg)`);
+  const sx = round(tf.sx ?? 1, 3);
+  const sy = round(tf.sy ?? 1, 3);
+  if (sx === -1 && sy === 1) parts.push("scaleX(-1)");
+  else if (sy === -1 && sx === 1) parts.push("scaleY(-1)");
+  else if (sx !== 1 || sy !== 1) parts.push(sx === sy ? `scale(${sx})` : `scale(${sx}, ${sy})`);
+
+  return {
+    transform: parts.length ? parts.join(" ") : null,
+    transformOrigin: tf.origin && tf.origin !== "center" && tf.origin !== "50% 50%" ? tf.origin : null,
+    translate: null,
+    scale: null,
+    rotate: null,
+    perspective: null,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// CSS clip-path parser & presets
+
+export const CLIP_POLYGON_PRESETS = [
+  { id: "triangle", label: "Triangle", css: "polygon(50% 0%, 0% 100%, 100% 100%)" },
+  { id: "diamond", label: "Diamond", css: "polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%)" },
+  { id: "hexagon", label: "Hexagon", css: "polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%)" },
+  { id: "diagonal", label: "Diagonal", css: "polygon(0% 0%, 100% 0%, 100% 85%, 0% 100%)" },
+  { id: "chevron", label: "Chevron", css: "polygon(0% 0%, 82% 0%, 100% 50%, 82% 100%, 0% 100%, 18% 50%)" },
+];
+
+export function parseClipPath(v) {
+  const raw = String(v ?? "").trim();
+  if (!raw || raw === "none") return null;
+  const inset = /^inset\(\s*([^)]+)\s*\)$/i.exec(raw);
+  if (inset) {
+    const [boxStr, roundStr] = inset[1].split(/\bround\b/i);
+    const nums = expandBox(splitSpace(boxStr)).map((x) => parseFloat(x) || 0);
+    const r = roundStr ? parseFloat(roundStr.trim()) || 0 : 0;
+    return { kind: "inset", top: nums[0], right: nums[1], bottom: nums[2], left: nums[3], round: r, raw };
+  }
+  const circle = /^circle\(\s*([\d.]+)%(?:\s+at\s+([^)]+))?\s*\)$/i.exec(raw);
+  if (circle) {
+    const pos = parseFocalPos(circle[2] ?? "50% 50%");
+    return { kind: "circle", r: round(Number(circle[1]), 1), x: pos.x, y: pos.y, raw };
+  }
+  const ell = /^ellipse\(\s*([\d.]+)%\s+([\d.]+)%(?:\s+at\s+([^)]+))?\s*\)$/i.exec(raw);
+  if (ell) {
+    const pos = parseFocalPos(ell[3] ?? "50% 50%");
+    return { kind: "ellipse", rx: round(Number(ell[1]), 1), ry: round(Number(ell[2]), 1), x: pos.x, y: pos.y, raw };
+  }
+  if (/^polygon\(/i.test(raw)) return { kind: "polygon", raw };
+  return { kind: "custom", raw };
+}
+
+export function formatClipPath(c) {
+  if (!c) return null;
+  if (c.kind === "inset") {
+    const b = `${round(c.top, 1)}% ${round(c.right, 1)}% ${round(c.bottom, 1)}% ${round(c.left, 1)}%`;
+    return c.round > 0 ? `inset(${b} round ${round(c.round, 1)}px)` : `inset(${b})`;
+  }
+  if (c.kind === "circle") return `circle(${round(c.r, 1)}% at ${round(c.x, 1)}% ${round(c.y, 1)}%)`;
+  if (c.kind === "ellipse") return `ellipse(${round(c.rx, 1)}% ${round(c.ry, 1)}% at ${round(c.x, 1)}% ${round(c.y, 1)}%)`;
+  return c.raw || null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// CSS Gradient Fade Mask (mask-image / -webkit-mask-image)
+
+const FADE_DIRS = {
+  bottom: "to bottom",
+  top: "to top",
+  right: "to right",
+  left: "to left",
+};
+
+export function parseCssMask(style = {}) {
+  const raw = String(style.maskImage ?? style.WebkitMaskImage ?? style.webkitMaskImage ?? "").trim();
+  if (!raw || raw === "none") return null;
+  const lin = /^linear-gradient\(\s*(to\s+(?:bottom|top|left|right))\s*,\s*(?:black|#000|#000000|rgba?\(0,\s*0,\s*0(?:,\s*1)?\))\s+([\d.]+)%\s*,\s*transparent\s+([\d.]+)%\s*\)$/i.exec(raw);
+  if (lin) {
+    const dir = lin[1].toLowerCase().replace(/^to\s+/, "");
+    return { kind: dir, start: round(Number(lin[2]), 1), end: round(Number(lin[3]), 1), raw };
+  }
+  const rad = /^radial-gradient\(\s*ellipse\s+at\s+center\s*,\s*(?:black|#000|#000000)\s+([\d.]+)%\s*,\s*transparent\s+([\d.]+)%\s*\)$/i.exec(raw);
+  if (rad) {
+    return { kind: "vignette", start: round(Number(rad[1]), 1), end: round(Number(rad[2]), 1), raw };
+  }
+  return { kind: "custom", start: 60, end: 100, raw };
+}
+
+export function cssMaskToStyle(m) {
+  if (!m) return { maskImage: null, WebkitMaskImage: null, webkitMaskImage: null };
+  let css;
+  if (m.kind === "custom") css = m.raw || null;
+  else if (m.kind === "vignette") css = `radial-gradient(ellipse at center, black ${round(m.start, 1)}%, transparent ${round(m.end, 1)}%)`;
+  else css = `linear-gradient(${FADE_DIRS[m.kind] ?? "to bottom"}, black ${round(m.start, 1)}%, transparent ${round(m.end, 1)}%)`;
+  return { maskImage: css, WebkitMaskImage: css, webkitMaskImage: null };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text Stroke (-webkit-text-stroke) & Gradient Text (background-clip: text)
+
+export function parseTextStroke(style = {}) {
+  const s = style ?? {};
+  const raw = String(s.WebkitTextStroke ?? s.webkitTextStroke ?? "").trim();
+  if (raw && raw !== "none" && raw !== "0") {
+    const tokens = splitSpace(raw);
+    const w = parseBorderWidth(tokens[0]);
+    const color = tokens.slice(1).join(" ").trim() || "currentColor";
+    if (w && w > 0) return { width: round(w, 2), color };
+  }
+  const w = parseBorderWidth(s.WebkitTextStrokeWidth ?? s.webkitTextStrokeWidth);
+  if (w && w > 0) {
+    return { width: round(w, 2), color: String(s.WebkitTextStrokeColor ?? s.webkitTextStrokeColor ?? "currentColor").trim() };
+  }
+  return null;
+}
+
+export function textStrokeToStyle(ts) {
+  const clear = { WebkitTextStroke: null, webkitTextStroke: null, WebkitTextStrokeWidth: null, webkitTextStrokeWidth: null, WebkitTextStrokeColor: null, webkitTextStrokeColor: null };
+  if (!ts || !ts.width || ts.width <= 0) return clear;
+  return { ...clear, WebkitTextStroke: `${round(ts.width, 2)}px ${ts.color || "currentColor"}` };
+}
+
+export function hasTextGradient(style = {}) {
+  const clip = String(style.backgroundClip ?? style.WebkitBackgroundClip ?? style.webkitBackgroundClip ?? "").trim().toLowerCase();
+  return clip === "text" && Boolean(style.backgroundImage && style.backgroundImage !== "none");
+}
+
 /** Convert camelCase JS style key to CSS kebab-case (preserving --custom-properties and vendor prefixes). */
 export function kebabProp(k) {
   if (!k || k.startsWith("--")) return k;
@@ -649,7 +894,7 @@ export function claimedStyleKeys(n, board) {
   const inFlexParent = Boolean(parent && isFlex(parent));
   const inGridParent = Boolean(parent && isGrid(parent));
 
-  // LayoutSection (Phase 1 + Phase 2: margins, min/max, aspect-ratio, position, z-index, box-sizing, visibility)
+  // LayoutSection (Phase 1 + 2 + 3: margins, min/max, aspect-ratio, position, z-index, full 2D/3D transform, box-sizing, visibility)
   claimed.add("width");
   claimed.add("height");
   claimed.add("minWidth");
@@ -662,7 +907,7 @@ export function claimedStyleKeys(n, board) {
   claimed.add("boxSizing");
   claimed.add("visibility");
   for (const k of ["margin", ...MARGIN_KEYS]) claimed.add(k);
-  if (isSimpleTransform(s.transform)) claimed.add("transform");
+  for (const k of ["transform", "transformOrigin", "translate", "scale", "rotate", "perspective"]) claimed.add(k);
   const abs = s.position === "absolute" || s.position === "fixed" || s.position === "sticky";
   if (!parent || abs || (!inFlexParent && !inGridParent) || s.right !== undefined || s.bottom !== undefined || s.inset !== undefined) {
     claimed.add("left");
@@ -726,9 +971,17 @@ export function claimedStyleKeys(n, board) {
       claimed.add(k);
   }
 
-  // LookSection (Appearance)
+  // LookSection (Appearance — Phase 3 adds clip-path, CSS mask-image, isolation, cursor, pointer-events, user-select)
   claimed.add("opacity");
   claimed.add("mixBlendMode");
+  claimed.add("clipPath");
+  claimed.add("maskImage");
+  claimed.add("WebkitMaskImage");
+  claimed.add("webkitMaskImage");
+  claimed.add("isolation");
+  claimed.add("cursor");
+  claimed.add("pointerEvents");
+  claimed.add("userSelect");
   if (n.type !== "text") {
     claimed.add("borderRadius");
     for (const k of RADIUS_KEYS) claimed.add(k);
@@ -788,8 +1041,19 @@ export function claimedStyleKeys(n, board) {
       "webkitBoxOrient",
       "fontVariantNumeric",
       "fontVariantCaps",
+      "WebkitTextStroke",
+      "webkitTextStroke",
+      "WebkitTextStrokeWidth",
+      "webkitTextStrokeWidth",
+      "WebkitTextStrokeColor",
+      "webkitTextStrokeColor",
+      "backgroundColor",
     ])
       claimed.add(k);
+    if (hasTextGradient(s)) {
+      for (const k of ["backgroundImage", "backgroundClip", "WebkitBackgroundClip", "webkitBackgroundClip", "WebkitTextFillColor", "webkitTextFillColor"])
+        claimed.add(k);
+    }
     if (s.WebkitLineClamp || s.webkitLineClamp || s.textOverflow === "ellipsis") {
       claimed.add("overflow");
       if (s.display === "-webkit-box") claimed.add("display");

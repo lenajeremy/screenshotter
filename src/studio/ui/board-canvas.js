@@ -1538,6 +1538,83 @@ function sizeLabel(id, box) {
 }
 
 /**
+ * DevTools-style live canvas highlight while hovering Margin, Padding, Border side, or Edge Pin
+ * controls in the inspector: shows exact visual bands or edge glows on the selected layer.
+ */
+function InspectHoverOverlay({ hover }) {
+  const { id, kind, side = "all" } = hover ?? {};
+  if (!id || !kind) return null;
+  const box = screenBox(id);
+  const el = elOf(id);
+  if (!box || !el) return null;
+  const cs = getComputedStyle(el);
+  const z = B.view.z;
+  const px = (v) => Math.max(0, (parseFloat(v) || 0) * z);
+  const showSide = (s) => side === "all" || side === s || (side === "x" && (s === "left" || s === "right")) || (side === "y" && (s === "top" || s === "bottom"));
+
+  if (kind === "margin") {
+    const m = { top: px(cs.marginTop), right: px(cs.marginRight), bottom: px(cs.marginBottom), left: px(cs.marginLeft) };
+    const bands = [
+      ["top", { left: box.x - m.left, top: box.y - m.top, width: box.width + m.left + m.right, height: m.top }, Math.round(m.top / z)],
+      ["bottom", { left: box.x - m.left, top: box.y + box.height, width: box.width + m.left + m.right, height: m.bottom }, Math.round(m.bottom / z)],
+      ["left", { left: box.x - m.left, top: box.y, width: m.left, height: box.height }, Math.round(m.left / z)],
+      ["right", { left: box.x + box.width, top: box.y, width: m.right, height: box.height }, Math.round(m.right / z)],
+    ];
+    return html`<div class="bd-ih-wrap" data-inspect-overlay="margin">
+      ${bands.map(([s, r, val]) => r.width > 0.5 && r.height > 0.5 && html`<div key=${s} class="bd-ih-band margin ${showSide(s) ? "hi" : ""}" style=${{ left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px" }}>
+        ${showSide(s) && val > 0 && Math.max(r.width, r.height) >= 18 && html`<span>${val}</span>`}
+      </div>`)}
+    </div>`;
+  }
+
+  if (kind === "padding") {
+    const p = { top: px(cs.paddingTop), right: px(cs.paddingRight), bottom: px(cs.paddingBottom), left: px(cs.paddingLeft) };
+    const bands = [
+      ["top", { left: box.x, top: box.y, width: box.width, height: p.top }, Math.round(p.top / z)],
+      ["bottom", { left: box.x, top: box.y + box.height - p.bottom, width: box.width, height: p.bottom }, Math.round(p.bottom / z)],
+      ["left", { left: box.x, top: box.y + p.top, width: p.left, height: Math.max(0, box.height - p.top - p.bottom) }, Math.round(p.left / z)],
+      ["right", { left: box.x + box.width - p.right, top: box.y + p.top, width: p.right, height: Math.max(0, box.height - p.top - p.bottom) }, Math.round(p.right / z)],
+    ];
+    return html`<div class="bd-ih-wrap" data-inspect-overlay="padding">
+      ${bands.map(([s, r, val]) => r.width > 0.5 && r.height > 0.5 && html`<div key=${s} class="bd-ih-band padding ${showSide(s) ? "hi" : ""}" style=${{ left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px" }}>
+        ${showSide(s) && val > 0 && Math.max(r.width, r.height) >= 18 && html`<span>${val}</span>`}
+      </div>`)}
+    </div>`;
+  }
+
+  if (kind === "border") {
+    const t = 3;
+    const edges = [
+      ["top", { left: box.x, top: box.y - 1, width: box.width, height: t }],
+      ["right", { left: box.x + box.width - t + 1, top: box.y, width: t, height: box.height }],
+      ["bottom", { left: box.x, top: box.y + box.height - t + 1, width: box.width, height: t }],
+      ["left", { left: box.x - 1, top: box.y, width: t, height: box.height }],
+    ];
+    return html`<div class="bd-ih-wrap" data-inspect-overlay="border">
+      ${edges.map(([s, r]) => showSide(s) && html`<div key=${s} class="bd-ih-edge" style=${{ left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
+    </div>`;
+  }
+
+  if (kind === "pins") {
+    const n = node(id);
+    const pb = n?.parent ? screenBox(n.parent) : null;
+    if (!pb) return null;
+    const lines = [
+      ["left", { x: pb.x, y: box.y + box.height / 2, w: Math.max(0, box.x - pb.x), h: 1 }, Math.round((box.x - pb.x) / z)],
+      ["right", { x: box.x + box.width, y: box.y + box.height / 2, w: Math.max(0, pb.x + pb.width - (box.x + box.width)), h: 1 }, Math.round((pb.x + pb.width - (box.x + box.width)) / z)],
+      ["top", { x: box.x + box.width / 2, y: pb.y, w: 1, h: Math.max(0, box.y - pb.y) }, Math.round((box.y - pb.y) / z)],
+      ["bottom", { x: box.x + box.width / 2, y: box.y + box.height, w: 1, h: Math.max(0, pb.y + pb.height - (box.y + box.height)) }, Math.round((pb.y + pb.height - (box.y + box.height)) / z)],
+    ];
+    return html`<div class="bd-ih-wrap" data-inspect-overlay="pins">
+      ${lines.map(([s, r, val]) => showSide(s) && (r.w > 1 || r.h > 1) && html`<div key=${s} class="bd-ih-pin ${s === "left" || s === "right" ? "h" : "v"}" style=${{ left: r.x + "px", top: r.y + "px", width: Math.max(1, r.w) + "px", height: Math.max(1, r.h) + "px" }}>
+        ${val >= 0 && html`<span>${val}</span>`}
+      </div>`)}
+    </div>`;
+  }
+  return null;
+}
+
+/**
  * The spacing of a selected flex frame, on the canvas: a subtle bar in the middle of each side's padding
  * (blue) and of each gap between its layers (pink). Pointing at one shades the space it sets and shows
  * its size; dragging it changes it (padding: ⌥ both sides, ⇧ all four, highlighting all changed sides).
@@ -2084,6 +2161,7 @@ function Overlay() {
     ${!b.vecEdit && hover && !altDown && html`<div class="bd-hover" style=${{ left: hover.x + "px", top: hover.y + "px", width: hover.width + "px", height: hover.height + "px" }}></div>`}
     ${!b.vecEdit && sel.map(([id, r]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
     ${!b.vecEdit && !busy && html`<${MaskLines} />`}
+    ${!b.vecEdit && !busy && b.inspectHover && html`<${InspectHoverOverlay} hover=${b.inspectHover} />`}
     ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
     ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} box=${box} active=${b.radius} />`}
     ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && !busy &&
