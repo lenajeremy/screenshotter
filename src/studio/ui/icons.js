@@ -165,6 +165,12 @@ const P = {
   miterJoin: '<path d="M5 19V7h12"/><circle cx="10.5" cy="12.5" r="1.6" fill="currentColor" stroke="none"/>',
   roundJoin: '<path d="M5 19v-7a5 5 0 0 1 5-5h7"/><circle cx="10.5" cy="12.5" r="1.6" fill="currentColor" stroke="none"/>',
   bevelJoin: '<path d="M5 19v-7l5-5h7"/><circle cx="10.5" cy="12.5" r="1.6" fill="currentColor" stroke="none"/>',
+  // Per-side border icons (muted frame + bold highlighted edge)
+  borderAll: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5" stroke-width="2.1"/>',
+  borderTop: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5" opacity=".28"/><path d="M5.5 4.5h13" stroke-width="2.4"/>',
+  borderRight: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5" opacity=".28"/><path d="M19.5 5.5v13" stroke-width="2.4"/>',
+  borderBottom: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5" opacity=".28"/><path d="M5.5 19.5h13" stroke-width="2.4"/>',
+  borderLeft: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5" opacity=".28"/><path d="M4.5 5.5v13" stroke-width="2.4"/>',
 };
 
 export function Icon({ n, s = 16, w = 1.7, style, class: cls }) {

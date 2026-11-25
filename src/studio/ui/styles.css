@@ -4062,3 +4062,152 @@ button[data-clicked]:focus-visible, [role="tab"][data-clicked]:focus-visible { o
   font-size: 11.5px;
   font-weight: 600;
 }
+
+/* =====================================================================================
+   Inspector Phase 1: Per-side borders, split overflow/gaps, radius units, Other styles
+   ===================================================================================== */
+.bd-app .bd-right .bd-bside-bar {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r);
+  background: var(--fill);
+}
+.bd-app .bd-right .bd-bside-bar button {
+  display: grid;
+  place-items: center;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, box-shadow 0.12s;
+}
+.bd-app .bd-right .bd-bside-bar button:hover {
+  background: rgb(var(--ink) / 0.08);
+  color: var(--text);
+}
+.bd-app .bd-right .bd-bside-bar button.on {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 0 0 0.5px rgb(var(--ink) / 0.18), 0 1px 1.5px rgb(0 0 0 / calc(0.28 * var(--shade)));
+}
+.bd-app .bd-right .bd-bside-bar button.on svg {
+  color: var(--accent);
+}
+
+.bd-app .bd-right .bd-ov-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) 24px;
+  gap: 8px;
+  align-items: center;
+}
+.bd-app .bd-right .bd-ov-row.split {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 24px;
+  gap: 6px;
+}
+.bd-app .bd-right .bd-ov-axis {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 4px;
+  align-items: center;
+  min-width: 0;
+}
+
+.bd-app .bd-right .bd-gap-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+}
+.bd-app .bd-right .bd-gap-pair .num .scrub {
+  width: 20px;
+  min-width: 20px;
+  padding: 0;
+}
+
+.bd-app .bd-right .bd-rad-unit {
+  width: 100%;
+}
+.bd-app .bd-right .bd-rad-unit button {
+  flex: 1;
+}
+
+.bd-other-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.bd-other-row {
+  display: grid;
+  grid-template-columns: minmax(72px, 0.9fr) minmax(0, 1.25fr) 22px;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+.bd-other-k {
+  font: 450 10.5px/16px var(--mono);
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bd-other-v {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--r);
+  background: var(--fill);
+  min-width: 0;
+  transition: box-shadow 0.12s;
+}
+.bd-other-v:hover {
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.bd-other-v:focus-within {
+  box-shadow: inset 0 0 0 1px var(--focus);
+}
+.bd-other-v input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: 10.5px/16px var(--mono);
+  padding: 0;
+}
+.bd-other-swatch {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgb(var(--ink) / 0.18);
+  cursor: pointer;
+}
+.bd-other-row > .icon-btn {
+  width: 22px;
+  height: 22px;
+  color: var(--text-3);
+}
+.bd-other-row > .icon-btn:hover {
+  color: var(--text);
+}
+
+.bd-css-add-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bd-css-add-pop .input {
+  height: 26px;
+  font-size: 11px;
+}

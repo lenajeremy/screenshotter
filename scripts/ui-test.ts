@@ -4603,6 +4603,125 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       ? "ok"
       : JSON.stringify({ cp1Id, liveColorAfterEdit, previewColor, dockHiddenInPreview, blockedEdit, darkAudit, lightAudit, afterRestore, historyClosed });
   },
+  async "css inspector phase 1: per-side borders, radius %, split flex gaps, overflow axes, text-decoration-line, drop-shadow, and other styles"(page) {
+    const t = await openTestBoard(page);
+    const listId = t.byName("List");
+    const titleId = t.byName("Today");
+    // Give List a realistic mix of Phase-1 ghost styles + unclaimed CSS (`marginTop`, `maxWidth`, `zIndex`)
+    boards.changeBoard(
+      t.id,
+      [
+        {
+          op: "set",
+          id: listId,
+          style: {
+            ...boards.getBoard(t.id).nodes[listId].style,
+            borderTop: "1px solid #BACBDB",
+            borderRadius: "50%",
+            rowGap: "14px",
+            columnGap: "22px",
+            overflowX: "hidden",
+            overflowY: "auto",
+            filter: "drop-shadow(0px 4px 12px rgba(0, 0, 0, 0.25))",
+            marginTop: "12px",
+            maxWidth: "360px",
+            zIndex: "5",
+          },
+        },
+        {
+          op: "set",
+          id: titleId,
+          style: {
+            ...boards.getBoard(t.id).nodes[titleId].style,
+            textDecorationLine: "underline",
+          },
+        },
+      ],
+      "agent",
+    );
+    await page.waitForTimeout(1000);
+    await sel(page, [listId]);
+    await page.waitForTimeout(350);
+
+    // 1. Verify Stroke auto-opens in Per-Side mode with Top lit and #BACBDB visible
+    const p1State = await S(page, () => {
+      const topBtn = document.querySelector('[data-border-side="top"]');
+      const rightBtn = document.querySelector('[data-border-side="right"]');
+      const strokeSec = [...document.querySelectorAll(".bd-right section")].find((s) => s.querySelector("h3")?.textContent?.trim() === "Stroke");
+      const strokeText = strokeSec?.textContent ?? "";
+      const radInput = document.querySelector(".bd-radius input") as HTMLInputElement | null;
+      const radPctOn = document.querySelector('.bd-rad-unit button.on')?.textContent?.trim();
+      const hasSplitGap = Boolean(document.querySelector('[data-split-gap="1"]'));
+      const ovSplit = document.querySelector('[data-overflow-ctl="1"]')?.classList.contains("split") ?? false;
+      const otherProps = [...document.querySelectorAll('[data-other-styles="1"] [data-css-prop]')].map((el) => el.getAttribute("data-css-prop"));
+      const filterSec = [...document.querySelectorAll(".bd-right section")].find((s) => s.querySelector("h3")?.textContent?.trim() === "Filters");
+      const hasDropShadow = /Drop shadow/.test(filterSec?.textContent ?? "");
+      return {
+        topOn: topBtn?.classList.contains("on") ?? false,
+        rightOn: rightBtn?.classList.contains("on") ?? false,
+        hasColor: /#BACBDB/i.test(strokeText),
+        radVal: radInput?.value ?? "",
+        radPctOn,
+        hasSplitGap,
+        ovSplit,
+        otherProps,
+        hasDropShadow,
+      };
+    });
+
+    // 2. Toggle Bottom border ON right from the Edge Bar -> writes `borderBottom` cleanly!
+    await page.click('[data-border-side="bottom"]');
+    await page.waitForTimeout(350);
+    const afterBottom = boards.getBoard(t.id).nodes[listId].style;
+    const addedBottom = afterBottom.borderTop === "1px solid #BACBDB" && afterBottom.borderBottom === "1px solid #BACBDB";
+
+    // 3. Edit `z-index` inline via Other styles -> updates node style cleanly!
+    const zInput = page.locator('[data-css-prop="z-index"] input');
+    await zInput.click();
+    await zInput.fill("12");
+    await zInput.press("Enter");
+    await page.waitForTimeout(350);
+    const zAfter = boards.getBoard(t.id).nodes[listId].style.zIndex;
+
+    // 4. Audit dark & light screenshots with all Phase 1 controls visible!
+    await picture(page, "css-phase1-dark");
+    const darkAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "css-phase1-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    // 5. Verify `text-decoration-line: underline` displays as "Underline" on Title!
+    await sel(page, [titleId]);
+    await page.waitForTimeout(250);
+    const titleDeco = await S(page, () => {
+      const sec = [...document.querySelectorAll(".bd-right section")].find((s) => s.querySelector("h3")?.textContent?.trim() === "Text");
+      return /Underline/.test(sec?.textContent ?? "");
+    });
+
+    boards.deleteBoard(t.id);
+    const ok =
+      p1State.topOn &&
+      !p1State.rightOn &&
+      p1State.hasColor &&
+      p1State.radVal === "50" &&
+      p1State.radPctOn === "%" &&
+      p1State.hasSplitGap &&
+      p1State.ovSplit &&
+      p1State.hasDropShadow &&
+      p1State.otherProps.includes("margin-top") &&
+      p1State.otherProps.includes("max-width") &&
+      p1State.otherProps.includes("z-index") &&
+      !p1State.otherProps.includes("border-top") &&
+      addedBottom &&
+      zAfter === "12" &&
+      titleDeco &&
+      darkAudit.length === 0 &&
+      lightAudit.length === 0;
+    return ok ? "ok" : JSON.stringify({ p1State, addedBottom, zAfter, titleDeco, darkAudit, lightAudit });
+  },
 };
 
 const engines = { chromium, webkit } as const;

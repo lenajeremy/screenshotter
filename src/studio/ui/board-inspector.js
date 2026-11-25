@@ -32,6 +32,33 @@ import {
   vecToggleClose,
   vecToggleSmoothSelected,
 } from "./board-vector.js";
+import {
+  BORDER_SIDES,
+  BORDER_SIDE_LABELS,
+  BORDER_STYLES,
+  CSS_PROP_SUGGESTIONS,
+  PAD_KEYS,
+  RADIUS_KEYS,
+  bordersSummary,
+  bordersToStyle,
+  firstColorIn,
+  formatDropShadow,
+  gapsToStyle,
+  kebabProp,
+  overflowToStyle,
+  parseBorders,
+  parseDropShadowArgs,
+  parseGaps,
+  parseOutline,
+  parseOverflow,
+  parsePositionEdges,
+  parseRadii,
+  parseTextDecorationLine,
+  radiiToStyle,
+  setPositionEdgeStyle,
+  textDecorationLineToStyle,
+  unclaimedStyleEntries,
+} from "./board-css.js";
 import { getVertex, hasClosedLoop, incidentSegments, isStraightSegment } from "./board-vector-math.js";
 
 /** What the panel doesn't draw from: the view and the pointer (it does show the words picked in a text). */
@@ -94,7 +121,7 @@ export function Inspector() {
       </div>
       <div class="panel-body bd-insp">
         ${parts === list.length
-          ? html`${many && canBooleanSelection(list) && html`<${BooleanSection} />`}<${PartSection} />${!many && n.tag === "text" && html`<${PartTextSection} key=${n.id} />`}<${SelectionColors} />${!many && html`<${AttrsSection} key=${n.id} /><${CssSection} key=${"css" + n.id} />`}`
+          ? html`${many && canBooleanSelection(list) && html`<${BooleanSection} />`}<${PartSection} />${!many && n.tag === "text" && html`<${PartTextSection} key=${n.id} />`}<${SelectionColors} />${!many && html`<${AttrsSection} key=${n.id} /><${OtherStylesSection} key=${"other" + n.id} /><${CssSection} key=${"css" + n.id} />`}`
           : html`<p class="bd-note bd-pad">Parts of a vector are edited on their own: pick only them, or only the other layers.</p>`}
       </div>`;
   }
@@ -128,6 +155,7 @@ export function Inspector() {
       <${FiltersSection} />
       <${SelectionColors} />
       ${!many && n.type === "svg" && !n.svg && html`<${AttrsSection} key=${"a" + n.id} />`}
+      ${!many && html`<${OtherStylesSection} key=${"other" + n.id} />`}
       ${!many && html`<${CssSection} key=${n.id} />`}
     </div>`;
 }
@@ -512,10 +540,21 @@ function rotationOf(n) {
   return transformOf(n).deg;
 }
 
+const OVERFLOW_OPTIONS = [
+  { value: "visible", label: "Visible" },
+  { value: "hidden", label: "Hidden" },
+  { value: "clip", label: "Clip" },
+  { value: "auto", label: "Auto" },
+  { value: "scroll", label: "Scroll" },
+];
+
 function LayoutSection() {
   const list = ids();
   const n = node(list[0]);
   const free = list.every((id) => !inFlow(B.board, id));
+  const edges = parsePositionEdges(n.style);
+  const ov = parseOverflow(n.style);
+  const [ovSplit, toggleOvSplit] = useEach(ov.split, list.join());
   const pos = (axis) => {
     const k = axis === "x" ? "left" : "top";
     return shared((m, id) => {
@@ -531,18 +570,31 @@ function LayoutSection() {
       list.map((id) => ({ op: "set", id, style: { [k]: `${Math.round(v)}px`, ...(node(id).parent && !isAbsolute(node(id)) ? { position: "absolute" } : {}) } })),
       { key: `pos:${k}:${list.join()}`, label: "Move" },
     );
+  const setEdge = (edge, v) =>
+    commit(
+      list.map((id) => ({ op: "set", id, style: setPositionEdgeStyle(node(id).style, edge, v) })),
+      { key: `edge:${edge}:${list.join()}`, label: "Move" },
+    );
   const x = pos("x");
   const y = pos("y");
   const rot = shared(rotationOf);
   const flipX = shared((m) => transformOf(m).flipX);
   const flipY = shared((m) => transformOf(m).flipY);
+  const showPins = list.length === 1 && edges.hasOppositePins;
   return html`<${Section} title="Layout">
     ${canAlign() && html`<${AlignRow} many=${list.length > 2} />`}
-    ${free &&
-    html`<div class="grid2">
-      <${Num} label="X" value=${x === "mixed" ? undefined : x} placeholder=${x === "mixed" ? "—" : "0"} onChange=${(v) => v !== undefined && setPos("left", v)} />
-      <${Num} label="Y" value=${y === "mixed" ? undefined : y} placeholder=${y === "mixed" ? "—" : "0"} onChange=${(v) => v !== undefined && setPos("top", v)} />
-    </div>`}
+    ${showPins
+      ? html`<div class="grid2" data-pos-pins="1">
+          <${Num} label="L" title="Left edge offset" value=${edges.px.left} placeholder="auto" onChange=${(v) => setEdge("left", v)} />
+          <${Num} label="T" title="Top edge offset" value=${edges.px.top} placeholder="auto" onChange=${(v) => setEdge("top", v)} />
+          <${Num} label="R" title="Right edge offset" value=${edges.px.right} placeholder="auto" onChange=${(v) => setEdge("right", v)} />
+          <${Num} label="B" title="Bottom edge offset" value=${edges.px.bottom} placeholder="auto" onChange=${(v) => setEdge("bottom", v)} />
+        </div>`
+      : free &&
+        html`<div class="grid2">
+          <${Num} label="X" value=${x === "mixed" ? undefined : x} placeholder=${x === "mixed" ? "—" : "0"} onChange=${(v) => v !== undefined && setPos("left", v)} />
+          <${Num} label="Y" value=${y === "mixed" ? undefined : y} placeholder=${y === "mixed" ? "—" : "0"} onChange=${(v) => v !== undefined && setPos("top", v)} />
+        </div>`}
     <div class="grid2">
       <${SizeField} axis="width" label="W" />
       <${SizeField} axis="height" label="H" />
@@ -560,8 +612,15 @@ function LayoutSection() {
         <button type="button" class=${flipY === true ? "on" : ""} data-xform="flipV" aria-pressed=${flipY === true} title="Flip vertical (⇧V)" onClick=${() => flipSelection("y", list)}><${Icon} n="flipV" s=${16} w=${1.55} /></button>
       </div>
     </div>
-    ${n.type === "frame" && html`<label class="bd-check"><input type="checkbox" checked=${shared((m) => m.style.overflow === "hidden" || m.style.overflow === "clip") === true}
-        onChange=${(e) => setStyle({ overflow: e.target.checked ? "hidden" : null })} />Clip content</label>`}
+    ${n.type === "frame" &&
+    html`<div class="bd-ov-row ${ovSplit ? "split" : ""}" data-overflow-ctl="1">
+      ${ovSplit
+        ? html`<div class="bd-ov-axis"><span class="lbl">X</span><${Dropdown} value=${ov.x} options=${OVERFLOW_OPTIONS} title="Horizontal overflow (overflow-x)" onChange=${(v) => setStyle(overflowToStyle(v, ov.y))} /></div>
+          <div class="bd-ov-axis"><span class="lbl">Y</span><${Dropdown} value=${ov.y} options=${OVERFLOW_OPTIONS} title="Vertical overflow (overflow-y)" onChange=${(v) => setStyle(overflowToStyle(ov.x, v))} /></div>`
+        : html`<span class="lbl">Overflow</span>
+          <${Dropdown} value=${ov.x} options=${OVERFLOW_OPTIONS} title="Overflow on both axes" onChange=${(v) => setStyle(overflowToStyle(v, v))} />`}
+      <button class="icon-btn sm ${ovSplit ? "on" : ""}" title=${ovSplit ? "Same overflow on both axes" : "Separate X and Y overflow"} onClick=${toggleOvSplit}><${Icon} n="sides" s=${13} /></button>
+    </div>`}
   <//>`;
 }
 
@@ -615,7 +674,6 @@ function sides(style, base, keys) {
   });
   return out;
 }
-const PAD_KEYS = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"];
 function padStyle([t, r, b, l]) {
   const v = t === b && r === l ? (t === r ? `${t}px` : `${t}px ${r}px`) : `${t}px ${r}px ${b}px ${l}px`;
   return { padding: t || r || b || l ? v : null, paddingTop: null, paddingRight: null, paddingBottom: null, paddingLeft: null };
@@ -640,9 +698,19 @@ function FlexSection() {
   const [four, toggleFour] = useEach(unevenSides(padNow), list.join());
   const flex = isFlex(n);
   const grid = n.style.display === "grid";
+  const set = (style, key) => setStyle(style, key, list);
+  const padRow = html`<div class="bd-pads ${four ? "four" : ""}">
+    ${four
+      ? ["Top", "Right", "Bottom", "Left"].map((s, i) => html`<${Num} label=${s[0]} title=${`${s} padding`} value=${padNow[i]} min=${0} onChange=${(v) => set(padStyle(padNow.map((x, j) => (j === i ? v ?? 0 : x))), `pad${i}`)} />`)
+      : html`<${Num} label=${html`<${Icon} n="padX" s=${13} />`} title="Padding left and right" value=${padNow[1] === padNow[3] ? padNow[1] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([padNow[0], v ?? 0, padNow[2], v ?? 0]), "padx")} />
+        <${Num} label=${html`<${Icon} n="padY" s=${13} />`} title="Padding top and bottom" value=${padNow[0] === padNow[2] ? padNow[0] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([v ?? 0, padNow[1], v ?? 0, padNow[3]]), "pady")} />`}
+    <button class="icon-btn sm ${four ? "on" : ""}" title="Each side" onClick=${toggleFour}><${Icon} n="sides" s=${14} /></button>
+  </div>`;
   if (!flex) {
+    const hasPad = padNow.some((v) => v > 0);
     return html`<${Section} title="Auto layout" right=${!grid && html`<button class="icon-btn sm" title="Add flex (⇧A): lay its layers out in a row or column" onClick=${() => list.forEach((id) => setFlex(id, true))}><${Icon} n="plus" s=${14} /></button>`}>
       <${LayoutKind} list=${list} />
+      ${!grid && hasPad && html`<div class="bd-sub">Padding</div>${padRow}`}
       <p class="bd-note">${grid ? "Laid out as a CSS grid: edit it under CSS." : "Its layers sit where you put them. Flex lays them out in a row or a column; a grid in rows and columns."}</p>
     <//>`;
   }
@@ -650,8 +718,8 @@ function FlexSection() {
   const justify = n.style.justifyContent ?? "flex-start";
   const items = n.style.alignItems ?? "stretch";
   const spread = /space-/.test(justify);
-  const pad = sides(n.style, "padding", PAD_KEYS);
-  const set = (style, key) => setStyle(style, key, list);
+  const g = parseGaps(n.style);
+  const splitGap = n.style.flexWrap === "wrap" || g.split;
   const cell = (r, c) => {
     // Rows of the pad are vertical positions, columns horizontal ones.
     const main = column ? r : c;
@@ -671,20 +739,19 @@ function FlexSection() {
       </div>
       <div class="bd-flex-side">
         <${Seg} value=${column ? "column" : "row"} options=${[{ value: "column", icon: "flexCol", label: "", title: "Column" }, { value: "row", icon: "flexRow", label: "", title: "Row" }]} onChange=${(v) => set({ flexDirection: v === "row" ? null : "column" })} />
-        <${Num} label=${html`<${Icon} n=${column ? "gapRows" : "gapCols"} s=${13} />`} title="Gap" value=${px(n.style.gap) ?? 0} min=${0} onChange=${(v) => set({ gap: v ? `${v}px` : null }, "gap")} />
+        ${splitGap
+          ? html`<div class="bd-gap-pair" data-split-gap="1">
+              <${Num} label=${html`<${Icon} n="gapCols" s=${12} />`} title="Column gap (column-gap)" value=${g.col} min=${0} onChange=${(v) => set(gapsToStyle(g.row, v ?? 0), "cgap")} />
+              <${Num} label=${html`<${Icon} n="gapRows" s=${12} />`} title="Row gap (row-gap)" value=${g.row} min=${0} onChange=${(v) => set(gapsToStyle(v ?? 0, g.col), "rgap")} />
+            </div>`
+          : html`<${Num} label=${html`<${Icon} n=${column ? "gapRows" : "gapCols"} s=${13} />`} title="Gap" value=${column ? g.row : g.col} min=${0} onChange=${(v) => set(gapsToStyle(v ?? 0, v ?? 0), "gap")} />`}
       </div>
     </div>
     <div class="bd-flex-opts">
       <label class="bd-check"><input type="checkbox" checked=${spread} onChange=${(e) => set({ justifyContent: e.target.checked ? "space-between" : null })} />Spread out</label>
       <label class="bd-check"><input type="checkbox" checked=${n.style.flexWrap === "wrap"} onChange=${(e) => set({ flexWrap: e.target.checked ? "wrap" : null })} />Wrap</label>
     </div>
-    <div class="bd-pads ${four ? "four" : ""}">
-      ${four
-        ? ["Top", "Right", "Bottom", "Left"].map((s, i) => html`<${Num} label=${s[0]} title=${`${s} padding`} value=${pad[i]} min=${0} onChange=${(v) => set(padStyle(pad.map((x, j) => (j === i ? v ?? 0 : x))), `pad${i}`)} />`)
-        : html`<${Num} label=${html`<${Icon} n="padX" s=${13} />`} title="Padding left and right" value=${pad[1] === pad[3] ? pad[1] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([pad[0], v ?? 0, pad[2], v ?? 0]), "padx")} />
-          <${Num} label=${html`<${Icon} n="padY" s=${13} />`} title="Padding top and bottom" value=${pad[0] === pad[2] ? pad[0] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([v ?? 0, pad[1], v ?? 0, pad[3]]), "pady")} />`}
-      <button class="icon-btn sm ${four ? "on" : ""}" title="Each side" onClick=${toggleFour}><${Icon} n="sides" s=${14} /></button>
-    </div>
+    ${padRow}
   <//>`;
 }
 
@@ -692,20 +759,17 @@ function FlexSection() {
 // Look: opacity, blend, corners
 
 const BLENDS = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"].map((v) => ({ value: v, label: v === "normal" ? "Normal" : v.replace(/-/g, " ").replace(/^./, (c) => c.toUpperCase()) }));
-const RADIUS_KEYS = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
 
 function LookSection() {
   const list = ids();
   const n = node(list[0]);
-  const rNow = sides(n.style, "borderRadius", RADIUS_KEYS);
-  const [four, toggleFour] = useEach(!rNow.every((x) => x === rNow[0]), list.join());
+  const rad = parseRadii(n.style);
+  const [four, toggleFour] = useEach(!rad.uniform, list.join());
   const opacity = shared((m) => (m.style.opacity === undefined ? 1 : Number(m.style.opacity)));
   const blend = shared((m) => m.style.mixBlendMode ?? "normal");
-  const r = sides(n.style, "borderRadius", RADIUS_KEYS);
-  const radiusStyle = (v) => {
-    const same = v.every((x) => x === v[0]);
-    return { borderRadius: same ? (v[0] ? `${v[0]}px` : null) : v.map((x) => `${x}px`).join(" "), ...Object.fromEntries(RADIUS_KEYS.map((k) => [k, null])) };
-  };
+  const r = rad.values;
+  const u = rad.unit;
+  const setRad = (vals, unit = u, key = "radius") => setStyle(radiiToStyle(vals, unit), key);
   return html`<${Section} title="Appearance">
     <div class="grid2">
       <${Num} label=${html`<${Icon} n="eye" s=${12} />`} title="Opacity" unit="%" value=${opacity === "mixed" ? undefined : Math.round(opacity * 100)} placeholder="—" min=${0} max=${100}
@@ -715,8 +779,9 @@ function LookSection() {
     ${n.type !== "text" &&
     html`<div class="bd-radius ${four ? "four" : ""}">
       ${four
-        ? r.map((x, i) => html`<${Num} label=${["↖", "↗", "↘", "↙"][i]} title="Corner radius" value=${x} min=${0} onChange=${(v) => setStyle(radiusStyle(r.map((y, j) => (j === i ? v ?? 0 : y))), `r${i}`)} />`)
-        : html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" value=${r.every((x) => x === r[0]) ? r[0] : undefined} placeholder="—" min=${0} onChange=${(v) => setStyle(radiusStyle([v ?? 0, v ?? 0, v ?? 0, v ?? 0]), "radius")} />`}
+        ? r.map((x, i) => html`<${Num} label=${["↖", "↗", "↘", "↙"][i]} title="Corner radius" unit=${u === "%" ? "%" : ""} value=${x} min=${0} max=${u === "%" ? 100 : Infinity} onChange=${(v) => setRad(r.map((y, j) => (j === i ? v ?? 0 : y)), u, `r${i}`)} />`)
+        : html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" unit=${u === "%" ? "%" : ""} value=${rad.uniform ? r[0] : undefined} placeholder="—" min=${0} max=${u === "%" ? 100 : Infinity} onChange=${(v) => setRad([v ?? 0, v ?? 0, v ?? 0, v ?? 0], u, "radius")} />
+          <${Seg} class="bd-rad-unit" value=${u} options=${[{ value: "px", label: "px", title: "Radius in pixels" }, { value: "%", label: "%", title: "Radius as percent (e.g. 50% circle)" }]} onChange=${(nextU) => nextU !== u && setRad(r.some((v) => v > 0) ? r.map((v) => (nextU === "%" ? Math.min(50, v) : v)) : [nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8], nextU, "rad-u")} />`}
       <button class="icon-btn sm ${four ? "on" : ""}" title="Each corner" onClick=${toggleFour}><${Icon} n="corners" s=${14} /></button>
     </div>`}
   <//>`;
@@ -1015,40 +1080,107 @@ function ImageFill({ f, set, targetId }) {
     <${Seg} value=${f.size ?? "cover"} options=${[{ value: "cover", label: "Fill" }, { value: "contain", label: "Fit" }, { value: "auto", label: "Tile" }]} onChange=${(v) => set({ size: v })} />`;
 }
 
-function parseBorder(v) {
-  if (!v || v === "none") return null;
-  const width = /(-?[\d.]+)px/.exec(v)?.[1];
-  const style = /\b(solid|dashed|dotted|double)\b/.exec(v)?.[1] ?? "solid";
-  const color = v.replace(/(-?[\d.]+)px/, "").replace(/\b(solid|dashed|dotted|double)\b/, "").trim() || "currentColor";
-  return { width: Number(width ?? 1), style, color };
-}
+const borderStyleOpts = (cur) => {
+  const base = BORDER_STYLES.includes(cur) ? BORDER_STYLES : [...BORDER_STYLES, cur];
+  return base.map((v) => ({ value: v, label: v[0].toUpperCase() + v.slice(1) }));
+};
 
-/** Border (inside the layer's box, part of its size) or outline (drawn round it, taking no room). */
+/** Border (all 4 sides or individual top/right/bottom/left edges) or outline. */
 function LineSection({ kind }) {
   const list = ids();
   const n = node(list[0]);
   const outline = kind === "outline";
-  const b = outline
-    ? parseBorder(n.style.outline) ?? (n.style.outlineWidth ? { width: px(n.style.outlineWidth) ?? 1, style: n.style.outlineStyle ?? "solid", color: n.style.outlineColor ?? "currentColor" } : null)
-    : parseBorder(n.style.border) ?? (n.style.borderWidth || n.style.borderStyle ? { width: px(n.style.borderWidth) ?? 1, style: n.style.borderStyle ?? "solid", color: n.style.borderColor ?? "currentColor" } : null);
-  const put = (next, key) =>
-    setStyle(
-      outline
-        ? { outline: next ? `${next.width}px ${next.style} ${next.color}` : null, outlineWidth: null, outlineStyle: null, outlineColor: null, ...(next ? {} : { outlineOffset: null }) }
-        : { border: next ? `${next.width}px ${next.style} ${next.color}` : null, borderWidth: null, borderStyle: null, borderColor: null },
-      key,
-    );
-  const offset = px(n.style.outlineOffset) ?? 0;
-  return html`<${Section} title=${outline ? "Outline" : "Stroke"} right=${b ? html`<button class="icon-btn sm" title=${`Remove the ${kind}`} onClick=${() => put(null)}><${Icon} n="minus" s=${14} /></button>` : html`<button class="icon-btn sm" title=${outline ? "Add an outline: a line round the layer that takes no room" : "Add a border"} onClick=${() => put({ width: outline ? 2 : 1, style: "solid", color: outline ? "#4c8dff" : "#e4e4e7" })}><${Icon} n="plus" s=${14} /></button>`}>
-    ${b &&
+  if (outline) {
+    const b = parseOutline(n.style);
+    const put = (next, key) =>
+      setStyle(
+        {
+          outline: next ? `${next.width}px ${next.style} ${next.color}` : null,
+          outlineWidth: null,
+          outlineStyle: null,
+          outlineColor: null,
+          ...(next ? {} : { outlineOffset: null }),
+        },
+        key,
+      );
+    const offset = px(n.style.outlineOffset) ?? 0;
+    return html`<${Section} title="Outline" right=${b ? html`<button class="icon-btn sm" title="Remove the outline" onClick=${() => put(null)}><${Icon} n="minus" s=${14} /></button>` : html`<button class="icon-btn sm" title="Add an outline: a line round the layer that takes no room" onClick=${() => put({ width: 2, style: "solid", color: "#4c8dff" })}><${Icon} n="plus" s=${14} /></button>`}>
+      ${b &&
+      html`<div class="bd-line">
+          <${BoardColor} value=${b.color === "currentColor" ? undefined : b.color} auto="Text colour" onChange=${(c) => put({ ...b, color: c ?? "currentColor" }, "outlinec")} />
+          <${Num} label="W" title="Width" value=${b.width} min=${0} step=${0.5} digits=${1} onChange=${(v) => put({ ...b, width: v ?? 0 }, "outlinew")} />
+        </div>
+        <div class="grid2">
+          <${Dropdown} value=${b.style} options=${borderStyleOpts(b.style)} onChange=${(v) => put({ ...b, style: v })} />
+          <${Num} label="Gap" title="How far out from the layer" value=${offset} onChange=${(v) => setStyle({ outlineOffset: v ? `${v}px` : null }, "oo")} />
+        </div>`}
+    <//>`;
+  }
+
+  const sidesNow = parseBorders(n.style);
+  const sum = bordersSummary(sidesNow);
+  const [perSide, togglePerSide] = useEach(sum.active.length > 0 && !sum.uniform, list.join());
+  const [splitEdit, setSplitEdit] = useState(false);
+  useEffect(() => setSplitEdit(false), [list.join()]);
+
+  const putSides = (next, key) => setStyle(bordersToStyle(next), key);
+  const seed = sum.first ?? { width: 1, style: "solid", color: "#e4e4e7" };
+
+  const setActiveSides = (patch, key) => {
+    const next = { ...sidesNow };
+    for (const side of sum.active) next[side] = { ...next[side], ...patch };
+    putSides(next, key);
+  };
+  const setOneSide = (side, val, key) => putSides({ ...sidesNow, [side]: val }, key);
+  const toggleSide = (side) => {
+    const next = { ...sidesNow, [side]: sidesNow[side] ? null : { ...seed } };
+    putSides(next);
+  };
+  const setAllSides = () => {
+    const b = { ...seed };
+    putSides({ top: { ...b }, right: { ...b }, bottom: { ...b }, left: { ...b } });
+  };
+  const removeAll = () => putSides({ top: null, right: null, bottom: null, left: null });
+
+  const hasAny = sum.active.length > 0;
+  const showSeparate = hasAny && (!sum.same || (splitEdit && sum.active.length > 1));
+  const refB = sum.first;
+
+  const right = hasAny
+    ? html`<button class="icon-btn sm ${perSide ? "on" : ""}" data-border-sides-btn="1" title=${perSide ? "Collapse side selector" : "Choose border sides (top, right, bottom, left)"} onClick=${togglePerSide}><${Icon} n="sides" s=${14} /></button>
+        <button class="icon-btn sm" title="Remove the border" onClick=${removeAll}><${Icon} n="minus" s=${14} /></button>`
+    : html`<button class="icon-btn sm" data-border-add="1" title="Add a border" onClick=${setAllSides}><${Icon} n="plus" s=${14} /></button>`;
+
+  return html`<${Section} title="Stroke" right=${right}>
+    ${hasAny && perSide &&
+    html`<div class="bd-bside-bar" role="group" aria-label="Border sides" data-border-bar="1">
+      <button type="button" class=${sum.uniform ? "on" : ""} data-border-side="all" title="All four sides" onClick=${setAllSides}><${Icon} n="borderAll" s=${14} /></button>
+      ${BORDER_SIDES.map((s) => {
+        const on = Boolean(sidesNow[s]);
+        const icon = `border${s[0].toUpperCase()}${s.slice(1)}`;
+        return html`<button type="button" class=${on ? "on" : ""} data-border-side=${s} aria-pressed=${on} title=${`${BORDER_SIDE_LABELS[s]} border (${on ? "on" : "off"})`} onClick=${() => toggleSide(s)}><${Icon} n=${icon} s=${14} /></button>`;
+      })}
+    </div>`}
+    ${hasAny && !showSeparate && refB &&
     html`<div class="bd-line">
-        <${BoardColor} value=${b.color === "currentColor" ? undefined : b.color} auto="Text colour" onChange=${(c) => put({ ...b, color: c ?? "currentColor" }, `${kind}c`)} />
-        <${Num} label="W" title="Width" value=${b.width} min=${0} onChange=${(v) => put({ ...b, width: v ?? 0 }, `${kind}w`)} />
+        <${BoardColor} value=${refB.color === "currentColor" ? undefined : refB.color} auto="Text colour" onChange=${(c) => setActiveSides({ color: c ?? "currentColor" }, "borderc")} />
+        <${Num} label="W" title="Width" value=${refB.width} min=${0} step=${0.5} digits=${1} onChange=${(v) => (v === 0 ? removeAll() : setActiveSides({ width: v ?? 1 }, "borderw"))} />
       </div>
       <div class="grid2">
-        <${Dropdown} value=${b.style} options=${["solid", "dashed", "dotted", "double"].map((v) => ({ value: v, label: v[0].toUpperCase() + v.slice(1) }))} onChange=${(v) => put({ ...b, style: v })} />
-        ${outline && html`<${Num} label="Gap" title="How far out from the layer" value=${offset} onChange=${(v) => setStyle({ outlineOffset: v ? `${v}px` : null }, "oo")} />`}
+        <${Dropdown} value=${refB.style} options=${borderStyleOpts(refB.style)} onChange=${(v) => setActiveSides({ style: v })} />
+        ${perSide && sum.active.length > 1 && html`<button type="button" class="btn sm ghost" title="Give each side its own colour, width or style" onClick=${() => setSplitEdit(true)}>Separate</button>`}
       </div>`}
+    ${showSeparate &&
+    BORDER_SIDES.filter((s) => sidesNow[s]).map((s) => {
+      const b = sidesNow[s];
+      return html`<${PopRow} key=${s} swatch=${solidSwatch(paint(b.color))} label=${BORDER_SIDE_LABELS[s]} sub=${`${b.width}px ${b.style}`} title=${`Edit ${BORDER_SIDE_LABELS[s].toLowerCase()} border`} removeTitle=${`Remove ${BORDER_SIDE_LABELS[s].toLowerCase()} border`} onRemove=${() => setOneSide(s, null)}>
+        <div class="bd-line">
+          <${Num} label="W" title="Width" value=${b.width} min=${0} step=${0.5} digits=${1} onChange=${(v) => (v === 0 ? setOneSide(s, null) : setOneSide(s, { ...b, width: v ?? 1 }, `bw${s}`))} />
+          <${Dropdown} value=${b.style} options=${borderStyleOpts(b.style)} onChange=${(v) => setOneSide(s, { ...b, style: v })} />
+        </div>
+        <${BoardPicker} value=${b.color === "currentColor" ? "#000000" : b.color} onChange=${(c) => c && setOneSide(s, { ...b, color: c }, `bc${s}`)} />
+      <//>`;
+    })}
   <//>`;
 }
 
@@ -1094,6 +1226,7 @@ function ShadowSection() {
 // Filters: CSS filter functions on the layer, or behind it (backdrop-filter), as Paper has them.
 const FILTERS = [
   { id: "blur", label: "Blur", unit: "px", min: 0, max: 100, def: 4 },
+  { id: "drop-shadow", label: "Drop shadow", shadow: true },
   { id: "brightness", label: "Brightness", unit: "%", min: 0, max: 300, def: 120 },
   { id: "contrast", label: "Contrast", unit: "%", min: 0, max: 300, def: 120 },
   { id: "grayscale", label: "Grayscale", unit: "%", min: 0, max: 100, def: 100 },
@@ -1104,7 +1237,7 @@ const FILTERS = [
   { id: "opacity", label: "Opacity", unit: "%", min: 0, max: 100, def: 60 },
 ];
 
-/** "blur(4px) drop-shadow(0 1px 2px rgba(0,0,0,.2))" → [{fn, value, raw}], keeping brackets inside brackets. */
+/** "blur(4px) drop-shadow(0 1px 2px rgba(0,0,0,.2))" → [{fn, value|x/y/blur/color, raw}], keeping brackets inside brackets. */
 function parseFilters(v) {
   const out = [];
   if (!v || v === "none") return out;
@@ -1118,9 +1251,14 @@ function parseFilters(v) {
       if (depth === 0) {
         const m = /^\s*([a-z-]+)\((.*)\)\s*$/is.exec(cur);
         if (m) {
-          const def = FILTERS.find((f) => f.id === m[1].toLowerCase());
-          const num = parseFloat(m[2]);
-          out.push(def && !Number.isNaN(num) ? { fn: def.id, value: def.unit === "%" && !/%/.test(m[2]) && def.id !== "blur" ? num * 100 : num } : { fn: m[1], raw: cur.trim() });
+          const fn = m[1].toLowerCase();
+          if (fn === "drop-shadow") {
+            out.push({ fn, ...parseDropShadowArgs(m[2]) });
+          } else {
+            const def = FILTERS.find((f) => f.id === fn && !f.shadow);
+            const num = parseFloat(m[2]);
+            out.push(def && !Number.isNaN(num) ? { fn: def.id, value: def.unit === "%" && !/%/.test(m[2]) && def.id !== "blur" ? num * 100 : num } : { fn: m[1], raw: cur.trim() });
+          }
         }
         cur = "";
       }
@@ -1128,7 +1266,10 @@ function parseFilters(v) {
   }
   return out;
 }
-const filterCss = (list) => list.map((f) => f.raw ?? `${f.fn}(${round(f.value, 2)}${FILTERS.find((d) => d.id === f.fn)?.unit ?? ""})`).join(" ") || null;
+const filterCss = (list) =>
+  list
+    .map((f) => (f.raw ? f.raw : f.fn === "drop-shadow" ? formatDropShadow(f) : `${f.fn}(${round(f.value, 2)}${FILTERS.find((d) => d.id === f.fn)?.unit ?? ""})`))
+    .join(" ") || null;
 
 function FiltersSection() {
   const list = ids();
@@ -1142,16 +1283,30 @@ function FiltersSection() {
     setStyle({ filter: l, backdropFilter: b, WebkitBackdropFilter: b, webkitBackdropFilter: null }, key);
   };
   const add = () => put([...all, { fn: "blur", value: 4, on: "layer" }]);
-  return html`<${Section} title="Filters" right=${html`<button class="icon-btn sm" title="Add a filter: blur, brightness, contrast and more, on the layer or behind it" onClick=${add}><${Icon} n="plus" s=${14} /></button>`}>
+  return html`<${Section} title="Filters" right=${html`<button class="icon-btn sm" title="Add a filter: blur, drop shadow, brightness, contrast and more, on the layer or behind it" onClick=${add}><${Icon} n="plus" s=${14} /></button>`}>
     ${all.map((f, i) => {
       const def = FILTERS.find((d) => d.id === f.fn);
+      const isShadow = f.fn === "drop-shadow";
       const set = (patch, key) => put(all.map((x, j) => (j === i ? { ...x, ...patch } : x)), key && `flt${i}${key}`);
+      const switchKind = (fn) => {
+        const nextDef = FILTERS.find((d) => d.id === fn);
+        if (nextDef?.shadow) set({ fn, x: 0, y: 4, blur: 10, color: "rgba(0,0,0,0.25)", value: undefined, raw: undefined });
+        else set({ fn, value: nextDef.def, x: undefined, y: undefined, blur: undefined, color: undefined, raw: undefined });
+      };
       const label = def ? `${f.on === "backdrop" ? "Backdrop " : ""}${f.on === "backdrop" ? def.label.toLowerCase() : def.label}` : f.fn;
-      return html`<${PopRow} key=${i} label=${label} sub=${def ? `${round(f.value, 1)}${def.unit === "deg" ? "°" : def.unit}` : "CSS"} removeTitle="Remove this filter" onRemove=${() => put(all.filter((_, j) => j !== i))}>
+      const sub = isShadow ? `${f.x}, ${f.y}, ${f.blur}` : def ? `${round(f.value, 1)}${def.unit === "deg" ? "°" : def.unit}` : "CSS";
+      return html`<${PopRow} key=${i} swatch=${isShadow ? solidSwatch(paint(f.color)) : undefined} label=${label} sub=${sub} removeTitle="Remove this filter" onRemove=${() => put(all.filter((_, j) => j !== i))}>
         ${def
           ? html`<${Seg} value=${f.on} options=${[{ value: "layer", label: "The layer" }, { value: "backdrop", label: "Behind it" }]} onChange=${(on) => set({ on })} />
-            <${Dropdown} value=${f.fn} options=${FILTERS.map((d) => ({ value: d.id, label: d.label }))} onChange=${(fn) => set({ fn, value: FILTERS.find((d) => d.id === fn).def })} />
-            <${Slider} value=${f.value} min=${def.min} max=${def.max} step=${def.unit === "px" ? 0.5 : 1} format=${(v) => `${round(v, 1)}${def.unit === "deg" ? "°" : def.unit}`} onChange=${(v) => set({ value: v }, "v")} />
+            <${Dropdown} value=${f.fn} options=${FILTERS.filter((d) => !(f.on === "backdrop" && d.shadow)).map((d) => ({ value: d.id, label: d.label }))} onChange=${switchKind} />
+            ${isShadow
+              ? html`<div class="grid2">
+                  <${Num} label="X" value=${f.x} onChange=${(v) => set({ x: v ?? 0 }, "dx")} />
+                  <${Num} label="Y" value=${f.y} onChange=${(v) => set({ y: v ?? 0 }, "dy")} />
+                  <${Num} label="Blur" value=${f.blur} min=${0} onChange=${(v) => set({ blur: v ?? 0 }, "db")} />
+                </div>
+                <${BoardPicker} value=${f.color} onChange=${(c) => c && set({ color: c }, "dc")} />`
+              : html`<${Slider} value=${f.value} min=${def.min} max=${def.max} step=${def.unit === "px" ? 0.5 : 1} format=${(v) => `${round(v, 1)}${def.unit === "deg" ? "°" : def.unit}`} onChange=${(v) => set({ value: v }, "v")} />`}
             ${f.on === "backdrop" && html`<p class="bd-note">Blurs or tints what shows through the layer: give it a see-through fill, like frosted glass.</p>`}`
           : html`<p class="bd-note bd-mono">${f.raw}</p>`}
       <//>`;
@@ -1314,7 +1469,7 @@ function TypeSection() {
     <${BoardColor} value=${color === "mixed" ? undefined : color} auto=${color === "mixed" ? "Mixed" : "Inherited"} onChange=${(c) => setStyle({ color: c ?? null }, "tc")} />
     <div class="grid2">
       <${Dropdown} value=${n.style.textTransform ?? "none"} options=${[{ value: "none", label: "As typed" }, { value: "uppercase", label: "UPPERCASE" }, { value: "lowercase", label: "lowercase" }, { value: "capitalize", label: "Title Case" }]} onChange=${(v) => setStyle({ textTransform: v === "none" ? null : v })} />
-      <${Dropdown} value=${n.style.textDecoration ?? "none"} options=${[{ value: "none", label: "No line" }, { value: "underline", label: "Underline" }, { value: "line-through", label: "Strikethrough" }]} onChange=${(v) => setStyle({ textDecoration: v === "none" ? null : v })} />
+      <${Dropdown} value=${parseTextDecorationLine(n.style)} options=${[{ value: "none", label: "No line" }, { value: "underline", label: "Underline" }, { value: "line-through", label: "Strikethrough" }, { value: "overline", label: "Overline" }]} onChange=${(v) => setStyle(textDecorationLineToStyle(n.style, v))} />
     </div>
   <//>`;
 }
@@ -1474,17 +1629,101 @@ function VideoSection() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// All of its CSS, to edit anything the panel doesn't have a control for
+// Zero-mystery "Other styles" (unhandled CSS surfaced automatically) & full CSS editor
+
+/** One editable CSS property row, with an inline color swatch picker if its value holds a color. */
+function CssPropRow({ propKey, value, onChange, onRemove }) {
+  const [draft, setDraft] = useState(null);
+  const [pickOpen, setPickOpen] = useState(false);
+  const swatchRef = useRef();
+  const prop = kebabProp(propKey);
+  const color = firstColorIn(value);
+  const commitDraft = (text) => {
+    setDraft(null);
+    const next = text.trim();
+    if (next === value) return;
+    if (!next) onRemove();
+    else onChange(next);
+  };
+  const swapColor = (c) => {
+    if (!c || !color) return;
+    const next = String(value).replace(color, c);
+    onChange(next, `oc:${propKey}`);
+  };
+  return html`<div class="bd-other-row" data-css-prop=${prop}>
+    <span class="bd-other-k" title=${prop}>${prop}</span>
+    <div class="bd-other-v">
+      ${color &&
+      html`<button type="button" ref=${swatchRef} class="bd-other-swatch" title=${`Pick colour (${color})`} style=${{ background: `${solidSwatch(paint(color))}, ${CHECK}` }} onClick=${() => setPickOpen(!pickOpen)}></button>`}
+      <input class="bd-mono" value=${draft ?? value} spellcheck=${false} aria-label=${prop}
+        onInput=${(e) => setDraft(e.target.value)}
+        onBlur=${(e) => draft !== null && commitDraft(e.target.value)}
+        onKeyDown=${(e) => {
+          e.stopPropagation();
+          if (e.key === "Enter") e.target.blur();
+          if (e.key === "Escape") (setDraft(null), requestAnimationFrame(() => e.target.blur()));
+        }} />
+      ${pickOpen && color && html`<${Popover} anchor=${swatchRef.current} onClose=${() => setPickOpen(false)} width=${252} align="end"><div class="bd-pop-edit"><${BoardPicker} value=${color} onChange=${swapColor} /></div><//>`}
+    </div>
+    <button type="button" class="icon-btn sm" title=${`Remove ${prop}`} onClick=${onRemove}><${Icon} n="x" s=${11} /></button>
+  </div>`;
+}
+
+/** Auto-surfaced section for any active CSS properties on the layer not controlled above. */
+function OtherStylesSection() {
+  const id = ids()[0];
+  const n = node(id);
+  const entries = unclaimedStyleEntries(n, B.board);
+  if (!entries.length) return null;
+  return html`<${Section} title="Other styles" count=${entries.length} id="board-other-styles">
+    <div class="bd-other-list" data-other-styles="1">
+      ${entries.map(([k, v]) => html`<${CssPropRow} key=${k} propKey=${k} value=${String(v)}
+        onChange=${(next, key) => setStyle({ [k]: next }, key, [id])}
+        onRemove=${() => setStyle({ [k]: null }, null, [id])} />`)}
+    </div>
+  <//>`;
+}
 
 function CssSection() {
   const id = ids()[0];
   const n = node(id);
-  const text = Object.entries(n.style)
-    .map(([k, v]) => `${k.startsWith("--") ? k : k.replace(/^(webkit|moz|ms)(?=[A-Z])/, "-$1").replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())}: ${v};`)
-    .join("\n");
+  const entries = Object.entries(n.style).filter(([, v]) => v !== undefined && v !== null && v !== "");
+  const text = entries.map(([k, v]) => `${kebabProp(k)}: ${v};`).join("\n");
   const [draft, setDraft] = useState(null);
-  useEffect(() => setDraft(null), [id]);
-  return html`<${Section} title="CSS" collapsible open=${false} id="board-css">
+  const [adding, setAdding] = useState(false);
+  const [newProp, setNewProp] = useState("");
+  const [newVal, setNewVal] = useState("");
+  const addRef = useRef();
+  useEffect(() => {
+    setDraft(null);
+    setAdding(false);
+  }, [id]);
+  const addProp = () => {
+    const raw = newProp.trim().replace(/:$/, "");
+    const val = newVal.trim().replace(/;$/, "");
+    if (!raw || !val) return;
+    const key = raw.startsWith("--") ? raw : camel(raw);
+    commit([{ op: "set", id, style: { [key]: val } }], { label: "CSS" });
+    setNewProp("");
+    setNewVal("");
+    setAdding(false);
+  };
+  return html`<${Section} title="CSS" count=${entries.length || undefined} collapsible open=${false} id="board-css"
+      right=${html`<button type="button" ref=${addRef} class="icon-btn sm ${adding ? "on" : ""}" data-css-add="1" title="Add a CSS property" onClick=${() => setAdding(!adding)}><${Icon} n="plus" s=${14} /></button>
+        ${adding && html`<${Popover} anchor=${addRef.current} onClose=${() => setAdding(false)} width=${252} align="end">
+          <div class="bd-pop-edit bd-css-add-pop" data-css-add-form="1">
+            <div class="bd-sub">Add CSS property</div>
+            <input class="input bd-mono" autoFocus list="bd-css-props" placeholder="border-top, margin, z-index…" value=${newProp} spellcheck=${false}
+              onInput=${(e) => setNewProp(e.target.value)} onKeyDown=${(e) => (e.stopPropagation(), e.key === "Escape" && setAdding(false))} />
+            <input class="input bd-mono" placeholder="value (e.g. 1px solid #bacbdb)" value=${newVal} spellcheck=${false}
+              onInput=${(e) => setNewVal(e.target.value)} onKeyDown=${(e) => (e.stopPropagation(), e.key === "Enter" && addProp(), e.key === "Escape" && setAdding(false))} />
+            <div class="bd-vh-form-acts">
+              <button type="button" class="btn sm ghost" onClick=${() => setAdding(false)}>Cancel</button>
+              <button type="button" class="btn sm primary" disabled=${!newProp.trim() || !newVal.trim()} onClick=${addProp}>Add</button>
+            </div>
+            <datalist id="bd-css-props">${CSS_PROP_SUGGESTIONS.map((p) => html`<option value=${p} />`)}</datalist>
+          </div>
+        <//>`}`}>
     <textarea class="textarea bd-mono bd-css" rows=${Math.min(14, Math.max(4, text.split("\n").length + 1))} spellcheck=${false} value=${draft ?? text}
       onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => e.stopPropagation()}
       onBlur=${() => {
@@ -1685,7 +1924,6 @@ function CssInput({ label, value, placeholder, prop, onChange, title }) {
       }} />
   </label>`;
 }
-const kebabProp = (k) => k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
 
 const TRACK_KINDS = [
   { value: "fr", label: "Fill · fr" },
