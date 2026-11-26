@@ -7,7 +7,8 @@ import { ancestors, cleanAttrs, copyTree, fontFaceCss, fontFamilies, fontLinks, 
 import { loadMaskFonts, maskActive, maskCss, maskOf, maskRuns, onMaskFonts, styleText } from "./board-core.js";
 import { mapSvgImages, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
 import { CANVAS_ONLY } from "./board-state.js";
-import { B, bset, commit, currentPage, node, notify, onBoard, preview, select, sendLivePresence, useBoard, useMeasure } from "./board-state.js";
+import { B, bset, clearNudge, commit, currentPage, node, notify, onBoard, preview, recordSelectionUndo, select, sendLivePresence, useBoard, useMeasure } from "./board-state.js";
+import { QuickAiOverlay } from "./board-quick-ai.js";
 import { html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { api, fileUrl, toast } from "./store.js";
@@ -2366,7 +2367,7 @@ function Overlay() {
   // Each agent marks the artboard it's on now (its latest move), in its own colour and with its name.
   const onIt = agentArtboards();
   const cr = getCanvasRect();
-  return html`<div class="bd-overlay">
+  return html`<div class="bd-overlay ${b.nudging ? "nudging" : ""}">
     ${roots.map((id) => {
       const r = screenBox(id);
       if (!r || r.x + r.width < -60 || r.x > cr.width + 60 || r.y + r.height < -60 || r.y - 26 > cr.height + 60) return null;
@@ -2423,6 +2424,7 @@ function Overlay() {
     )}
     <${VectorOverlay} />
     <${CommentLayer} />
+    <${QuickAiOverlay} selBox=${box || group} picking=${picking()} canvasRect=${cr} />
   </div>`;
 }
 
@@ -2716,6 +2718,7 @@ onBoard(() => {
 }, CANVAS_ONLY);
 
 function hoverMove(e) {
+  clearNudge();
   pointer = { x: e.clientX, y: e.clientY };
   cmdDown = Boolean(e.metaKey || e.ctrlKey);
   if (B.live && canvasEl.current) {
@@ -2911,6 +2914,7 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null, autoPan = kind 
 }
 
 function down(e) {
+  clearNudge();
   if (e.button === 2) return;
   const c = canvasEl.current;
   if (B.editing && e.target.closest?.(`[data-bid="${B.editing}"]`)) return;
@@ -2990,6 +2994,33 @@ function down(e) {
   const id = pickFor(e, hit.dataset.bid);
   if (!id) return marquee(e, null, false);
   const n = node(id);
+  // Figma-style underneath-layer drag: if an already-selected unlocked layer sits underneath the
+  // topmost hit at the pointer (and is not simply an ancestor frame of the hit), dragging moves
+  // the current selection while a clean click without dragging switches selection to `id`.
+  if (!e.shiftKey && !e.metaKey && !e.ctrlKey && picking() && B.sel.length && !B.sel.includes(id)) {
+    const cr = getCanvasRect();
+    const px = e.clientX - cr.left;
+    const py = e.clientY - cr.top;
+    const hitAncestors = new Set(ancestors(B.board, id));
+    const underSel = B.sel.find((sid) => {
+      const sn = node(sid);
+      if (!sn || sn.locked || sn.hidden || hitAncestors.has(sid)) return false;
+      const r = screenBox(sid);
+      return r && px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height;
+    });
+    if (underSel) {
+      const movable = B.sel.filter((x) => !node(x)?.locked);
+      if (movable.length) {
+        return moveLayers(e, movable, {
+          skipNestInto: id,
+          onClickNoDrag: () => {
+            if (!n.parent && n.type === "frame" && hit.dataset.bid === id && (n.children?.length ?? 0) > 0) select([]);
+            else select(id);
+          },
+        });
+      }
+    }
+  }
   // Press on an artboard's empty background: dragging marquee-selects its children; clicking deselects
   // (populated artboards are picked by their title label, as in Paper/Figma; empty frames still select on click).
   if (!n.parent && n.type === "frame" && hit.dataset.bid === id && !B.sel.includes(id) && !e.shiftKey) {
@@ -3005,8 +3036,9 @@ function down(e) {
 }
 
 function marquee(e, root, selectOnClick = false) {
+  const startSel = B.sel.slice();
   const keep = e.shiftKey ? B.sel.slice() : [];
-  if (!e.shiftKey && (!root || !selectOnClick)) select([]);
+  if (!e.shiftKey && (!root || !selectOnClick)) select([], { record: false });
   const w0 = toWorld(e.clientX, e.clientY);
   let prevW = { ...w0 };
   // Deep marquee (⌘ held): collect the deepest visible unlocked layers intersecting `r`.
@@ -3059,11 +3091,12 @@ function marquee(e, root, selectOnClick = false) {
         });
       }
       B.drop = { kind: "marquee", rect: r };
-      select([...new Set([...keep, ...hits])]);
+      select([...new Set([...keep, ...hits])], { record: false });
     },
     up: (ev, moved) => {
       bset({ drop: null });
-      if (!moved && root && selectOnClick) select(root);
+      if (!moved && root && selectOnClick) select(root, { record: false });
+      recordSelectionUndo(startSel, B.sel, B.page);
       if (virtStats.active) reconcileArtboardModes();
     },
     cancel: () => {
@@ -3374,24 +3407,45 @@ function flowSlot(frameId, clientX, clientY, ids) {
   return { index: fullIndex, line: noop ? null : line, noop };
 }
 
-/** Gather world boxes of the reference targets inside `into` (parent + visible siblings, excluding `except`). */
-function snapRefsFor(into, except) {
+/**
+ * Gather world boxes of visible reference targets inside `into` (viewport-culled & zoom-hierarchical,
+ * so zoomed-in drags align to nearby on-screen elements or parent start/center/end, while zoomed-out
+ * page drags prioritize top-level frames without noise).
+ */
+function snapRefsFor(into, except, focusBox = null) {
   const parentBox = into ? worldBox(into) : null;
   const list = into ? (node(into)?.children ?? []) : currentPage().children;
+  const cr = getCanvasRect();
+  const z = Math.max(0.05, B.view.z);
+  const pad = 160 / z;
+  const vp = cr.width > 0 && cr.height > 0
+    ? { x: -B.view.x / z - pad, y: -B.view.y / z - pad, width: cr.width / z + pad * 2, height: cr.height / z + pad * 2 }
+    : null;
+  const zoomedOutPage = !into && z < 0.25;
   const sibs = [];
   for (const id of list) {
     if (except.includes(id)) continue;
     const n = node(id);
     if (!n || n.hidden) continue;
+    if (zoomedOutPage && n.type !== "frame") continue;
     const b = worldBox(id);
-    if (b && b.width > 0 && b.height > 0) sibs.push(b);
+    if (!b || b.width <= 0 || b.height <= 0) continue;
+    if (vp && !(b.x < vp.x + vp.width && b.x + b.width > vp.x && b.y < vp.y + vp.height && b.y + b.height > vp.y)) continue;
+    sibs.push(b);
+  }
+  if (sibs.length > 60 && focusBox) {
+    const fx = focusBox.x + focusBox.width / 2;
+    const fy = focusBox.y + focusBox.height / 2;
+    sibs.sort((a, b) => Math.hypot(a.x + a.width / 2 - fx, a.y + a.height / 2 - fy) - Math.hypot(b.x + b.width / 2 - fx, b.y + b.height / 2 - fy));
+    sibs.length = 60;
   }
   return { parentBox, sibs };
 }
 
 /**
- * Smart snapping for a moving layer box (world coords) against its parent and siblings:
+ * Smart snapping for a moving layer box (world coords) against its parent and visible siblings:
  * - Edges snap to edges, centres snap to centres (never noisy centre-to-outer-edge snaps).
+ * - Ties prefer the physically closer neighbour along the perpendicular axis.
  * - Guides are bounded strictly to the union span of the aligned boxes, with anchor dots at each alignment point.
  * - Equal spacing between (or beside) siblings snaps and renders twin distance pills.
  * - Live neighbour distance pill shows along the guide when snapped to a sibling.
@@ -3410,20 +3464,28 @@ function computeSnap(box, refs, z, skip) {
     const isX = axis === "x";
     const p0 = isX ? box.x : box.y;
     const sz = isX ? box.width : box.height;
+    const oppMid = isX ? box.y + box.height / 2 : box.x + box.width / 2;
     const myEdges = [p0, p0 + sz];
     const myMid = p0 + sz / 2;
     let best = null;
+    const better = (d, oppDist) => {
+      if (!best) return true;
+      const diff = Math.abs(d) - Math.abs(best.d);
+      if (Math.abs(diff) < 0.35) return oppDist < best.oppDist;
+      return diff < 0;
+    };
     for (const ref of all) {
       const r0 = isX ? ref.x : ref.y;
       const rsz = isX ? ref.width : ref.height;
+      const oppDist = Math.abs((isX ? ref.y + ref.height / 2 : ref.x + ref.width / 2) - oppMid);
       for (const t of [r0, r0 + rsz]) {
         for (const e of myEdges) {
           const d = t - e;
-          if (Math.abs(d) <= tol && (!best || Math.abs(d) < Math.abs(best.d))) best = { d, t, center: false };
+          if (Math.abs(d) <= tol && better(d, oppDist)) best = { d, t, center: false, oppDist };
         }
       }
       const dm = r0 + rsz / 2 - myMid;
-      if (Math.abs(dm) <= tol && (!best || Math.abs(dm) < Math.abs(best.d))) best = { d: dm, t: r0 + rsz / 2, center: true };
+      if (Math.abs(dm) <= tol && better(dm, oppDist)) best = { d: dm, t: r0 + rsz / 2, center: true, oppDist };
     }
     return best;
   };
@@ -3624,7 +3686,7 @@ function computeSnap(box, refs, z, skip) {
  * bounded smart guides & equal-spacing snapping. Dragged layers dim in place while an unclipped overlay
  * ghost follows the pointer cleanly across clipped frames and stacking contexts. Escape cancels cleanly.
  */
-function moveLayers(e, ids) {
+function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) {
   if (!ids.length) return;
   if (ids.some(isVector)) return moveVectors(e, ids);
   const base = B.board;
@@ -3647,7 +3709,7 @@ function moveLayers(e, ids) {
   const refCache = new Map();
   const refsFor = (into) => {
     const key = into ?? "__page__";
-    if (!refCache.has(key)) refCache.set(key, snapRefsFor(into, ids));
+    if (!refCache.has(key)) refCache.set(key, snapRefsFor(into, ids, dragBox));
     return refCache.get(key);
   };
   const els = ids.map((id) => elOf(id)).filter(Boolean);
@@ -3720,6 +3782,8 @@ function moveLayers(e, ids) {
         if (raw) restTimer = setTimeout(() => last && B.dragging && decide(last), 280);
       }
       into = dropFrameAt(ev.clientX, ev.clientY, ids, held);
+      // When pulling a selected underneath layer out from behind an overlapping upper layer, don't accidentally nest into that covering layer.
+      if (skipNestInto && into && (into === skipNestInto || ancestors(base, into).includes(skipNestInto))) into = parent0;
       // A frame of its own on the page (an artboard) goes into another frame only if it fits in it: artboards side by side never nest.
       if (artboards && into) {
         const tb = worldBox(into);
@@ -3826,6 +3890,7 @@ function moveLayers(e, ids) {
       bset({ drop: null });
       if (!moved || !plan) {
         if (hadPreview) B.board = base;
+        if (!moved && onClickNoDrag) onClickNoDrag();
         return notify();
       }
       if (hadPreview) B.board = base;

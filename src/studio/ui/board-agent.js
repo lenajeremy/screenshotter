@@ -240,10 +240,18 @@ export function boardOpened(boardId) {
   });
 }
 
-async function sendMessage(text) {
-  if (!A.pick) return;
+async function sendMessage(text, opts = {}) {
+  const agent = opts.agent || A.pick;
+  if (!agent) return null;
   try {
-    const t = await api("/api/chat/send", { thread: A.open ?? undefined, board: B.id, agent: A.pick, text, page: B.page, selection: B.sel });
+    const t = await api("/api/chat/send", {
+      thread: opts.newThread ? undefined : (A.open ?? undefined),
+      board: B.id,
+      agent,
+      text,
+      page: B.page,
+      selection: opts.selection ?? B.sel,
+    });
     A.view = "chat";
     A.open = t.id;
     A.thread = t;
@@ -252,11 +260,25 @@ async function sendMessage(text) {
     emit();
     follow();
     refreshChats();
-    return true;
+    return t;
   } catch (e) {
     fail(e, "Couldn't send it");
-    return false;
+    return null;
   }
+}
+
+/** Send an on-canvas selection prompt directly to a built-in CLI agent (returns the started thread). */
+export async function sendQuickPrompt(text, { agent, selection } = {}) {
+  await loadAgents();
+  const chosen = agent || A.pick || A.agents?.[0]?.id;
+  if (!chosen) return null;
+  return sendMessage(text, { agent: chosen, selection });
+}
+
+/** Current live thread status (used by on-canvas AI status badges). */
+export function useAgentThreads() {
+  const a = useAgent();
+  return { agents: a.agents, pick: a.pick, thread: a.thread, chats: a.chats, isWorking: working };
 }
 
 // ---------------------------------------------------------------------------------------------

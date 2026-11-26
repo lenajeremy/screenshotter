@@ -6,7 +6,7 @@ import { openGenerateImage } from "./image-gen.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ancestors, canHold, cloneTree, componentOps, copyTree, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, resetOps, rootOf, siblingsOf, splitSvgOps, subtree, uncomponentOps } from "./board-core.js";
 import { maskGroupOps, maskOps, maskRuns } from "./board-core.js";
-import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, node, redo, select, selectedArtboards, sendLivePresence, undo, useBoard, useBoardPick } from "./board-state.js";
+import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, node, pulseNudge, redo, select, selectedArtboards, sendLivePresence, undo, useBoard, useBoardPick } from "./board-state.js";
 import { BoardCanvas, canvasEl, elOf, finishText, fit, placeNew, placeOf, shiftSteps, toWorld, worldBox, zoomBy, zoomTo } from "./board-canvas.js";
 import { Inspector } from "./board-inspector.js";
 import { AgentDot, AgentPanel, boardOpened } from "./board-agent.js";
@@ -883,7 +883,7 @@ export function duplicateSelection() {
     made.push(clone.id);
   }
   commit(ops, { label: "Duplicate" });
-  select(made);
+  select(made, { record: false });
 }
 
 /** Put the selected layers (side by side in one frame) into a new frame: a flex one unless `free`. */
@@ -1095,34 +1095,78 @@ export function setFlex(id, on) {
  * Line layers up: several by the box they make together, one by its frame. Only layers placed by
  * hand move; a frame's flex layout places the rest.
  */
+/**
+ * Contextual alignment:
+ * - One layer -> align inside its parent frame.
+ * - Multiple layers across different parent frames (e.g. a title selected inside each of 3 cards) ->
+ *   align each layer within its own parent frame (or each multi-child cluster within its parent)
+ *   instead of dragging every layer across the canvas onto one global edge.
+ * - Multiple siblings in the same parent (or top-level artboards) -> align to their shared bounding box.
+ */
 export function alignSelection(edge) {
   const ids = outermost().filter((id) => !inFlow(B.board, id) && !node(id).locked);
   if (!ids.length) return;
   const boxes = Object.fromEntries(ids.map((id) => [id, worldBox(id)]).filter(([, b]) => b));
-  let ref;
-  if (ids.length === 1) {
-    const p = node(ids[0]).parent;
-    if (!p) return;
+  const validIds = Object.keys(boxes);
+  if (!validIds.length) return;
+
+  const innerBoxOf = (p) => {
     const pb = worldBox(p);
-    const cs = getComputedStyle(elOf(p));
+    if (!pb) return null;
+    const el = elOf(p);
+    if (!el) return pb;
+    const cs = getComputedStyle(el);
     const bl = parseFloat(cs.borderLeftWidth) || 0;
     const bt = parseFloat(cs.borderTopWidth) || 0;
-    ref = { x: pb.x + bl, y: pb.y + bt, width: pb.width - bl - (parseFloat(cs.borderRightWidth) || 0), height: pb.height - bt - (parseFloat(cs.borderBottomWidth) || 0) };
-  } else {
-    const all = Object.values(boxes);
+    return {
+      x: pb.x + bl,
+      y: pb.y + bt,
+      width: pb.width - bl - (parseFloat(cs.borderRightWidth) || 0),
+      height: pb.height - bt - (parseFloat(cs.borderBottomWidth) || 0),
+    };
+  };
+
+  const alignGroup = (groupIds, ref, ops) => {
+    if (!ref) return;
+    for (const id of groupIds) {
+      const b = boxes[id];
+      const dx = edge === "left" ? ref.x - b.x : edge === "right" ? ref.x + ref.width - b.x - b.width : edge === "hcenter" ? ref.x + ref.width / 2 - b.x - b.width / 2 : 0;
+      const dy = edge === "top" ? ref.y - b.y : edge === "bottom" ? ref.y + ref.height - b.y - b.height : edge === "vcenter" ? ref.y + ref.height / 2 - b.y - b.height / 2 : 0;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+      ops.push(...shiftSteps([id], dx, dy));
+    }
+  };
+
+  const unionBox = (groupIds) => {
+    const all = groupIds.map((id) => boxes[id]);
     const x = Math.min(...all.map((b) => b.x));
     const y = Math.min(...all.map((b) => b.y));
-    ref = { x, y, width: Math.max(...all.map((b) => b.x + b.width)) - x, height: Math.max(...all.map((b) => b.y + b.height)) - y };
+    return { x, y, width: Math.max(...all.map((b) => b.x + b.width)) - x, height: Math.max(...all.map((b) => b.y + b.height)) - y };
+  };
+
+  const byParent = new Map();
+  for (const id of validIds) {
+    const p = node(id)?.parent ?? null;
+    if (!byParent.has(p)) byParent.set(p, []);
+    byParent.get(p).push(id);
   }
+
   const ops = [];
-  for (const id of Object.keys(boxes)) {
-    const b = boxes[id];
-    const dx = edge === "left" ? ref.x - b.x : edge === "right" ? ref.x + ref.width - b.x - b.width : edge === "hcenter" ? ref.x + ref.width / 2 - b.x - b.width / 2 : 0;
-    const dy = edge === "top" ? ref.y - b.y : edge === "bottom" ? ref.y + ref.height - b.y - b.height : edge === "vcenter" ? ref.y + ref.height / 2 - b.y - b.height / 2 : 0;
-    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
-    ops.push(...shiftSteps([id], dx, dy));
+  if (validIds.length === 1) {
+    const p = node(validIds[0]).parent;
+    if (!p) return;
+    alignGroup(validIds, innerBoxOf(p), ops);
+  } else if (byParent.size > 1 && ![...byParent.keys()].includes(null)) {
+    // Multi-parent selection (e.g. one title selected inside each of several cards):
+    // align each parent's selection independently against its parent frame (or sibling group).
+    for (const [p, groupIds] of byParent) {
+      const ref = groupIds.length === 1 ? innerBoxOf(p) : unionBox(groupIds);
+      alignGroup(groupIds, ref, ops);
+    }
+  } else {
+    alignGroup(validIds, unionBox(validIds), ops);
   }
-  commit(ops, { label: "Align" });
+  if (ops.length) commit(ops, { label: "Align" });
 }
 
 /** Even gaps between three or more layers, across or down. */
@@ -1253,6 +1297,7 @@ function nudge(dx, dy) {
   }
   const ids = s.filter((id) => !inFlow(B.board, id));
   if (!ids.length) return;
+  pulseNudge();
   commit(shiftSteps(ids, dx, dy), { key: `nudge:${ids.join()}`, label: "Move" });
 }
 
@@ -1304,7 +1349,9 @@ function copySelection() {
   const nodes = {};
   for (const id of ids) for (const x of subtree(B.board, id)) nodes[x] = structuredClone(node(x));
   const token = newId(8);
-  clip = { token, ids, nodes, boxes: Object.fromEntries(ids.map((id) => [id, worldBox(id)])) };
+  const parents = [...new Set(ids.map((id) => node(id)?.parent ?? null))];
+  const sourceParent = parents.length === 1 ? parents[0] : undefined;
+  clip = { token, ids, nodes, sourceParent, boxes: Object.fromEntries(ids.map((id) => [id, worldBox(id)])) };
   return { token, html: ids.map((id) => nodeHtml(B.board, id)).join("\n") };
 }
 
@@ -1438,21 +1485,57 @@ function pasteLayers(from) {
     made.push(c.id);
   }
   if (!t.into) {
-    // On the page: beside where they were copied from, else in the middle of the view.
+    // Smart Page Paste: paste beside the source when it's visible in the current viewport,
+    // otherwise center cleanly right where the user is looking (zoomed in or panned away).
     const c = canvasEl.current.getBoundingClientRect();
-    const mid = toWorld(c.left + c.width / 2, c.top + c.height / 2);
+    const z = Math.max(0.05, B.view.z);
+    const tl = toWorld(c.left, c.top);
+    const vp = { x: tl.x, y: tl.y, width: c.width / z, height: c.height / z };
+    const mid = { x: vp.x + vp.width / 2, y: vp.y + vp.height / 2 };
+    const srcBoxes = from.ids.map((oid) => from.boxes?.[oid]).filter(Boolean);
+    let useViewportCenter = !srcBoxes.length;
+    let srcUnion = null;
+    if (srcBoxes.length) {
+      const ux = Math.min(...srcBoxes.map((b) => b.x));
+      const uy = Math.min(...srcBoxes.map((b) => b.y));
+      const uw = Math.max(...srcBoxes.map((b) => b.x + b.width)) - ux;
+      const uh = Math.max(...srcBoxes.map((b) => b.y + b.height)) - uy;
+      srcUnion = { x: ux, y: uy, width: Math.max(1, uw), height: Math.max(1, uh) };
+      const px = ux + 40;
+      const py = uy + 40;
+      const ox = Math.max(0, Math.min(px + uw, vp.x + vp.width) - Math.max(px, vp.x));
+      const oy = Math.max(0, Math.min(py + uh, vp.y + vp.height) - Math.max(py, vp.y));
+      const visRatio = (ox * oy) / (srcUnion.width * srcUnion.height);
+      // If the offset copy would land mostly off-screen, place it in the center of the user's view.
+      if (visRatio < 0.25) useViewportCenter = true;
+    }
     made.forEach((id, k) => {
-      const b = from.boxes[from.ids[k]];
+      const b = from.boxes?.[from.ids[k]];
       const s = nodes[id].style;
       delete s.position;
-      s.left = `${Math.round(b ? b.x + 40 : mid.x - 160 + k * 40)}px`;
-      s.top = `${Math.round(b ? b.y + 40 : mid.y - 120 + k * 40)}px`;
+      if (!useViewportCenter && b) {
+        s.left = `${Math.round(b.x + 40)}px`;
+        s.top = `${Math.round(b.y + 40)}px`;
+      } else if (srcUnion && b) {
+        s.left = `${Math.round(mid.x - srcUnion.width / 2 + (b.x - srcUnion.x))}px`;
+        s.top = `${Math.round(mid.y - srcUnion.height / 2 + (b.y - srcUnion.y))}px`;
+      } else {
+        const w = pxValue(s.width) ?? 320;
+        const h = pxValue(s.height) ?? 240;
+        s.left = `${Math.round(mid.x - w / 2 + k * 40)}px`;
+        s.top = `${Math.round(mid.y - h / 2 + k * 40)}px`;
+      }
     });
     commit([{ op: "add", nodes, ids: made, parent: null, page: currentPage().id }], { label: "Paste" });
   } else {
     const f = node(t.into);
     const handLaid = (f.children ?? []).length > 0 && (f.children ?? []).every((c) => { const cn = node(c); return !cn || cn.style.position === "absolute" || cn.style.position === "fixed"; });
-    for (const id of made) {
+    const fb = worldBox(t.into);
+    const fw = pxValue(f.style.width) ?? fb?.width ?? 0;
+    const fh = pxValue(f.style.height) ?? fb?.height ?? 0;
+    const crossFrame = from.sourceParent !== undefined && from.sourceParent !== t.into;
+    for (let k = 0; k < made.length; k++) {
+      const id = made[k];
       const s = nodes[id].style;
       nodes[id].parent = t.into;
       if (vec) continue;
@@ -1462,20 +1545,38 @@ function pasteLayers(from) {
         delete s.top;
         if (s.position === "absolute") delete s.position;
       } else {
+        const srcBox = from.boxes?.[from.ids[k]];
+        const lw = pxValue(s.width) ?? srcBox?.width ?? 120;
+        const lh = pxValue(s.height) ?? srcBox?.height ?? 40;
         if (!s.position) {
           s.position = "absolute";
-          s.left ??= "16px";
-          s.top ??= "16px";
+          s.left ??= fw > 0 ? `${Math.max(0, Math.round((fw - lw) / 2))}px` : "16px";
+          s.top ??= fh > 0 ? `${Math.max(0, Math.round((fh - lh) / 2))}px` : "16px";
+        } else if (crossFrame && fw > 0 && fh > 0) {
+          // Figma rule: preserve (x, y) across frames ONLY if the pasted layer remains visibly in-bounds;
+          // if pasting into a smaller frame would put it off-edge/invisible, center it cleanly.
+          const lx = pxValue(s.left) ?? 0;
+          const ly = pxValue(s.top) ?? 0;
+          const ox = Math.max(0, Math.min(lx + lw, fw) - Math.max(lx, 0));
+          const oy = Math.max(0, Math.min(ly + lh, fh) - Math.max(ly, 0));
+          const inBoundsRatio = lw > 0 && lh > 0 ? (ox * oy) / (lw * lh) : 0;
+          if (inBoundsRatio < 0.25 || lx > fw - 8 || ly > fh - 8 || lx + lw < 8 || ly + lh < 8) {
+            s.left = `${Math.round((fw - lw) / 2)}px`;
+            s.top = `${Math.round((fh - lh) / 2)}px`;
+          }
         } else if (t.after && pxValue(s.left) !== undefined && pxValue(s.top) !== undefined) {
-          s.left = `${Math.round(pxValue(s.left) + 16)}px`;
-          s.top = `${Math.round(pxValue(s.top) + 16)}px`;
+          const nx = Math.round(pxValue(s.left) + 16);
+          const ny = Math.round(pxValue(s.top) + 16);
+          // Clamp same-frame paste nudge inside bounds if nudging would push it out of sight.
+          s.left = `${fw > 0 && nx > fw - 12 ? Math.max(0, Math.round((fw - lw) / 2)) : nx}px`;
+          s.top = `${fh > 0 && ny > fh - 12 ? Math.max(0, Math.round((fh - lh) / 2)) : ny}px`;
         }
       }
     }
     const index = t.after ? (f.children ?? []).indexOf(t.after) + 1 : undefined;
     commit([{ op: "add", nodes, ids: made, parent: t.into, index }], { label: "Paste" });
   }
-  select(made);
+  select(made, { record: false });
 }
 
 let styleClip = null;
@@ -1814,6 +1915,9 @@ function onKey(e) {
     e.stopPropagation();
   };
   if (e.ctrlKey && e.metaKey && (k === "m" || e.code === "KeyM")) return take(), toggleMask();
+  if (m && !e.shiftKey && k === "enter" && B.sel.length && !B.versionPreview) {
+    return take(), bset({ aiPrompt: { ids: B.sel.slice(), openedAt: Date.now() } });
+  }
   if (m && !e.shiftKey && k === "z") return take(), undo();
   if (m && ((e.shiftKey && k === "z") || k === "y")) return take(), redo();
   if (m && k === "d") return take(), duplicateSelection();
@@ -1872,6 +1976,7 @@ function onKey(e) {
   if (k === "[") return take(), restack("back");
   if (TOOL_KEYS[k] && !e.altKey) return take(), bset({ tool: TOOL_KEYS[k] });
   if (k === "backspace" || k === "delete") return take(), deleteSelection();
+  if (k === "escape" && B.aiPrompt) return take(), bset({ aiPrompt: null });
   if (k === "escape" && B.versionPreview) return take(), exitVersionPreview();
   if (k === "escape" && (B.thread || B.draft)) return take(), closeThread();
   if (k === "escape" && ["comment", "pen", "pencil", "ellipse", "line", "arrow", "star"].includes(B.tool)) return take(), bset({ tool: "move", hover: null });

@@ -82,6 +82,10 @@ export const B = {
   live: null,
   /** Live teammates currently in this team board room. */
   peers: [],
+  /** Transiently true while arrow-key nudging so selection chrome fades out of the way. */
+  nudging: false,
+  /** Active on-canvas selection AI prompt ({ ids, anchor }) or null. */
+  aiPrompt: null,
 };
 
 // Each component that draws from the board, and the keys of B it doesn't draw from (null: it
@@ -117,7 +121,35 @@ export function bset(patch) {
  * What (nearly) only the canvas draws from, changing many times a second as the pointer moves:
  * keys of B, and "words", the words picked in a text being typed in (for the inspector).
  */
-export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft"];
+export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt"];
+
+let nudgeHideTimer = 0;
+/** Briefly fade selection bounds & handles while arrow-key nudging (Figma-style pixel alignment). */
+export function pulseNudge() {
+  clearTimeout(nudgeHideTimer);
+  if (!B.nudging) {
+    B.nudging = true;
+    notify(["nudging"]);
+  }
+  nudgeHideTimer = setTimeout(() => {
+    nudgeHideTimer = 0;
+    if (B.nudging) {
+      B.nudging = false;
+      notify(["nudging"]);
+    }
+  }, 450);
+}
+
+/** Immediately restore selection chrome after arrow-key nudging (e.g. on pointer move). */
+export function clearNudge() {
+  if (!B.nudging && !nudgeHideTimer) return;
+  clearTimeout(nudgeHideTimer);
+  nudgeHideTimer = 0;
+  if (B.nudging) {
+    B.nudging = false;
+    notify(["nudging"]);
+  }
+}
 /**
  * Redraw the calling component whenever the board changes, except for changes to only the keys it
  * says it `ignore`s.
@@ -261,24 +293,38 @@ export function redo() {
   step(B.future, B.past, "ops", "inverse");
 }
 function step(from, to, use, other) {
-  const entry = from.pop();
-  if (!entry || !B.board) return;
-  try {
-    const res = applyOps(B.board, entry[use]);
-    B.board = res.board;
-    to.push(entry);
-    lastKey = null;
-    keepSelection();
-    notify();
-    send(entry[use]);
-  } catch (e) {
-    // The layers it was about have gone (an agent deleted them): that step can't be undone.
-    if (e instanceof OpError) {
-      toast({ kind: "err", title: "Couldn't undo that", text: "What it changed isn't on the board any more." });
+  while (from.length) {
+    const entry = from.pop();
+    if (!entry || !B.board) return;
+    // Figma-style undoable selection: recover a dropped or changed selection with ⌘Z without touching the board.
+    if (entry.kind === "sel") {
+      const target = (use === "inverse" ? entry.before : entry.after).filter((id) => B.board.nodes[id]);
+      const sameSel = target.join() === B.sel.join();
+      const targetPage = entry.page && B.board.pages.some((p) => p.id === entry.page) ? entry.page : B.page;
+      if (sameSel && targetPage === B.page) continue;
+      to.push(entry);
+      if (targetPage !== B.page) B.page = targetPage;
+      select(target, { record: false });
+      return;
+    }
+    try {
+      const res = applyOps(B.board, entry[use]);
+      B.board = res.board;
+      to.push(entry);
+      lastKey = null;
+      keepSelection();
       notify();
-    } else throw e;
+      send(entry[use]);
+    } catch (e) {
+      // The layers it was about have gone (an agent deleted them): that step can't be undone.
+      if (e instanceof OpError) {
+        toast({ kind: "err", title: "Couldn't undo that", text: "What it changed isn't on the board any more." });
+        notify();
+      } else throw e;
+    }
+    void other;
+    return;
   }
-  void other;
 }
 
 function keepSelection() {
@@ -385,7 +431,7 @@ async function flush() {
  */
 function forget(ops) {
   const gone = new Set(ops);
-  B.past = B.past.filter((e) => !e.ops.some((o) => gone.has(o)) && !e.inverse.some((o) => gone.has(o)));
+  B.past = B.past.filter((e) => e.kind === "sel" || (!e.ops.some((o) => gone.has(o)) && !e.inverse.some((o) => gone.has(o))));
   B.future = [];
   lastKey = null;
 }
@@ -800,6 +846,8 @@ function hydrateBoard(board, teamInfo) {
     historyOpen: false,
     historySaving: false,
     versionPreview: null,
+    nudging: false,
+    aiPrompt: null,
   });
   if (remembered?.view) B.view = remembered.view;
   else B.view = { ...B.view, fitPending: true };
@@ -877,7 +925,7 @@ export function closeBoard({ toLibrary = true, keepScreen = false } = {}) {
   clearInterval(poll);
   stopLiveStream();
   if (closingId && wasLive) api("/api/cloud/boards/close", { id: closingId }).catch(() => undefined);
-  Object.assign(B, { id: null, board: null, sel: [], editing: null, vecEdit: null, pencilDraft: null, historyOpen: false, historySaving: false, versionPreview: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
+  Object.assign(B, { id: null, board: null, sel: [], editing: null, vecEdit: null, pencilDraft: null, historyOpen: false, historySaving: false, versionPreview: null, nudging: false, aiPrompt: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
   // keepScreen: another board takes its place straight away (switchBoard), so Home never shows.
   if (keepScreen) return;
   try {
@@ -917,13 +965,43 @@ addEventListener("pagehide", rememberView);
 // ---------------------------------------------------------------------------------------------
 // Selection helpers
 
-export function select(ids, { add = false, toggle = false } = {}) {
+const MAX_SEL_UNDO = 40;
+let lastSelUndoAt = 0;
+
+/** Push a single selection checkpoint onto undo history (used by marquee & select). */
+export function recordSelectionUndo(before, after, page = B.page) {
+  if (!B.board || !before.length || before.join() === after.join()) return;
+  const now = Date.now();
+  const top = B.past[B.past.length - 1];
+  if (top?.kind === "sel" && before.length === 1 && after.length === 1 && top.before.length === 1 && now - lastSelUndoAt < 350) {
+    top.after = after.slice();
+  } else {
+    B.past.push({ kind: "sel", before: before.slice(), after: after.slice(), page });
+    let selCount = 0;
+    for (const e of B.past) if (e.kind === "sel") selCount++;
+    while (selCount > MAX_SEL_UNDO) {
+      const idx = B.past.findIndex((e) => e.kind === "sel");
+      if (idx < 0) break;
+      B.past.splice(idx, 1);
+      selCount--;
+    }
+    if (B.past.length > HISTORY + MAX_SEL_UNDO) B.past.shift();
+  }
+  lastSelUndoAt = now;
+}
+
+export function select(ids, { add = false, toggle = false, record = true } = {}) {
+  const prev = B.sel.slice();
   let sel = Array.isArray(ids) ? ids : ids ? [ids] : [];
   if (toggle) {
     const now = new Set(B.sel);
     for (const id of sel) now.has(id) ? now.delete(id) : now.add(id);
     sel = [...now];
   } else if (add) sel = [...new Set([...B.sel, ...sel])];
+
+  // Record meaningful selection changes in undo history so a misclick never destroys a careful selection.
+  if (record) recordSelectionUndo(prev, sel, B.page);
+
   // Show where a selected layer is in the list.
   const open = new Set(B.open);
   for (const id of sel) {
@@ -934,7 +1012,8 @@ export function select(ids, { add = false, toggle = false } = {}) {
     }
   }
   const keepVec = B.vecEdit && (sel.includes(B.vecEdit.id) || sel.includes(B.vecEdit.svgId));
-  bset({ sel, editing: B.editing && sel.includes(B.editing) ? B.editing : null, vecEdit: keepVec ? B.vecEdit : null, open });
+  const keepAi = B.aiPrompt && sel.length > 0 && B.aiPrompt.ids.join() === sel.join();
+  bset({ sel, editing: B.editing && sel.includes(B.editing) ? B.editing : null, vecEdit: keepVec ? B.vecEdit : null, aiPrompt: keepAi ? B.aiPrompt : null, open });
   if (B.live) sendLivePresence({ selection: sel, page: B.page }, { immediate: true });
 }
 
