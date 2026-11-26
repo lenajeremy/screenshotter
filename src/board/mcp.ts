@@ -248,18 +248,19 @@ const ChangeSchema = z.discriminatedUnion("do", [
   z.object({
     do: z.literal("artboard"),
     name: z.string(),
-    width: z.number().positive(),
-    height: z.union([z.number().positive(), z.literal("fit-content")]),
+    width: z.coerce.number().positive(),
+    height: z.union([z.literal("fit-content"), z.coerce.number().positive()]),
     x: z.number().optional(),
     y: z.number().optional(),
     style: StyleMap.optional(),
     page: z.string().optional().describe("The page's id. Default: the first page."),
   }),
-  z.object({ do: z.literal("page"), name: z.string().describe("A new page's name, or the new name for `id`."), id: z.string().optional(), delete: z.boolean().optional() }),
+  z.object({ do: z.literal("page"), name: z.string().optional().describe("A new page's name, or the new name for `id`."), id: z.string().optional(), delete: z.boolean().optional() }),
   z.object({
     do: z.literal("token"),
     name: z.string().describe('A CSS custom property name ("--brand" or "brand").'),
     value: z.string().nullable().optional().describe("Its value, or null to remove it."),
+    remove: z.boolean().optional().describe("Remove this token (alternative to value: null)."),
     rename: z.string().optional().describe("A new name for it: every var() that uses it, on every layer and token, is changed to the new name."),
   }),
   z.object({ do: z.literal("component"), id: z.string().describe("A frame to make a component (or, with remove, to make ordinary again)."), remove: z.boolean().optional() }),
@@ -402,6 +403,122 @@ const ChangeSchema = z.discriminatedUnion("do", [
   z.object({ do: z.literal("detach"), id: z.string().describe("A copy of a component, to make ordinary layers.") }),
   z.object({ do: z.literal("reset"), id: z.string().describe("A copy (or a layer in one) to make match its component again.") }),
 ]);
+
+/**
+ * Flat, universal JSON-Schema-safe shape for MCP `board_edit` (no oneOf/anyOf/prefixItems, which
+ * strict MCP clients like Gemini/Antigravity/OpenAI drop to parameters: null). Every change is
+ * validated strictly against `ChangeSchema` at runtime inside the handler.
+ */
+const CHANGE_DO_VALUES = [
+  "style",
+  "text",
+  "vector",
+  "split",
+  "flatten",
+  "scale",
+  "rename",
+  "delete",
+  "duplicate",
+  "move",
+  "visibility",
+  "lock",
+  "image",
+  "artboard",
+  "page",
+  "token",
+  "component",
+  "copy",
+  "shape",
+  "mask",
+  "shader",
+  "effects",
+  "path",
+  "boolean",
+  "transform",
+  "checkpoint",
+  "restore",
+  "detach",
+  "reset",
+] as const;
+
+const ChangeInputSchema = z.object({
+  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "copy", "detach", "reset", "shape", "mask", "shader", "effects", "path", "boolean", "transform", "checkpoint", or "restore".'),
+  id: z.string().optional().describe("Target layer, page, or component id."),
+  ids: z.array(z.string()).optional().describe("Target layer ids (for style, vector, scale, delete, visibility, lock, mask, boolean, transform)."),
+  name: z.string().optional().describe('Name for page, token ("--brand" or "brand"), artboard, rename, shape, shader, path, or boolean result.'),
+  value: z.union([z.string(), z.number(), z.null()]).optional().describe("For token: CSS value string (or null to remove). For rating shape: star value 0–5."),
+  rename: z.string().optional().describe("For token: new token name (updates all var() references)."),
+  style: z.record(z.string(), z.union([z.string(), z.number(), z.null()])).optional().describe("CSS properties map in camelCase or kebab-case (null removes a property)."),
+  text: z.string().optional().describe("Text layer inline HTML or shape/sticky-note words."),
+  attrs: z.record(z.string(), z.union([z.string(), z.number(), z.null()])).optional().describe("For vector: SVG attribute map (null removes an attribute)."),
+  src: z.string().optional().describe('For image: file path, URL, "unsplash:<query>", "gpt-image:<prompt>", or "nano-banana:<prompt>".'),
+  page: z.string().optional().describe("Page id (for artboard placement)."),
+  into: z.string().optional().describe('Parent frame id (or "page") to place/move into.'),
+  before: z.string().optional().describe("Sibling layer id to insert/move before."),
+  after: z.string().optional().describe("Sibling layer id to insert/move after."),
+  index: z.number().int().min(0).optional().describe("Zero-based child index inside parent."),
+  x: z.number().optional().describe("Left edge x coordinate in px."),
+  y: z.number().optional().describe("Top edge y coordinate in px."),
+  width: z.number().positive().optional().describe("Width in px (artboard, shape, shader, path)."),
+  height: z.union([z.number(), z.string()]).optional().describe('Height in px (or "fit-content" for artboard).'),
+  by: z.number().positive().optional().describe("For scale: scale multiplier (e.g. 1.5 or 0.5)."),
+  count: z.number().int().min(1).max(50).optional().describe("For duplicate: number of copies."),
+  hidden: z.boolean().optional().describe("For visibility: true hides, false shows."),
+  locked: z.boolean().optional().describe("For lock: true locks, false unlocks."),
+  delete: z.boolean().optional().describe("For page: true deletes page `id`."),
+  remove: z.boolean().optional().describe("Remove token, component status, mask, shader, or effects."),
+  of: z.string().optional().describe("For copy: source component id."),
+  type: z.string().optional().describe('For shape: shape type (arrow, line, ellipse, box, star, badge, note, etc.). For mask: "alpha", "vector", or "luminance".'),
+  op: z.string().optional().describe('For boolean: "union", "subtract", "intersect", or "exclude".'),
+  keep: z.boolean().optional().describe("For boolean: keep original input layers."),
+  convert: z.string().optional().describe("For path: frame or shape id to convert to an editable vector path."),
+  d: z.string().optional().describe("For path: SVG path `d` string."),
+  points: z
+    .array(
+      z.object({
+        x: z.number(),
+        y: z.number(),
+        handleIn: z.array(z.number()).optional(),
+        handleOut: z.array(z.number()).optional(),
+        radius: z.number().optional(),
+      }),
+    )
+    .optional()
+    .describe("For path: Bezier points [{ x, y, handleIn: [dx, dy], handleOut: [dx, dy], radius }]."),
+  closed: z.boolean().optional().describe("For path with points: close loop."),
+  fill: z.string().optional().describe("Fill colour (shape or path)."),
+  fillRule: z.string().optional().describe('For path: "nonzero" or "evenodd".'),
+  stroke: z.string().optional().describe("Stroke colour (shape or path)."),
+  strokeWidth: z.number().optional().describe("Stroke width in px."),
+  strokeLinecap: z.string().optional().describe('For path: "butt", "round", or "square".'),
+  strokeLinejoin: z.string().optional().describe('For path: "miter", "round", or "bevel".'),
+  strokeDasharray: z.string().optional().describe('For path: dash pattern e.g. "6 4".'),
+  caption: z.string().optional().describe("For laurel/note shape: secondary line or signature."),
+  attach: z.string().optional().describe('For sticky note: "tape", "pin", or "none".'),
+  curl: z.boolean().optional().describe("For sticky note: corner curl."),
+  tilt: z.number().optional().describe("For sticky note: rotation in degrees (-12..12)."),
+  label: z.string().optional().describe("For badge shape or checkpoint title."),
+  labelColor: z.string().optional().describe("For badge shape: label text colour."),
+  head: z.string().optional().describe('For arrow shape: "end", "start", "both", or "none".'),
+  bend: z.number().optional().describe("For arrow shape: curve bend (-1..1)."),
+  sketch: z.boolean().optional().describe("For shape: hand-drawn style."),
+  rotate: z.number().optional().describe("For transform: absolute rotation in degrees."),
+  rotateBy: z.number().optional().describe("For transform: relative rotation delta in degrees."),
+  flip: z.string().optional().describe('For transform: "x" or "y".'),
+  blend: z.string().optional().describe("For shader: CSS mix-blend-mode."),
+  preset: z.string().optional().describe("For shader: preset name."),
+  code: z.string().optional().describe("For shader: GLSL fragment shader source."),
+  params: z.record(z.string(), z.union([z.string(), z.number(), z.null()])).optional().describe("For shader: uniform parameter values map."),
+  speed: z.number().optional().describe("For shader: playback speed multiplier."),
+  time: z.number().optional().describe("For shader: paused still timestamp in seconds."),
+  paused: z.boolean().optional().describe("For shader: pause animation."),
+  savePreset: z.string().optional().describe("For shader: save code as a named board preset."),
+  deletePreset: z.string().optional().describe("For shader: delete a saved board preset."),
+  effects: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean()]))).optional().describe("For effects: full effect stack (empty clears)."),
+  add: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe('For effects: append one effect e.g. { type: "glass", refraction: 100 }.'),
+  note: z.string().optional().describe("For checkpoint: longer description."),
+  version: z.string().optional().describe('For restore: version id from board_read what: "versions".'),
+});
 
 function styleOf(map: Record<string, string | number | null>): Record<string, string | null> {
   const out: Record<string, string | null> = {};
@@ -588,6 +705,90 @@ export function registerBoardTools(server: McpServer) {
   );
 
   server.registerTool(
+    "board_page",
+    {
+      title: "Add, rename, or delete a page",
+      description:
+        'Manage pages on a board. Use action "add" (default) with `name` to create a new page (e.g. "Design system"), "rename" with `page` and `name`, or "delete" with `page`. Returns the page id and updated page list.',
+      inputSchema: {
+        board: BoardRef,
+        action: z.enum(["add", "rename", "delete"]).optional().describe('What to do: "add" (default), "rename", or "delete".'),
+        name: z.string().optional().describe("Page name (required for add and rename)."),
+        page: z.string().optional().describe("Existing page id (required for rename and delete)."),
+      },
+    },
+    (a) =>
+      guard(async () => {
+        const b = findBoard(a.board);
+        const action = a.action ?? "add";
+        const ops: Op[] = [];
+        let result: Record<string, unknown>;
+        if (action === "delete") {
+          if (!a.page) throw new Error("Pass `page` (the page's id) to delete a page.");
+          ops.push({ op: "deletePage", id: a.page });
+          result = { deletedPage: a.page };
+        } else if (action === "rename") {
+          if (!a.page || !a.name?.trim()) throw new Error("Pass both `page` and `name` to rename a page.");
+          ops.push({ op: "setPage", id: a.page, name: a.name.trim() });
+          result = { renamedPage: a.page, name: a.name.trim() };
+        } else {
+          if (!a.name?.trim()) throw new Error("Pass `name` for the new page.");
+          const id = newId();
+          ops.push({ op: "addPage", page: { id, name: a.name.trim(), children: [] } });
+          result = { page: id, name: a.name.trim() };
+        }
+        const after = changeBoard(b.id, [...ops, ...workingOps(b, [], await whoAmI())], "agent").board;
+        return [text({ ...result, pages: after.pages.map((p) => ({ id: p.id, name: p.name })), rev: after.rev })];
+      }),
+  );
+
+  server.registerTool(
+    "board_tokens",
+    {
+      title: "Manage shared design tokens",
+      description:
+        'Read, add, update, rename, or remove shared CSS custom property tokens (`var(--name)`) on a board. Omit `tokens` to list all current tokens; pass `tokens` to set, rename, or remove tokens in one atomic step.',
+      inputSchema: {
+        board: BoardRef,
+        tokens: z
+          .array(
+            z.object({
+              name: z.string().describe('Token name ("--brand" or "brand").'),
+              value: z.string().optional().describe('CSS value (e.g. "#d7ff3f", "12px", "16px 24px").'),
+              rename: z.string().optional().describe("New token name; updates every var() reference across the board."),
+              remove: z.boolean().optional().describe("Set true to delete this token."),
+            }),
+          )
+          .max(200)
+          .optional()
+          .describe("Tokens to add, update, rename, or remove. Omit to list existing tokens."),
+      },
+    },
+    (a) =>
+      guard(async () => {
+        let b = findBoard(a.board);
+        if (!a.tokens?.length) return [text({ tokens: b.tokens, rev: b.rev })];
+        const ops: Op[] = [];
+        for (const t of a.tokens) {
+          let step: Op[] = [];
+          if (t.rename !== undefined) {
+            step = [...renameTokenOps(b, t.name, t.rename), ...(t.value !== undefined ? [{ op: "token" as const, name: tokenName(t.rename), value: t.value }] : [])];
+          } else if (t.remove) {
+            step = [{ op: "token", name: t.name, value: null }];
+          } else if (t.value !== undefined) {
+            step = [{ op: "token", name: t.name, value: t.value }];
+          } else {
+            throw new Error(`Give token ${tokenName(t.name)} a value, rename, or remove: true.`);
+          }
+          ops.push(...step);
+          b = applyOps(b, step).board;
+        }
+        const after = changeBoard(b.id, [...ops, ...workingOps(b, [], await whoAmI())], "agent").board;
+        return [text({ tokens: after.tokens, rev: after.rev })];
+      }),
+  );
+
+  server.registerTool(
     "board_read",
     {
       title: "Read a board",
@@ -754,13 +955,19 @@ export function registerBoardTools(server: McpServer) {
   server.registerTool(
     "board_edit",
     {
-      title: "Change layers on a board",
+      title: "Edit layers, pages, and tokens on a board",
       description:
-        "Change a board in one go: a list of `changes`, applied together (the person can undo them as one step). Each is one of: style (set CSS on layers; null removes a property), text (a text layer's words, or an SVG <text>'s), path (create or update an editable vector path from SVG `d` or structured Bezier `points` with automatic viewBox fitting, or `convert` a frame/shape into an editable vector path), boolean (PathKit union, subtract, intersect, or exclude on 2+ shapes/frames/vectors), transform (rotate or flip layers cleanly), checkpoint / restore (save a named version history milestone, or non-destructively restore a prior version), vector (SVG attributes of a vector's parts: fill, stroke, d, stroke-linecap, stroke-linejoin, fill-rule…), scale (layers bigger or smaller with everything in them, type, padding, gaps, corners, borders and shadows too, as Figma's Scale tool does), split / flatten (a vector into a layer for each part, and back), rename, delete, duplicate, move, visibility, lock, image, artboard, page, token, shape, component, copy, detach, reset, mask, shader (live GPU WebGL fragment shader fill), effects (16 live optical/layer effects such as glass, bloom, bokeh-blur, warp, crt-screen, chromatic-metal). Layers inside a copy can be restyled, retyped or hidden, not added, moved or deleted. Returns what each change did.",
-      inputSchema: { board: BoardRef, changes: z.array(ChangeSchema).min(1).max(200) },
+        'Change a board in one atomic undoable batch (`changes`). Supports: page ({ do: "page", name } to add, { do: "page", id, name } to rename, { do: "page", id, delete: true } to delete), token ({ do: "token", name, value } to add/update shared CSS tokens var(--name), { do: "token", name, rename } to rename everywhere, value: null or remove: true to delete), style ({ do: "style", ids, style }), text ({ do: "text", id, text }), artboard ({ do: "artboard", name, width, height, page }), rename, delete, duplicate, move, visibility, lock, image, scale, vector, split, flatten, component, copy, detach, reset, shape, mask, shader, effects, path, boolean, transform, checkpoint, and restore. Returns what each change did.',
+      inputSchema: { board: BoardRef, changes: z.array(ChangeInputSchema).min(1).max(200) },
     },
     (a) =>
       guard(async () => {
+        const parsedChanges = z.array(ChangeSchema).min(1).max(200).safeParse(a.changes);
+        if (!parsedChanges.success) {
+          const iss = parsedChanges.error.issues[0];
+          const where = iss?.path?.length ? `changes[${iss.path.join(".")}]: ` : "";
+          throw new Error(`Invalid board_edit change — ${where}${iss?.message || "check required fields for this operation."}`);
+        }
         let b = findBoard(a.board);
         const ops: Op[] = [];
         const results: unknown[] = [];
@@ -772,7 +979,7 @@ export function registerBoardTools(server: McpServer) {
           return b.nodes[id];
         };
         let applied = 0;
-        for (const c of a.changes) {
+        for (const c of parsedChanges.data) {
           switch (c.do) {
             case "style":
               for (const id of c.ids) need(id);
@@ -938,9 +1145,11 @@ export function registerBoardTools(server: McpServer) {
                 ops.push({ op: "deletePage", id: c.id });
                 results.push({ deletedPage: c.id });
               } else if (c.id) {
+                if (!c.name) throw new Error("Give a new `name` to rename this page.");
                 ops.push({ op: "setPage", id: c.id, name: c.name });
                 results.push({ renamedPage: c.id });
               } else {
+                if (!c.name) throw new Error("Give a `name` for the new page.");
                 const id = newId();
                 ops.push({ op: "addPage", page: { id, name: c.name, children: [] } });
                 results.push({ page: id, name: c.name });
@@ -953,7 +1162,12 @@ export function registerBoardTools(server: McpServer) {
                 results.push({ token: tokenName(c.name), renamed: tokenName(c.rename) });
                 break;
               }
-              if (c.value === undefined) throw new Error(`Give the token ${tokenName(c.name)} a value (null removes it), or a new name with rename.`);
+              if (c.remove) {
+                ops.push({ op: "token", name: c.name, value: null });
+                results.push({ token: tokenName(c.name), value: null });
+                break;
+              }
+              if (c.value === undefined) throw new Error(`Give the token ${tokenName(c.name)} a value (null or remove: true removes it), or a new name with rename.`);
               ops.push({ op: "token", name: c.name, value: c.value });
               results.push({ token: tokenName(c.name), value: c.value });
               break;

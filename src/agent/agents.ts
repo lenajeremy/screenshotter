@@ -102,7 +102,7 @@ export interface RunSpec {
 const toml = (s: string) => JSON.stringify(s);
 
 /** Screenshotter's MCP tools (the ones an agent may use without asking). */
-export const BOARD_TOOLS = ["board_list", "board_create", "board_read", "board_write_html", "board_edit", "board_generate_image", "board_screenshot", "board_export", "board_import_website", "board_import_figma", "board_comment", "board_comments", "board_done"];
+export const BOARD_TOOLS = ["board_list", "board_create", "board_page", "board_tokens", "board_read", "board_write_html", "board_edit", "board_generate_image", "board_screenshot", "board_export", "board_import_website", "board_import_figma", "board_comment", "board_comments", "board_done"];
 
 /** Unique workspace MCP server name for Antigravity so it never collides with a user's global screenshotter/glassine server. */
 const AGY_MCP_SERVER = "glassine_canvas";
@@ -373,6 +373,10 @@ export function toolLabel(name: string, input?: any): string {
       return "Brought in a Figma file";
     case "board_create":
       return "Made a board";
+    case "board_page":
+      return input?.action === "delete" ? "Deleted a page" : input?.action === "rename" ? "Renamed a page" : "Added a page";
+    case "board_tokens":
+      return input?.tokens?.length ? "Updated design tokens" : "Read design tokens";
     case "board_list":
       return "Listed the boards";
     case "board_comment":
