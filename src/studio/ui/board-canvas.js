@@ -288,7 +288,12 @@ const LOD_MAX_ZOOM_LEAVE = 0.42;
 const LOD_MIN_DESCENDANTS = 12;
 const COLD_LIVE_NODE_BUDGET = 3600;
 const VIRT_ENTER_PAD = 0.35;
-const VIRT_LEAVE_PAD = 0.70;
+const VIRT_LEAVE_PAD = 0.75;
+// In zoomed-out LOD mode each artboard is only 2 DOM nodes, so a generous overscan prevents fast
+// trackpad flicks from ever reaching unmounted placeholders.
+const VIRT_LOD_ENTER_PAD = 0.85;
+const VIRT_LOD_LEAVE_PAD = 1.45;
+const MAX_PINNED_LOD_IMAGES = 260;
 
 /** Measured world boxes of root artboards, kept across virtual/LOD transitions. */
 const knownRootBoxes = new Map();
@@ -311,6 +316,8 @@ const forceLiveRoots = new Set();
 const lodWarmQueue = [];
 const lodDecodeQueue = [];
 const decodedLodUrls = new Set();
+/** Retains decoded Image handles so Blink keeps bitmaps resident for synchronous, flicker-free swaps. */
+const decodedLodImages = new Map();
 let lodWarmInFlight = 0;
 let lodDecodeInFlight = 0;
 let lodDecodeFlushSoon = 0;
@@ -407,6 +414,7 @@ function resetVirtualization() {
   forceLiveRoots.clear();
   lodWarmQueue.length = 0;
   lodDecodeQueue.length = 0;
+  decodedLodImages.clear();
   lastReconcileView = null;
   pageVirtCache = null;
   virtPageKey = "";
@@ -456,6 +464,11 @@ function pumpLodDecode() {
       entry.decoding = false;
       if (ok) {
         decodedLodUrls.add(url);
+        decodedLodImages.set(url, im);
+        if (decodedLodImages.size > MAX_PINNED_LOD_IMAGES) {
+          const oldest = decodedLodImages.keys().next().value;
+          if (oldest) decodedLodImages.delete(oldest);
+        }
         entry.decoded = true;
         if (gen === lodMetaGen) scheduleDecodeFlush();
       }
@@ -551,11 +564,11 @@ function queueLodWarm(id, edge, entry) {
 
 function pumpLodWarm() {
   if (performance.now() < gestureUntil || B.dragging || !B.board) return;
-  while (lodWarmInFlight < 2 && lodWarmQueue.length) {
+  while (lodWarmInFlight < 1 && lodWarmQueue.length) {
     const snapBoard = B.board;
     const pageGen = lodMetaGen;
     const firstEdge = lodWarmQueue[0]?.edge;
-    const limit = firstEdge <= LOD_LOW_EDGE ? 24 : 12;
+    const limit = firstEdge <= LOD_LOW_EDGE ? 24 : 8;
     const batch = [];
     for (let i = 0; i < lodWarmQueue.length && batch.length < limit; ) {
       if (lodWarmQueue[i].edge !== firstEdge) {
@@ -630,10 +643,13 @@ function computeRootModes(board, page, view, { lodOnly = false } = {}) {
   const H = cr.height || 900;
   const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 2;
   const pinned = pinnedRootsFor(board);
-  const enterL = -W * VIRT_ENTER_PAD, enterR = W * (1 + VIRT_ENTER_PAD);
-  const enterT = -H * VIRT_ENTER_PAD, enterB = H * (1 + VIRT_ENTER_PAD);
-  const leaveL = -W * VIRT_LEAVE_PAD, leaveR = W * (1 + VIRT_LEAVE_PAD);
-  const leaveT = -H * VIRT_LEAVE_PAD, leaveB = H * (1 + VIRT_LEAVE_PAD);
+  const lodZoom = view.z <= LOD_MAX_ZOOM_LEAVE;
+  const enterPad = lodZoom ? VIRT_LOD_ENTER_PAD : VIRT_ENTER_PAD;
+  const leavePad = lodZoom ? VIRT_LOD_LEAVE_PAD : VIRT_LEAVE_PAD;
+  const enterL = -W * enterPad, enterR = W * (1 + enterPad);
+  const enterT = -H * enterPad, enterB = H * (1 + enterPad);
+  const leaveL = -W * leavePad, leaveR = W * (1 + leavePad);
+  const leaveT = -H * leavePad, leaveB = H * (1 + leavePad);
 
   let changed = false;
   let liveCount = 0, lodCount = 0, virtCount = 0, liveNodes = 0;
@@ -988,17 +1004,15 @@ export function applyView() {
   const tx = v.x - s * drawn.x;
   const ty = v.y - s * drawn.y;
   gestureUntil = performance.now() + 180;
-  // Lock GPU raster scale ONLY while actively pinch-scaling (s !== 1) so Chromium scales the
-  // existing composited tiles at 120fps without re-rasterizing or re-decoding images on every
-  // wheel tick. sharpen() clears will-change 130ms after pinch ends so settled text/vectors
-  // re-rasterize razor-sharp at native resolution.
-  if (s !== 1 && cam.el.style.willChange !== "transform") cam.el.style.willChange = "transform";
+  // Keep .bd-camera GPU-promoted via translate3d without toggling will-change: transform (toggling
+  // will-change on macOS Electron/Metal tears down and recreates the composited layer on pinch
+  // start/stop, causing a 1-frame flash).
   cam.el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
   updatePixelGrid(v);
   clearTimeout(sharpenSoon);
   clearTimeout(virtSoon);
-  // Only re-rasterize .bd-world when the zoom actually changed (or pinch will-change is active), never after a pure pan.
-  if (s !== 1 || cam.el.style.willChange === "transform") sharpenSoon = setTimeout(sharpen, 130);
+  // Only re-rasterize .bd-world when the zoom actually changed (s !== 1), never after a pure pan.
+  if (s !== 1) sharpenSoon = setTimeout(sharpen, 150);
   else sharpenSoon = setTimeout(upgradeVisibleImages, 220);
   if (virtStats.active) {
     // Reconcile virtual/LOD artboards after the gesture settles; during a long continuous pan,
@@ -1008,8 +1022,8 @@ export function applyView() {
     if (lastReconcileView && !B.dragging && s === 1) {
       const cr = getCanvasRect();
       const span = Math.min(cr.width || 900, cr.height || 600);
-      const movedFar = Math.hypot(v.x - lastReconcileView.x, v.y - lastReconcileView.y) > span * 0.45;
-      if (movedFar && performance.now() - lastCatchupAt > 240) {
+      const movedFar = Math.hypot(v.x - lastReconcileView.x, v.y - lastReconcileView.y) > span * 0.35;
+      if (movedFar && performance.now() - lastCatchupAt > 140) {
         lastCatchupAt = performance.now();
         reconcileArtboardModes(true, { lodOnly: true });
       }
@@ -1028,7 +1042,6 @@ const gridRef = (el) => {
 };
 
 function sharpen() {
-  if (cam.el && cam.el.style.willChange) cam.el.style.willChange = "";
   drawn = null;
   applyView();
   clearTimeout(sharpenSoon);
@@ -1310,11 +1323,18 @@ class VirtualRoot extends Component {
 
 class LodRoot extends Component {
   el = null;
+  lastUrl = "";
   setRef = (el) => {
     const id = this.props.n?.id;
     if (this.el && this.el !== el && id && nodeEls.get(id) === this.el) nodeEls.delete(id);
     this.el = el;
     if (id && el) bindEl(id, el);
+  };
+  clearBackdrop = () => {
+    if (this.el && this.el.style.backgroundImage) {
+      this.el.style.backgroundImage = "";
+      this.el.style.backgroundSize = "";
+    }
   };
   componentWillUnmount() {
     const id = this.props.n?.id;
@@ -1333,18 +1353,28 @@ class LodRoot extends Component {
   }
   render({ n, box, imgUrl }) {
     if (!n || n.hidden || !box) return null;
+    const prevUrl = this.lastUrl && this.lastUrl !== imgUrl ? this.lastUrl : "";
+    if (imgUrl) this.lastUrl = imgUrl;
+    const bg = n.style.backgroundColor || n.style.background || "";
+    const opaqueBg = bg && !/transparent/i.test(bg) ? bg : "";
     const style = {
       position: "absolute",
       left: `${box.x}px`,
       top: `${box.y}px`,
       width: `${box.width}px`,
       height: `${box.height}px`,
-      ...(imgUrl ? {} : { background: n.style.backgroundColor || n.style.background || "var(--panel)" }),
+      ...(imgUrl
+        ? prevUrl
+          ? { backgroundImage: `url("${prevUrl}")`, backgroundSize: "100% 100%", ...(n.style.backgroundColor && !/transparent/i.test(n.style.backgroundColor) ? { backgroundColor: n.style.backgroundColor } : {}) }
+          : opaqueBg
+            ? { background: opaqueBg }
+            : {}
+        : { background: bg || "var(--panel)" }),
       ...(n.style.borderRadius ? { borderRadius: n.style.borderRadius } : {}),
       ...(n.style.boxShadow ? { boxShadow: n.style.boxShadow } : {}),
     };
     return html`<div class="bd-lod" data-bid=${n.id} data-lod="1" style=${style} ref=${this.setRef}>
-      ${imgUrl && html`<img class="bd-lod-img" src=${imgUrl} decoding="async" alt="" draggable=${false} />`}
+      ${imgUrl && html`<img class="bd-lod-img" src=${imgUrl} decoding="sync" onLoad=${this.clearBackdrop} alt="" draggable=${false} />`}
     </div>`;
   }
 }

@@ -21,13 +21,15 @@ import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, mapCssUrls, nodeHtml, 
 import { effectsScript, maskFontsFor, shaderScript } from "./render.js";
 import { getBoard } from "./store.js";
 
-const LOD_VERSION = "v2";
+const LOD_VERSION = "v3";
 const LOD_BUCKETS = [256, 512, 768];
-const MAX_WORKERS = 2;
+// Single active capture worker prevents concurrent tabs from occluding each other during
+// Page.captureScreenshot (which triggers Chromium tile-wrapping corruption on tall artboards).
+const MAX_WORKERS = 1;
 const COALESCE_MS = 25;
 
 const maxLongForEdge = (edge: number) => (edge <= 256 ? 768 : edge <= 512 ? 1536 : 3072);
-const maxBatchForEdge = (edge: number) => (edge <= 256 ? 24 : edge <= 512 ? 16 : 12);
+const maxBatchForEdge = (edge: number) => (edge <= 256 ? 24 : edge <= 512 ? 12 : 8);
 const maxRowWForEdge = (edge: number) => (edge <= 256 ? 3200 : edge <= 512 ? 4000 : 4800);
 
 export function normalizeLodEdge(w: number | undefined): number {
@@ -358,8 +360,10 @@ async function renderBatch(batch: PendingJob[]) {
       maxRowWForEdge(maxEdge),
     );
 
-    // Resize viewport to encompass the compact 2D grid (always <= 3200x4800) so all clips capture cleanly.
+    // Resize viewport to encompass the compact 2D grid so all clips capture directly without
+    // captureBeyondViewport's per-clip device-metrics thrashing.
     await page.setViewport({ width: Math.ceil(layout.maxW), height: Math.ceil(layout.totalH), deviceScaleFactor: 1 });
+    await page.bringToFront().catch(() => undefined);
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
     // Set transparent background ONCE via CDP (avoids 2x full-page repaints per clip) and use fast WebP encoding.
@@ -373,7 +377,7 @@ async function renderBatch(batch: PendingJob[]) {
           format: "webp",
           quality: 85,
           clip: { x: item.x, y: item.y, width: item.sw, height: item.sh, scale: 1 },
-          captureBeyondViewport: true,
+          captureBeyondViewport: false,
           optimizeForSpeed: true,
         });
         const { webp, meta } = lodPaths(item.hash);

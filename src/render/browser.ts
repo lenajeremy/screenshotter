@@ -63,6 +63,11 @@ export async function getBrowser(): Promise<Browser> {
       "--hide-scrollbars",
       "--no-first-run",
       "--no-default-browser-check",
+      // Never throttle or occlude background tabs when multiple renders (LOD, thumbs, exports) share
+      // the headless browser — occluded-tab throttling corrupts Page.captureScreenshot tiles on macOS.
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-background-timer-throttling",
       // 3D-tilted devices are stacks of composited layers, rendered at 2x. Chrome's default
       // graphics-memory budget can't hold them and silently drops tiles (black screens, missing
       // backgrounds), so give the compositor room.
