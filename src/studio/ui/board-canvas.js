@@ -330,13 +330,42 @@ let virtListener = null;
 let virtPageKey = "";
 
 const lodEntry = (id, edge) => lodTiers.get(edge)?.get(id);
+const boardGlobalsSig = new WeakMap();
+function globalsSig(board) {
+  if (!board) return "";
+  let s = boardGlobalsSig.get(board);
+  if (s === undefined) {
+    s = JSON.stringify([board.tokens ?? [], board.fonts ?? [], board.shaders ?? []]);
+    boardGlobalsSig.set(board, s);
+  }
+  return s;
+}
+function sameRootContent(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.type !== b.type || a.text !== b.text || a.src !== b.src || a.poster !== b.poster || a.svg !== b.svg || a.defs !== b.defs || a.mask !== b.mask || a.shader !== b.shader || a.effects !== b.effects) return false;
+  const ac = a.children ?? [], bc = b.children ?? [];
+  if (ac.length !== bc.length) return false;
+  for (let i = 0; i < ac.length; i++) if (ac[i] !== bc[i]) return false;
+  const as = a.style ?? {}, bs = b.style ?? {};
+  const ak = Object.keys(as), bk = Object.keys(bs);
+  for (const k of ak) if (k !== "left" && k !== "top" && as[k] !== bs[k]) return false;
+  for (const k of bk) if (k !== "left" && k !== "top" && as[k] !== bs[k]) return false;
+  return true;
+}
+function entryDisplayUrl(e) {
+  if (!e || e.failed) return "";
+  if (e.decoded && e.url) return e.url;
+  return e.prevUrl || "";
+}
 function bestDecodedLodUrl(board, id, preferEdge) {
   const first = lodEntry(id, preferEdge);
-  if (isFreshLod(board, id, first) && first.decoded) return first.url;
   const fallbackEdge = preferEdge === LOD_HIGH_EDGE ? LOD_LOW_EDGE : LOD_HIGH_EDGE;
   const fallback = lodEntry(id, fallbackEdge);
+  // Prefer fresh decoded tier, then fresh fallback tier, then stale-while-revalidate so dragging,
+  // importing, or editing never blanks out untouched artboards while metadata re-validates.
+  if (isFreshLod(board, id, first) && first.decoded) return first.url;
   if (isFreshLod(board, id, fallback) && fallback.decoded) return fallback.url;
-  return "";
+  return entryDisplayUrl(first) || entryDisplayUrl(fallback);
 }
 
 /** Read-only virtualization & LOD telemetry for diagnostics and tests. */
@@ -423,7 +452,7 @@ function resetVirtualization() {
 function isFreshLod(board, id, entry) {
   if (!entry || entry.failed) return false;
   const n = board.nodes[id];
-  return Boolean(n && entry.nodeRef === n && entry.tokensRef === board.tokens && entry.fontsRef === board.fonts && entry.shadersRef === board.shaders);
+  return Boolean(n && entry.globalsSig === globalsSig(board) && sameRootContent(entry.nodeRef, n));
 }
 
 /** Pre-decode ready LOD WebPs off-DOM so mounting LodRoot never stalls Blink's paint/upload thread. */
@@ -483,6 +512,7 @@ function pumpLodDecode() {
 function applyLodMetaItems(snapBoard, edge, items) {
   const map = lodTiers.get(edge);
   if (!map) return false;
+  const gSig = globalsSig(snapBoard);
   let updated = false;
   for (const [id, item] of Object.entries(items ?? {})) {
     const n = snapBoard.nodes[id];
@@ -491,9 +521,11 @@ function applyLodMetaItems(snapBoard, edge, items) {
     const sameHash = prev && prev.hash === item.hash;
     const ready = Boolean(item.ready || (sameHash && prev.ready));
     const decoded = Boolean(ready && (decodedLodUrls.has(item.url) || (sameHash && prev.decoded)));
+    const prevUrl = decoded ? "" : prev?.decoded && prev.url ? prev.url : prev?.prevUrl || "";
     const next = {
       hash: item.hash,
       url: item.url,
+      prevUrl,
       edge,
       width: item.width ?? (sameHash ? prev.width : 0),
       height: item.height ?? (sameHash ? prev.height : 0),
@@ -503,9 +535,7 @@ function applyLodMetaItems(snapBoard, edge, items) {
       warming: Boolean(sameHash && prev.warming && !item.ready),
       failed: false,
       nodeRef: n,
-      tokensRef: snapBoard.tokens,
-      fontsRef: snapBoard.fonts,
-      shadersRef: snapBoard.shaders,
+      globalsSig: gSig,
     };
     map.set(id, next);
     if (next.width > 0 && next.height > 0 && !knownRootBoxes.has(id)) {
@@ -535,7 +565,7 @@ function syncLodMeta(board, page, edge, force = false) {
   const snapBoard = board;
   api("/api/board/lod/meta", { id: board.id, roots, w: edge })
     .then((res) => {
-      if (pageGen !== lodMetaGen || lodTierGen.get(edge) !== tGen || B.board !== snapBoard) return;
+      if (pageGen !== lodMetaGen || lodTierGen.get(edge) !== tGen || !B.board || B.id !== snapBoard.id) return;
       if (applyLodMetaItems(snapBoard, edge, res.items)) {
         if (performance.now() >= gestureUntil && !B.dragging) reconcileArtboardModes();
         else {
@@ -545,12 +575,13 @@ function syncLodMeta(board, page, edge, force = false) {
       }
     })
     .catch(() => {
-      if (pageGen !== lodMetaGen || lodTierGen.get(edge) !== tGen || B.board !== snapBoard) return;
+      if (pageGen !== lodMetaGen || lodTierGen.get(edge) !== tGen || !B.board || B.id !== snapBoard.id) return;
       const map = lodTiers.get(edge);
+      const gSig = globalsSig(snapBoard);
       for (const id of roots) {
         const n = snapBoard.nodes[id];
         if (!n) continue;
-        map?.set(id, { hash: "", url: "", edge, width: 0, height: 0, ready: false, decoded: false, decoding: false, warming: false, failed: true, nodeRef: n, tokensRef: snapBoard.tokens, fontsRef: snapBoard.fonts, shadersRef: snapBoard.shaders });
+        map?.set(id, { hash: "", url: "", prevUrl: "", edge, width: 0, height: 0, ready: false, decoded: false, decoding: false, warming: false, failed: true, nodeRef: n, globalsSig: gSig });
       }
       reconcileArtboardModes(true);
     });
@@ -583,7 +614,7 @@ function pumpLodWarm() {
     lodWarmInFlight++;
     api("/api/board/lod/warm", { id: snapBoard.id, roots: batch, w: firstEdge })
       .then((res) => {
-        if (pageGen !== lodMetaGen || B.board !== snapBoard) return;
+        if (pageGen !== lodMetaGen || !B.board || B.id !== snapBoard.id) return;
         const items = res.items ?? {};
         for (const id of batch) {
           const e = lodEntry(id, firstEdge);
@@ -1510,7 +1541,15 @@ export function BoardCanvas() {
     refreshCanvasRect();
     const prev = prevRef.current;
     const switched = prev.id !== b.id || prev.page !== b.page;
-    const mutated = prev.board !== b.board;
+    const mutated =
+      prev.board !== b.board &&
+      (!prev.board ||
+        !b.board ||
+        prev.board.nodes !== b.board.nodes ||
+        prev.board.pages !== b.board.pages ||
+        prev.board.tokens !== b.board.tokens ||
+        prev.board.fonts !== b.board.fonts ||
+        prev.board.shaders !== b.board.shaders);
     prevRef.current = { id: b.id, page: b.page, board: b.board };
     if (switched) {
       drawn = shown = null;
