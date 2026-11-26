@@ -71,8 +71,11 @@ interface Room {
   rev: number;
   savedRev: number;
   clients: Set<Client>;
-  /** Changes are kept and passed on one at a time, in revision order. */
-  queue: Promise<void>;
+  /** Lightweight `board_changes` inserts stay strictly ordered per room. */
+  changeQueue: Promise<void>;
+  /** Full-board JSONB snapshots run off the hot op-relay & join path so multi-MB writes never stall live edits. */
+  snapshotInFlight: Promise<void> | null;
+  snapshotDirty: boolean;
   saveTimer?: NodeJS.Timeout;
   closeTimer?: NodeJS.Timeout;
   broken?: boolean;
@@ -119,7 +122,9 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       rev,
       savedRev: r.rows[0].rev,
       clients: new Set(),
-      queue: Promise.resolve(),
+      changeQueue: Promise.resolve(),
+      snapshotInFlight: null,
+      snapshotDirty: false,
     };
   }
   const open = (id: string) => {
@@ -138,17 +143,47 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     return p;
   };
 
-  async function snapshot(room: Room) {
-    if (room.savedRev === room.rev || room.broken) return;
-    const rev = room.rev;
-    await pool.query(`update boards set doc = $2, rev = $3, name = $4, updated_at = now() where id = $1 and rev < $3`, [room.id, JSON.stringify(room.doc), rev, room.doc.name]);
-    room.savedRev = rev;
+  /**
+   * Persist the latest full-board JSONB snapshot asynchronously off `changeQueue` so heavy multi-MB
+   * Postgres updates never stall live op broadcasts or incoming client joins.
+   */
+  function runSnapshot(room: Room): Promise<void> {
+    if (room.savedRev >= room.rev || room.broken) return Promise.resolve();
+    if (room.snapshotInFlight) {
+      room.snapshotDirty = true;
+      return room.snapshotInFlight;
+    }
+    const job = (async () => {
+      do {
+        room.snapshotDirty = false;
+        if (room.savedRev >= room.rev || room.broken) break;
+        const snapDoc = room.doc;
+        const snapRev = room.rev;
+        try {
+          await pool.query(`update boards set doc = $2, rev = $3, name = $4, updated_at = now() where id = $1 and rev < $3`, [
+            room.id,
+            JSON.stringify(snapDoc),
+            snapRev,
+            snapDoc.name,
+          ]);
+          room.savedRev = Math.max(room.savedRev, snapRev);
+        } catch (e) {
+          console.error("[live] snapshot", e);
+          break;
+        }
+      } while (room.snapshotDirty && !room.broken && room.savedRev < room.rev);
+    })().finally(() => {
+      if (room.snapshotInFlight === job) room.snapshotInFlight = null;
+    });
+    room.snapshotInFlight = job;
+    return job;
   }
+
   const later = (room: Room) => {
     if (room.saveTimer) return;
     room.saveTimer = setTimeout(() => {
       room.saveTimer = undefined;
-      room.queue = room.queue.then(() => snapshot(room)).catch((e) => console.error("[live] snapshot", e));
+      void runSnapshot(room);
     }, SNAPSHOT_EVERY_MS);
   };
 
@@ -179,7 +214,10 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     const rev = room.rev;
     room.doc = { ...next, rev, updatedAt: new Date().toISOString() };
     const agent = (m.agent ?? c.peer.agent)?.slice(0, 80) || undefined;
-    room.queue = room.queue
+    // Relay validated delta immediately to connected peers (sub-ms server hop; DB insert persists asynchronously).
+    others(room, c, { t: "ops", rev, ops: m.ops, by: c.peer.id, ...(agent ? { agent } : {}) });
+    later(room);
+    room.changeQueue = room.changeQueue
       .then(async () => {
         if (room.broken) return;
         try {
@@ -189,8 +227,6 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
           throw e;
         }
         send(c, { t: "ack", id, rev });
-        others(room, c, { t: "ops", rev, ops: m.ops, by: c.peer.id, ...(agent ? { agent } : {}) });
-        later(room);
       })
       .catch((e) => {
         console.error("[live] change", e);
@@ -209,14 +245,19 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     if (room.closeTimer) (clearTimeout(room.closeTimer), (room.closeTimer = undefined));
     const peer: Peer = { id: randomBytes(6).toString("hex"), user, color: colorOf(user.id), canEdit, ...(agent ? { agent } : {}) };
     const c: Client = { ws, peer, canEdit, alive: true };
-    await room.queue;
+    // Only wait for pending lightweight `board_changes` inserts (never blocked by heavy JSONB snapshots).
+    if (since !== null) await room.changeQueue;
     let changes: Change[] | undefined;
     if (since !== null && since <= room.rev) {
-      const r = await pool.query(`select rev, ops, by_user as by, by_agent as agent from board_changes where board_id = $1 and rev > $2 order by rev`, [room.id, since]);
-      if (r.rows.length === room.rev - since) changes = r.rows.map((x) => ({ rev: x.rev, ops: x.ops, by: x.by, ...(x.agent ? { agent: x.agent } : {}) }));
+      if (since === room.rev) {
+        changes = [];
+      } else {
+        const r = await pool.query(`select rev, ops, by_user as by, by_agent as agent from board_changes where board_id = $1 and rev > $2 order by rev`, [room.id, since]);
+        if (r.rows.length === room.rev - since) changes = r.rows.map((x) => ({ rev: x.rev, ops: x.ops, by: x.by, ...(x.agent ? { agent: x.agent } : {}) }));
+      }
     }
     room.clients.add(c);
-    send(c, { t: "welcome", board: room.id, rev: room.rev, canEdit, you: peer, peers: [...room.clients].filter((x) => x !== c).map((x) => x.peer), ...(changes ? { changes } : { doc: room.doc }) });
+    send(c, { t: "welcome", board: room.id, rev: room.rev, canEdit, you: peer, peers: [...room.clients].filter((x) => x !== c).map((x) => x.peer), ...(changes !== undefined ? { changes } : { doc: room.doc }) });
     for (const x of room.clients) if (x !== c && x.presence) send(c, { t: "presence", peer: x.peer.id, p: x.presence });
     others(room, c, { t: "joined", peer });
 
@@ -242,7 +283,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
           if (room.clients.size) return;
           rooms.delete(room.id);
           settledRooms.delete(room.id);
-          room.queue = room.queue.then(() => snapshot(room)).catch((e) => console.error("[live] snapshot", e));
+          void room.changeQueue.then(() => runSnapshot(room)).catch((e) => console.error("[live] snapshot", e));
         }, CLOSE_AFTER_MS);
     });
   }
@@ -326,6 +367,12 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         })
         .catch(() => undefined);
     },
+    /** Latest in-memory state of an active live room (avoids serving stale DB snapshots during the 2s debounce window). */
+    currentBoard(boardId: string): { doc: Board; rev: number; name: string } | null {
+      const room = settledRooms.get(boardId);
+      if (!room) return null;
+      return { doc: room.doc, rev: room.rev, name: room.doc.name };
+    },
     /** Users currently viewing/editing this board live (used to skip redundant email digests). */
     activeUserIds(boardId: string): Set<string> {
       const out = new Set<string>();
@@ -341,8 +388,8 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         if (!room) continue;
         if (room.saveTimer) clearTimeout(room.saveTimer);
         if (room.closeTimer) clearTimeout(room.closeTimer);
-        await room.queue.catch(() => undefined);
-        await snapshot(room).catch((e) => console.error("[live] snapshot", e));
+        await room.changeQueue.catch(() => undefined);
+        await runSnapshot(room).catch((e) => console.error("[live] snapshot", e));
         for (const c of room.clients) c.ws.close(1012, "The server is restarting");
       }
       rooms.clear();

@@ -10,7 +10,7 @@ import { setImageQuality } from "../render/photos.js";
 import { run } from "../util/exec.js";
 import { cacheDir, ensureDir, outputRoot, slug, timestamp } from "../util/files.js";
 import { noteStudioFolder } from "../util/studio.js";
-import { boardFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, getBoard, getSyncMeta, isSyncedBoard, listBoards, summarizeBoard, validBoardId, workingNow } from "../board/store.js";
+import { boardFile, boardWalFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, flushBoardSnapshots, getBoard, getSyncMeta, isSyncedBoard, listBoards, summarizeBoard, validBoardId, workingNow } from "../board/store.js";
 import {
   CloudError,
   authToken,
@@ -272,10 +272,13 @@ function restorePicture(p: unknown): void {
 
 /** The boards (by name) that use a picture, so deleting it from the list never breaks one. */
 function boardsUsing(file: string): string[] {
+  const needle = JSON.stringify(file).slice(1, -1);
   return listBoards()
     .filter((b) => {
       try {
-        return readFileSync(boardFile(b.id), "utf8").includes(JSON.stringify(file).slice(1, -1));
+        if (readFileSync(boardFile(b.id), "utf8").includes(needle)) return true;
+        const wal = boardWalFile(b.id);
+        return existsSync(wal) && readFileSync(wal, "utf8").includes(needle);
       } catch {
         return false;
       }
@@ -302,7 +305,7 @@ function boardRev(id: string | null) {
       return "";
     }
   };
-  const key = `${stamp(boardFile(id))}|${stamp(commentsFile(id))}`;
+  const key = `${stamp(boardFile(id))}|${stamp(boardWalFile(id))}|${stamp(commentsFile(id))}`;
   let c = revs.get(id);
   if (!c || c.key !== key || key.startsWith("|")) {
     const b = getBoard(id);
@@ -1267,6 +1270,7 @@ export async function startStudio(port = Number(process.env.SCREENSHOTTER_STUDIO
   server.on("close", () => {
     closeAgentBridge();
     closeAllLiveRooms();
+    flushBoardSnapshots();
   });
   attachAgentBridge(server);
   server.requestTimeout = 0;

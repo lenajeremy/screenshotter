@@ -9,7 +9,7 @@
  *   - Inspect (layer selection, Layout/Appearance/Fill/CSS, Copy HTML/CSS) when owner enabled
  *   - Export (PNG 2× / SVG) when owner enabled
  */
-import { applyBoardHead, exportNodeElement, formatNodeCss, formatNodeHtml, pxNum, renderNodeTree } from "./render.js";
+import { applyBoardHead, applyBoardOps, exportNodeElement, formatNodeCss, formatNodeHtml, patchNodeElement, pxNum, renderNodeTree } from "./render.js";
 
 const root = document.getElementById("app");
 const boot = window.__GLASSINE__ || {};
@@ -228,6 +228,64 @@ function syncLodVisibility() {
   }
 }
 
+function createArtboardWrap(abId) {
+  const ab = state.doc?.nodes?.[abId];
+  if (!ab || ab.hidden) return null;
+  const x = pxNum(ab.style?.left) ?? 0;
+  const y = pxNum(ab.style?.top) ?? 0;
+  const w = pxNum(ab.style?.width);
+  const ht = pxNum(ab.style?.height);
+
+  const wrap = h("div", {
+    class: `vw-artboard-wrap ${state.selId && rootOf(state.selId) === abId ? "sel" : ""}`,
+    style: { left: `${x}px`, top: `${y}px` },
+  });
+  const lbl = h("div", { class: "vw-artboard-lbl", style: { transform: `scale(${1 / Math.max(0.2, state.view.z)})` } }, ab.name || "Artboard");
+  const box = h("div", { class: "vw-artboard-box", style: { ...(w ? { width: `${w}px` } : {}), ...(ht ? { height: `${ht}px` } : {}) } });
+
+  const tree = renderNodeTree(state.doc.nodes, abId, BOARD_ID, true);
+  if (tree) {
+    tree.classList.add("vw-live-tree");
+    box.appendChild(tree);
+    nodeDom.set(abId, tree);
+    tree.querySelectorAll("[data-node-id]").forEach((el) => nodeDom.set(el.dataset.nodeId, el));
+  }
+
+  const lodInfo = state.lods.get(abId);
+  if (lodInfo && !state.versionId) {
+    const tier = lodInfo["768"] != null ? "768" : lodInfo.high != null ? "high" : lodInfo["256"] != null ? "256" : "low";
+    const lodImg = h("img", {
+      class: "vw-lod-img",
+      src: `/api/boards/${encodeURIComponent(BOARD_ID)}/lods/${encodeURIComponent(abId)}/${tier}?rev=${lodInfo[tier]}`,
+      alt: "",
+      style: { display: "none" },
+    });
+    box.appendChild(lodImg);
+  }
+
+  wrap.appendChild(lbl);
+  wrap.appendChild(box);
+  return wrap;
+}
+
+function rebuildArtboard(abId) {
+  const oldWrap = artboardDom.get(abId);
+  if (oldWrap) {
+    oldWrap.querySelectorAll("[data-node-id]").forEach((el) => nodeDom.delete(el.dataset.nodeId));
+    nodeDom.delete(abId);
+  }
+  const nextWrap = createArtboardWrap(abId);
+  if (!nextWrap) {
+    oldWrap?.remove();
+    artboardDom.delete(abId);
+    return;
+  }
+  if (oldWrap && oldWrap.parentNode) oldWrap.replaceWith(nextWrap);
+  else if (worldEl) worldEl.appendChild(nextWrap);
+  artboardDom.set(abId, nextWrap);
+  syncLodVisibility();
+}
+
 function buildWorld() {
   if (!worldEl) return;
   worldEl.textContent = "";
@@ -238,42 +296,8 @@ function buildWorld() {
   applyBoardHead(state.doc, BOARD_ID);
 
   for (const abId of page.children ?? []) {
-    const ab = state.doc.nodes?.[abId];
-    if (!ab || ab.hidden) continue;
-    const x = pxNum(ab.style?.left) ?? 0;
-    const y = pxNum(ab.style?.top) ?? 0;
-    const w = pxNum(ab.style?.width);
-    const ht = pxNum(ab.style?.height);
-
-    const wrap = h("div", {
-      class: `vw-artboard-wrap ${state.selId && rootOf(state.selId) === abId ? "sel" : ""}`,
-      style: { left: `${x}px`, top: `${y}px` },
-    });
-    const lbl = h("div", { class: "vw-artboard-lbl" }, ab.name || "Artboard");
-    const box = h("div", { class: "vw-artboard-box", style: { ...(w ? { width: `${w}px` } : {}), ...(ht ? { height: `${ht}px` } : {}) } });
-
-    const tree = renderNodeTree(state.doc.nodes, abId, BOARD_ID, true);
-    if (tree) {
-      tree.classList.add("vw-live-tree");
-      box.appendChild(tree);
-      nodeDom.set(abId, tree);
-      tree.querySelectorAll("[data-node-id]").forEach((el) => nodeDom.set(el.dataset.nodeId, el));
-    }
-
-    const lodInfo = state.lods.get(abId);
-    if (lodInfo && !state.versionId) {
-      const tier = lodInfo["768"] != null ? "768" : lodInfo.high != null ? "high" : lodInfo["256"] != null ? "256" : "low";
-      const lodImg = h("img", {
-        class: "vw-lod-img",
-        src: `/api/boards/${encodeURIComponent(BOARD_ID)}/lods/${encodeURIComponent(abId)}/${tier}?rev=${lodInfo[tier]}`,
-        alt: "",
-        style: { display: "none" },
-      });
-      box.appendChild(lodImg);
-    }
-
-    wrap.appendChild(lbl);
-    wrap.appendChild(box);
+    const wrap = createArtboardWrap(abId);
+    if (!wrap) continue;
     worldEl.appendChild(wrap);
     artboardDom.set(abId, wrap);
   }
@@ -1270,15 +1294,144 @@ function wireStageInteractions() {
 }
 
 // ============================================================================
-// Live WebSocket Sync (signed-in viewers: live ops, live comments, live cursors)
+// Live WebSocket Sync (signed-in viewers: incremental ops, comments, cursors)
+
+let reconnectAttempt = 0;
+let reconnectTimer = null;
+
+async function reloadLiveBoard() {
+  try {
+    const fresh = await api(`/api/boards/${encodeURIComponent(BOARD_ID)}`);
+    state.liveDoc = fresh.doc;
+    state.meta.rev = fresh.rev;
+    state.meta.name = fresh.name;
+    if (!state.versionId) {
+      state.doc = fresh.doc;
+      if (!state.doc.pages?.some((p) => p.id === state.pageId)) state.pageId = state.doc.pages?.[0]?.id ?? null;
+      buildWorld();
+      renderLeftPanel();
+      renderRightPanel();
+      renderMobileHeader();
+    }
+  } catch {}
+}
+
+function applyLiveOps(ops, rev) {
+  const res = applyBoardOps(state.liveDoc, ops);
+  if (!res.ok) {
+    void reloadLiveBoard();
+    return;
+  }
+  state.liveDoc = res.doc;
+  if (typeof rev === "number") state.meta.rev = Math.max(state.meta.rev ?? 0, rev);
+  if (res.nameChanged) state.meta.name = res.doc.name || state.meta.name;
+
+  // When viewing a historical published version, keep liveDoc updated silently without disturbing the canvas.
+  if (state.versionId) return;
+
+  state.doc = res.doc;
+  if (!state.doc.pages?.some((p) => p.id === state.pageId)) {
+    state.pageId = state.doc.pages?.[0]?.id ?? null;
+    res.rebuildPage = true;
+    res.leftChanged = true;
+  }
+  if (state.selId && !state.doc.nodes?.[state.selId]) state.selId = null;
+
+  if (res.headChanged) applyBoardHead(state.doc, BOARD_ID);
+
+  if (res.rebuildPage) {
+    buildWorld();
+  } else {
+    const page = currentPage();
+    const onPage = new Set(page?.children ?? []);
+    const rebuilt = new Set();
+    for (const abId of res.dirtyArtboards) {
+      if (!onPage.has(abId)) continue;
+      rebuildArtboard(abId);
+      rebuilt.add(abId);
+    }
+    for (const nid of res.patchedNodes) {
+      const abId = rootOf(nid);
+      if (!onPage.has(abId) || rebuilt.has(abId)) continue;
+      const node = state.doc.nodes?.[nid];
+      const el = nodeDom.get(nid);
+      if (!node || !el) {
+        rebuildArtboard(abId);
+        rebuilt.add(abId);
+        continue;
+      }
+      const isRoot = !node.parent;
+      if (!patchNodeElement(el, node, BOARD_ID, isRoot)) {
+        rebuildArtboard(abId);
+        rebuilt.add(abId);
+        continue;
+      }
+      if (isRoot) {
+        const wrap = artboardDom.get(nid);
+        if (wrap) {
+          const x = pxNum(node.style?.left) ?? 0;
+          const y = pxNum(node.style?.top) ?? 0;
+          wrap.style.left = `${x}px`;
+          wrap.style.top = `${y}px`;
+          const box = wrap.querySelector(".vw-artboard-box");
+          if (box) {
+            const w = pxNum(node.style?.width);
+            const ht = pxNum(node.style?.height);
+            box.style.width = w ? `${w}px` : "";
+            box.style.height = ht ? `${ht}px` : "";
+          }
+          const lbl = wrap.querySelector(".vw-artboard-lbl");
+          if (lbl) lbl.textContent = node.name || "Artboard";
+        }
+      }
+    }
+    renderOverlay();
+  }
+
+  if (res.leftChanged) renderLeftPanel();
+  if (res.nameChanged) renderMobileHeader();
+  if (state.selId && (res.rebuildPage || res.patchedNodes.has(state.selId) || res.dirtyArtboards.has(rootOf(state.selId)))) {
+    renderRightPanel();
+  }
+}
+
+function applyCommentEvent(msg) {
+  if (msg.action === "deleted" && msg.threadId) {
+    state.threads = state.threads.filter((t) => t.id !== msg.threadId);
+    if (state.openThreadId === msg.threadId) state.openThreadId = null;
+  } else if (msg.thread?.id) {
+    const exists = state.threads.some((t) => t.id === msg.thread.id);
+    state.threads = exists ? state.threads.map((t) => (t.id === msg.thread.id ? msg.thread : t)) : [...state.threads, msg.thread];
+  } else {
+    return false;
+  }
+  renderOverlay();
+  renderRightPanel();
+  renderMobileSheet();
+  return true;
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delay = Math.min(10_000, 1000 * 2 ** Math.min(reconnectAttempt, 4));
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectLive();
+  }, delay);
+}
 
 async function connectLive() {
   if (!state.meta?.viewer || !access().canSeeLiveCursors) return;
   try {
     const { ticket } = await api("/api/live/ticket", { body: { board: BOARD_ID } });
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const sock = new WebSocket(`${proto}//${location.host}/live?board=${encodeURIComponent(BOARD_ID)}&ticket=${encodeURIComponent(ticket)}`);
+    const since = Number.isInteger(state.meta?.rev) ? `&since=${state.meta.rev}` : "";
+    const sock = new WebSocket(`${proto}//${location.host}/live?board=${encodeURIComponent(BOARD_ID)}${since}&ticket=${encodeURIComponent(ticket)}`);
     ws = sock;
+    sock.onopen = () => {
+      reconnectAttempt = 0;
+    };
     sock.onmessage = async (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
@@ -1291,6 +1444,17 @@ async function connectLive() {
             color: p.color || "#ea580c",
             at: 0,
           });
+        }
+        if (Array.isArray(msg.changes) && msg.changes.length) {
+          for (const ch of msg.changes) applyLiveOps(ch.ops, ch.rev);
+        } else if (msg.doc && typeof msg.rev === "number" && msg.rev !== state.meta?.rev) {
+          state.liveDoc = msg.doc;
+          state.meta.rev = msg.rev;
+          if (!state.versionId) {
+            state.doc = msg.doc;
+            buildWorld();
+            renderLeftPanel();
+          }
         }
         renderRightPanel();
       } else if (msg.t === "joined" && msg.peer?.id) {
@@ -1318,30 +1482,30 @@ async function connectLive() {
         });
         renderOverlay();
       } else if (msg.t === "comments") {
-        try {
-          const fresh = await api(`/api/boards/${encodeURIComponent(BOARD_ID)}/comments`);
-          state.threads = fresh.threads ?? [];
-          renderOverlay();
-          renderRightPanel();
-          renderMobileSheet();
-        } catch {}
-      } else if (msg.t === "ops" && !state.versionId) {
-        // Reload latest board snapshot on remote edit
-        try {
-          const fresh = await api(`/api/boards/${encodeURIComponent(BOARD_ID)}`);
-          state.doc = fresh.doc;
-          state.liveDoc = fresh.doc;
-          state.meta.rev = fresh.rev;
-          buildWorld();
-          renderLeftPanel();
-          renderRightPanel();
-        } catch {}
+        if (!applyCommentEvent(msg)) {
+          try {
+            const fresh = await api(`/api/boards/${encodeURIComponent(BOARD_ID)}/comments`);
+            state.threads = fresh.threads ?? [];
+            renderOverlay();
+            renderRightPanel();
+            renderMobileSheet();
+          } catch {}
+        }
+      } else if (msg.t === "ops" && Array.isArray(msg.ops)) {
+        applyLiveOps(msg.ops, msg.rev);
+      } else if (msg.t === "resync") {
+        void reloadLiveBoard();
       }
     };
     sock.onclose = () => {
-      if (ws === sock) ws = null;
+      if (ws === sock) {
+        ws = null;
+        scheduleReconnect();
+      }
     };
-  } catch {}
+  } catch {
+    scheduleReconnect();
+  }
 }
 
 // ============================================================================

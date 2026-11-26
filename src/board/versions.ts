@@ -10,7 +10,7 @@ import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { ensureDir, libraryFolder } from "../util/files.js";
 import { newId, upgradeBoard, type Board } from "./core.js";
-import { boardFile, getBoard, validBoardId, withFileLock } from "./store.js";
+import { boardFile, boardWalFile, getBoard, validBoardId, withFileLock } from "./store.js";
 
 export type VersionKind = "manual" | "auto" | "agent" | "restore";
 
@@ -308,6 +308,7 @@ export function restoreVersion(
     const tmp = `${f}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(next));
     renameSync(tmp, f);
+    rmSync(boardWalFile(boardId), { force: true });
     return next;
   });
 

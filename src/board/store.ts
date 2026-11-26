@@ -4,7 +4,7 @@
  * applied to the latest file under a lock: neither overwrites what the other just did.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, promises as fsp, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { ensureDir, resolveUserPath } from "../util/files.js";
 import { libraryFolder } from "../util/files.js";
@@ -13,6 +13,7 @@ import { deleteBoardHistory } from "./versions.js";
 
 const dir = () => ensureDir(path.join(libraryFolder(), ".studio", "boards"));
 export const boardFile = (id: string) => path.join(dir(), `${id}.json`);
+export const boardWalFile = (id: string) => path.join(dir(), `${id}.wal.jsonl`);
 export const boardThumb = (id: string) => path.join(dir(), `${id}.jpg`);
 export const assetDir = () => ensureDir(path.join(dir(), "assets"));
 export const syncDir = () => ensureDir(path.join(dir(), ".sync"));
@@ -71,35 +72,392 @@ export class DamagedBoard extends Error {
   }
 }
 
-/** The board on disk; undefined when there's no file, DamagedBoard when there's one that can't be read. */
-function read(id: string): Board | undefined {
+interface FileStamp {
+  ino: number;
+  size: number;
+  mtimeMs: number;
+}
+
+interface BoardCacheEntry {
+  base: FileStamp;
+  wal: FileStamp | null;
+  walEntries: number;
+  board: Board;
+}
+
+interface WalEntry {
+  rev: number;
+  ops: Op[];
+  by?: "agent" | "studio";
+  updatedAt?: string;
+  onlyWorking?: boolean;
+}
+
+const WAL_MIN_BYTES = 64 * 1024;       // Boards >= 64 KB use append-only WAL instead of full-file JSON rewrite on every edit.
+const WAL_MAX_ENTRIES = 64;            // Trigger immediate async compaction when WAL exceeds 64 entries.
+const WAL_MAX_BYTES = 512 * 1024;      // Or when WAL exceeds 512 KB.
+const WAL_SYNC_FLUSH_ENTRIES = 160;    // Safety valve if async compaction falls far behind under heavy load.
+const COMPACT_DEBOUNCE_MS = 1800;      // Debounce full JSON compaction after edit bursts settle.
+
+const boardCache = new Map<string, BoardCacheEntry>();
+const compactTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const compacting = new Set<string>();
+const compactAgain = new Set<string>();
+const dirtyPaths = new Map<string, { file: string; wal: string; id: string }>();
+
+function statStamp(p: string): FileStamp | null {
+  try {
+    const s = statSync(p);
+    return { ino: s.ino, size: s.size, mtimeMs: s.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function sameStamp(a: FileStamp | null, b: FileStamp | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
+function readSlice(file: string, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const fd = openSync(file, "r");
+  try {
+    const buf = Buffer.allocUnsafe(length);
+    let total = 0;
+    while (total < length) {
+      const n = readSync(fd, buf, total, length - total, offset + total);
+      if (n <= 0) break;
+      total += n;
+    }
+    return total === length ? buf : buf.subarray(0, total);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function shallowForApply(board: Board): Board {
+  return {
+    ...board,
+    ...(board.fonts ? { fonts: board.fonts.slice() } : {}),
+    ...(board.shaders ? { shaders: board.shaders.slice() } : {}),
+  };
+}
+
+function applyWalBuffer(initial: Board, buf: Buffer): { board: Board; applied: number } {
+  if (!buf.length) return { board: initial, applied: 0 };
+  const text = buf.toString("utf8");
+  let board = initial;
+  let applied = 0;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let entry: WalEntry;
+    try {
+      entry = JSON.parse(line) as WalEntry;
+    } catch {
+      // Torn trailing line from an interrupted write — ignore safely.
+      continue;
+    }
+    if (!entry || !Array.isArray(entry.ops)) continue;
+    // Skip design entries already baked into the base snapshot (idempotent crash recovery).
+    if (!entry.onlyWorking && typeof entry.rev === "number" && entry.rev <= board.rev) continue;
+    try {
+      const res = applyOps(shallowForApply(board), entry.ops);
+      board = entry.onlyWorking
+        ? res.board
+        : {
+            ...res.board,
+            rev: typeof entry.rev === "number" ? Math.max(board.rev + 1, entry.rev) : board.rev + 1,
+            updatedAt: entry.updatedAt || board.updatedAt,
+            ...(entry.by ? { by: entry.by } : {}),
+          };
+      applied++;
+    } catch {
+      // Ignore stale/out-of-date WAL entries safely.
+    }
+  }
+  return { board, applied };
+}
+
+function readByPath(id: string, file: string, wal: string): Board | undefined {
+  const baseStamp = statStamp(file);
+  if (!baseStamp) {
+    boardCache.delete(file);
+    return undefined;
+  }
+  const walStamp = statStamp(wal);
+  const cached = boardCache.get(file);
+
+  // Fast path 1: neither base JSON nor WAL changed -> instant in-memory hit.
+  if (cached && sameStamp(cached.base, baseStamp) && sameStamp(cached.wal, walStamp)) {
+    return cached.board;
+  }
+
+  // Fast path 2: base JSON untouched and WAL only grew (e.g. external MCP process appended) -> replay only the new tail bytes.
+  if (cached && sameStamp(cached.base, baseStamp) && walStamp) {
+    const prevSize = cached.wal && cached.wal.ino === walStamp.ino ? cached.wal.size : 0;
+    if (walStamp.size >= prevSize && (cached.wal === null || cached.wal.ino === walStamp.ino)) {
+      try {
+        const delta = readSlice(wal, prevSize, walStamp.size - prevSize);
+        const replayed = applyWalBuffer(cached.board, delta);
+        boardCache.set(file, {
+          base: baseStamp,
+          wal: walStamp,
+          walEntries: cached.walEntries + replayed.applied,
+          board: replayed.board,
+        });
+        return replayed.board;
+      } catch {
+        // Fall through to full read if WAL rotated concurrently.
+      }
+    }
+  }
+
   let text: string;
   try {
-    text = readFileSync(boardFile(id), "utf8");
+    text = readFileSync(file, "utf8");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      boardCache.delete(file);
+      return undefined;
+    }
     throw e;
   }
+  let baseBoard: Board | undefined;
   try {
     const b = JSON.parse(text) as Board;
-    if (b && typeof b === "object" && Array.isArray(b.pages) && b.nodes && typeof b.nodes === "object") return upgradeBoard(b);
+    if (b && typeof b === "object" && Array.isArray(b.pages) && b.nodes && typeof b.nodes === "object") baseBoard = upgradeBoard(b);
   } catch {
     // Falls through to the error below.
   }
-  throw new DamagedBoard(id);
+  if (!baseBoard) {
+    boardCache.delete(file);
+    throw new DamagedBoard(id);
+  }
+
+  let board = baseBoard;
+  let walEntries = 0;
+  let finalWalStamp = walStamp;
+  if (walStamp && walStamp.size > 0) {
+    try {
+      const walBuf = readFileSync(wal);
+      const replayed = applyWalBuffer(baseBoard, walBuf);
+      board = replayed.board;
+      walEntries = replayed.applied;
+      finalWalStamp = statStamp(wal);
+    } catch {
+      finalWalStamp = statStamp(wal);
+    }
+  }
+  boardCache.set(file, { base: baseStamp, wal: finalWalStamp, walEntries, board });
+  return board;
+}
+
+/** The board on disk; undefined when there's no file, DamagedBoard when there's one that can't be read. */
+function read(id: string): Board | undefined {
+  return readByPath(id, boardFile(id), boardWalFile(id));
+}
+
+function cancelCompaction(file: string) {
+  const t = compactTimers.get(file);
+  if (t) {
+    clearTimeout(t);
+    compactTimers.delete(file);
+  }
+  compactAgain.delete(file);
+  dirtyPaths.delete(file);
+}
+
+function scheduleCompaction(file: string, wal: string, id: string, delayMs: number) {
+  const existing = compactTimers.get(file);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    compactTimers.delete(file);
+    void compactFileAsync(file, wal, id);
+  }, delayMs);
+  timer.unref?.();
+  compactTimers.set(file, timer);
+}
+
+/**
+ * Compact a board's WAL into its main .json file without blocking concurrent edits:
+ *   1. Brief lock (~0.05ms) captures current in-memory snapshot + base stamp + exact WAL byte offset.
+ *   2. Heavy JSON.stringify + async disk write runs completely OUTSIDE the lock.
+ *   3. Brief lock (~0.1ms) verifies base is unchanged, atomically swaps .json, and trims WAL to only any post-snapshot tail bytes.
+ */
+async function compactFileAsync(file: string, wal: string, id: string): Promise<void> {
+  if (compacting.has(file)) {
+    compactAgain.add(file);
+    return;
+  }
+  compacting.add(file);
+  try {
+    let snap: Board | undefined;
+    let baseBefore: FileStamp | null = null;
+    let snapWalBytes = 0;
+    try {
+      withFileLock(file, () => {
+        baseBefore = statStamp(file);
+        const walBefore = statStamp(wal);
+        if (!baseBefore || !walBefore || walBefore.size === 0) {
+          dirtyPaths.delete(file);
+          return;
+        }
+        snap = readByPath(id, file, wal);
+        snapWalBytes = walBefore.size;
+      });
+    } catch {
+      return;
+    }
+    if (!snap || !baseBefore) return;
+
+    const tmp = `${file}.${process.pid}.${randomBytes(3).toString("hex")}.compact.tmp`;
+    try {
+      await fsp.writeFile(tmp, JSON.stringify(snap), "utf8");
+    } catch {
+      rmSync(tmp, { force: true });
+      return;
+    }
+
+    let stillHasTail = false;
+    try {
+      withFileLock(file, () => {
+        const baseNow = statStamp(file);
+        if (!baseNow || !sameStamp(baseNow, baseBefore)) {
+          rmSync(tmp, { force: true });
+          return;
+        }
+        const walNow = statStamp(wal);
+        let tail: Buffer = Buffer.alloc(0);
+        if (walNow && walNow.size > snapWalBytes) {
+          tail = readSlice(wal, snapWalBytes, walNow.size - snapWalBytes);
+        }
+        renameSync(tmp, file);
+        if (tail.length > 0) {
+          const walTmp = `${wal}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
+          writeFileSync(walTmp, tail);
+          renameSync(walTmp, wal);
+          stillHasTail = true;
+        } else {
+          rmSync(wal, { force: true });
+          dirtyPaths.delete(file);
+        }
+        const newBaseStamp = statStamp(file);
+        const newWalStamp = tail.length > 0 ? statStamp(wal) : null;
+        if (newBaseStamp && snap) {
+          const updated = tail.length > 0 ? applyWalBuffer(snap, tail) : { board: snap, applied: 0 };
+          boardCache.set(file, {
+            base: newBaseStamp,
+            wal: newWalStamp,
+            walEntries: updated.applied,
+            board: updated.board,
+          });
+        } else {
+          boardCache.delete(file);
+        }
+      });
+    } catch {
+      rmSync(tmp, { force: true });
+    }
+
+    if (stillHasTail) {
+      dirtyPaths.set(file, { file, wal, id });
+      scheduleCompaction(file, wal, id, COMPACT_DEBOUNCE_MS);
+    }
+  } finally {
+    compacting.delete(file);
+    if (compactAgain.delete(file)) {
+      scheduleCompaction(file, wal, id, 100);
+    }
+  }
+}
+
+function flushPathSync(file: string, wal: string, id: string): void {
+  const t = compactTimers.get(file);
+  if (t) {
+    clearTimeout(t);
+    compactTimers.delete(file);
+  }
+  compactAgain.delete(file);
+  dirtyPaths.delete(file);
+  if (!existsSync(file) || !existsSync(wal)) return;
+  try {
+    withFileLock(file, () => {
+      if (!existsSync(file) || !existsSync(wal)) return;
+      const b = readByPath(id, file, wal);
+      if (!b) return;
+      const tmp = `${file}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
+      writeFileSync(tmp, JSON.stringify(b));
+      renameSync(tmp, file);
+      rmSync(wal, { force: true });
+      const baseStamp = statStamp(file);
+      if (baseStamp) boardCache.set(file, { base: baseStamp, wal: null, walEntries: 0, board: b });
+      else boardCache.delete(file);
+    });
+  } catch {
+    // WAL stays intact on disk and will be replayed cleanly on the next open.
+  }
+}
+
+/** Synchronously compact a single board's WAL into its base JSON file if pending. */
+export function flushBoardSnapshot(id: string): void {
+  if (!validBoardId(id)) return;
+  flushPathSync(boardFile(id), boardWalFile(id), id);
+}
+
+/** Synchronously compact every board in this process that has uncompacted WAL edits (called on Studio shutdown). */
+export function flushBoardSnapshots(): void {
+  for (const entry of [...dirtyPaths.values()]) flushPathSync(entry.file, entry.wal, entry.id);
 }
 
 /** A damaged board's file moved out of the way (kept beside the others, not listed), so it can be recovered. */
 function setAside(id: string): string {
-  const kept = `${boardFile(id)}.damaged-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-  renameSync(boardFile(id), kept);
+  const file = boardFile(id);
+  const kept = `${file}.damaged-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  renameSync(file, kept);
+  rmSync(boardWalFile(id), { force: true });
+  cancelCompaction(file);
+  boardCache.delete(file);
   return kept;
 }
 
 function write(b: Board) {
-  const tmp = `${boardFile(b.id)}.${process.pid}.tmp`;
+  const file = boardFile(b.id);
+  const wal = boardWalFile(b.id);
+  const tmp = `${file}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
   writeFileSync(tmp, JSON.stringify(b));
-  renameSync(tmp, boardFile(b.id));
+  renameSync(tmp, file);
+  rmSync(wal, { force: true });
+  cancelCompaction(file);
+  const baseStamp = statStamp(file);
+  if (baseStamp) boardCache.set(file, { base: baseStamp, wal: null, walEntries: 0, board: b });
+  else boardCache.delete(file);
+}
+
+function commitChange(id: string, next: Board, entry: WalEntry) {
+  const file = boardFile(id);
+  const wal = boardWalFile(id);
+  const cached = boardCache.get(file);
+  const baseSize = cached?.base.size ?? statStamp(file)?.size ?? 0;
+  const hasReplace = entry.ops.some((o) => o.op === "replace");
+  const curEntries = cached?.walEntries ?? 0;
+
+  if (baseSize < WAL_MIN_BYTES || hasReplace || curEntries >= WAL_SYNC_FLUSH_ENTRIES) {
+    write(next);
+    return;
+  }
+
+  appendFileSync(wal, `${JSON.stringify(entry)}\n`);
+  const baseStamp = cached?.base ?? statStamp(file);
+  const walStamp = statStamp(wal);
+  const walEntries = curEntries + 1;
+  if (baseStamp) boardCache.set(file, { base: baseStamp, wal: walStamp, walEntries, board: next });
+  else boardCache.delete(file);
+
+  dirtyPaths.set(file, { file, wal, id });
+  const immediate = walEntries >= WAL_MAX_ENTRIES || (walStamp?.size ?? 0) >= WAL_MAX_BYTES;
+  scheduleCompaction(file, wal, id, immediate ? 0 : COMPACT_DEBOUNCE_MS);
 }
 
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -361,7 +719,7 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
     const current = read(id);
     if (!current) throw new Error("That board doesn't exist (it may have been deleted).");
     const expanded = expand ? expandOps(current, ops) : ops;
-    let { board, inverse } = applyOps(current, expanded);
+    let { board, inverse } = applyOps(shallowForApply(current), expanded);
     let applied: Op[] = expanded;
     // Steps worked out elsewhere (the Studio's, its copies already followed) may predate a copy
     // someone else placed meanwhile: whatever they missed is put right here, in the same save.
@@ -369,7 +727,7 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
     if (reconcile && Object.values(board.nodes).some((n) => n.master)) {
       const fix = reconcileOps(board);
       if (fix.length) {
-        const r = applyOps(board, fix);
+        const r = applyOps(shallowForApply(board), fix);
         board = r.board;
         inverse = [...r.inverse, ...inverse];
         applied = [...applied, ...fix];
@@ -378,8 +736,13 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
     }
     // Who is working where is bookkeeping, not a change to the design: the revision stays.
     const onlyWorking = ops.every((o) => o.op === "working" || o.op === "agent");
-    const next: Board = onlyWorking ? board : { ...board, rev: current.rev + 1, updatedAt: new Date().toISOString(), by };
-    write(next);
+    const updatedAt = new Date().toISOString();
+    const next: Board = onlyWorking ? board : { ...board, rev: current.rev + 1, updatedAt, by };
+    commitChange(id, next, {
+      rev: next.rev,
+      ops: applied,
+      ...(onlyWorking ? { onlyWorking: true } : { by, updatedAt }),
+    });
     // An agent (MCP, another process) changed a synced online board (personal or team): queue ops for Studio to push live.
     if (by === "agent" && !onlyWorking && isSyncedBoard(id)) {
       const designOps = applied.filter((o) => o.op !== "working" && o.op !== "agent");
@@ -405,9 +768,10 @@ export function applyRemoteOpsToDisk(id: string, ops: Op[], serverRev: number): 
   return withLock(id, () => {
     const current = read(id);
     if (!current) throw new Error("That board doesn't exist.");
-    const res = applyOps(current, ops);
-    const next: Board = { ...res.board, rev: Math.max(current.rev + 1, serverRev), updatedAt: new Date().toISOString(), by: "studio" };
-    write(next);
+    const res = applyOps(shallowForApply(current), ops);
+    const updatedAt = new Date().toISOString();
+    const next: Board = { ...res.board, rev: Math.max(current.rev + 1, serverRev), updatedAt, by: "studio" };
+    commitChange(id, next, { rev: next.rev, ops, by: "studio", updatedAt });
     return next;
   });
 }
@@ -438,7 +802,11 @@ export function deleteBoard(id: unknown) {
   if (id === SCRATCHPAD) throw new Error("The scratchpad is always there: delete its pages instead.");
   // Under the board's lock: a change being saved meanwhile would otherwise write it back.
   withLock(id, () => {
-    rmSync(boardFile(id), { force: true });
+    const file = boardFile(id);
+    cancelCompaction(file);
+    boardCache.delete(file);
+    rmSync(file, { force: true });
+    rmSync(boardWalFile(id), { force: true });
     rmSync(boardThumb(id), { force: true });
   });
   clearSyncMeta(id);

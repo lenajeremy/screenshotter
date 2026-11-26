@@ -265,6 +265,13 @@ await b2.opened;
 const wb2 = await b2.next((m) => m.t === "welcome");
 check(!wb2.doc && wb2.changes?.length === 1 && wb2.changes[0].rev === 3 && wb2.changes[0].ops[0].name === "Pricing card", "Bob reconnects from revision 2: he gets only what he missed");
 
+// Reconnecting at the exact current revision skips both doc transfer and DB history query.
+const b3 = connect(bob, `board=${boardId}&since=3`);
+await b3.opened;
+const wb3 = await b3.next((m) => m.t === "welcome");
+check(!wb3.doc && Array.isArray(wb3.changes) && wb3.changes.length === 0 && wb3.rev === 3, "Bob connects with since === current rev: welcome carries empty changes and no duplicate doc");
+b3.ws.close();
+
 // Who may connect.
 const c = connect(carol, `board=${boardId}`);
 check(await c.opened.then(() => false, (e) => e.message === "404"), "Carol can't open the board live");

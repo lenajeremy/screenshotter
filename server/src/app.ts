@@ -38,7 +38,7 @@ export async function startServer(config: Config) {
   const comments = commentRoutes(auth, pool, config, live);
   app.route("/api/images", imageRoutes(auth, pool, config));
   app.route("/api/boards", comments.app);
-  app.route("/api", boardRoutes(auth, pool));
+  app.route("/api", boardRoutes(auth, pool, live));
   app.route("/", pageRoutes(auth, pool, config));
 
   const server = serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }) as http.Server;

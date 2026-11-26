@@ -102,8 +102,19 @@ function serializeAccess(a: Awaited<ReturnType<typeof accessForBoard>>) {
   };
 }
 
-export function boardRoutes(auth: Auth, pool: pg.Pool) {
+export interface LiveBoardLookup {
+  now?: {
+    currentBoard(boardId: string): { doc: Board; rev: number; name: string } | null;
+  };
+}
+
+export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
   const app = new Hono<{ Variables: { session: Session | null } }>();
+  const latestOf = (b: BoardRow) => {
+    const snap = live?.now?.currentBoard(b.id);
+    if (snap && snap.rev >= b.rev) return { doc: snap.doc, rev: snap.rev, name: snap.name || b.name };
+    return { doc: b.doc, rev: b.rev, name: b.name };
+  };
 
   app.use("*", async (c, next) => {
     const s = await sessionOf(auth, c.req.raw.headers);
@@ -381,6 +392,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
       pool.query(`select artboard_id as "artboardId", tier, rev from board_lods where board_id = $1`, [b.id]),
       pool.query(`select count(*)::int as n from board_versions where board_id = $1 and published = true`, [b.id]),
     ]);
+    const cur = latestOf(b);
     return c.json({
       id: b.id,
       teamId: b.team_id,
@@ -388,8 +400,8 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
       ownerId: b.owner_id,
       ownerName: ownerRes.rows[0]?.name || ownerRes.rows[0]?.email || null,
       ownerImage: ownerRes.rows[0]?.image ?? null,
-      name: b.name,
-      rev: b.rev,
+      name: cur.name,
+      rev: cur.rev,
       commentRev: b.comment_rev,
       role: access.role,
       access: serializeAccess(access),
@@ -397,7 +409,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
       publishedVersionCount: pubRes.rows[0]?.n ?? 0,
       lods: lodsRes.rows,
       viewer: user ? { id: user.id, name: user.name, email: user.email, image: user.image ?? null } : null,
-      doc: b.doc,
+      doc: cur.doc,
     });
   });
 
@@ -607,7 +619,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
     if (!/^[a-f0-9]{16,64}$/i.test(hash)) throw new HttpError(400, "Invalid asset hash.");
     // Prevent non-editors from probing hashes from unrelated boards under the same owner/team scope.
     if (!access.canEdit) {
-      const referenced = JSON.stringify(access.board.doc).includes(hash);
+      const referenced = JSON.stringify(latestOf(access.board).doc).includes(hash);
       if (!referenced) {
         let inPublished = false;
         if (access.canSeePublishedVersions) {
@@ -710,7 +722,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
       : `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", published, created_at as "createdAt"
          from board_versions where board_id = $1 and published = true order by created_at desc limit 120`;
     const r = await pool.query(sql, [access.board.id]);
-    return c.json({ versions: r.rows, currentRev: access.board.rev });
+    return c.json({ versions: r.rows, currentRev: latestOf(access.board).rev });
   });
 
   app.post("/boards/:id/versions", async (c) => {
@@ -733,11 +745,12 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
     const vid = newId(12);
     const kind = body.data.kind ?? "manual";
     const published = Boolean(body.data.published && access.ownerHasPro);
+    const cur = latestOf(access.board);
     const r = await pool.query(
       `insert into board_versions (id, board_id, rev, kind, label, note, by_user, by_name, by_agent, published, doc)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        returning id, rev, kind, label, note, by_name as "by", by_agent as "agent", published, created_at as "createdAt"`,
-      [vid, access.board.id, access.board.rev, kind, body.data.label || null, body.data.note || null, u.id, u.name || u.email, body.data.agent || null, published, JSON.stringify(access.board.doc)],
+      [vid, access.board.id, cur.rev, kind, body.data.label || null, body.data.note || null, u.id, u.name || u.email, body.data.agent || null, published, JSON.stringify(cur.doc)],
     );
     return c.json({ entry: r.rows[0] }, 201);
   });

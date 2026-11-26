@@ -194,6 +194,285 @@ export function renderNodeTree(nodes, id, boardId, isRoot = false) {
   return el;
 }
 
+/** Patch a single already-rendered DOM node in place (style, text, image/video src) with zero subtree rebuild. */
+export function patchNodeElement(el, node, boardId, isRoot = false) {
+  if (!el || !node) return false;
+  if (node.type === "svg" || node.type === "vector") return false;
+  const keepDisplay = isRoot ? el.style.display : null;
+  el.style.cssText = "";
+  applyNodeStyle(el, node.style, boardId, isRoot);
+  if (isRoot && keepDisplay === "none") el.style.display = "none";
+  if (node.type === "text") {
+    setSafeInlineText(el, node.text ?? "");
+  } else if (node.type === "image" || node.type === "video") {
+    const nextSrc = rewriteAssetUrl(node.src || "", boardId);
+    if (el.getAttribute("src") !== nextSrc) el.src = nextSrc;
+  }
+  return true;
+}
+
+function rootArtboardOf(nodes, id) {
+  let cur = id;
+  let guard = 0;
+  while (nodes[cur]?.parent && guard++ < 64) cur = nodes[cur].parent;
+  return nodes[cur] ? cur : null;
+}
+
+/**
+ * Incrementally apply Glassine `Op[]` deltas to a browser board document in memory and report the
+ * exact minimal DOM surfaces that changed (node-level patch vs single-artboard rebuild vs full page).
+ */
+export function applyBoardOps(inputDoc, ops) {
+  if (!inputDoc || !Array.isArray(ops)) return { ok: false };
+  const doc = {
+    ...inputDoc,
+    pages: (inputDoc.pages ?? []).map((p) => ({ ...p, children: [...(p.children ?? [])] })),
+    nodes: { ...(inputDoc.nodes ?? {}) },
+    tokens: [...(inputDoc.tokens ?? [])],
+    fonts: [...(inputDoc.fonts ?? [])],
+    shaders: [...(inputDoc.shaders ?? [])],
+  };
+
+  const patchedNodes = new Set();
+  const dirtyArtboards = new Set();
+  let rebuildPage = false;
+  let headChanged = false;
+  let leftChanged = false;
+  let nameChanged = false;
+
+  const pageById = (pid) => doc.pages.find((p) => p.id === pid) ?? doc.pages[0];
+  const mutNode = (id) => {
+    const n = doc.nodes[id];
+    if (!n) return null;
+    const copy = {
+      ...n,
+      style: { ...(n.style ?? {}) },
+      ...(n.children ? { children: [...n.children] } : {}),
+      ...(n.attrs ? { attrs: { ...n.attrs } } : {}),
+    };
+    doc.nodes[id] = copy;
+    return copy;
+  };
+  const detachChild = (id) => {
+    const n = doc.nodes[id];
+    if (!n) return;
+    if (n.parent) {
+      const p = mutNode(n.parent);
+      if (p?.children) p.children = p.children.filter((c) => c !== id);
+    } else {
+      for (const pg of doc.pages) pg.children = pg.children.filter((c) => c !== id);
+    }
+  };
+  const deleteSubtree = (id) => {
+    const n = doc.nodes[id];
+    if (!n) return;
+    for (const cid of n.children ?? []) deleteSubtree(cid);
+    delete doc.nodes[id];
+  };
+
+  for (const op of ops) {
+    if (!op || typeof op !== "object") continue;
+    switch (op.op) {
+      case "working":
+      case "agent":
+        break;
+      case "add": {
+        if (!op.nodes || !Array.isArray(op.ids)) return { ok: false };
+        for (const [nid, node] of Object.entries(op.nodes)) doc.nodes[nid] = node;
+        if (op.parent) {
+          const parent = mutNode(op.parent);
+          if (!parent) return { ok: false };
+          const list = parent.children ?? (parent.children = []);
+          const at = op.index != null ? Math.min(op.index, list.length) : list.length;
+          list.splice(at, 0, ...op.ids);
+          for (const id of op.ids) {
+            const n = mutNode(id);
+            if (n) n.parent = op.parent;
+          }
+          const ab = rootArtboardOf(doc.nodes, op.parent);
+          if (ab) dirtyArtboards.add(ab);
+        } else {
+          const pg = pageById(op.page);
+          if (!pg) return { ok: false };
+          const at = op.index != null ? Math.min(op.index, pg.children.length) : pg.children.length;
+          pg.children.splice(at, 0, ...op.ids);
+          for (const id of op.ids) {
+            const n = mutNode(id);
+            if (n) n.parent = null;
+          }
+          rebuildPage = true;
+        }
+        leftChanged = true;
+        break;
+      }
+      case "set": {
+        const prev = doc.nodes[op.id];
+        if (!prev) return { ok: false };
+        const n = mutNode(op.id);
+        let structural = false;
+        if (op.replaceStyle) {
+          n.style = { ...op.replaceStyle };
+        } else if (op.style) {
+          for (const [k, v] of Object.entries(op.style)) {
+            if (v === null) delete n.style[k];
+            else n.style[k] = String(v);
+          }
+        }
+        if (op.name !== undefined) {
+          n.name = op.name;
+          leftChanged = true;
+        }
+        if (op.text !== undefined) {
+          if (op.text === null) delete n.text;
+          else n.text = op.text;
+        }
+        if (op.src !== undefined) {
+          if (op.src === null) delete n.src;
+          else n.src = op.src;
+        }
+        if (op.poster !== undefined) {
+          if (op.poster === null) delete n.poster;
+          else n.poster = op.poster;
+        }
+        if (op.hidden !== undefined) {
+          const wasHidden = Boolean(prev.hidden);
+          if (op.hidden === null) delete n.hidden;
+          else n.hidden = op.hidden;
+          if (Boolean(n.hidden) !== wasHidden) {
+            structural = true;
+            leftChanged = true;
+          }
+        }
+        if (op.svg !== undefined || op.attrs !== undefined || op.defs !== undefined || op.tag !== undefined || op.mask !== undefined) {
+          if (op.svg !== undefined) op.svg === null ? delete n.svg : (n.svg = op.svg);
+          if (op.defs !== undefined) op.defs === null ? delete n.defs : (n.defs = op.defs);
+          if (op.tag !== undefined) op.tag === null ? delete n.tag : (n.tag = op.tag);
+          if (op.attrs !== undefined) {
+            n.attrs = n.attrs ?? {};
+            for (const [k, v] of Object.entries(op.attrs)) v === null ? delete n.attrs[k] : (n.attrs[k] = v);
+          }
+          structural = true;
+        }
+        const ab = rootArtboardOf(doc.nodes, n.id);
+        if (structural) {
+          if (!n.parent) rebuildPage = true;
+          else if (ab) dirtyArtboards.add(ab);
+        } else {
+          patchedNodes.add(n.id);
+        }
+        break;
+      }
+      case "delete": {
+        for (const id of op.ids ?? []) {
+          const n = doc.nodes[id];
+          if (!n) continue;
+          const ab = rootArtboardOf(doc.nodes, id);
+          const isRootAb = !n.parent;
+          detachChild(id);
+          deleteSubtree(id);
+          if (isRootAb) rebuildPage = true;
+          else if (ab) dirtyArtboards.add(ab);
+          leftChanged = true;
+        }
+        break;
+      }
+      case "move": {
+        const n = doc.nodes[op.id];
+        if (!n) return { ok: false };
+        const oldAb = rootArtboardOf(doc.nodes, op.id);
+        const wasRoot = !n.parent;
+        detachChild(op.id);
+        const moved = mutNode(op.id);
+        if (op.parent) {
+          const parent = mutNode(op.parent);
+          if (!parent) return { ok: false };
+          const list = parent.children ?? (parent.children = []);
+          const at = op.index != null ? Math.min(op.index, list.length) : list.length;
+          list.splice(at, 0, op.id);
+          moved.parent = op.parent;
+          const newAb = rootArtboardOf(doc.nodes, op.parent);
+          if (oldAb && !wasRoot) dirtyArtboards.add(oldAb);
+          if (newAb) dirtyArtboards.add(newAb);
+          if (wasRoot) rebuildPage = true;
+        } else {
+          const pg = pageById(op.page);
+          if (!pg) return { ok: false };
+          const at = op.index != null ? Math.min(op.index, pg.children.length) : pg.children.length;
+          pg.children.splice(at, 0, op.id);
+          moved.parent = null;
+          if (oldAb && !wasRoot) dirtyArtboards.add(oldAb);
+          rebuildPage = true;
+        }
+        leftChanged = true;
+        break;
+      }
+      case "addPage":
+        doc.pages.splice(op.index != null ? Math.min(op.index, doc.pages.length) : doc.pages.length, 0, { ...op.page, children: [...(op.page.children ?? [])] });
+        leftChanged = true;
+        break;
+      case "setPage": {
+        const pg = doc.pages.find((p) => p.id === op.id);
+        if (pg) pg.name = op.name;
+        leftChanged = true;
+        break;
+      }
+      case "deletePage":
+        doc.pages = doc.pages.filter((p) => p.id !== op.id);
+        rebuildPage = true;
+        leftChanged = true;
+        break;
+      case "movePage": {
+        const idx = doc.pages.findIndex((p) => p.id === op.id);
+        if (idx >= 0) {
+          const [pg] = doc.pages.splice(idx, 1);
+          doc.pages.splice(Math.min(op.index, doc.pages.length), 0, pg);
+          leftChanged = true;
+        }
+        break;
+      }
+      case "token": {
+        const nm = op.name.startsWith("--") ? op.name : `--${op.name}`;
+        const i = doc.tokens.findIndex((t) => (t.name.startsWith("--") ? t.name : `--${t.name}`) === nm);
+        if (op.value === null) {
+          if (i >= 0) doc.tokens.splice(i, 1);
+        } else if (i >= 0) {
+          doc.tokens[i] = { name: nm, value: op.value };
+        } else {
+          doc.tokens.splice(op.index != null ? Math.min(op.index, doc.tokens.length) : doc.tokens.length, 0, { name: nm, value: op.value });
+        }
+        headChanged = true;
+        break;
+      }
+      case "font":
+        if (op.remove) doc.fonts = doc.fonts.filter((f) => !(f.family === op.font.family && f.src === op.font.src));
+        else doc.fonts.push(op.font);
+        headChanged = true;
+        break;
+      case "rename":
+        doc.name = op.name;
+        nameChanged = true;
+        leftChanged = true;
+        break;
+      case "replace":
+        doc.pages = (op.pages ?? []).map((p) => ({ ...p, children: [...(p.children ?? [])] }));
+        doc.nodes = { ...(op.nodes ?? {}) };
+        doc.tokens = [...(op.tokens ?? [])];
+        if (op.name) {
+          doc.name = op.name;
+          nameChanged = true;
+        }
+        rebuildPage = true;
+        headChanged = true;
+        leftChanged = true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  return { ok: true, doc, patchedNodes, dirtyArtboards, rebuildPage, headChanged, leftChanged, nameChanged };
+}
+
 /** Format clean, copy-ready CSS declarations for Inspect mode. */
 export function formatNodeCss(node) {
   const style = node?.style ?? {};
