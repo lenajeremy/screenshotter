@@ -1,12 +1,14 @@
 /**
- * The server: sign-in and teams (Better Auth, under /api/auth), team boards (/api), the live
- * connections (/live), and the pages people open in a browser (/signin, /device, /invite).
+ * The server: sign-in and teams (Better Auth, under /api/auth), online-first Personal & Team
+ * boards (/api), synced comments (/api/boards/:id/comments), AI image generation (/api/images),
+ * live WebSocket sync (/live), and browser pages (/signin, /device, /invite).
  */
 import type http from "node:http";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { makeAuth } from "./auth.js";
 import { boardRoutes, sessionOf } from "./boards.js";
+import { commentRoutes } from "./comments.js";
 import type { Config } from "./config.js";
 import { makePool, migrate } from "./db.js";
 import { imageRoutes } from "./images.js";
@@ -33,7 +35,9 @@ export async function startServer(config: Config) {
       return c.json({ error: "There's no such board." }, 404);
     }
   });
+  const comments = commentRoutes(auth, pool, config, live);
   app.route("/api/images", imageRoutes(auth, pool, config));
+  app.route("/api/boards", comments.app);
   app.route("/api", boardRoutes(auth, pool));
   app.route("/", pageRoutes(auth, config));
 
@@ -49,6 +53,7 @@ export async function startServer(config: Config) {
     port,
     /** Keep every open board, close every connection, and stop. */
     async close() {
+      await comments.close();
       await live.now?.close();
       await new Promise<void>((ok) => server.close(() => ok()));
       server.closeAllConnections?.();

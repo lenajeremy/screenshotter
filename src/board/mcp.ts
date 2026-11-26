@@ -55,13 +55,14 @@ import { NOTE_ATTACH, SHAPE_TYPES, shapeInBox } from "../render/shapes.js";
 import { cacheDir } from "../util/files.js";
 import { htmlToNodes, normalizeGridStyle, type BoardNode } from "./core.js";
 import { cssWithPhotos, dynamicPicture, isDynamicPicture, placePhotos } from "./photos.js";
-import { adoptCssPictures, adoptImage, adoptImages, changeBoard, createBoard, findBoard, getBoard, listBoards, scratchPage, summarizeBoard } from "./store.js";
+import { adoptCssPictures, adoptImage, adoptImages, changeBoard, createBoard, findBoard, getBoard, isSyncedBoard, listBoards, scratchPage, summarizeBoard } from "./store.js";
 import { addVideoStills } from "./video.js";
-import { whoAmI, type AgentIdentity } from "./agentman.js";
+import { bridgeIdentity, drainQueuedBridgeComments, ensureBridgeConnected, isBridgeConnected, setBridgeAgentName, waitForBridgeComments } from "../agent/bridge-client.js";
+import { authToken, createCloudComment, fetchCloudComments, replyCloudComment } from "../cloud/client.js";
 import { importFigma } from "./figma-import.js";
 import { importFig } from "./fig-import.js";
 import { importWebsite } from "./web-import.js";
-import { describeAnchor, getComments, keysOf, reply, sentOnly, startThread, threadForAgent } from "./comments.js";
+import { anchorFor, describeAnchor, getComments, keysOf, reply, sentOnly, startThread, threadForAgent, writeSyncedComments } from "./comments.js";
 import { SHADER_PRESETS, cleanShaderCode, cleanShaderParams, cleanShaderSpec, parseShaderParams, presetOf, shaderCatalog, shaderCode, shaderKey, shaderPresetName, shaderUsers, shaderValues, type ShaderSpec } from "./core.js";
 import { EFFECT_TYPES, cleanEffects, defaultEffect, effectsCatalog } from "./core.js";
 import { compileShaders, errorWords } from "./shader-check.js";
@@ -70,6 +71,27 @@ import { listVersions, restoreVersion, saveVersion } from "./versions.js";
 import { applyTransformCss, extractNodePathInBox, normalizePath, pointsToSvgPath, type RectBox } from "./vector-path.js";
 import { generateCloudImage, type CloudImageAspect } from "../cloud/client.js";
 import { ensureDir, timestamp } from "../util/files.js";
+
+interface AgentIdentity {
+  key: string;
+  session?: string;
+  kind: string;
+  name: string;
+  cwd?: string;
+}
+
+/** Zero-Agentman identity for this MCP server process (in-app chat env or process-bound WS bridge). */
+async function whoAmI(): Promise<AgentIdentity> {
+  const given = process.env.SCREENSHOTTER_AGENT_IDENTITY;
+  if (given) {
+    try {
+      const id = JSON.parse(given) as AgentIdentity;
+      if (id.key && id.name && id.kind) return { key: id.key, name: id.name, kind: id.kind, ...(id.cwd ? { cwd: id.cwd } : {}) };
+    } catch {}
+  }
+  const b = bridgeIdentity();
+  return { key: b.key, session: b.key, kind: b.kind, name: b.name, cwd: b.cwd };
+}
 
 type Content = CallToolResult["content"];
 const text = (value: unknown): Content[number] => ({ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) });
@@ -157,6 +179,8 @@ function placeInfo(b: Board, id: string) {
  * cursor there (`doing`, with the layers it touched; a look leaves the artboards it wrote to alone).
  */
 function workingOps(b: Board, ids: string[], me: AgentIdentity, doing: AgentTouch["doing"] = "edit"): Op[] {
+  // Auto-connect the singleton process-bound WS bridge whenever an agent touches a board.
+  void ensureBridgeConnected(b.id);
   const there = ids.filter((id) => b.nodes[id]);
   const roots = [...new Set(there.map((id) => rootOf(b, id)))];
   const at = new Date().toISOString();
@@ -1362,11 +1386,62 @@ export function registerBoardTools(server: McpServer) {
   );
 
   server.registerTool(
+    "board_connect",
+    {
+      title: "Connect agent to Glassine",
+      description:
+        "Idempotently ensure this agent process's single WebSocket bridge to Glassine Studio is open and attached to a board. Optionally give this agent a short name (used for @mentions and comment replies). Calling it repeatedly reuses the same process-bound connection and returns any comments queued for you.",
+      inputSchema: {
+        board: BoardRef.optional().describe("Optional board to attach to right away."),
+        name: z.string().max(48).optional().describe("Optional short unique name for this agent (e.g. \"hero-designer\", \"pricing\") used for @mentions and replies."),
+      },
+    },
+    (a) =>
+      guard(async () => {
+        const b = a.board ? findBoard(a.board) : null;
+        if (a.name?.trim()) await setBridgeAgentName(a.name.trim(), b?.id);
+        const connected = await ensureBridgeConnected(b?.id);
+        const me = bridgeIdentity();
+        const pending = drainQueuedBridgeComments(b?.id);
+        return [
+          text({
+            connectionId: me.key,
+            name: me.name,
+            kind: me.kind,
+            connected: connected || isBridgeConnected(),
+            wakeMode: me.wakeMode,
+            ...(b ? { board: b.id, boardName: b.name } : {}),
+            ...(pending.length ? { pendingComments: pending } : {}),
+          }),
+        ];
+      }),
+  );
+
+  server.registerTool(
+    "board_wait_comments",
+    {
+      title: "Wait for comments from Glassine",
+      description:
+        "Listen on this agent's singleton WebSocket bridge for incoming comments sent from Glassine Studio (useful for review sessions on hosts without native push-wake). Returns immediately when comments arrive, or an empty list on timeout.",
+      inputSchema: {
+        board: BoardRef.optional().describe("Only wait for comments on this board."),
+        timeoutSeconds: z.number().min(1).max(300).optional().describe("How long to wait in seconds (default 60, max 300)."),
+      },
+    },
+    (a) =>
+      guard(async () => {
+        const b = a.board ? findBoard(a.board) : null;
+        const items = await waitForBridgeComments(b?.id, a.timeoutSeconds ?? 60);
+        return [text(items.length ? { received: items } : { received: [], note: "No comments arrived before timeout." })];
+      }),
+  );
+
+  server.registerTool(
     "board_comments",
     {
       title: "Read comments on boards",
       description:
-        "The user's comments on boards: threads pinned to a layer or to a region of an artboard, each with what it's on (layer names and ids), its messages (from the user, you or another agent) and whether it's waiting on you. Default: the open threads addressed to you (or that you answered), on every board. A comment for you also arrives as a message from Screenshotter; answer it with board_comment.",
+        "The user's comments on boards: threads pinned to a layer or to a region of an artboard, each with what it's on (layer names and ids), its messages (from the user, you or another agent) and whether it's waiting on you. Default: the open threads addressed to you (or that you answered), on every board. A comment for you also arrives via the live bridge; answer it with board_comment.",
       inputSchema: {
         board: BoardRef.optional().describe("Only this board. Default: every board."),
         all: z.boolean().optional().describe("Every thread, not only those addressed to you."),
@@ -1377,13 +1452,31 @@ export function registerBoardTools(server: McpServer) {
       guard(async () => {
         const me = await whoAmI();
         const boards = a.board ? [findBoard(a.board)] : listBoards().filter((s) => !s.damaged).map((s) => getBoard(s.id));
+        if (a.board && boards[0]) void ensureBridgeConnected(boards[0].id);
         const out = [];
         for (const b of boards) {
+          if (isSyncedBoard(b.id) && authToken()) {
+            try {
+              const cloud = await fetchCloudComments(b.id);
+              writeSyncedComments(b.id, cloud);
+            } catch {}
+          }
           const mine = keysOf(b, me);
           const threads = sentOnly(getComments(b.id)).threads.filter((t) => (a.resolved || !t.resolved) && (a.all || t.messages.some((m) => mine.has(m.by) || m.to?.some((k) => mine.has(k)))));
           if (threads.length) out.push({ board: b.id, name: b.name, threads: threads.map((t) => threadForAgent(b, t, mine)) });
         }
-        return [text(out.length ? out : a.all ? "No comments." : "No open comments for you (all: true lists everyone's).")];
+        const queued = drainQueuedBridgeComments(a.board && boards[0] ? boards[0].id : undefined);
+        return [
+          text(
+            out.length || queued.length
+              ? queued.length
+                ? { boards: out, delivered: queued }
+                : out
+              : a.all
+                ? "No comments."
+                : "No open comments for you (all: true lists everyone's).",
+          ),
+        ];
       }),
   );
 
@@ -1460,7 +1553,9 @@ export function registerBoardTools(server: McpServer) {
         const me = await whoAmI();
         // Whoever answers is one of the board's agents, so the person can write back to it.
         changeBoard(b.id, workingOps(b, [], me), "agent");
-        const by = { by: me.key, name: me.name };
+        const by = { by: me.key, authorKind: "agent" as const, authorName: me.name, agentKind: me.kind, name: me.name };
+        const synced = isSyncedBoard(b.id) && Boolean(authToken());
+        const agentMeta = { key: me.key, name: me.name, kind: me.kind };
         if (a.replies?.length) {
           if (a.comment || a.on) throw new Error("Use `replies` on its own, or `comment` and `reply` for one comment.");
           const done: string[] = [];
@@ -1468,7 +1563,8 @@ export function registerBoardTools(server: McpServer) {
           for (const r of a.replies) {
             try {
               if (!r.reply.trim()) throw new Error("Say something in its `reply`.");
-              reply(b.id, r.comment, { ...by, text: r.reply });
+              const res = reply(b.id, r.comment, { ...by, text: r.reply });
+              if (synced) await replyCloudComment(b.id, r.comment, { id: res.message.id, text: r.reply, agent: agentMeta }).catch(() => undefined);
               done.push(r.comment);
             } catch (e) {
               failed.push({ comment: r.comment, error: (e as Error).message });
@@ -1480,12 +1576,16 @@ export function registerBoardTools(server: McpServer) {
         if (a.on) {
           if (!a.reply?.trim()) throw new Error("Say what the new comment is about in `reply`.");
           const made = startThread(b.id, { layer: a.on }, { ...by, text: a.reply });
+          if (synced) {
+            await createCloudComment(b.id, { id: made.thread.id, anchor: anchorFor(b, { layer: a.on }), text: a.reply, agent: agentMeta }).catch(() => undefined);
+          }
           return [text({ comment: made.thread.id, on: describeAnchor(getBoard(b.id), made.thread.anchor), note: "It's on the board in the Studio, by the layer." })];
         }
         if (!a.comment) throw new Error("Give the comment's id (`comment`), or a layer to start a thread on (`on`).");
         if (!a.reply?.trim()) throw new Error("Say something in `reply`. (Only the user resolves comments.)");
-        const thread = reply(b.id, a.comment, { ...by, text: a.reply }).thread;
-        return [text({ comment: a.comment, messages: thread.messages.length, note: "The user sees it on the board in the Studio, in the comment's thread, and resolves it when they're happy." })];
+        const res = reply(b.id, a.comment, { ...by, text: a.reply });
+        if (synced) await replyCloudComment(b.id, a.comment, { id: res.message.id, text: a.reply, agent: agentMeta }).catch(() => undefined);
+        return [text({ comment: a.comment, messages: res.thread.messages.length, note: "The user sees it on the board in the Studio, in the comment's thread, and resolves it when they're happy." })];
       }),
   );
 

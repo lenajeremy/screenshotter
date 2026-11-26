@@ -1,13 +1,13 @@
 /**
- * Live team boards over WebSockets: one room per open board. Everyone in the room sends their
- * changes (the board's own operations, as the app makes them); the server applies each batch in
- * the order it arrives, with the app's own code, gives it the next revision, keeps it, and only
- * then confirms it to its sender and passes it to everyone else. A batch that can't apply (a
- * layer someone else just deleted) is refused on its own, and its sender undoes it. Cursors,
- * selections and what people are looking at are passed along as they come and never kept.
+ * Live boards over WebSockets: one room per open Personal or Team board.
  *
- * Connect to /live?board=ID[&since=REV] with an Authorization: Bearer header (the Mac's engine),
- * or with ?ticket= from POST /api/live/ticket (a browser can't set headers).
+ * Editors send board operations (`t: "ops"`), applied serially in revision order and broadcast to
+ * everyone in the room. Signed-in viewers on shared boards can join to receive live edits, live
+ * cursors (`t: "presence"`), and live comment updates (`t: "comments"`), while `t: "ops"` is
+ * rejected for read-only viewers.
+ *
+ * Connect to /live?board=ID[&since=REV] with an Authorization: Bearer header (desktop engine),
+ * or with ?ticket= from POST /api/live/ticket (browser).
  */
 import { randomBytes } from "node:crypto";
 import type http from "node:http";
@@ -15,19 +15,20 @@ import type { Duplex } from "node:stream";
 import type pg from "pg";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Auth } from "./auth.js";
-import { boardFor, HttpError, sessionOf, type Session } from "./boards.js";
-import { roleIn } from "./db.js";
+import { HttpError, sessionOf, type Session } from "./boards.js";
+import { AccessError, accessForBoard } from "./entitlements.js";
 import { applyOps, type Board, type Op } from "./shared/core.js";
 
 /** Server → client. */
 export type Down =
-  | { t: "welcome"; board: string; rev: number; you: Peer; peers: Peer[]; doc?: Board; changes?: Change[] }
+  | { t: "welcome"; board: string; rev: number; canEdit: boolean; you: Peer; peers: Peer[]; doc?: Board; changes?: Change[] }
   | { t: "ops"; rev: number; ops: Op[]; by: string; agent?: string }
   | { t: "ack"; id: string; rev: number }
   | { t: "reject"; id: string; rev: number; reason: string }
   | { t: "joined"; peer: Peer }
   | { t: "left"; peer: string }
   | { t: "presence"; peer: string; p: Presence }
+  | { t: "comments"; action: string; rev: number; thread?: unknown; message?: unknown; threadId?: string }
   | { t: "resync"; reason: string }
   | { t: "error"; reason: string };
 /** Client → server. */
@@ -39,6 +40,7 @@ export interface Peer {
   user: { id: string; name: string; email: string; image?: string | null };
   color: string;
   agent?: string;
+  canEdit?: boolean;
 }
 export interface Presence {
   page?: string;
@@ -57,12 +59,14 @@ export interface Change {
 interface Client {
   ws: WebSocket;
   peer: Peer;
+  canEdit: boolean;
   presence?: Presence;
   alive: boolean;
 }
 interface Room {
   id: string;
-  teamId: string;
+  teamId: string | null;
+  ownerId: string | null;
   doc: Board;
   rev: number;
   savedRev: number;
@@ -83,8 +87,9 @@ const CLOSE_AFTER_MS = 30_000;
 export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   const rooms = new Map<string, Promise<Room>>();
+  const settledRooms = new Map<string, Room>();
   /** One-use tickets for browsers: ticket → who, which board, until when. */
-  const tickets = new Map<string, { user: Session["user"]; board: string; until: number }>();
+  const tickets = new Map<string, { user: Session["user"]; board: string; canEdit: boolean; until: number }>();
 
   const send = (c: Client, m: Down) => c.ws.readyState === WebSocket.OPEN && c.ws.send(JSON.stringify(m));
   const others = (room: Room, from: Client | null, m: Down) => {
@@ -93,11 +98,10 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   };
 
   async function load(id: string): Promise<Room> {
-    const r = await pool.query(`select team_id, rev, doc from boards where id = $1`, [id]);
+    const r = await pool.query(`select team_id, owner_id, rev, doc from boards where id = $1`, [id]);
     if (!r.rows[0]) throw new HttpError(404, "There's no such board.");
     let doc: Board = r.rows[0].doc;
     let rev: number = r.rows[0].rev;
-    // Changes kept after the last snapshot (the server stopped before writing it): applied again.
     const later = await pool.query(`select rev, ops from board_changes where board_id = $1 and rev > $2 order by rev`, [id, rev]);
     for (const row of later.rows) {
       try {
@@ -107,14 +111,29 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       }
       rev = row.rev;
     }
-    return { id, teamId: r.rows[0].team_id, doc: { ...doc, rev }, rev, savedRev: r.rows[0].rev, clients: new Set(), queue: Promise.resolve() };
+    return {
+      id,
+      teamId: r.rows[0].team_id ?? null,
+      ownerId: r.rows[0].owner_id ?? null,
+      doc: { ...doc, rev },
+      rev,
+      savedRev: r.rows[0].rev,
+      clients: new Set(),
+      queue: Promise.resolve(),
+    };
   }
   const open = (id: string) => {
     let p = rooms.get(id);
     if (!p) {
-      p = load(id);
+      p = load(id).then((room) => {
+        settledRooms.set(id, room);
+        return room;
+      });
       rooms.set(id, p);
-      p.catch(() => rooms.delete(id));
+      p.catch(() => {
+        rooms.delete(id);
+        settledRooms.delete(id);
+      });
     }
     return p;
   };
@@ -137,13 +156,19 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   function broken(room: Room, why: string) {
     room.broken = true;
     rooms.delete(room.id);
+    settledRooms.delete(room.id);
     for (const c of room.clients) send(c, { t: "resync", reason: why });
     for (const c of room.clients) c.ws.close(1012, "resync");
   }
 
   function change(room: Room, c: Client, m: Extract<Up, { t: "ops" }>) {
     const id = String(m.id ?? "").slice(0, 100);
-    if (!Array.isArray(m.ops) || !m.ops.length || m.ops.length > MAX_OPS) return send(c, { t: "reject", id, rev: room.rev, reason: "A change needs between 1 and 5000 operations." });
+    if (!c.canEdit) {
+      return send(c, { t: "reject", id, rev: room.rev, reason: "You have view-only access to this board." });
+    }
+    if (!Array.isArray(m.ops) || !m.ops.length || m.ops.length > MAX_OPS) {
+      return send(c, { t: "reject", id, rev: room.rev, reason: "A change needs between 1 and 5000 operations." });
+    }
     let next: Board;
     try {
       next = applyOps(room.doc, m.ops).board;
@@ -173,7 +198,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       });
   }
 
-  async function join(ws: WebSocket, user: Session["user"], boardId: string, since: number | null, agent: string | undefined) {
+  async function join(ws: WebSocket, user: Session["user"], boardId: string, canEdit: boolean, since: number | null, agent: string | undefined) {
     let room: Room;
     try {
       room = await open(boardId);
@@ -182,9 +207,8 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       return;
     }
     if (room.closeTimer) (clearTimeout(room.closeTimer), (room.closeTimer = undefined));
-    const peer: Peer = { id: randomBytes(6).toString("hex"), user, color: colorOf(user.id), ...(agent ? { agent } : {}) };
-    const c: Client = { ws, peer, alive: true };
-    // Up to date: the changes since what it has (if they're all kept), else the board whole.
+    const peer: Peer = { id: randomBytes(6).toString("hex"), user, color: colorOf(user.id), canEdit, ...(agent ? { agent } : {}) };
+    const c: Client = { ws, peer, canEdit, alive: true };
     await room.queue;
     let changes: Change[] | undefined;
     if (since !== null && since <= room.rev) {
@@ -192,7 +216,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       if (r.rows.length === room.rev - since) changes = r.rows.map((x) => ({ rev: x.rev, ops: x.ops, by: x.by, ...(x.agent ? { agent: x.agent } : {}) }));
     }
     room.clients.add(c);
-    send(c, { t: "welcome", board: room.id, rev: room.rev, you: peer, peers: [...room.clients].filter((x) => x !== c).map((x) => x.peer), ...(changes ? { changes } : { doc: room.doc }) });
+    send(c, { t: "welcome", board: room.id, rev: room.rev, canEdit, you: peer, peers: [...room.clients].filter((x) => x !== c).map((x) => x.peer), ...(changes ? { changes } : { doc: room.doc }) });
     for (const x of room.clients) if (x !== c && x.presence) send(c, { t: "presence", peer: x.peer.id, p: x.presence });
     others(room, c, { t: "joined", peer });
 
@@ -217,6 +241,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         room.closeTimer = setTimeout(() => {
           if (room.clients.size) return;
           rooms.delete(room.id);
+          settledRooms.delete(room.id);
           room.queue = room.queue.then(() => snapshot(room)).catch((e) => console.error("[live] snapshot", e));
         }, CLOSE_AFTER_MS);
     });
@@ -232,28 +257,34 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     try {
       const boardId = url.searchParams.get("board") ?? "";
       let user: Session["user"] | null = null;
+      let canEdit = false;
       const ticket = url.searchParams.get("ticket");
       if (ticket) {
         const t = tickets.get(ticket);
         tickets.delete(ticket);
-        if (t && t.until > Date.now() && t.board === boardId) user = t.user;
+        if (t && t.until > Date.now() && t.board === boardId) {
+          user = t.user;
+          canEdit = t.canEdit;
+        }
       } else {
         const headers = new Headers();
         for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
         user = (await sessionOf(auth, headers))?.user ?? null;
       }
       if (!user) return refuse(401, "Unauthorized");
-      await boardFor(pool, user.id, boardId);
+      const access = await accessForBoard(pool, user.id, boardId);
+      canEdit = access.canEdit;
       const since = url.searchParams.has("since") ? Number(url.searchParams.get("since")) : null;
       const agent = url.searchParams.get("agent")?.slice(0, 80) || undefined;
       const who = user;
-      wss.handleUpgrade(req, socket, head, (ws) => void join(ws, who, boardId, Number.isInteger(since) ? since : null, agent));
+      wss.handleUpgrade(req, socket, head, (ws) => void join(ws, who, boardId, canEdit, Number.isInteger(since) ? since : null, agent));
     } catch (e) {
-      refuse(e instanceof HttpError ? e.status : 500, e instanceof HttpError ? "Not Found" : "Error");
+      const status = e instanceof HttpError || e instanceof AccessError ? e.status : 500;
+      refuse(status, status === 404 ? "Not Found" : status === 403 ? "Forbidden" : "Error");
     }
   });
 
-  // Connections that stopped answering are closed; people removed from a team are let go.
+  // Connections that stopped answering are closed; people who lost board access are disconnected.
   const beat = setInterval(async () => {
     for (const p of rooms.values()) {
       const room = await p.catch(() => null);
@@ -265,7 +296,12 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         }
         c.alive = false;
         c.ws.ping();
-        if (!(await roleIn(pool, c.peer.user.id, room.teamId).catch(() => "unknown"))) c.ws.close(4403, "You're no longer in this team.");
+        try {
+          const acc = await accessForBoard(pool, c.peer.user.id, room.id);
+          c.canEdit = acc.canEdit;
+        } catch (e) {
+          if (e instanceof AccessError) c.ws.close(4403, "You no longer have access to this board.");
+        }
       }
     }
     const now = Date.now();
@@ -275,10 +311,27 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   return {
     /** A one-use ticket to open a board live from a browser (valid 30 seconds). */
     async ticket(user: Session["user"], board: string) {
-      await boardFor(pool, user.id, board);
+      const access = await accessForBoard(pool, user.id, board);
       const t = randomBytes(24).toString("base64url");
-      tickets.set(t, { user, board, until: Date.now() + 30_000 });
+      tickets.set(t, { user, board, canEdit: access.canEdit, until: Date.now() + 30_000 });
       return t;
+    },
+    /** Push a comment event to every signed-in client connected to this board. */
+    broadcastComments(boardId: string, event: Record<string, unknown>) {
+      const p = rooms.get(boardId);
+      if (!p) return;
+      void p
+        .then((room) => {
+          others(room, null, event as Down);
+        })
+        .catch(() => undefined);
+    },
+    /** Users currently viewing/editing this board live (used to skip redundant email digests). */
+    activeUserIds(boardId: string): Set<string> {
+      const out = new Set<string>();
+      const room = settledRooms.get(boardId);
+      if (room) for (const c of room.clients) out.add(c.peer.user.id);
+      return out;
     },
     /** Keep every open board and close every connection (the server is stopping: clients reconnect). */
     async close() {
@@ -293,6 +346,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         for (const c of room.clients) c.ws.close(1012, "The server is restarting");
       }
       rooms.clear();
+      settledRooms.clear();
       wss.close();
     },
   };

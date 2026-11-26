@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { closeBridgeClient, configureBridgeClient, ensureBridgeConnected } from "./agent/bridge-client.js";
 import { closeBrowser } from "./render/browser.js";
 import { createServer } from "./server.js";
 
@@ -19,6 +20,7 @@ async function main() {
     const stop = async () => {
       // Agents mid-turn stop with the app.
       (await import("./agent/chat.js")).stopAll();
+      (await import("./agent/bridge.js")).closeAgentBridge();
       await closeBrowser();
       process.exit(0);
     };
@@ -38,12 +40,18 @@ async function main() {
     console.error("Screenshotter is made for macOS; boards may still work here.");
   }
   const server = createServer();
-  // The app shows the agent as connected once it has introduced itself.
+  // Register live agent presence + auto-connect the singleton process-bound WS bridge to Studio.
   const { noteConnected, noteGone } = await import("./board/agents-live.js");
-  server.server.oninitialized = () => noteConnected(server.server.getClientVersion());
+  server.server.oninitialized = () => {
+    const info = server.server.getClientVersion();
+    noteConnected(info);
+    configureBridgeClient({ server, clientName: info?.name, clientVersion: info?.version });
+    void ensureBridgeConnected();
+  };
   await server.connect(new StdioServerTransport());
 
   const shutdown = async () => {
+    closeBridgeClient();
     noteGone();
     await closeBrowser();
     process.exit(0);

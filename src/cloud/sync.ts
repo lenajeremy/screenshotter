@@ -1,19 +1,22 @@
 /**
- * Live team board sync: keeps one WebSocket per open team board against the collaboration server,
- * streams remote edits and teammates' cursors to the Studio UI over SSE, forwards Studio and MCP
- * (agent) edits up to the server, and catches up seamlessly after disconnects.
+ * Live online board sync: keeps one WebSocket per open Personal or Team board against the
+ * collaboration server, streams remote edits, cursors and synced comment updates to Studio UI
+ * over SSE, mirrors them to the hidden local cache for fast local MCP calls, and pushes local
+ * Studio & MCP edits back up live.
  */
 import type http from "node:http";
+import { applySyncedCommentEvent, writeSyncedComments } from "../board/comments.js";
 import { newId, type Board, type Op } from "../board/core.js";
 import { applyRemoteOpsToDisk, drainSyncOutbox, getSyncMeta, setSyncMeta, writeSyncedBoard } from "../board/store.js";
 import { scheduleBoardThumb } from "../board/thumbs.js";
-import { authToken, cloudFetch, fetchTeamBoard, rewriteOpsAssets, serverUrl } from "./client.js";
+import { authToken, cloudFetch, fetchCloudBoard, fetchCloudComments, rewriteOpsAssets, serverUrl, type BoardAccessInfo, type BoardShareSettings } from "./client.js";
 
 export interface LivePeer {
   id: string;
   user: { id: string; name: string; email: string; image?: string | null };
   color: string;
   agent?: string;
+  canEdit?: boolean;
 }
 
 export interface PeerPresence {
@@ -35,9 +38,12 @@ interface OutboundBatch {
 
 interface LiveRoom {
   boardId: string;
-  teamId: string;
+  teamId: string | null;
+  ownerId?: string | null;
   teamName?: string;
   role?: string;
+  access?: BoardAccessInfo;
+  share?: BoardShareSettings;
   baseUrl: string;
   syncedRev: number;
   status: ConnectionStatus;
@@ -73,8 +79,12 @@ export function roomState(room: LiveRoom) {
   return {
     boardId: room.boardId,
     teamId: room.teamId,
+    ownerId: room.ownerId ?? null,
+    scope: room.teamId ? "team" : "personal",
     teamName: room.teamName,
     role: room.role,
+    access: room.access,
+    share: room.share,
     status: room.status,
     rev: room.syncedRev,
     you: room.you,
@@ -82,35 +92,61 @@ export function roomState(room: LiveRoom) {
   };
 }
 
-/** Open a team board: fetch latest snapshot from the server, cache locally, and connect live. */
-export async function openTeamBoard(boardId: string, teamName?: string): Promise<{ board: Board; live: ReturnType<typeof roomState> }> {
-  const fetched = await fetchTeamBoard(boardId);
+/** Open an online board (Personal or Team): fetch snapshot + comments, cache locally for MCP, and connect live. */
+export async function openCloudBoard(boardId: string, teamName?: string): Promise<{ board: Board; live: ReturnType<typeof roomState> }> {
+  const fetched = await fetchCloudBoard(boardId);
   const existing = getSyncMeta(boardId);
   const name = teamName || existing?.teamName;
   const base = serverUrl();
   const board: Board = { ...fetched.doc, id: fetched.id, name: fetched.name, rev: fetched.rev };
-  setSyncMeta({ boardId: fetched.id, teamId: fetched.teamId, teamName: name, serverUrl: base, syncedRev: fetched.rev });
+  setSyncMeta({
+    boardId: fetched.id,
+    teamId: fetched.teamId ?? null,
+    ownerId: fetched.ownerId ?? null,
+    scope: fetched.teamId ? "team" : "personal",
+    teamName: name,
+    serverUrl: base,
+    syncedRev: fetched.rev,
+  });
   writeSyncedBoard(board);
   scheduleBoardThumb(fetched.id, 300);
 
-  const room = ensureRoom(fetched.id, fetched.teamId, name, fetched.role, fetched.rev);
+  // Hydrate synced comments in the background so local MCP tools see them immediately.
+  void fetchCloudComments(fetched.id)
+    .then((c) => writeSyncedComments(fetched.id, c))
+    .catch(() => undefined);
+
+  const room = ensureRoom(fetched.id, fetched.teamId ?? null, fetched.ownerId ?? null, name, fetched.role, fetched.rev, fetched.access, fetched.share);
   return { board, live: roomState(room) };
 }
 
-/** Ensure a live WebSocket room exists for a synced board (e.g. reopened on launch). */
+export const openTeamBoard = openCloudBoard;
+
+/** Ensure a live WebSocket room exists for a synced board (Personal or Team). */
 export function ensureSyncedRoom(boardId: string): LiveRoom | null {
   const existing = rooms.get(boardId);
   if (existing && !existing.closed) return existing;
   const meta = getSyncMeta(boardId);
   if (!meta || !authToken()) return null;
-  return ensureRoom(meta.boardId, meta.teamId, meta.teamName, undefined, meta.syncedRev);
+  return ensureRoom(meta.boardId, meta.teamId ?? null, meta.ownerId ?? null, meta.teamName, undefined, meta.syncedRev);
 }
 
-function ensureRoom(boardId: string, teamId: string, teamName: string | undefined, role: string | undefined, syncedRev: number): LiveRoom {
+function ensureRoom(
+  boardId: string,
+  teamId: string | null,
+  ownerId: string | null,
+  teamName: string | undefined,
+  role: string | undefined,
+  syncedRev: number,
+  access?: BoardAccessInfo,
+  share?: BoardShareSettings,
+): LiveRoom {
   const had = rooms.get(boardId);
   if (had && !had.closed) {
     if (teamName) had.teamName = teamName;
     if (role) had.role = role;
+    if (access) had.access = access;
+    if (share) had.share = share;
     if (had.idleTimer) {
       clearTimeout(had.idleTimer);
       had.idleTimer = undefined;
@@ -120,8 +156,11 @@ function ensureRoom(boardId: string, teamId: string, teamName: string | undefine
   const room: LiveRoom = {
     boardId,
     teamId,
+    ownerId,
     teamName,
     role,
+    access,
+    share,
     baseUrl: serverUrl(),
     syncedRev,
     status: "connecting",
@@ -199,14 +238,11 @@ async function connectRoom(room: LiveRoom) {
     ws.addEventListener("close", () => {
       if (room.ws !== ws) return;
       room.ws = null;
-      // Mark any unacknowledged sent batches as unsent so they resend cleanly after reconnect.
       for (const b of room.outbound) b.sent = false;
       if (!room.closed) scheduleReconnect(room);
     });
 
-    ws.addEventListener("error", () => {
-      // Close event handles reconnect.
-    });
+    ws.addEventListener("error", () => {});
   } catch {
     if (!room.closed) scheduleReconnect(room);
   }
@@ -225,6 +261,18 @@ function scheduleReconnect(room: LiveRoom) {
   room.reconnectTimer.unref?.();
 }
 
+function syncMetaOf(room: LiveRoom) {
+  return {
+    boardId: room.boardId,
+    teamId: room.teamId,
+    ownerId: room.ownerId ?? null,
+    scope: (room.teamId ? "team" : "personal") as "personal" | "team",
+    teamName: room.teamName,
+    serverUrl: room.baseUrl,
+    syncedRev: room.syncedRev,
+  };
+}
+
 async function handleServerMessage(room: LiveRoom, msg: any) {
   switch (msg.t) {
     case "welcome": {
@@ -235,7 +283,7 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
       if (msg.doc) {
         const doc: Board = { ...msg.doc, id: room.boardId, rev: msg.rev };
         room.syncedRev = msg.rev;
-        setSyncMeta({ boardId: room.boardId, teamId: room.teamId, teamName: room.teamName, serverUrl: room.baseUrl, syncedRev: msg.rev });
+        setSyncMeta(syncMetaOf(room));
         writeSyncedBoard(doc);
         emit(room, { t: "welcome", ...roomState(room), board: doc });
       } else if (Array.isArray(msg.changes) && msg.changes.length) {
@@ -245,14 +293,14 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
             board = applyRemoteOpsToDisk(room.boardId, ch.ops, ch.rev);
             room.syncedRev = ch.rev;
           }
-          setSyncMeta({ boardId: room.boardId, teamId: room.teamId, teamName: room.teamName, serverUrl: room.baseUrl, syncedRev: room.syncedRev });
+          setSyncMeta(syncMetaOf(room));
           emit(room, { t: "welcome", ...roomState(room), ...(board ? { board } : {}) });
         } catch {
           await resyncFromServer(room);
         }
       } else {
         room.syncedRev = msg.rev ?? room.syncedRev;
-        setSyncMeta({ boardId: room.boardId, teamId: room.teamId, teamName: room.teamName, serverUrl: room.baseUrl, syncedRev: room.syncedRev });
+        setSyncMeta(syncMetaOf(room));
         emit(room, { t: "welcome", ...roomState(room) });
       }
       if (room.lastPresence) sendLivePresence(room.boardId, room.lastPresence);
@@ -263,7 +311,7 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
       try {
         const board = applyRemoteOpsToDisk(room.boardId, msg.ops, msg.rev);
         room.syncedRev = msg.rev;
-        setSyncMeta({ boardId: room.boardId, teamId: room.teamId, teamName: room.teamName, serverUrl: room.baseUrl, syncedRev: msg.rev });
+        setSyncMeta(syncMetaOf(room));
         scheduleBoardThumb(room.boardId, 1200);
         emit(room, { t: "ops", rev: msg.rev, ops: msg.ops, by: msg.by, agent: msg.agent, updatedAt: board.updatedAt });
       } catch {
@@ -271,12 +319,19 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
       }
       break;
     }
+    case "comments": {
+      try {
+        applySyncedCommentEvent(room.boardId, msg);
+      } catch {}
+      emit(room, msg);
+      break;
+    }
     case "ack": {
       const idx = room.outbound.findIndex((b) => b.id === msg.id);
       if (idx >= 0) room.outbound.splice(idx, 1);
       if (typeof msg.rev === "number" && msg.rev > room.syncedRev) {
         room.syncedRev = msg.rev;
-        setSyncMeta({ boardId: room.boardId, teamId: room.teamId, teamName: room.teamName, serverUrl: room.baseUrl, syncedRev: msg.rev });
+        setSyncMeta(syncMetaOf(room));
       }
       emit(room, { t: "ack", id: msg.id, rev: msg.rev });
       flushOutbound(room);
@@ -285,7 +340,7 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
     case "reject": {
       const idx = room.outbound.findIndex((b) => b.id === msg.id);
       if (idx >= 0) room.outbound.splice(idx, 1);
-      await resyncFromServer(room, msg.reason || "A change conflicted with a teammate's edit.");
+      await resyncFromServer(room, msg.reason || "A change conflicted with another edit.");
       break;
     }
     case "joined": {
@@ -319,15 +374,15 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
 
 async function resyncFromServer(room: LiveRoom, rejectReason?: string) {
   try {
-    const fetched = await fetchTeamBoard(room.boardId);
+    const fetched = await fetchCloudBoard(room.boardId);
     const board: Board = { ...fetched.doc, id: fetched.id, name: fetched.name, rev: fetched.rev };
     room.syncedRev = fetched.rev;
-    setSyncMeta({ boardId: room.boardId, teamId: room.teamId, teamName: room.teamName, serverUrl: room.baseUrl, syncedRev: fetched.rev });
+    if (fetched.access) room.access = fetched.access;
+    if (fetched.share) room.share = fetched.share;
+    setSyncMeta(syncMetaOf(room));
     writeSyncedBoard(board);
     emit(room, { t: rejectReason ? "reject" : "sync", reason: rejectReason, rev: fetched.rev, board });
-  } catch {
-    // Next reconnect will catch up.
-  }
+  } catch {}
 }
 
 function flushOutbound(room: LiveRoom) {
@@ -344,16 +399,18 @@ function flushOutbound(room: LiveRoom) {
   }
 }
 
-/** Push operations made in the Studio (or by an MCP agent) up to the team server. */
-export async function pushTeamOps(boardId: string, ops: Op[], agent?: string): Promise<void> {
+/** Push operations made in Studio (or by a local MCP agent) up to the collaboration server. */
+export async function pushSyncedOps(boardId: string, ops: Op[], agent?: string): Promise<void> {
   const clean = ops.filter((o) => o.op !== "working" && o.op !== "agent");
   if (!clean.length) return;
   const room = ensureSyncedRoom(boardId);
   if (!room) return;
-  const rewritten = await rewriteOpsAssets(room.teamId, clean);
+  const rewritten = await rewriteOpsAssets({ teamId: room.teamId, boardId: room.boardId }, clean);
   room.outbound.push({ id: newId(10), ops: rewritten, ...(agent ? { agent } : {}) });
   flushOutbound(room);
 }
+
+export const pushTeamOps = pushSyncedOps;
 
 /** Drain operations written to disk by external MCP agents and forward them live. */
 async function drainOutbox(room: LiveRoom) {
@@ -362,10 +419,9 @@ async function drainOutbox(room: LiveRoom) {
   try {
     const entries = drainSyncOutbox(room.boardId);
     for (const e of entries) {
-      await pushTeamOps(room.boardId, e.ops, e.agent);
+      await pushSyncedOps(room.boardId, e.ops, e.agent);
     }
   } catch {
-    // Retried on the next tick.
   } finally {
     room.drainingOutbox = false;
   }
@@ -382,7 +438,7 @@ export function sendLivePresence(boardId: string, p: PeerPresence): void {
   }
 }
 
-/** Subscribe a Studio UI tab to live updates for a team board over SSE. */
+/** Subscribe a Studio UI tab to live updates for a synced board (Personal or Team) over SSE. */
 export function subscribeLive(boardId: string, res: http.ServerResponse): boolean {
   const room = ensureSyncedRoom(boardId);
   if (!room) return false;

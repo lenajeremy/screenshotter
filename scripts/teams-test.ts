@@ -192,9 +192,10 @@ try {
   aliceStudio = await startStudioChild("alice");
   bobStudio = await startStudioChild("bob");
 
-  // Device sign-in for Alice and Bob.
+  // Device sign-in for Alice and Bob (mark onboarding done so Home renders directly in Playwright).
   const aAuth = await signInStudio(aliceStudio, "alice@example.com");
   const aAcct = await aliceStudio.req("/api/cloud/account");
+  await aliceStudio.req("/api/state", { ui: { touched: { [`onboarded:${aAcct.json.user.id}`]: true, [`welcomed:${aAcct.json.user.id}`]: true } } });
   check(aAuth.done.user?.email === "alice@example.com" && aAcct.json.signedIn && aAcct.json.user.email === "alice@example.com", "Alice signs in through the Mac device flow");
 
   // Alice creates a team and invites Bob.
@@ -209,6 +210,7 @@ try {
   const bAuth = await signInStudio(bobStudio, "bob@example.com");
   await cloudCall("/api/auth/organization/accept-invitation", { body: { invitationId: invRes.json.id }, token: bAuth.browserTok });
   const bAcct = await bobStudio.req("/api/cloud/account");
+  await bobStudio.req("/api/state", { ui: { touched: { [`onboarded:${bAcct.json.user.id}`]: true, [`welcomed:${bAcct.json.user.id}`]: true } } });
   check(bAcct.json.signedIn && bAcct.json.teams.some((t: any) => t.id === teamId && t.name === "Design Studio"), "Bob signs in, joins the team, and sees it in Glassine");
 
   // Alice creates a local board with a real PNG picture, then moves it into the team.

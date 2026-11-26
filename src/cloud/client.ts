@@ -20,6 +20,8 @@ export interface CloudUser {
   email: string;
   name: string;
   image?: string | null;
+  plan?: "free" | "pro";
+  effectivePlan?: "free" | "pro" | "team";
 }
 
 export interface CloudTeam {
@@ -27,6 +29,48 @@ export interface CloudTeam {
   name: string;
   slug: string;
   role: string;
+}
+
+export interface BoardShareSettings {
+  linkEnabled: boolean;
+  allowComments: boolean;
+  allowInspect: boolean;
+  allowExport: boolean;
+}
+
+export interface BoardAccessInfo {
+  role: "owner" | "admin" | "member" | "editor" | "viewer";
+  ownerHasPro: boolean;
+  canEdit: boolean;
+  canAdmin: boolean;
+  canManageShare: boolean;
+  canComment: boolean;
+  canInspect: boolean;
+  canExport: boolean;
+  canSeeLiveCursors: boolean;
+  canSeeAllVersions: boolean;
+  canSeePublishedVersions: boolean;
+  upgradeRequiredForEdit: boolean;
+}
+
+export interface CloudBoardSummary {
+  id: string;
+  teamId?: string | null;
+  teamName?: string;
+  ownerId?: string | null;
+  ownerName?: string | null;
+  ownerEmail?: string | null;
+  role?: string;
+  name: string;
+  rev: number;
+  commentRev?: number;
+  linkEnabled?: boolean;
+  allowComments?: boolean;
+  allowInspect?: boolean;
+  allowExport?: boolean;
+  updatedAt: string;
+  thumb?: string;
+  thumbAt?: number;
 }
 
 export interface TeamBoardSummary {
@@ -444,10 +488,15 @@ export async function getAccount(): Promise<AccountInfo> {
   const tok = authToken();
   if (!tok) return { signedIn: false, serverUrl: base, teams: [] };
   try {
-    const me = await cloudFetch<{ user: CloudUser; teams: CloudTeam[] }>("/api/me");
+    const me = await cloudFetch<{ user: CloudUser; plan?: "free" | "pro"; effectivePlan?: "free" | "pro" | "team"; teams: CloudTeam[] }>("/api/me");
+    const user: CloudUser = {
+      ...me.user,
+      ...(me.plan ? { plan: me.plan } : {}),
+      ...(me.effectivePlan ? { effectivePlan: me.effectivePlan } : {}),
+    };
     const cur = readStored();
-    writeStored({ ...cur, serverUrl: base, user: me.user, teams: me.teams });
-    return { signedIn: true, serverUrl: base, user: me.user, teams: me.teams };
+    writeStored({ ...cur, serverUrl: base, user, teams: me.teams });
+    return { signedIn: true, serverUrl: base, user, teams: me.teams };
   } catch (e) {
     if (e instanceof CloudError && e.status === 401) {
       setAuthToken("", true);
@@ -527,31 +576,139 @@ export async function cancelTeamInvitation(invitationId: string): Promise<void> 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Team boards
+// Online-first Personal & Team boards
 
-export async function listTeamBoards(teamId: string): Promise<TeamBoardSummary[]> {
-  const res = await cloudFetch<{ boards: Array<{ id: string; name: string; rev: number; updatedAt: string }> }>(`/api/teams/${encodeURIComponent(teamId)}/boards`);
-  return (res.boards ?? []).map((b) => {
-    const thumb = boardThumb(b.id);
-    const hasThumb = existsSync(thumb);
-    return {
-      ...b,
-      teamId,
-      thumb: hasThumb ? thumb : undefined,
-      thumbAt: hasThumb ? statSync(thumb).mtimeMs : undefined,
-    };
+function withLocalThumb<T extends { id: string }>(b: T): T & { thumb?: string; thumbAt?: number } {
+  const thumb = boardThumb(b.id);
+  const hasThumb = existsSync(thumb);
+  return {
+    ...b,
+    thumb: hasThumb ? thumb : undefined,
+    thumbAt: hasThumb ? statSync(thumb).mtimeMs : undefined,
+  };
+}
+
+export async function listCloudBoards(): Promise<{ personal: CloudBoardSummary[]; sharedWithMe: CloudBoardSummary[]; teamBoards: CloudBoardSummary[] }> {
+  const res = await cloudFetch<{ personal: CloudBoardSummary[]; sharedWithMe: CloudBoardSummary[]; teamBoards: CloudBoardSummary[] }>("/api/boards");
+  return {
+    personal: (res.personal ?? []).map(withLocalThumb),
+    sharedWithMe: (res.sharedWithMe ?? []).map(withLocalThumb),
+    teamBoards: (res.teamBoards ?? []).map(withLocalThumb),
+  };
+}
+
+export async function createPersonalBoard(name: string, board?: Partial<Board>): Promise<{ id: string; ownerId: string; teamId: null; name: string; rev: number }> {
+  return cloudFetch("/api/boards", {
+    method: "POST",
+    body: { name: name.trim() || "Untitled board", ...(board ? { board } : {}) },
   });
 }
 
-export async function createTeamBoard(teamId: string, name: string, board?: Partial<Board>): Promise<{ id: string; name: string; rev: number }> {
+export async function listTeamBoards(teamId: string): Promise<TeamBoardSummary[]> {
+  const res = await cloudFetch<{ boards: Array<{ id: string; name: string; rev: number; updatedAt: string }> }>(`/api/teams/${encodeURIComponent(teamId)}/boards`);
+  return (res.boards ?? []).map((b) => withLocalThumb({ ...b, teamId }));
+}
+
+export async function createTeamBoard(teamId: string, name: string, board?: Partial<Board>): Promise<{ id: string; teamId: string; name: string; rev: number }> {
   return cloudFetch(`/api/teams/${encodeURIComponent(teamId)}/boards`, {
     method: "POST",
     body: { name: name.trim() || "Untitled board", ...(board ? { board } : {}) },
   });
 }
 
-export async function fetchTeamBoard(boardId: string): Promise<{ id: string; teamId: string; name: string; rev: number; role: string; doc: Board }> {
+export interface FetchedCloudBoard {
+  id: string;
+  teamId: string | null;
+  ownerId?: string | null;
+  name: string;
+  rev: number;
+  commentRev?: number;
+  role: string;
+  access?: BoardAccessInfo;
+  share?: BoardShareSettings;
+  doc: Board;
+}
+
+export async function fetchCloudBoard(boardId: string): Promise<FetchedCloudBoard> {
   return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}`);
+}
+
+export const fetchTeamBoard = fetchCloudBoard;
+
+export async function updateBoardShare(boardId: string, patch: Partial<BoardShareSettings>): Promise<{ id: string; share: BoardShareSettings }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/share`, { method: "PATCH", body: patch });
+}
+
+export async function getBoardCollaborators(boardId: string): Promise<{
+  collaborators: Array<{ userId: string; role: string; hasPaidAccess: boolean; user: { id: string; name: string; email: string; image?: string | null } }>;
+  invitations: Array<{ id: string; email: string; role: string; createdAt: string }>;
+}> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/collaborators`);
+}
+
+export async function inviteBoardCollaborator(boardId: string, email: string): Promise<any> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/collaborators`, { method: "POST", body: { email } });
+}
+
+export async function removeBoardCollaborator(boardId: string, target: string): Promise<{ removed: string }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/collaborators/${encodeURIComponent(target)}`, { method: "DELETE" });
+}
+
+export async function setCloudVersionPublished(boardId: string, versionId: string, published: boolean): Promise<{ entry: any }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/versions/${encodeURIComponent(versionId)}`, {
+    method: "PATCH",
+    body: { published },
+  });
+}
+
+export interface BoardPerson {
+  id: string;
+  name: string;
+  email: string;
+  image?: string | null;
+  role: string;
+}
+
+export async function fetchBoardPeople(boardId: string): Promise<{ people: BoardPerson[] }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/people`);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synced comments (Postgres + live WebSockets)
+
+export async function fetchCloudComments(boardId: string): Promise<{ rev: number; threads: any[]; canPost: boolean }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/comments`);
+}
+
+export async function createCloudComment(
+  boardId: string,
+  body: { id?: string; anchor: any; text: string; mentions?: string[]; agent?: { key: string; name: string; kind?: string } },
+): Promise<{ rev: number; thread: any; message: any }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/comments`, { method: "POST", body });
+}
+
+export async function replyCloudComment(
+  boardId: string,
+  threadId: string,
+  body: { id?: string; text: string; mentions?: string[]; agent?: { key: string; name: string; kind?: string } },
+): Promise<{ rev: number; thread: any; message: any }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/comments/${encodeURIComponent(threadId)}/reply`, { method: "POST", body });
+}
+
+export async function resolveCloudComment(boardId: string, threadId: string, resolved: boolean): Promise<{ rev: number; thread: any }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/comments/${encodeURIComponent(threadId)}`, { method: "PATCH", body: { resolved } });
+}
+
+export async function editCloudCommentMessage(boardId: string, threadId: string, messageId: string, text: string): Promise<{ rev: number; thread: any }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/comments/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}`, {
+    method: "PATCH",
+    body: { text },
+  });
+}
+
+export async function deleteCloudComment(boardId: string, threadId: string, messageId?: string): Promise<{ rev: number; thread?: any; deleted: string }> {
+  const suffix = messageId ? `/messages/${encodeURIComponent(messageId)}` : "";
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/comments/${encodeURIComponent(threadId)}${suffix}`, { method: "DELETE" });
 }
 
 export async function renameTeamBoard(boardId: string, name: string): Promise<{ id: string; name: string }> {
@@ -607,7 +764,40 @@ const MIME_EXT: Record<string, string> = {
 };
 
 const uploadedCache = new Map<string, string>();
-const isLocalRef = (src: string) => /^(\/|~|file:)/i.test(src) && !src.startsWith("/api/assets/");
+const isLocalRef = (src: string) => /^(\/|~|file:)/i.test(src) && !src.startsWith("/api/assets/") && !/^\/api\/boards\/[^/]+\/assets\//i.test(src);
+
+export type AssetUploadTarget = string | { teamId: string | null; boardId: string };
+
+export async function uploadBoardAsset(boardId: string, src: string): Promise<string> {
+  if (!isLocalRef(src)) return src;
+  const file = resolveUserPath(src.replace(/^file:\/\//i, ""));
+  if (!existsSync(file)) return src;
+  const st = statSync(file);
+  if (!st.isFile() || st.size === 0 || st.size > 25 * 1024 * 1024) return src;
+  const cacheKey = `${serverUrl()}|b:${boardId}|${file}|${st.size}|${st.mtimeMs}`;
+  const hit = uploadedCache.get(cacheKey);
+  if (hit) return hit;
+  const bytes = readFileSync(file);
+  const hash = createHash("sha1").update(bytes).digest("hex");
+  const hashKey = `${serverUrl()}|b:${boardId}|sha1:${hash}`;
+  const hashHit = uploadedCache.get(hashKey);
+  if (hashHit) {
+    uploadedCache.set(cacheKey, hashHit);
+    return hashHit;
+  }
+  const ext = path.extname(file).toLowerCase();
+  const contentType = EXT_MIME[ext] ?? "application/octet-stream";
+  const res = await cloudFetch<{ hash: string; url: string }>(`/api/boards/${encodeURIComponent(boardId)}/assets`, {
+    method: "POST",
+    raw: bytes,
+    contentType,
+    timeoutMs: 60_000,
+  });
+  uploadedCache.set(cacheKey, res.url);
+  uploadedCache.set(hashKey, res.url);
+  saveAssetCache(`b-${boardId}`, res.hash, contentType, bytes);
+  return res.url;
+}
 
 export async function uploadTeamAsset(teamId: string, src: string): Promise<string> {
   if (!isLocalRef(src)) return src;
@@ -693,14 +883,54 @@ export async function downloadTeamAsset(teamId: string, hash: string): Promise<{
   return job;
 }
 
+export async function downloadBoardAsset(boardId: string, hash: string): Promise<{ file: string; mime: string }> {
+  const scope = `b-${boardId}`;
+  const hit = cachedTeamAsset(scope, hash);
+  if (hit) return hit;
+  const key = `b/${boardId}/${hash}`;
+  const inflight = assetDownloads.get(key);
+  if (inflight) return inflight;
+  const job = (async () => {
+    const tok = authToken();
+    const base = serverUrl();
+    const headers: Record<string, string> = { Origin: base };
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+    const res = await fetch(`${base}/api/boards/${encodeURIComponent(boardId)}/assets/${encodeURIComponent(hash)}`, {
+      headers,
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) throw new CloudError(res.status, `Couldn't fetch board asset (${res.status}).`);
+    const mime = res.headers.get("content-type") || "application/octet-stream";
+    const bytes = Buffer.from(await res.arrayBuffer());
+    return saveAssetCache(scope, hash, mime, bytes);
+  })().finally(() => assetDownloads.delete(key));
+  assetDownloads.set(key, job);
+  return job;
+}
+
+export async function uploadBoardLod(boardId: string, artboardId: string, tier: "256" | "768", rev: number, bytes: Buffer): Promise<void> {
+  await cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/lods/${encodeURIComponent(artboardId)}/${tier}?rev=${rev}`, {
+    method: "PUT",
+    raw: bytes,
+    contentType: "image/webp",
+    timeoutMs: 30_000,
+  });
+}
+
+async function uploadForTarget(target: AssetUploadTarget, src: string): Promise<string> {
+  if (typeof target === "string") return uploadTeamAsset(target, src);
+  if (target.teamId) return uploadTeamAsset(target.teamId, src);
+  return uploadBoardAsset(target.boardId, src);
+}
+
 /** Collect every local file path referenced inside a node (or style/SVG) and upload it once. */
-async function rewriteNodeAssets(teamId: string, n: BoardNode, map: Map<string, string>): Promise<BoardNode> {
+async function rewriteNodeAssets(target: AssetUploadTarget, n: BoardNode, map: Map<string, string>): Promise<BoardNode> {
   const out: BoardNode = { ...n, style: { ...n.style } };
   const resolve = async (src: string) => {
     if (!isLocalRef(src)) return src;
     let url = map.get(src);
     if (!url) {
-      url = await uploadTeamAsset(teamId, src);
+      url = await uploadForTarget(target, src);
       map.set(src, url);
     }
     return url;
@@ -729,25 +959,25 @@ async function rewriteNodeAssets(teamId: string, n: BoardNode, map: Map<string, 
 }
 
 /** Upload every local picture/video/font referenced by a list of operations, returning rewritten ops. */
-export async function rewriteOpsAssets(teamId: string, ops: Op[]): Promise<Op[]> {
+export async function rewriteOpsAssets(target: AssetUploadTarget, ops: Op[]): Promise<Op[]> {
   const map = new Map<string, string>();
   const out: Op[] = [];
   for (const op of ops) {
     if (op.op === "add") {
       const nodes: Record<string, BoardNode> = {};
-      for (const [id, n] of Object.entries(op.nodes)) nodes[id] = await rewriteNodeAssets(teamId, n, map);
+      for (const [id, n] of Object.entries(op.nodes)) nodes[id] = await rewriteNodeAssets(target, n, map);
       out.push({ ...op, nodes });
     } else if (op.op === "set") {
       let next = { ...op };
-      if (typeof next.src === "string" && isLocalRef(next.src)) next.src = await uploadTeamAsset(teamId, next.src);
-      if (typeof next.poster === "string" && isLocalRef(next.poster)) next.poster = await uploadTeamAsset(teamId, next.poster);
+      if (typeof next.src === "string" && isLocalRef(next.src)) next.src = await uploadForTarget(target, next.src);
+      if (typeof next.poster === "string" && isLocalRef(next.poster)) next.poster = await uploadForTarget(target, next.poster);
       if (next.style) {
         const style = { ...next.style };
         for (const [k, v] of Object.entries(style)) {
           if (typeof v !== "string" || !v.includes("url(")) continue;
           const refs: string[] = [];
           mapCssUrls(v, (s) => (isLocalRef(s) && refs.push(s), s));
-          for (const r of refs) if (!map.has(r)) map.set(r, await uploadTeamAsset(teamId, r));
+          for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r));
           if (refs.length) style[k] = mapCssUrls(v, (s) => map.get(s) ?? s);
         }
         next.style = style;
@@ -758,7 +988,7 @@ export async function rewriteOpsAssets(teamId: string, ops: Op[]): Promise<Op[]>
           if (typeof v !== "string" || !v.includes("url(")) continue;
           const refs: string[] = [];
           mapCssUrls(v, (s) => (isLocalRef(s) && refs.push(s), s));
-          for (const r of refs) if (!map.has(r)) map.set(r, await uploadTeamAsset(teamId, r));
+          for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r));
           if (refs.length) style[k] = mapCssUrls(v, (s) => map.get(s) ?? s);
         }
         next.replaceStyle = style;
@@ -766,22 +996,22 @@ export async function rewriteOpsAssets(teamId: string, ops: Op[]): Promise<Op[]>
       if (typeof next.svg === "string") {
         const refs: string[] = [];
         mapSvgImages(next.svg, (s) => (isLocalRef(s) && refs.push(s), s));
-        for (const r of refs) if (!map.has(r)) map.set(r, await uploadTeamAsset(teamId, r));
+        for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r));
         if (refs.length) next.svg = mapSvgImages(next.svg, (s) => map.get(s) ?? s);
       }
       if (typeof next.defs === "string") {
         const refs: string[] = [];
         mapSvgImages(next.defs, (s) => (isLocalRef(s) && refs.push(s), s));
-        for (const r of refs) if (!map.has(r)) map.set(r, await uploadTeamAsset(teamId, r));
+        for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r));
         if (refs.length) next.defs = mapSvgImages(next.defs, (s) => map.get(s) ?? s);
       }
       out.push(next);
     } else if (op.op === "replace") {
       const nodes: Record<string, BoardNode> = {};
-      for (const [id, n] of Object.entries(op.nodes)) nodes[id] = await rewriteNodeAssets(teamId, n, map);
+      for (const [id, n] of Object.entries(op.nodes)) nodes[id] = await rewriteNodeAssets(target, n, map);
       out.push({ ...op, nodes });
     } else if (op.op === "font") {
-      const src = isLocalRef(op.font.src) ? await uploadTeamAsset(teamId, op.font.src) : op.font.src;
+      const src = isLocalRef(op.font.src) ? await uploadForTarget(target, op.font.src) : op.font.src;
       out.push({ ...op, font: { ...op.font, src } });
     } else {
       out.push(op);
@@ -817,12 +1047,14 @@ export async function moveLocalBoardToTeam(localBoardId: string, teamId: string,
   return { id: fetched.id, teamId, name: fetched.name };
 }
 
-/** Ensure every /api/assets/:team/:hash referenced by a board is cached locally for headless exports/thumbnails. */
+/** Ensure every /api/assets/:team/:hash and /api/boards/:id/assets/:hash referenced by a board is cached locally for headless exports/thumbnails. */
 export async function ensureBoardTeamAssets(board: Board): Promise<Map<string, string>> {
-  const found = new Set<string>();
+  const teamFound = new Set<string>();
+  const boardFound = new Set<string>();
   const scan = (s?: string) => {
     if (!s) return;
-    for (const m of s.matchAll(/\/api\/assets\/([^/"')]+)\/([a-f0-9]{16,64})/gi)) found.add(`${m[1]}/${m[2]}`);
+    for (const m of s.matchAll(/\/api\/assets\/([^/"')]+)\/([a-f0-9]{16,64})/gi)) teamFound.add(`${m[1]}/${m[2]}`);
+    for (const m of s.matchAll(/\/api\/boards\/([^/"')]+)\/assets\/([a-f0-9]{16,64})/gi)) boardFound.add(`${m[1]}/${m[2]}`);
   };
   for (const n of Object.values(board.nodes)) {
     scan(n.src);
@@ -834,17 +1066,22 @@ export async function ensureBoardTeamAssets(board: Board): Promise<Map<string, s
   }
   for (const f of board.fonts ?? []) scan(f.src);
   const resolved = new Map<string, string>();
-  await Promise.all(
-    [...found].map(async (pair) => {
+  await Promise.all([
+    ...[...teamFound].map(async (pair) => {
       const [team, hash] = pair.split("/");
       try {
         const hit = await downloadTeamAsset(team, hash);
         resolved.set(`/api/assets/${team}/${hash}`, hit.file);
-      } catch {
-        // Offline or deleted: leave unresolved.
-      }
+      } catch {}
     }),
-  );
+    ...[...boardFound].map(async (pair) => {
+      const [bId, hash] = pair.split("/");
+      try {
+        const hit = await downloadBoardAsset(bId, hash);
+        resolved.set(`/api/boards/${bId}/assets/${hash}`, hit.file);
+      } catch {}
+    }),
+  ]);
   return resolved;
 }
 
@@ -873,6 +1110,8 @@ export interface CloudImageProviderInfo {
 
 export interface CloudImageCatalog {
   signedIn: boolean;
+  allowed?: boolean;
+  plan?: string;
   serverUrl: string;
   offline?: boolean;
   error?: string;
@@ -919,9 +1158,11 @@ export async function getImageGenModels(): Promise<CloudImageCatalog> {
     return { signedIn: false, serverUrl: base, ...FALLBACK_CATALOG };
   }
   try {
-    const r = await cloudFetch<{ providers: Record<CloudImageProvider, CloudImageProviderInfo>; aspects: CloudImageAspect[] }>("/api/images/models", { token, base, timeoutMs: 10_000 });
+    const r = await cloudFetch<{ allowed?: boolean; plan?: string; providers: Record<CloudImageProvider, CloudImageProviderInfo>; aspects: CloudImageAspect[] }>("/api/images/models", { token, base, timeoutMs: 10_000 });
     return {
       signedIn: true,
+      allowed: r.allowed ?? true,
+      plan: r.plan,
       serverUrl: base,
       providers: r.providers ?? FALLBACK_CATALOG.providers,
       aspects: r.aspects?.length ? r.aspects : FALLBACK_CATALOG.aspects,

@@ -10,25 +10,64 @@ import { setImageQuality } from "../render/photos.js";
 import { run } from "../util/exec.js";
 import { cacheDir, ensureDir, outputRoot, slug, timestamp } from "../util/files.js";
 import { noteStudioFolder } from "../util/studio.js";
-import { boardFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, getBoard, getSyncMeta, isTeamBoard, listBoards, summarizeBoard, validBoardId, workingNow } from "../board/store.js";
-import { CloudError, cancelDeviceSignIn, cancelTeamInvitation, createTeam, createTeamBoard, deleteTeamBoard, deviceSignInStatus, downloadTeamAsset, generateCloudImage, getAccount, getImageGenModels, getTeamDetails, inviteToTeam, listTeamBoards, moveLocalBoardToTeam, renameTeamBoard, sendEmailCode, setServerUrl, signInWithEmailCode, signOut, startDeviceSignIn, updateProfile } from "../cloud/client.js";
-import { closeAllLiveRooms, closeLiveRoom, openTeamBoard, pushTeamOps, sendLivePresence, subscribeLive, type PeerPresence } from "../cloud/sync.js";
+import { boardFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, getBoard, getSyncMeta, isSyncedBoard, listBoards, summarizeBoard, validBoardId, workingNow } from "../board/store.js";
+import {
+  CloudError,
+  authToken,
+  cancelDeviceSignIn,
+  cancelTeamInvitation,
+  createCloudComment,
+  createPersonalBoard,
+  createTeam,
+  createTeamBoard,
+  deleteCloudComment,
+  deleteTeamBoard,
+  deviceSignInStatus,
+  downloadBoardAsset,
+  downloadTeamAsset,
+  editCloudCommentMessage,
+  fetchBoardPeople,
+  fetchCloudComments,
+  generateCloudImage,
+  getAccount,
+  getBoardCollaborators,
+  getImageGenModels,
+  getTeamDetails,
+  inviteBoardCollaborator,
+  inviteToTeam,
+  listCloudBoards,
+  listTeamBoards,
+  moveLocalBoardToTeam,
+  removeBoardCollaborator,
+  renameTeamBoard,
+  replyCloudComment,
+  resolveCloudComment,
+  sendEmailCode,
+  setCloudVersionPublished,
+  setServerUrl,
+  signInWithEmailCode,
+  signOut,
+  startDeviceSignIn,
+  updateBoardShare,
+  updateProfile,
+  uploadBoardLod,
+} from "../cloud/client.js";
+import { closeAllLiveRooms, closeLiveRoom, openCloudBoard, openTeamBoard, pushSyncedOps, sendLivePresence, subscribeLive, type PeerPresence } from "../cloud/sync.js";
 import { scheduleBoardThumb } from "../board/thumbs.js";
 import { cachedLodFile, ensureLodFile, lodStatus, warmLodBatch } from "../board/lod.js";
 import { drawLayers, maskFontsFor, previewDocument } from "../board/render.js";
 import { importWebsite } from "../board/web-import.js";
 import { importFigma } from "../board/figma-import.js";
 import { importFig } from "../board/fig-import.js";
-import { connectedAgents } from "../board/agents-live.js";
 import { installedAgents, type AgentId } from "../agent/agents.js";
+import { attachAgentBridge, closeAgentBridge, connectedBridgeAgents, renameBridgeAgent } from "../agent/bridge.js";
 import { deleteThread, getThread, listThreads, send as sendChat, stop as stopChat } from "../agent/chat.js";
 import { VIDEO_EXT, readVideo } from "../board/video.js";
 import { runBooleanOp } from "../board/boolean.js";
 import { deleteVersion, duplicateVersionAsBoard, getVersionSnapshot, listVersions, maybeAutoSnapshot, restoreVersion, saveVersion, updateVersion } from "../board/versions.js";
 import type { Op } from "../board/core.js";
 import { createWelcomeBoard } from "../board/welcome.js";
-import { liveSessions } from "../board/agentman.js";
-import { agentsNow, bringIn, deliver, deliverBatch, editPending, getComments, markBatchSending, markSending, remove, reply, sendPending, setResolved, startThread, type AnchorInput } from "../board/comments.js";
+import { agentsNow, anchorFor, bringIn, deliver, deliverBatch, editMessage, getComments, markBatchSending, markSending, markThreadsForDispatch, remove, reply, sendPending, setResolved, startThread, writeSyncedComments, type AnchorInput } from "../board/comments.js";
 import { imageSize } from "../util/image.js";
 import { loadState, saveState, scaledImage, searchUnsplash, thumbnail } from "./assets.js";
 
@@ -244,20 +283,6 @@ function boardsUsing(file: string): string[] {
  */
 type Presence = { key: string; name: string; kind: string; at: string; ids: string[]; doing: string; session?: string; state?: string; activeAt?: number };
 
-/**
- * What Agentman says each session is doing (busy, idle, waiting_input, ended), so an agent between
- * board moves (thinking, rendering, running a command) stays on the board instead of dropping out.
- * Refreshed in the background: the poll never waits on Agentman, it answers with the last word.
- */
-let sessionStates = new Map<string, { state?: string; lastActivityAt?: number }>();
-let statesAsked = 0;
-function refreshSessionStates() {
-  if (Date.now() - statesAsked < 1500) return;
-  statesAsked = Date.now();
-  liveSessions()
-    .then((ss) => { sessionStates = new Map(ss.map((x) => [x.id, { state: x.state, lastActivityAt: x.lastActivityAt }])); })
-    .catch(() => { sessionStates = new Map(); });
-}
 const revs = new Map<string, { key: string; rev: number; by?: string; updatedAt: string; working: Record<string, string> | undefined; talk: string; presence: Presence[] }>();
 function boardRev(id: string | null) {
   if (!validBoardId(id)) throw new Error("Unknown board");
@@ -274,7 +299,6 @@ function boardRev(id: string | null) {
   if (!c || c.key !== key || key.startsWith("|")) {
     const b = getBoard(id);
     const agents = Object.values(b.agents ?? {});
-    // Each agent's latest move, for its cursor in the Studio (the most recent few; the Studio lets old ones go).
     const presence = agents
       .filter((a) => a.last)
       .map((a) => ({ key: a.key, name: a.name, kind: a.kind, session: a.session, ...a.last! }))
@@ -283,19 +307,19 @@ function boardRev(id: string | null) {
     c = { key, rev: b.rev, by: b.by, updatedAt: b.updatedAt, working: b.working, talk: `${getComments(b.id).rev}:${agents.length}:${agents.reduce((n, a) => n + a.artboards.length, 0)}`, presence };
     revs.set(id, c);
   }
-  // Who is at work is read against the clock each time: it lapses without the file changing.
-  refreshSessionStates();
+  const bridge = new Map(connectedBridgeAgents(id).map((a) => [a.connectionId, a]));
   const presence = c.presence.map((p) => {
-    const s = p.session ? sessionStates.get(p.session) : undefined;
-    return s ? { ...p, state: s.state, activeAt: s.lastActivityAt } : p;
+    const b = bridge.get(p.session ?? p.key);
+    return b ? { ...p, name: b.name, state: b.state, activeAt: Date.parse(b.lastSeenAt) } : p;
   });
   return { rev: c.rev, by: c.by, updatedAt: c.updatedAt, working: workingNow(c.working), talk: c.talk, presence };
 }
 
 const CommentSchema = z.discriminatedUnion("do", [
-  z.object({ do: z.literal("new"), id: z.string(), anchor: z.custom<AnchorInput>((v) => typeof v === "object" && v !== null), text: z.string(), to: z.array(z.string()).optional(), pending: z.boolean().optional() }),
-  z.object({ do: z.literal("reply"), id: z.string(), comment: z.string(), text: z.string(), to: z.array(z.string()).optional(), pending: z.boolean().optional() }),
+  z.object({ do: z.literal("new"), id: z.string(), anchor: z.custom<AnchorInput>((v) => typeof v === "object" && v !== null), text: z.string(), mentions: z.array(z.string()).optional(), to: z.array(z.string()).optional(), pending: z.boolean().optional() }),
+  z.object({ do: z.literal("reply"), id: z.string(), comment: z.string(), text: z.string(), mentions: z.array(z.string()).optional(), to: z.array(z.string()).optional(), pending: z.boolean().optional() }),
   z.object({ do: z.literal("edit"), id: z.string(), comment: z.string(), message: z.string(), text: z.string(), to: z.array(z.string()).optional() }),
+  z.object({ do: z.literal("dispatch"), id: z.string(), threads: z.array(z.string()).min(1), to: z.array(z.string()).min(1) }),
   z.object({ do: z.literal("send"), id: z.string(), to: z.array(z.string()) }),
   z.object({ do: z.literal("resolve"), id: z.string(), comment: z.string(), resolved: z.boolean() }),
   z.object({ do: z.literal("delete"), id: z.string(), comment: z.string(), message: z.string().optional() }),
@@ -303,40 +327,90 @@ const CommentSchema = z.discriminatedUnion("do", [
 ]);
 
 /**
- * The person's comments on a board. Each is saved before anything is sent: pending ones wait until
- * the person sends them all (`send`), then each agent is told once, with its whole list, through
- * Agentman, once the answer has gone back; how that went is kept with each comment (the Studio's
- * polling shows it).
+ * Human-first comments on a board:
+ *   - Posting/replying/resolving/editing/deleting syncs to Postgres when the board is online-synced
+ *     (and always updates the local cache so MCP `board_comments` sees changes immediately).
+ *   - Supports @human mentions (`mentions: userId[]`) alongside strictly active-connection-only local agent dispatch (`to`).
  */
 async function commentRoute(body: unknown) {
   const a = CommentSchema.parse(body);
+  const synced = isSyncedBoard(a.id) && Boolean(authToken());
   const tell = (thread: string, message: string, only?: string[]) => void deliver(a.id, thread, message, only);
-  // An agent tagged who hasn't worked here joins the board first, so the comment can reach it.
   if (a.do !== "resolve" && a.do !== "delete" && a.do !== "retry" && a.to?.length) await bringIn(a.id, a.to);
+
   switch (a.do) {
     case "new": {
-      const r = startThread(a.id, a.anchor, { text: a.text, by: "person", to: a.to, pending: a.pending });
-      if (!a.pending) tell(r.thread.id, r.message.id);
+      if (synced && !a.pending) {
+        const board = getBoard(a.id);
+        const anchor = anchorFor(board, a.anchor);
+        const created = await createCloudComment(a.id, { anchor, text: a.text, ...(a.mentions?.length ? { mentions: a.mentions } : {}) });
+        const refreshed = await fetchCloudComments(a.id).catch(() => null);
+        if (refreshed) writeSyncedComments(a.id, refreshed);
+        if (a.to?.length) {
+          const disp = markThreadsForDispatch(a.id, [created.thread.id], a.to);
+          void deliverBatch(a.id, disp.batch);
+        }
+        const localThread = getComments(a.id).threads.find((t) => t.id === created.thread.id) ?? created.thread;
+        return { thread: localThread, rev: created.rev };
+      }
+      const r = startThread(a.id, a.anchor, { text: a.text, by: "person", authorKind: "user", mentions: a.mentions, to: a.to, pending: a.pending });
+      if (!a.pending && a.to?.length) tell(r.thread.id, r.message.id);
       return { thread: r.thread, rev: r.rev };
     }
     case "reply": {
-      const r = reply(a.id, a.comment, { text: a.text, by: "person", to: a.to, pending: a.pending });
-      if (!a.pending) tell(r.thread.id, r.message.id);
+      if (synced && !a.pending) {
+        const replied = await replyCloudComment(a.id, a.comment, { text: a.text, ...(a.mentions?.length ? { mentions: a.mentions } : {}) });
+        const refreshed = await fetchCloudComments(a.id).catch(() => null);
+        if (refreshed) writeSyncedComments(a.id, refreshed);
+        if (a.to?.length) {
+          const disp = markThreadsForDispatch(a.id, [a.comment], a.to);
+          void deliverBatch(a.id, disp.batch);
+        }
+        const localThread = getComments(a.id).threads.find((t) => t.id === a.comment) ?? replied.thread;
+        return { thread: localThread, rev: replied.rev };
+      }
+      const r = reply(a.id, a.comment, { text: a.text, by: "person", authorKind: "user", mentions: a.mentions, to: a.to, pending: a.pending });
+      if (!a.pending && a.to?.length) tell(r.thread.id, r.message.id);
       return { thread: r.thread, rev: r.rev };
     }
-    case "edit":
-      return editPending(a.id, a.comment, a.message, a.text, a.to);
+    case "edit": {
+      if (synced) {
+        const updated = await editCloudCommentMessage(a.id, a.comment, a.message, a.text);
+        const refreshed = await fetchCloudComments(a.id).catch(() => null);
+        if (refreshed) writeSyncedComments(a.id, refreshed);
+        return { thread: updated.thread, rev: updated.rev };
+      }
+      return editMessage(a.id, a.comment, a.message, a.text, a.to);
+    }
+    case "dispatch": {
+      const r = markThreadsForDispatch(a.id, a.threads, a.to);
+      void deliverBatch(a.id, r.batch);
+      return r;
+    }
     case "send": {
       const r = sendPending(a.id, a.to);
       void deliverBatch(a.id, r.batch);
       return r;
     }
-    case "resolve":
+    case "resolve": {
+      if (synced) {
+        const res = await resolveCloudComment(a.id, a.comment, a.resolved);
+        const refreshed = await fetchCloudComments(a.id).catch(() => null);
+        if (refreshed) writeSyncedComments(a.id, refreshed);
+        return { thread: res.thread, rev: res.rev };
+      }
       return setResolved(a.id, a.comment, a.resolved, "person");
-    case "delete":
+    }
+    case "delete": {
+      if (synced) {
+        const res = await deleteCloudComment(a.id, a.comment, a.message);
+        const refreshed = await fetchCloudComments(a.id).catch(() => null);
+        if (refreshed) writeSyncedComments(a.id, refreshed);
+        return { rev: res.rev };
+      }
       return remove(a.id, a.comment, a.message);
+    }
     case "retry": {
-      // Sent with others: whatever of that send didn't reach the agent goes again, together.
       const batch = getComments(a.id).threads.find((t) => t.id === a.comment)?.messages.find((m) => m.id === a.message)?.batch;
       if (batch) {
         const messages = markBatchSending(a.id, batch, a.agents);
@@ -468,7 +542,24 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     const id = url.searchParams.get("id");
     const board = getBoard(id);
     const sync = id ? getSyncMeta(id) : null;
-    return send(200, sync ? { ...board, _team: { teamId: sync.teamId, teamName: sync.teamName } } : board);
+    return send(200, sync ? { ...board, _team: { teamId: sync.teamId, teamName: sync.teamName, scope: sync.scope ?? (sync.teamId ? "team" : "personal") } } : board);
+  }
+  const boardAsset = req.method === "GET" ? /^\/api\/boards\/([^/]+)\/assets\/([a-f0-9]{16,64})$/i.exec(url.pathname) : null;
+  if (boardAsset) {
+    const hit = await downloadBoardAsset(decodeURIComponent(boardAsset[1]), boardAsset[2]);
+    const w = Number(url.searchParams.get("w") ?? 0);
+    let file = hit.file;
+    let mime = hit.mime;
+    if (w > 0 && /^image\/(png|jpeg|webp|heic)$/i.test(hit.mime)) {
+      try {
+        file = await scaledImage(hit.file, w);
+        mime = MIME[path.extname(file).toLowerCase()] ?? hit.mime;
+      } catch {}
+    }
+    const stat = statSync(file);
+    res.writeHead(200, { "Content-Type": mime, "Content-Length": stat.size, "Cache-Control": "private, max-age=31536000, immutable" });
+    stream(res, file);
+    return;
   }
   const teamAsset = req.method === "GET" ? /^\/api\/assets\/([^/]+)\/([a-f0-9]{16,64})$/i.exec(url.pathname) : null;
   if (teamAsset) {
@@ -488,6 +579,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     return;
   }
   if (req.method === "GET" && url.pathname === "/api/cloud/account") return send(200, await getAccount());
+  if (req.method === "GET" && url.pathname === "/api/cloud/boards") return send(200, await listCloudBoards());
+  if (req.method === "GET" && url.pathname === "/api/cloud/boards/collaborators") {
+    const id = url.searchParams.get("id") ?? "";
+    if (!id) throw new HttpError(400, "Missing board id");
+    return send(200, await getBoardCollaborators(id));
+  }
   if (req.method === "GET" && url.pathname === "/api/cloud/images/models") return send(200, await getImageGenModels());
   if (req.method === "GET" && url.pathname === "/api/cloud/signin/status") return send(200, deviceSignInStatus(url.searchParams.get("consume") === "1"));
   if (req.method === "GET" && url.pathname === "/api/cloud/teams/boards") {
@@ -502,11 +599,10 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
   }
   if (req.method === "GET" && url.pathname === "/api/cloud/live/stream") {
     const boardId = url.searchParams.get("board") ?? "";
-    if (!subscribeLive(boardId, res)) throw new HttpError(404, "That board isn't synced with a team.");
+    if (!subscribeLive(boardId, res)) throw new HttpError(404, "That board isn't synced online.");
     return;
   }
   if (req.method === "GET" && url.pathname === "/board/preview") {
-    // A frame as a web page, to open in a browser: /board/preview?board=…&node=…&w=<its width on the canvas>
     const b = getBoard(url.searchParams.get("board"));
     const id = url.searchParams.get("node") ?? "";
     const page = (status: number, body: string) => {
@@ -514,12 +610,30 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       res.end(body);
     };
     if (!b.nodes[id]) return page(404, `<!doctype html><html><head><meta charset="utf-8"><title>Preview</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;font:14px system-ui;color:#666;background:#e9e9ec">That frame isn't on the board any more.</body></html>`);
-    const src = (s: string) => (/^(https?:|data:|blob:|\/api\/assets\/)/i.test(s) ? s : `/file?path=${encodeURIComponent(s.replace(/^file:\/\//, ""))}`);
+    const src = (s: string) => (/^(https?:|data:|blob:|\/api\/assets\/|\/api\/boards\/[^/]+\/assets\/)/i.test(s) ? s : `/file?path=${encodeURIComponent(s.replace(/^file:\/\//, ""))}`);
     await maskFontsFor(b);
     return page(200, previewDocument(b, id, { width: Number(url.searchParams.get("w")) || undefined, src }));
   }
-  // The agents connected now (onboarding shows when yours is), and whether Figma has a token.
-  if (req.method === "GET" && url.pathname === "/api/agents-connected") return send(200, { agents: connectedAgents() });
+  // Connected agents: strictly agents with an active singleton WebSocket bridge connection.
+  if (req.method === "GET" && url.pathname === "/api/agents-connected") {
+    const bridge = connectedBridgeAgents();
+    return send(200, {
+      agents: bridge.map((a) => ({
+        name: a.name,
+        label: a.name,
+        namedBy: a.namedBy,
+        kind: a.kind,
+        kindLabel: a.kindLabel,
+        folder: a.cwd ? path.basename(a.cwd) : "",
+        client: a.client,
+        since: a.connectedAt,
+        connectionId: a.connectionId,
+        state: a.state,
+        wakeMode: a.capabilities.channelPush ? "channel" : "wait",
+        bridge: true,
+      })),
+    });
+  }
   // Chats with agents: the ones on this Mac, a board's chats, and one chat (polled while it runs).
   if (req.method === "GET" && url.pathname === "/api/agents") return send(200, { agents: installedAgents().map(({ id, label }) => ({ id, label })) });
   if (req.method === "GET" && url.pathname === "/api/chats") return send(200, { chats: listThreads(url.searchParams.get("board") ?? "") });
@@ -529,8 +643,23 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
   if (req.method === "GET" && url.pathname === "/api/board/agents") {
     return send(200, await agentsNow(url.searchParams.get("id") ?? ""));
   }
+  if (req.method === "GET" && url.pathname === "/api/board/people") {
+    const id = url.searchParams.get("id") ?? "";
+    if (id && isSyncedBoard(id) && authToken()) {
+      try {
+        return send(200, await fetchBoardPeople(id));
+      } catch {}
+    }
+    return send(200, { people: [] });
+  }
   if (req.method === "GET" && url.pathname === "/api/board/comments") {
     const b = getBoard(url.searchParams.get("id"));
+    if (isSyncedBoard(b.id) && authToken()) {
+      try {
+        const cloud = await fetchCloudComments(b.id);
+        writeSyncedComments(b.id, cloud);
+      } catch {}
+    }
     return send(200, { ...getComments(b.id), agents: b.agents ?? {} });
   }
   if (req.method === "GET" && url.pathname === "/api/board/versions") {
@@ -632,7 +761,18 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       return send(200, summarizeBoard(made));
     }
     case "/api/board/new": {
-      const b = createBoard((await json<{ name?: string }>(req)).name, "studio");
+      const name = (await json<{ name?: string }>(req)).name;
+      // Online-first: when signed in, create the personal board online and keep a hidden local synced replica.
+      if (authToken() && process.env.SCREENSHOTTER_NO_ACCOUNT !== "1") {
+        try {
+          const created = await createPersonalBoard(name ?? "Untitled board");
+          const opened = await openCloudBoard(created.id);
+          return send(200, { ...opened.board, _team: { teamId: null, scope: "personal" }, live: opened.live });
+        } catch (e) {
+          console.error("[cloud] online-first create fell back to local:", (e as Error).message);
+        }
+      }
+      const b = createBoard(name, "studio");
       return send(200, b);
     }
     case "/api/board/lod/meta": {
@@ -643,7 +783,20 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/board/lod/warm": {
       const a = z.object({ id: z.string().min(1), roots: z.array(z.string()).min(1).max(24), w: z.number().optional() }).parse(await json(req));
-      return send(200, { items: await warmLodBatch(a.id, a.roots, a.w) });
+      const items = await warmLodBatch(a.id, a.roots, a.w);
+      // Lazily upload baked WebP LODs for synced boards so browser viewers get 60fps zoom too.
+      if (isSyncedBoard(a.id) && authToken()) {
+        const tier: "256" | "768" = (a.w ?? 768) <= 320 ? "256" : "768";
+        const boardRevNow = getBoard(a.id).rev;
+        for (const [rootId, info] of Object.entries(items)) {
+          if (!info.ready) continue;
+          const f = cachedLodFile(info.hash);
+          if (f && existsSync(f)) {
+            void uploadBoardLod(a.id, rootId, tier, boardRevNow, readFileSync(f)).catch(() => undefined);
+          }
+        }
+      }
+      return send(200, { items });
     }
     case "/api/board/ops": {
       const b = await json<{ id: string; ops: Op[]; base?: number }>(req);
@@ -653,7 +806,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       if (!b.ops.every((o) => o.op === "working" || o.op === "agent")) {
         scheduleBoardThumb(b.id);
         maybeAutoSnapshot(b.id);
-        if (isTeamBoard(b.id)) void pushTeamOps(b.id, changed.applied).catch((e) => console.error("[cloud] push", e));
+        if (isSyncedBoard(b.id)) void pushSyncedOps(b.id, changed.applied).catch((e) => console.error("[cloud] push", e));
       }
       return send(200, { rev: changed.board.rev, updatedAt: changed.board.updatedAt, stale: changed.stale || Boolean(changed.repaired) });
     }
@@ -758,6 +911,49 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       const a = z.object({ teamId: z.string().min(1), teamName: z.string().optional(), name: z.string().trim().min(1).max(200).optional() }).parse(await json(req));
       const made = await createTeamBoard(a.teamId, a.name ?? "Untitled board");
       return send(200, await openTeamBoard(made.id, a.teamName));
+    }
+    case "/api/cloud/boards/new": {
+      const a = z.object({ name: z.string().trim().min(1).max(200).optional() }).parse(await json(req));
+      const made = await createPersonalBoard(a.name ?? "Untitled board");
+      return send(200, await openCloudBoard(made.id));
+    }
+    case "/api/cloud/boards/share": {
+      const a = z
+        .object({
+          id: z.string().min(1),
+          linkEnabled: z.boolean().optional(),
+          allowComments: z.boolean().optional(),
+          allowInspect: z.boolean().optional(),
+          allowExport: z.boolean().optional(),
+        })
+        .parse(await json(req));
+      const { id, ...patch } = a;
+      return send(200, await updateBoardShare(id, patch));
+    }
+    case "/api/cloud/boards/collaborators/invite": {
+      const a = z.object({ id: z.string().min(1), email: z.string().trim().email() }).parse(await json(req));
+      return send(200, await inviteBoardCollaborator(a.id, a.email));
+    }
+    case "/api/cloud/boards/collaborators/remove": {
+      const a = z.object({ id: z.string().min(1), target: z.string().min(1) }).parse(await json(req));
+      return send(200, await removeBoardCollaborator(a.id, a.target));
+    }
+    case "/api/board/versions/publish": {
+      const a = z.object({ id: z.string().min(1), version: z.string().min(1), published: z.boolean() }).parse(await json(req));
+      return send(200, await setCloudVersionPublished(a.id, a.version, a.published));
+    }
+    case "/api/bridge/rename": {
+      const a = z.object({ connectionId: z.string().min(1), name: z.string().trim().min(1).max(48), boardId: z.string().optional() }).parse(await json(req));
+      const agent = renameBridgeAgent(a.connectionId, a.name);
+      if (a.boardId && validBoardId(a.boardId)) {
+        try {
+          const b = getBoard(a.boardId);
+          if (b.agents?.[agent.connectionId]) {
+            changeBoard(a.boardId, [{ op: "agent", agent: { key: agent.connectionId, session: agent.connectionId, kind: agent.kind, name: agent.name, cwd: agent.cwd }, at: new Date().toISOString() }], "studio", undefined, { expand: false });
+          }
+        } catch {}
+      }
+      return send(200, { agent });
     }
     case "/api/cloud/boards/open": {
       const a = z.object({ id: z.string().min(1), teamName: z.string().optional() }).parse(await json(req));
@@ -984,7 +1180,11 @@ export async function startStudio(port = Number(process.env.SCREENSHOTTER_STUDIO
       res.end(JSON.stringify({ error: message }));
     });
   });
-  server.on("close", () => closeAllLiveRooms());
+  server.on("close", () => {
+    closeAgentBridge();
+    closeAllLiveRooms();
+  });
+  attachAgentBridge(server);
   server.requestTimeout = 0;
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`Invalid port "${port}". Use --port <0-65535> (0 picks a free port).`);
   await new Promise<void>((resolve, reject) => {
@@ -997,8 +1197,8 @@ export async function startStudio(port = Number(process.env.SCREENSHOTTER_STUDIO
     });
   });
   const url = `http://127.0.0.1:${port}`;
-  // Agents using the MCP server find this Studio's library through this note.
-  noteStudioFolder(outputRoot());
+  // Agents using the MCP server find this Studio's library and local WS bridge port through this note.
+  noteStudioFolder(outputRoot(), port);
   // Start the renderer now, so the first board doesn't wait for it.
   void getBrowser().catch(() => undefined);
   // Settings › AI pictures: Fast or Best, as last saved.

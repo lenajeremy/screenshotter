@@ -13,6 +13,7 @@ import { z } from "zod";
 import type { Auth } from "./auth.js";
 import { HttpError, sessionOf, type Session } from "./boards.js";
 import type { Config } from "./config.js";
+import { effectivePlan, hasPaidAccess } from "./entitlements.js";
 
 export type ImageProvider = "openai" | "gemini";
 export type ImageQuality = "fast" | "balanced" | "best";
@@ -290,10 +291,15 @@ export function imageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
       : (console.error(e), c.json({ error: "Something went wrong generating that image." }, 500)),
   );
 
-  app.get("/models", (c) => {
+  app.get("/models", async (c) => {
+    const user = c.get("session").user;
+    const plan = await effectivePlan(pool, user.id);
+    const allowed = plan !== "free";
     const openai = modelList("openai", config.images.openaiModel);
     const gemini = modelList("gemini", config.images.geminiModel);
     return c.json({
+      allowed,
+      plan,
       providers: {
         openai: {
           available: Boolean(config.images.openaiKey),
@@ -318,6 +324,9 @@ export function imageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
 
   app.post("/generate", async (c) => {
     const user = c.get("session").user;
+    if (!(await hasPaidAccess(pool, user.id))) {
+      throw new HttpError(403, "AI image generation is available on Pro and Team plans.");
+    }
     checkRateLimit(user.id);
 
     const rawText = await c.req.text();

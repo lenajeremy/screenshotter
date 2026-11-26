@@ -14,10 +14,12 @@ import path from "node:path";
 import WebSocket from "ws";
 
 process.env.QUIET_MAIL = "1";
+process.env.COMMENT_DIGEST_MS = "60";
 const { startServer } = await import("../src/app.js");
 const { readConfig } = await import("../src/config.js");
 const { outbox } = await import("../src/mail.js");
 const { MAC_CLIENT_ID } = await import("../src/auth.js");
+const { setUserPlan } = await import("../src/entitlements.js");
 
 let failed = 0;
 const check = (ok: unknown, what: string) => {
@@ -367,6 +369,164 @@ check(
 await new Promise((r) => setTimeout(r, 150));
 const genCount = await server.pool.query(`select count(*)::int as n from image_generations`);
 check(genCount.rows[0]?.n === 3, `generations are logged in Postgres (${genCount.rows[0]?.n})`);
+
+// Free tier ($0 AI COGS): Carol (solo, not in a team) cannot generate AI images.
+const carolMods = await call("/api/images/models", { token: carol });
+const carolGen = await call("/api/images/generate", { token: carol, body: { prompt: "a pear", provider: "openai" } });
+check(carolMods.status === 200 && carolMods.json.allowed === false && carolGen.status === 403, "Free user gets $0 AI COGS (allowed=false, 403 on generate)");
+
+// Online-first Personal boards & default-closed share links.
+const carolMe = await call("/api/me", { token: carol });
+const carolId = carolMe.json.user.id;
+check(carolMe.json.plan === "free" && carolMe.json.effectivePlan === "free", "Carol starts on Free plan");
+
+const pBoardRes = await call("/api/boards", { token: carol, body: { name: "Carol Portfolio", board: local } });
+const pBoardId = pBoardRes.json.id;
+check(pBoardRes.status === 201 && pBoardRes.json.teamId === null, "Carol creates an online-first Personal board");
+const dash = await call("/api/boards", { token: carol });
+check(dash.status === 200 && dash.json.personal?.some((b: any) => b.id === pBoardId), "Web dashboard lists Carol's Personal board");
+
+// Before link sharing is enabled, anonymous and other users get 404.
+check((await call(`/api/boards/${pBoardId}`)).status === 404, "Personal board is private before link sharing is enabled");
+
+// Free user can enable view-only link sharing, but CANNOT enable comments/inspect/export.
+const freeProTry = await call(`/api/boards/${pBoardId}/share`, { method: "PATCH", token: carol, body: { linkEnabled: true, allowComments: true } });
+check(freeProTry.status === 403, "Free user cannot enable comments/inspect/export on shared links");
+const freeShare = await call(`/api/boards/${pBoardId}/share`, { method: "PATCH", token: carol, body: { linkEnabled: true } });
+check(freeShare.status === 200 && freeShare.json.share.linkEnabled === true && freeShare.json.share.allowComments === false && freeShare.json.share.allowInspect === false, "Free user enables pure view-only shared link");
+
+// Anonymous viewer can view the shared board, cannot view versions or connect live WS.
+const anonView = await call(`/api/boards/${pBoardId}`);
+check(anonView.status === 200 && anonView.json.access.canEdit === false && anonView.json.access.canComment === false && anonView.json.access.canInspect === false && anonView.json.access.canSeeLiveCursors === false, "Anonymous viewer gets view-only access (no edit/comment/inspect/live cursors)");
+check((await call(`/api/boards/${pBoardId}/versions`)).status === 401, "Anonymous viewer cannot access version history");
+
+// Board-scoped asset upload + security check + uploaded WebP LOD.
+const pAsset = await call(`/api/boards/${pBoardId}/assets`, { raw: png, type: "image/png", token: carol });
+const unusedAsset = await call(`/api/boards/${pBoardId}/assets`, { raw: PNG_GEMINI, type: "image/png", token: carol });
+// Put pAsset hash into Carol's board doc via live WS so anonymous viewer can fetch referenced asset, but NOT unusedAsset.
+const carolWs = connect(carol, `board=${pBoardId}`);
+await carolWs.opened;
+await carolWs.next((m) => m.t === "welcome");
+carolWs.send({ t: "ops", id: "c-img", ops: [{ op: "set", id: "a1", style: { backgroundImage: `url(${pAsset.json.url})` } }] });
+await carolWs.next((m) => m.t === "ack" && m.id === "c-img");
+carolWs.ws.close();
+// Wait briefly for room snapshot flush or trigger save via server close? Wait: room snapshots every 2s or on close after 30s; let's force a quick version save or test via direct doc check.
+await new Promise((r) => setTimeout(r, 2200));
+const anonAssetOk = await fetch(base + pAsset.json.url);
+const anonAssetBlock = await fetch(base + unusedAsset.json.url);
+check(pAsset.status === 201 && anonAssetOk.status === 200 && anonAssetBlock.status === 404, "Board-scoped assets allow referenced images on shared link and block unreferenced hashes");
+
+const lodUp = await call(`/api/boards/${pBoardId}/lods/a1/256?rev=1`, { method: "PUT", raw: png, type: "image/webp", token: carol });
+const lodGet = await fetch(`${base}/api/boards/${pBoardId}/lods/a1/256`);
+check(lodUp.status === 200 && lodGet.status === 200 && Buffer.from(await lodGet.arrayBuffer()).equals(png), "Uploaded LOD bitmaps serve cleanly on shared board links");
+
+// Upgrade Carol to Personal Pro!
+await setUserPlan(server.pool, carolId, "pro");
+const carolProMe = await call("/api/me", { token: carol });
+const carolProGen = await call("/api/images/generate", { token: carol, body: { prompt: "a green apple", provider: "openai" } });
+check(carolProMe.json.plan === "pro" && carolProGen.status === 200, "Upgrading Carol to Personal Pro unlocks AI image generation");
+
+const proShare = await call(`/api/boards/${pBoardId}/share`, { method: "PATCH", token: carol, body: { linkEnabled: true, allowComments: true, allowInspect: true, allowExport: false } });
+check(proShare.status === 200 && proShare.json.share.allowComments === true && proShare.json.share.allowInspect === true && proShare.json.share.allowExport === false, "Personal Pro unlocks default-closed link toggles (comments + inspect on, export off)");
+
+// Published version milestones: 1 unpublished draft, 1 published milestone.
+const vDraft = await call(`/api/boards/${pBoardId}/versions`, { token: carol, body: { label: "Internal WIP", published: false } });
+const vPub = await call(`/api/boards/${pBoardId}/versions`, { token: carol, body: { label: "v1 Client Review", published: true } });
+const dave = await signIn("dave@example.com");
+const daveId = (await call("/api/me", { token: dave })).json.user.id;
+const daveVersions = await call(`/api/boards/${pBoardId}/versions`, { token: dave });
+const daveDraftRead = await call(`/api/boards/${pBoardId}/versions/${vDraft.json.entry.id}`, { token: dave });
+const davePubRead = await call(`/api/boards/${pBoardId}/versions/${vPub.json.entry.id}`, { token: dave });
+check(
+  daveVersions.status === 200 &&
+    daveVersions.json.versions.length === 1 &&
+    daveVersions.json.versions[0].label === "v1 Client Review" &&
+    daveDraftRead.status === 404 &&
+    davePubRead.status === 200,
+  "Signed-in viewer sees ONLY owner-published version milestones, never internal drafts",
+);
+
+// Signed-in non-editor viewer can join /live for cursors & comments, but CANNOT send board ops.
+const daveWs = connect(dave, `board=${pBoardId}`);
+await daveWs.opened;
+const daveWelcome = await daveWs.next((m) => m.t === "welcome");
+daveWs.send({ t: "ops", id: "d-hack", ops: [{ op: "set", id: "a1", name: "Hacked" }] });
+const daveReject = await daveWs.next((m) => m.t === "reject" && m.id === "d-hack");
+check(daveWelcome.canEdit === false && /view-only/i.test(daveReject.reason), "Signed-in link viewer gets live WS for cursors/comments, while edit ops are rejected");
+
+// Synced human-first comments + live WS broadcast + author/owner resolve + Resend email digest!
+const anonCommentPost = await call(`/api/boards/${pBoardId}/comments`, { body: { anchor: { page: "p1", artboard: "a1", layer: "a1", names: { a1: "Hero" } }, text: "Guest comment" } });
+check(anonCommentPost.status === 401, "Anonymous guest must sign in to post a comment");
+
+const outboxBefore = outbox.length;
+const daveC1 = await call(`/api/boards/${pBoardId}/comments`, {
+  token: dave,
+  body: { anchor: { page: "p1", artboard: "a1", layer: "a1", names: { a1: "Hero" } }, text: "Can we make the headline bigger?" },
+});
+const daveC2 = await call(`/api/boards/${pBoardId}/comments/${daveC1.json.thread.id}/reply`, {
+  token: dave,
+  body: { text: "Also bump button contrast please." },
+});
+const liveCommentEvent = await daveWs.next((m) => m.t === "comments" && m.action === "created");
+check(daveC1.status === 201 && daveC2.status === 201 && liveCommentEvent.thread?.id === daveC1.json.thread.id, "Signed-in reviewer posts comments synced to Postgres and broadcast live over WS");
+
+// Non-editor cannot spoof an agent reply.
+const daveAgentSpoof = await call(`/api/boards/${pBoardId}/comments/${daveC1.json.thread.id}/reply`, {
+  token: dave,
+  body: { text: "Fake agent", agent: { key: "claude", name: "Claude Code" } },
+});
+check(daveAgentSpoof.status === 403, "Non-editor cannot post agent replies");
+
+// Owner CAN post an agent reply, and comment author CAN resolve their own thread.
+const carolAgentReply = await call(`/api/boards/${pBoardId}/comments/${daveC1.json.thread.id}/reply`, {
+  token: carol,
+  body: { text: "Increased headline to 56px and boosted CTA contrast.", agent: { key: "claude:1", name: "Claude Code", kind: "claude" } },
+});
+const daveResolve = await call(`/api/boards/${pBoardId}/comments/${daveC1.json.thread.id}`, { method: "PATCH", token: dave, body: { resolved: true } });
+check(carolAgentReply.status === 201 && carolAgentReply.json.message.authorKind === "agent" && daveResolve.status === 200 && Boolean(daveResolve.json.thread.resolved), "Editor posts agent reply and comment author resolves their own thread");
+
+// Bundled Resend email digest sent to offline owner Carol (both of Dave's messages bundled into 1 email).
+await new Promise((r) => setTimeout(r, 140));
+const carolDigest = outbox.slice(outboxBefore).filter((m) => m.to === "carol@example.com");
+check(carolDigest.length === 1 && /2 comments on Carol Portfolio/.test(carolDigest[0].subject) && carolDigest[0].text.includes("headline bigger") && carolDigest[0].text.includes("button contrast"), `Offline owner receives 1 bundled Resend digest (${carolDigest[0]?.subject})`);
+daveWs.ws.close();
+
+// Pro-to-Pro per-board co-editing (no double-billing; Free invitee prompted to upgrade).
+const inviteDave = await call(`/api/boards/${pBoardId}/collaborators`, { token: carol, body: { email: "dave@example.com" } });
+const daveAsFreeCollab = await call(`/api/boards/${pBoardId}`, { token: dave });
+check(inviteDave.status === 201 && inviteDave.json.canEditNow === false && daveAsFreeCollab.json.access.canEdit === false && daveAsFreeCollab.json.access.upgradeRequiredForEdit === true, "Free collaborator invited to a Pro personal board is prompted to upgrade to edit");
+
+await setUserPlan(server.pool, daveId, "pro");
+const daveAsProCollab = await call(`/api/boards/${pBoardId}`, { token: dave });
+const daveDash = await call("/api/boards", { token: dave });
+check(daveAsProCollab.json.access.canEdit === true && daveAsProCollab.json.access.role === "editor" && daveDash.json.sharedWithMe?.some((b: any) => b.id === pBoardId), "Once Dave upgrades to Pro, Pro-to-Pro co-editing activates immediately with no Team required");
+
+// @human mentions: /api/boards/:id/people lists board humans & @mention triggers targeted mention email.
+const peopleRes = await call(`/api/boards/${pBoardId}/people`, { token: carol });
+check(
+  peopleRes.status === 200 &&
+    peopleRes.json.people?.some((p: any) => p.id === carolId) &&
+    peopleRes.json.people?.some((p: any) => p.id === daveId),
+  "Board /people endpoint lists owner & collaborators for @human mentions",
+);
+const mentionOutboxBefore = outbox.length;
+const mentionPost = await call(`/api/boards/${pBoardId}/comments`, {
+  token: carol,
+  body: {
+    anchor: { page: "p1", artboard: "a1", layer: "a1", names: { a1: "Hero" } },
+    text: "@dave@example.com can you double-check the spacing here?",
+    mentions: [daveId],
+  },
+});
+await new Promise((r) => setTimeout(r, 140));
+const daveMentionMail = outbox.slice(mentionOutboxBefore).filter((m) => m.to === "dave@example.com");
+check(
+  mentionPost.status === 201 &&
+    mentionPost.json.message?.mentions?.includes(daveId) &&
+    daveMentionMail.length === 1 &&
+    /mentioned you on Carol Portfolio/i.test(daveMentionMail[0].subject),
+  `@human mention persists userId and sends targeted mention email (${daveMentionMail[0]?.subject})`,
+);
 
 await server.close();
 mockUpstream.close();

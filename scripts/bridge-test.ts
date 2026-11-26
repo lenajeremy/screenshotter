@@ -1,0 +1,338 @@
+#!/usr/bin/env tsx
+/**
+ * End-to-end verification of Phase 1's Zero-Agentman Singleton WebSocket Agent Bridge
+ * and human-first comments:
+ *   1. Studio writes its library + port into studio.json and attaches /agent-bridge.
+ *   2. Real MCP stdio child (Claude Code) declares experimental["claude/channel"],
+ *      auto-connects its singleton WS, and remains strictly idempotent across repeated
+ *      board_connect & board_* tool calls (never > 1 connection per process).
+ *   3. Human-first comment posts immediately without Agentman, then dispatches over WS
+ *      and wakes Claude Code via `notifications/claude/channel`.
+ *   4. Killing the MCP process immediately tears down the WS connection (process-bound).
+ *   5. Non-channel MCP child (Codex) receives comments instantly via `board_wait_comments`.
+ */
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+const tmp = mkdtempSync(path.join(os.tmpdir(), "glassine-bridge-test-"));
+const studioFile = path.join(tmp, "studio.json");
+process.env.SCREENSHOTTER_OUTPUT_DIR = tmp;
+process.env.SCREENSHOTTER_STUDIO_FILE = studioFile;
+process.env.SCREENSHOTTER_NO_ACCOUNT = "1";
+
+const { startStudio } = await import("../src/studio/server.js");
+const { createBoard, changeBoard } = await import("../src/board/store.js");
+
+let failed = 0;
+const check = (ok: unknown, what: string) => {
+  console.log(`${ok ? "PASS" : "FAIL"} ${what}`);
+  if (!ok) failed++;
+};
+
+const studio = await startStudio(0, false);
+const port = (studio.address() as AddressInfo).port;
+const base = `http://127.0.0.1:${port}`;
+
+const note = JSON.parse(readFileSync(studioFile, "utf8")) as { folder: string; port: number };
+check(note.port === port && path.resolve(note.folder) === path.resolve(tmp), `Studio writes folder & bridge port (${port}) to studio.json`);
+
+// Seed a board with one artboard so comments can anchor to it.
+const board = createBoard("Bridge Test Board", "studio");
+changeBoard(
+  board.id,
+  [
+    {
+      op: "add",
+      page: board.pages[0].id,
+      parent: null,
+      ids: ["hero1"],
+      nodes: {
+        hero1: { id: "hero1", type: "frame", name: "Hero", parent: null, children: [], style: { width: "1200px", height: "800px", left: "0px", top: "0px" } },
+      },
+    },
+  ],
+  "studio",
+);
+
+async function api(p: string, body?: unknown) {
+  const r = await fetch(base + p, {
+    method: body !== undefined ? "POST" : "GET",
+    headers: body !== undefined ? { "Content-Type": "application/json", "X-Screenshotter": "studio" } : {},
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  return { status: r.status, json: await r.json() };
+}
+
+class McpHarness {
+  proc: ChildProcessWithoutNullStreams;
+  private seq = 1;
+  private buf = "";
+  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  notifications: Array<{ method: string; params?: any }> = [];
+  private notifWaiters: Array<{ test: (n: any) => boolean; resolve: (n: any) => void }> = [];
+
+  constructor(envExtra: Record<string, string> = {}) {
+    this.proc = spawn(process.execPath, [path.resolve("dist/index.js")], {
+      env: {
+        ...process.env,
+        SCREENSHOTTER_OUTPUT_DIR: tmp,
+        SCREENSHOTTER_STUDIO_FILE: studioFile,
+        SCREENSHOTTER_NO_ACCOUNT: "1",
+        ...envExtra,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.proc.stdout.setEncoding("utf8");
+    this.proc.stdout.on("data", (chunk: string) => {
+      this.buf += chunk;
+      for (let i = this.buf.indexOf("\n"); i >= 0; i = this.buf.indexOf("\n")) {
+        const line = this.buf.slice(0, i).trim();
+        this.buf = this.buf.slice(i + 1);
+        if (!line) continue;
+        let msg: any;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (typeof msg.id === "number" && this.pending.has(msg.id)) {
+          const p = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          else p.resolve(msg.result);
+        } else if (typeof msg.method === "string") {
+          this.notifications.push(msg);
+          for (const w of this.notifWaiters.splice(0)) {
+            if (w.test(msg)) w.resolve(msg);
+            else this.notifWaiters.push(w);
+          }
+        }
+      }
+    });
+  }
+
+  request(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    const id = this.seq++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
+
+  notify(method: string, params: Record<string, unknown> = {}) {
+    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  }
+
+  waitNotification(test: (n: any) => boolean, ms = 5000): Promise<any> {
+    const hit = this.notifications.find(test);
+    if (hit) return Promise.resolve(hit);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for MCP notification")), ms);
+      this.notifWaiters.push({
+        test,
+        resolve: (n) => {
+          clearTimeout(timer);
+          resolve(n);
+        },
+      });
+    });
+  }
+
+  async init(name: string, version = "2.1.80") {
+    const res = await this.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name, version },
+    });
+    this.notify("notifications/initialized", {});
+    return res;
+  }
+
+  async callTool(name: string, args: Record<string, unknown> = {}) {
+    const res = await this.request("tools/call", { name, arguments: args });
+    const txt = res?.content?.[0]?.text ?? "";
+    try {
+      return JSON.parse(txt);
+    } catch {
+      return txt;
+    }
+  }
+
+  kill() {
+    this.proc.kill("SIGKILL");
+  }
+}
+
+async function waitFor(fn: () => Promise<boolean>, ms = 4000): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < ms) {
+    if (await fn()) return true;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  return false;
+}
+
+// 1. Two Claude Code MCP processes simultaneously: distinct unique names, experimental claude/channel, idempotency, push-wake.
+const claude = new McpHarness();
+const initRes = await claude.init("claude-code", "2.1.80");
+check(Boolean(initRes?.capabilities?.experimental?.["claude/channel"]), "MCP server advertises experimental claude/channel push-wake capability");
+
+const autoConnected = await waitFor(async () => {
+  const r = await api("/api/agents-connected");
+  return r.json.agents?.some((a: any) => a.bridge && a.connectionId === `bridge:${claude.proc.pid}`);
+});
+check(autoConnected, "Claude Code MCP process auto-connects its singleton WS bridge on initialize");
+
+// Repeated board_connect + board_read must remain strictly 1 connection for this PID.
+const c1 = await claude.callTool("board_connect", { board: board.id });
+const c2 = await claude.callTool("board_connect", { board: board.id });
+await claude.callTool("board_read", { board: board.id, what: "overview" });
+const connectedList = (await api("/api/agents-connected")).json.agents.filter((a: any) => a.bridge);
+check(
+  c1.connected === true && c2.connectionId === c1.connectionId && c1.wakeMode === "channel" && connectedList.length === 1 && c1.name === "Amber",
+  `Idempotent singleton bridge keeps 1 connection (${c1.connectionId}) with clean codename "${c1.name}" (not generic "Claude Code" or UUID)`,
+);
+
+// Second simultaneous Claude Code process gets its own distinct codename ("Cedar"), never colliding with the first!
+const claude2 = new McpHarness();
+await claude2.init("claude-code", "2.1.80");
+const cSecond = await claude2.callTool("board_connect", { board: board.id });
+const twoConnected = (await api("/api/agents-connected")).json.agents.filter((a: any) => a.bridge);
+check(
+  twoConnected.length === 2 && cSecond.name === "Cedar" && cSecond.name !== c1.name,
+  `Second simultaneous Claude Code gets its own unique codename ("${cSecond.name}" != "${c1.name}")`,
+);
+
+// Explicit rename via board_connect({ name }) updates the agent's live name cleanly.
+const cNamed = await claude2.callTool("board_connect", { board: board.id, name: "hero-designer" });
+check(cNamed.name === "hero-designer", `board_connect({ name }) sets agent's live name to "${cNamed.name}"`);
+
+// Inline Studio rename via POST /api/bridge/rename updates Studio AND pushes the new name to the MCP process.
+const renamed = await api("/api/bridge/rename", { connectionId: c1.connectionId, name: "pricing-ui", boardId: board.id });
+await new Promise((r) => setTimeout(r, 150));
+const c1AfterRename = await claude.callTool("board_connect", { board: board.id });
+check(
+  renamed.status === 200 && renamed.json.agent?.name === "pricing-ui" && c1AfterRename.name === "pricing-ui",
+  `Studio rename updates both Studio and MCP process identity to "${c1AfterRename.name}"`,
+);
+
+// 2. Human-first comment posts immediately with zero Agentman.
+const humanPost = await api("/api/board/comment", {
+  do: "new",
+  id: board.id,
+  anchor: { layer: "hero1", at: { x: 0.5, y: 0.5 } },
+  text: "Make the hero headline 64px and add more top padding.",
+});
+check(humanPost.status === 200 && humanPost.json.thread?.id && !humanPost.json.thread.messages[0].pending, "Human-first comment posts immediately without requiring an agent or Agentman");
+
+// 3. Dispatch comment to our own live Claude Code agent -> instant notifications/claude/channel wake (ONLY to that agent)!
+const wakePromise = claude.waitNotification((n) => n.method === "notifications/claude/channel");
+const disp = await api("/api/board/comment", {
+  do: "dispatch",
+  id: board.id,
+  threads: [humanPost.json.thread.id],
+  to: [c1.connectionId],
+});
+const notif = await wakePromise;
+check(
+  disp.status === 200 &&
+    notif?.params?.meta?.board === board.id &&
+    String(notif?.params?.content ?? "").includes("Make the hero headline 64px") &&
+    claude2.notifications.filter((n) => n.method === "notifications/claude/channel").length === 0,
+  "Dispatching a comment wakes ONLY the targeted Claude Code agent over its singleton WS via notifications/claude/channel",
+);
+
+// Wait briefly for delivery receipt to persist on the message.
+const receiptOk = await waitFor(async () => {
+  const c = (await api(`/api/board/comments?id=${board.id}`)).json;
+  const msg = c.threads?.[0]?.messages?.[0];
+  return msg?.delivery?.[c1.connectionId]?.status === "delivered" && msg?.delivery?.[c1.connectionId]?.via === "channel";
+});
+check(receiptOk, "Studio records delivered (via: channel) receipt on the comment");
+
+// Agent replies via board_comment using its renamed name ("pricing-ui").
+const replyRes = await claude.callTool("board_comment", {
+  board: board.id,
+  comment: humanPost.json.thread.id,
+  reply: "Updated hero headline to 64px with extra padding.",
+});
+const afterReply = (await api(`/api/board/comments?id=${board.id}`)).json;
+check(
+  replyRes.messages === 2 && afterReply.threads?.[0]?.messages?.[1]?.authorName === "pricing-ui" && afterReply.threads?.[0]?.messages?.[1]?.agentKind === "claude",
+  "Claude Code replies directly into the thread under its individual agent name (pricing-ui)",
+);
+
+// 4. Killing agent #1 removes ONLY agent #1 and NEVER reroutes its dispatches to agent #2 (even though both are Claude Code).
+claude.kill();
+const claude1Gone = await waitFor(async () => {
+  const r = await api("/api/agents-connected");
+  return r.json.agents.filter((a: any) => a.bridge).length === 1 && r.json.agents[0].connectionId === cSecond.connectionId;
+});
+check(claude1Gone, "Killing agent #1 immediately removes it while keeping agent #2 connected");
+
+const staleDispatch = await api("/api/board/comment", {
+  do: "dispatch",
+  id: board.id,
+  threads: [humanPost.json.thread.id],
+  to: [c1.connectionId],
+});
+check(
+  staleDispatch.status >= 400 && claude2.notifications.filter((n) => n.method === "notifications/claude/channel").length === 0,
+  "Disconnected agent #1 cannot be dispatched to and never silently reroutes to sibling Claude Code agent #2",
+);
+
+claude2.kill();
+const claudeGone = await waitFor(async () => {
+  const r = await api("/api/agents-connected");
+  return r.json.agents.filter((a: any) => a.bridge).length === 0;
+});
+const afterKillAgents = (await api(`/api/board/agents?id=${board.id}`)).json;
+check(
+  claudeGone && afterKillAgents.bridge?.length === 0 && afterKillAgents.others?.length === 0,
+  "After all agents disconnect, taggable list is empty (active-connection-only rule)",
+);
+
+// 5. Non-channel agent (Codex) receives comments instantly via board_wait_comments.
+const codex = new McpHarness();
+await codex.init("codex-cli", "1.0.0");
+const codexConnected = await waitFor(async () => {
+  const r = await api("/api/agents-connected");
+  return r.json.agents?.some((a: any) => a.bridge && a.connectionId === `bridge:${codex.proc.pid}`);
+});
+const codexConnId = `bridge:${codex.proc.pid}`;
+check(codexConnected, "Codex MCP process auto-connects its singleton WS bridge");
+
+const waitPromise = codex.callTool("board_wait_comments", { board: board.id, timeoutSeconds: 10 });
+// Wait until Codex transitions to listening state on the bridge.
+await waitFor(async () => {
+  const r = await api("/api/agents-connected");
+  return r.json.agents?.some((a: any) => a.connectionId === codexConnId && a.state === "listening");
+});
+const humanPost2 = await api("/api/board/comment", {
+  do: "new",
+  id: board.id,
+  anchor: { layer: "hero1" },
+  text: "Switch hero background to warm cream.",
+  to: [codexConnId],
+});
+const waited = await waitPromise;
+check(
+  humanPost2.status === 200 && waited?.received?.length === 1 && String(waited.received[0].prompt).includes("Switch hero background to warm cream"),
+  "Codex wakes immediately via board_wait_comments when a comment is dispatched over the WS bridge",
+);
+
+codex.kill();
+const codexGone = await waitFor(async () => (await api("/api/agents-connected")).json.agents.filter((a: any) => a.bridge).length === 0);
+check(codexGone, "Killing Codex immediately removes its WS connection too");
+
+studio.close();
+rmSync(tmp, { recursive: true, force: true });
+if (failed) {
+  console.log(`${failed} failed`);
+  process.exit(1);
+}
+console.log("All passed");
+process.exit(0);

@@ -546,7 +546,13 @@ export function sendLivePresence(patch, { immediate = false } = {}) {
 
 function connectLive(boardId, teamInfo) {
   stopLiveStream();
-  B.live = { teamId: teamInfo?.teamId ?? "", teamName: teamInfo?.teamName ?? "", status: "connecting", you: null };
+  B.live = {
+    teamId: teamInfo?.teamId ?? "",
+    teamName: teamInfo?.teamName ?? "",
+    scope: teamInfo?.scope ?? (teamInfo?.teamId ? "team" : "personal"),
+    status: "connecting",
+    you: null,
+  };
   B.peers = [];
   const es = new EventSource(`/api/cloud/live/stream?board=${encodeURIComponent(boardId)}`);
   liveStream = es;
@@ -560,8 +566,11 @@ function connectLive(boardId, teamInfo) {
     }
     if (m.t === "state" || m.t === "welcome") {
       B.live = {
-        teamId: m.teamId || B.live?.teamId || "",
+        teamId: m.teamId ?? B.live?.teamId ?? "",
         teamName: m.teamName || B.live?.teamName || "",
+        scope: m.scope || B.live?.scope || (m.teamId ? "team" : "personal"),
+        access: m.access ?? B.live?.access,
+        share: m.share ?? B.live?.share,
         status: m.status || "connected",
         you: m.you ?? B.live?.you ?? null,
       };
@@ -574,6 +583,8 @@ function connectLive(boardId, teamInfo) {
         notify(["live", "peers"]);
       }
       if (m.status === "connected" || m.t === "welcome") sendLivePresence({ page: B.page, selection: B.sel }, { immediate: true });
+    } else if (m.t === "comments") {
+      loadComments();
     } else if (m.t === "status") {
       if (B.live) B.live = { ...B.live, status: m.status };
       notify(["live"]);

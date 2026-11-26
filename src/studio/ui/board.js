@@ -239,7 +239,17 @@ function BoardTopbar() {
 /** The left panel's head: the board's name (click to rename) and the team it's in. */
 function BoardHead() {
   const b = useBoard(CANVAS_ONLY);
-  const liveLabel = b.live?.status === "connected" ? (b.live.teamName || "Team") : b.live?.status === "reconnecting" ? "Reconnecting…" : b.live?.status === "offline" ? "Offline" : "Connecting…";
+  const isTeam = Boolean(b.live?.teamId);
+  const liveLabel =
+    b.live?.status === "connected"
+      ? isTeam
+        ? b.live.teamName || "Team"
+        : "Online"
+      : b.live?.status === "reconnecting"
+        ? "Reconnecting…"
+        : b.live?.status === "offline"
+          ? "Offline"
+          : "Connecting…";
   return html`<div class="bd-file-head">
     <input class="scene-name" value=${b.board.name} spellcheck=${false} title="Rename this board"
       onKeyDown=${(e) => {
@@ -254,7 +264,9 @@ function BoardHead() {
         else e.target.value = B.board.name;
       }} />
     ${b.live
-      ? html`<button class="bd-team-pill ${b.live.status}" title="Team board · click for members and invites" onClick=${() => set({ modal: { kind: "teamMembers", teamId: b.live.teamId } })}><i></i>${liveLabel}</button>`
+      ? isTeam
+        ? html`<button class="bd-team-pill ${b.live.status}" title="Team board · click for members and invites" onClick=${() => set({ modal: { kind: "teamMembers", teamId: b.live.teamId } })}><i></i>${liveLabel}</button>`
+        : html`<span class="bd-team-pill ${b.live.status}" title="Online personal board · synced live"><i></i>${liveLabel}</span>`
       : html`<span class="bd-head-sub">${b.id === "scratchpad" ? "A page for each try" : "My boards"}</span>`}
   </div>`;
 }

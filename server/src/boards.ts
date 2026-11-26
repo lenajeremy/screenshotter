@@ -1,7 +1,9 @@
 /**
- * Team boards over HTTP: a team's boards, making one (empty, or a board brought from the Mac),
- * reading one whole, the changes since a revision (to catch up), renaming and deleting, and the
- * pictures they use. Live editing is in live.ts; both check the person is in the board's team.
+ * Online-first Personal & Team boards over HTTP:
+ *   - Personal boards (team_id IS NULL, owner_id set) and Team boards (team_id set)
+ *   - Unified access control (Free / Pro / Team tiers, default-closed share links, Pro-to-Pro co-editing)
+ *   - Board-scoped assets & uploaded WebP LOD bitmaps
+ *   - Published version checkpoints for signed-in link viewers
  */
 import { createHash } from "node:crypto";
 import { Hono, type Context } from "hono";
@@ -9,11 +11,25 @@ import type pg from "pg";
 import { z } from "zod";
 import type { Auth } from "./auth.js";
 import { roleIn } from "./db.js";
+import {
+  AccessError,
+  accessForBoard,
+  assetScopeForBoard,
+  boardOwnerHasPaid,
+  claimPendingCollaboratorInvites,
+  effectivePlan,
+  getUserPlan,
+  hasPaidAccess,
+  loadBoardRow,
+  shareSettingsOf,
+  type BoardRow,
+} from "./entitlements.js";
 import { emptyBoard, newId, type Board } from "./shared/core.js";
 
 /** Largest board accepted whole (a board brought from the Mac with everything in it). */
 export const BOARD_LIMIT = 20 * 1024 * 1024;
 export const ASSET_LIMIT = 25 * 1024 * 1024;
+export const LOD_LIMIT = 4 * 1024 * 1024;
 const ASSET_TYPES = /^(image\/(png|jpeg|webp|gif|svg\+xml|avif)|video\/(mp4|webm|quicktime)|font\/(woff2?|ttf|otf)|application\/(octet-stream|json))$/;
 
 export interface Session {
@@ -35,66 +51,134 @@ export class HttpError extends Error {
   }
 }
 
-export interface BoardRow {
-  id: string;
-  team_id: string;
-  name: string;
-  rev: number;
-  doc: Board;
-  updated_at: Date;
-}
+export type { BoardRow };
 
 export async function loadBoard(pool: pg.Pool, id: string): Promise<BoardRow | null> {
-  const r = await pool.query(`select id, team_id, name, rev, doc, updated_at from boards where id = $1`, [id]);
-  return r.rows[0] ?? null;
+  return loadBoardRow(pool, id);
 }
 
-/** The board, if this person may open it (they're in its team), with their role. */
-export async function boardFor(pool: pg.Pool, userId: string, id: string): Promise<{ board: BoardRow; role: string }> {
-  const board = await loadBoard(pool, id);
-  if (!board) throw new HttpError(404, "There's no such board.");
-  const role = await roleIn(pool, userId, board.team_id);
-  if (!role) throw new HttpError(404, "There's no such board.");
-  return { board, role };
+/** Legacy helper preserved for callers needing a signed-in user's board access. */
+export async function boardFor(pool: pg.Pool, userId: string, id: string): Promise<{ board: BoardRow; role: string; canEdit: boolean }> {
+  const access = await accessForBoard(pool, userId, id);
+  return { board: access.board, role: access.role, canEdit: access.canEdit };
 }
 
 const NewBoard = z.object({ name: z.string().trim().min(1).max(200), board: z.record(z.string(), z.unknown()).optional() });
 
+const SharePatch = z.object({
+  linkEnabled: z.boolean().optional(),
+  allowComments: z.boolean().optional(),
+  allowInspect: z.boolean().optional(),
+  allowExport: z.boolean().optional(),
+});
+
+const InviteCollaborator = z.object({
+  email: z.string().trim().email("Enter a valid email address."),
+  role: z.enum(["editor"]).optional(),
+});
+
+function serializeAccess(a: Awaited<ReturnType<typeof accessForBoard>>) {
+  return {
+    role: a.role,
+    ownerHasPro: a.ownerHasPro,
+    canEdit: a.canEdit,
+    canAdmin: a.canAdmin,
+    canManageShare: a.canManageShare,
+    canComment: a.canComment,
+    canInspect: a.canInspect,
+    canExport: a.canExport,
+    canSeeLiveCursors: a.canSeeLiveCursors,
+    canSeeAllVersions: a.canSeeAllVersions,
+    canSeePublishedVersions: a.canSeePublishedVersions,
+    upgradeRequiredForEdit: a.upgradeRequiredForEdit,
+  };
+}
+
 export function boardRoutes(auth: Auth, pool: pg.Pool) {
-  const app = new Hono<{ Variables: { session: Session } }>();
+  const app = new Hono<{ Variables: { session: Session | null } }>();
 
   app.use("*", async (c, next) => {
     const s = await sessionOf(auth, c.req.raw.headers);
-    if (!s) return c.json({ error: "Sign in first." }, 401);
     c.set("session", s);
     await next();
   });
-  app.onError((e, c) => (e instanceof HttpError ? c.json({ error: e.message }, e.status as 400) : (console.error(e), c.json({ error: "Something went wrong on the server." }, 500))));
 
-  const me = (c: Context<{ Variables: { session: Session } }>) => c.get("session").user;
+  app.onError((e, c) =>
+    e instanceof HttpError || e instanceof AccessError
+      ? c.json({ error: e.message }, e.status as 400)
+      : (console.error(e), c.json({ error: "Something went wrong on the server." }, 500)),
+  );
+
+  const requireUser = (c: Context<{ Variables: { session: Session | null } }>) => {
+    const s = c.get("session");
+    if (!s) throw new HttpError(401, "Sign in first.");
+    return s.user;
+  };
   const member = async (userId: string, teamId: string) => {
     const role = await roleIn(pool, userId, teamId);
     if (!role) throw new HttpError(404, "There's no such team.");
     return role;
   };
 
-  // Who's signed in, and their teams.
+  // Who's signed in, their plan, and their teams.
   app.get("/me", async (c) => {
-    const u = me(c);
-    const teams = await pool.query(`select o.id, o.name, o.slug, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [u.id]);
-    return c.json({ user: u, teams: teams.rows });
+    const u = requireUser(c);
+    await claimPendingCollaboratorInvites(pool, u.id, u.email);
+    const [teams, personalPlan, plan] = await Promise.all([
+      pool.query(`select o.id, o.name, o.slug, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [u.id]),
+      getUserPlan(pool, u.id),
+      effectivePlan(pool, u.id),
+    ]);
+    return c.json({
+      user: { ...u, plan: personalPlan, effectivePlan: plan },
+      plan: personalPlan,
+      effectivePlan: plan,
+      teams: teams.rows,
+    });
   });
 
-  app.get("/teams/:team/boards", async (c) => {
-    await member(me(c).id, c.req.param("team"));
-    const r = await pool.query(`select id, name, rev, updated_at as "updatedAt" from boards where team_id = $1 order by updated_at desc`, [c.req.param("team")]);
-    return c.json({ boards: r.rows });
+  // Online-first dashboard: all Personal boards, boards shared with me, and Team boards.
+  app.get("/boards", async (c) => {
+    const u = requireUser(c);
+    await claimPendingCollaboratorInvites(pool, u.id, u.email);
+    const [personalRes, sharedRes, teamRes] = await Promise.all([
+      pool.query(
+        `select id, name, rev, comment_rev as "commentRev", link_enabled as "linkEnabled", allow_comments as "allowComments",
+                allow_inspect as "allowInspect", allow_export as "allowExport", updated_at as "updatedAt"
+         from boards where team_id is null and owner_id = $1 order by updated_at desc`,
+        [u.id],
+      ),
+      pool.query(
+        `select b.id, b.name, b.rev, b.comment_rev as "commentRev", b.owner_id as "ownerId",
+                u.name as "ownerName", u.email as "ownerEmail", bc.role, b.updated_at as "updatedAt"
+         from board_collaborators bc
+         join boards b on b.id = bc.board_id
+         left join "user" u on u.id = b.owner_id
+         where bc.user_id = $1 and b.team_id is null
+         order by b.updated_at desc`,
+        [u.id],
+      ),
+      pool.query(
+        `select b.id, b.team_id as "teamId", o.name as "teamName", b.name, b.rev, b.comment_rev as "commentRev",
+                b.link_enabled as "linkEnabled", b.allow_comments as "allowComments",
+                b.allow_inspect as "allowInspect", b.allow_export as "allowExport", b.updated_at as "updatedAt"
+         from boards b
+         join member m on m."organizationId" = b.team_id and m."userId" = $1
+         join organization o on o.id = b.team_id
+         order by b.updated_at desc`,
+        [u.id],
+      ),
+    ]);
+    return c.json({
+      personal: personalRes.rows,
+      sharedWithMe: sharedRes.rows,
+      teamBoards: teamRes.rows,
+    });
   });
 
-  // A new team board: empty, or one brought from the Mac (its layers, pages and tokens as they are).
-  app.post("/teams/:team/boards", async (c) => {
-    const team = c.req.param("team");
-    await member(me(c).id, team);
+  // Create a new Personal online-first board (unlimited for Free, Pro & Team).
+  app.post("/boards", async (c) => {
+    const u = requireUser(c);
     const raw = await c.req.text();
     if (raw.length > BOARD_LIMIT) throw new HttpError(413, "That board is too big to bring in whole.");
     const body = NewBoard.safeParse(JSON.parse(raw || "{}"));
@@ -103,20 +187,221 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
     const now = new Date().toISOString();
     const base = emptyBoard(id, body.data.name, now);
     const given = body.data.board as Partial<Board> | undefined;
-    const doc: Board = given ? { ...base, pages: given.pages ?? base.pages, nodes: given.nodes ?? {}, tokens: given.tokens ?? [], fonts: given.fonts ?? [], shaders: given.shaders ?? [], id, name: body.data.name, rev: 0 } : base;
+    const doc: Board = given
+      ? { ...base, pages: given.pages ?? base.pages, nodes: given.nodes ?? {}, tokens: given.tokens ?? [], fonts: given.fonts ?? [], shaders: given.shaders ?? [], id, name: body.data.name, rev: 0 }
+      : base;
     if (given && (!Array.isArray(doc.pages) || typeof doc.nodes !== "object")) throw new HttpError(400, "That isn't a board.");
-    await pool.query(`insert into boards (id, team_id, name, rev, doc, created_by) values ($1, $2, $3, 0, $4, $5)`, [id, team, body.data.name, JSON.stringify(doc), me(c).id]);
-    return c.json({ id, name: body.data.name, rev: 0 }, 201);
+    await pool.query(
+      `insert into boards (id, team_id, owner_id, name, rev, doc, created_by) values ($1, null, $2, $3, 0, $4, $2)`,
+      [id, u.id, body.data.name, JSON.stringify(doc)],
+    );
+    return c.json({ id, ownerId: u.id, teamId: null, name: body.data.name, rev: 0 }, 201);
   });
 
+  app.get("/teams/:team/boards", async (c) => {
+    const u = requireUser(c);
+    await member(u.id, c.req.param("team"));
+    const r = await pool.query(
+      `select id, name, rev, comment_rev as "commentRev", link_enabled as "linkEnabled", updated_at as "updatedAt"
+       from boards where team_id = $1 order by updated_at desc`,
+      [c.req.param("team")],
+    );
+    return c.json({ boards: r.rows });
+  });
+
+  // A new team board: empty, or one brought from the Mac (its layers, pages and tokens as they are).
+  app.post("/teams/:team/boards", async (c) => {
+    const u = requireUser(c);
+    const team = c.req.param("team");
+    await member(u.id, team);
+    const raw = await c.req.text();
+    if (raw.length > BOARD_LIMIT) throw new HttpError(413, "That board is too big to bring in whole.");
+    const body = NewBoard.safeParse(JSON.parse(raw || "{}"));
+    if (!body.success) throw new HttpError(400, "A board needs a name.");
+    const id = newId(12);
+    const now = new Date().toISOString();
+    const base = emptyBoard(id, body.data.name, now);
+    const given = body.data.board as Partial<Board> | undefined;
+    const doc: Board = given
+      ? { ...base, pages: given.pages ?? base.pages, nodes: given.nodes ?? {}, tokens: given.tokens ?? [], fonts: given.fonts ?? [], shaders: given.shaders ?? [], id, name: body.data.name, rev: 0 }
+      : base;
+    if (given && (!Array.isArray(doc.pages) || typeof doc.nodes !== "object")) throw new HttpError(400, "That isn't a board.");
+    await pool.query(
+      `insert into boards (id, team_id, owner_id, name, rev, doc, created_by) values ($1, $2, $3, $4, 0, $5, $3)`,
+      [id, team, u.id, body.data.name, JSON.stringify(doc)],
+    );
+    return c.json({ id, teamId: team, ownerId: u.id, name: body.data.name, rev: 0 }, 201);
+  });
+
+  // Read a board (works signed-in OR anonymously when link_enabled = true).
   app.get("/boards/:id", async (c) => {
-    const { board, role } = await boardFor(pool, me(c).id, c.req.param("id"));
-    return c.json({ id: board.id, teamId: board.team_id, name: board.name, rev: board.rev, role, doc: board.doc });
+    const user = c.get("session")?.user ?? null;
+    const access = await accessForBoard(pool, user?.id ?? null, c.req.param("id"));
+    const b = access.board;
+    return c.json({
+      id: b.id,
+      teamId: b.team_id,
+      ownerId: b.owner_id,
+      name: b.name,
+      rev: b.rev,
+      commentRev: b.comment_rev,
+      role: access.role,
+      access: serializeAccess(access),
+      share: access.share,
+      doc: b.doc,
+    });
+  });
+
+  // Update per-board share settings (default-closed; Pro/Team enforced server-side for comments/inspect/export).
+  app.patch("/boards/:id/share", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canManageShare) throw new HttpError(403, "Only the board owner or team members can change share settings.");
+    const parsed = SharePatch.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new HttpError(400, "Invalid share settings.");
+    const patch = parsed.data;
+    const ownerPaid = await boardOwnerHasPaid(pool, access.board);
+    if (!ownerPaid && (patch.allowComments === true || patch.allowInspect === true || patch.allowExport === true)) {
+      throw new HttpError(403, "Upgrade to Pro to enable comments, inspect, or export on shared links.");
+    }
+    const nextLink = patch.linkEnabled ?? access.board.link_enabled;
+    const nextComments = ownerPaid ? (patch.allowComments ?? access.board.allow_comments) : false;
+    const nextInspect = ownerPaid ? (patch.allowInspect ?? access.board.allow_inspect) : false;
+    const nextExport = ownerPaid ? (patch.allowExport ?? access.board.allow_export) : false;
+    await pool.query(
+      `update boards set link_enabled = $2, allow_comments = $3, allow_inspect = $4, allow_export = $5, updated_at = now() where id = $1`,
+      [access.board.id, nextLink, nextComments, nextInspect, nextExport],
+    );
+    return c.json({
+      id: access.board.id,
+      share: shareSettingsOf(
+        { link_enabled: nextLink, allow_comments: nextComments, allow_inspect: nextInspect, allow_export: nextExport },
+        ownerPaid,
+      ),
+    });
+  });
+
+  // People on this board (for @human mentions in comments): owner, team members, collaborators, and commenters.
+  app.get("/boards/:id/people", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    const b = access.board;
+    const seen = new Map<string, { id: string; name: string; email: string; image?: string | null; role: string }>();
+    const add = (row: any, role: string) => {
+      if (!row?.id || seen.has(row.id)) return;
+      seen.set(row.id, { id: row.id, name: row.name || row.email || "Member", email: row.email || "", image: row.image ?? null, role });
+    };
+    if (b.team_id) {
+      const members = await pool.query(
+        `select u.id, u.name, u.email, u.image, m.role from member m join "user" u on u.id = m."userId" where m."organizationId" = $1 order by u.name asc`,
+        [b.team_id],
+      );
+      for (const r of members.rows) add(r, r.role || "member");
+    } else {
+      if (b.owner_id) {
+        const ow = await pool.query(`select id, name, email, image from "user" where id = $1 limit 1`, [b.owner_id]);
+        if (ow.rows[0]) add(ow.rows[0], "owner");
+      }
+      const collabs = await pool.query(
+        `select u.id, u.name, u.email, u.image, bc.role from board_collaborators bc join "user" u on u.id = bc.user_id where bc.board_id = $1 order by u.name asc`,
+        [b.id],
+      );
+      for (const r of collabs.rows) add(r, r.role || "editor");
+    }
+    const commenters = await pool.query(
+      `select distinct u.id, u.name, u.email, u.image
+       from board_comment_messages m join "user" u on u.id = m.author_user_id
+       where m.board_id = $1 and m.author_kind = 'user'`,
+      [b.id],
+    );
+    for (const r of commenters.rows) add(r, "commenter");
+    return c.json({ people: [...seen.values()] });
+  });
+
+  // Per-board collaborators on Personal boards (Pro-to-Pro co-editing without double-billing).
+  app.get("/boards/:id/collaborators", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only board editors can view collaborators.");
+    const [collabs, invites] = await Promise.all([
+      pool.query(
+        `select bc.user_id as "userId", bc.role, bc.created_at as "createdAt", u.name, u.email, u.image, coalesce(up.plan, 'free') as plan
+         from board_collaborators bc
+         join "user" u on u.id = bc.user_id
+         left join user_plans up on up.user_id = bc.user_id
+         where bc.board_id = $1
+         order by bc.created_at asc`,
+        [access.board.id],
+      ),
+      pool.query(
+        `select id, email, role, created_at as "createdAt" from board_collaborator_invites where board_id = $1 order by created_at asc`,
+        [access.board.id],
+      ),
+    ]);
+    const members = await Promise.all(
+      collabs.rows.map(async (r) => ({
+        userId: r.userId,
+        role: r.role,
+        createdAt: r.createdAt,
+        hasPaidAccess: await hasPaidAccess(pool, r.userId),
+        user: { id: r.userId, name: r.name, email: r.email, image: r.image },
+      })),
+    );
+    return c.json({ collaborators: members, invitations: invites.rows });
+  });
+
+  app.post("/boards/:id/collaborators", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (access.board.team_id) throw new HttpError(400, "Invite people through the team for team boards.");
+    if (!access.canAdmin) throw new HttpError(403, "Only the board owner can invite collaborators.");
+    if (!access.ownerHasPro) throw new HttpError(403, "Upgrade to Pro to invite co-editors to a personal board.");
+    const parsed = InviteCollaborator.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) throw new HttpError(400, parsed.error.issues[0]?.message || "Invalid email.");
+    const email = parsed.data.email.toLowerCase();
+    if (email === u.email.toLowerCase()) throw new HttpError(400, "You already own this board.");
+
+    const existingUser = (await pool.query(`select id, name, email, image from "user" where lower(email) = $1 limit 1`, [email])).rows[0];
+    if (existingUser) {
+      await pool.query(
+        `insert into board_collaborators (board_id, user_id, role, invited_by) values ($1, $2, 'editor', $3)
+         on conflict (board_id, user_id) do update set role = 'editor'`,
+        [access.board.id, existingUser.id, u.id],
+      );
+      const canEditNow = await hasPaidAccess(pool, existingUser.id);
+      return c.json(
+        {
+          status: "added",
+          canEditNow,
+          collaborator: { userId: existingUser.id, role: "editor", hasPaidAccess: canEditNow, user: existingUser },
+        },
+        201,
+      );
+    }
+    const inviteId = newId(12);
+    await pool.query(
+      `insert into board_collaborator_invites (id, board_id, email, role, invited_by) values ($1, $2, $3, 'editor', $4)
+       on conflict (board_id, email) do nothing`,
+      [inviteId, access.board.id, email, u.id],
+    );
+    return c.json({ status: "invited", invitation: { id: inviteId, email, role: "editor" } }, 201);
+  });
+
+  app.delete("/boards/:id/collaborators/:target", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    const target = c.req.param("target");
+    if (!access.canAdmin && target !== u.id) throw new HttpError(403, "Only the board owner can remove collaborators.");
+    await pool.query(`delete from board_collaborators where board_id = $1 and user_id = $2`, [access.board.id, target]);
+    await pool.query(`delete from board_collaborator_invites where board_id = $1 and id = $2`, [access.board.id, target]);
+    return c.json({ removed: target });
   });
 
   // The changes after a revision, to catch up (or 410 when too far behind: open the board whole).
   app.get("/boards/:id/changes", async (c) => {
-    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    const board = access.board;
     const since = Number(c.req.query("since") ?? NaN);
     if (!Number.isInteger(since) || since < 0 || since > board.rev) throw new HttpError(400, "since must be a revision of this board.");
     const r = await pool.query(`select rev, ops, by_user as "by", by_agent as agent from board_changes where board_id = $1 and rev > $2 order by rev`, [board.id, since]);
@@ -125,26 +410,75 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
   });
 
   app.patch("/boards/:id", async (c) => {
-    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only editors can rename this board.");
     const name = z.object({ name: z.string().trim().min(1).max(200) }).safeParse(await c.req.json().catch(() => ({})));
     if (!name.success) throw new HttpError(400, "A board needs a name.");
-    await pool.query(`update boards set name = $2, updated_at = now() where id = $1`, [board.id, name.data.name]);
-    return c.json({ id: board.id, name: name.data.name });
+    await pool.query(`update boards set name = $2, updated_at = now() where id = $1`, [access.board.id, name.data.name]);
+    return c.json({ id: access.board.id, name: name.data.name });
   });
 
-  // Deleting a team board: its team's owners and admins, or whoever made it.
+  // Deleting a board: personal owner, or on team boards its team's owners/admins or whoever made it.
   app.delete("/boards/:id", async (c) => {
-    const { board, role } = await boardFor(pool, me(c).id, c.req.param("id"));
-    const made = await pool.query(`select created_by from boards where id = $1`, [board.id]);
-    if (role !== "owner" && role !== "admin" && made.rows[0]?.created_by !== me(c).id) throw new HttpError(403, "Only the team's owners and admins, or whoever made it, can delete a board.");
-    await pool.query(`delete from boards where id = $1`, [board.id]);
-    return c.json({ deleted: board.id });
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    const b = access.board;
+    if (b.team_id) {
+      if (access.role !== "owner" && access.role !== "admin" && b.created_by !== u.id) {
+        throw new HttpError(403, "Only the team's owners and admins, or whoever made it, can delete a board.");
+      }
+    } else if (b.owner_id !== u.id) {
+      throw new HttpError(403, "Only the board owner can delete this board.");
+    }
+    await pool.query(`delete from boards where id = $1`, [b.id]);
+    return c.json({ deleted: b.id });
   });
 
-  // Pictures: kept once per team by their contents, read by anyone in the team.
+  // Board-scoped asset upload & download (works for Personal boards, Team boards, AND shared-link viewers).
+  app.post("/boards/:id/assets", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only editors can upload assets to this board.");
+    const mime = (c.req.header("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (!ASSET_TYPES.test(mime)) throw new HttpError(415, "That kind of file can't be kept on a board.");
+    const bytes = Buffer.from(await c.req.arrayBuffer());
+    if (!bytes.length) throw new HttpError(400, "That file is empty.");
+    if (bytes.length > ASSET_LIMIT) throw new HttpError(413, "That file is larger than 25 MB.");
+    const hash = createHash("sha1").update(bytes).digest("hex");
+    const scope = assetScopeForBoard(access.board);
+    await pool.query(`insert into assets (team_id, hash, mime, size, bytes) values ($1, $2, $3, $4, $5) on conflict do nothing`, [scope, hash, mime, bytes.length, bytes]);
+    return c.json({ hash, url: `/api/boards/${access.board.id}/assets/${hash}`, size: bytes.length }, 201);
+  });
+
+  app.get("/boards/:id/assets/:hash", async (c) => {
+    const user = c.get("session")?.user ?? null;
+    const access = await accessForBoard(pool, user?.id ?? null, c.req.param("id"));
+    const hash = c.req.param("hash");
+    if (!/^[a-f0-9]{16,64}$/i.test(hash)) throw new HttpError(400, "Invalid asset hash.");
+    // Prevent non-editors from probing hashes from unrelated boards under the same owner/team scope.
+    if (!access.canEdit) {
+      const referenced = JSON.stringify(access.board.doc).includes(hash);
+      if (!referenced) {
+        let inPublished = false;
+        if (access.canSeePublishedVersions) {
+          const pv = await pool.query(`select 1 from board_versions where board_id = $1 and published = true and doc::text like $2 limit 1`, [access.board.id, `%${hash}%`]);
+          inPublished = pv.rows.length > 0;
+        }
+        if (!inPublished) throw new HttpError(404, "There's no such file.");
+      }
+    }
+    const scope = assetScopeForBoard(access.board);
+    const r = await pool.query(`select mime, bytes from assets where team_id = $1 and hash = $2`, [scope, hash]);
+    if (!r.rows[0]) throw new HttpError(404, "There's no such file.");
+    return new Response(r.rows[0].bytes, { headers: { "Content-Type": r.rows[0].mime, "Cache-Control": "private, max-age=31536000, immutable" } });
+  });
+
+  // Legacy team-scoped asset endpoints (kept for backwards compatibility with existing boards/clients).
   app.post("/teams/:team/assets", async (c) => {
+    const u = requireUser(c);
     const team = c.req.param("team");
-    await member(me(c).id, team);
+    await member(u.id, team);
     const mime = (c.req.header("content-type") ?? "").split(";")[0].trim().toLowerCase();
     if (!ASSET_TYPES.test(mime)) throw new HttpError(415, "That kind of file can't be kept on a board.");
     const bytes = Buffer.from(await c.req.arrayBuffer());
@@ -156,81 +490,162 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
   });
 
   app.get("/assets/:team/:hash", async (c) => {
+    const u = requireUser(c);
     const team = c.req.param("team");
-    await member(me(c).id, team);
+    await member(u.id, team);
     const r = await pool.query(`select mime, bytes from assets where team_id = $1 and hash = $2`, [team, c.req.param("hash")]);
     if (!r.rows[0]) throw new HttpError(404, "There's no such file.");
     return new Response(r.rows[0].bytes, { headers: { "Content-Type": r.rows[0].mime, "Cache-Control": "private, max-age=31536000, immutable" } });
   });
 
-  // Version history for team boards: named checkpoints, previews, and non-destructive restores.
-  app.get("/boards/:id/versions", async (c) => {
-    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
-    const r = await pool.query(
-      `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", created_at as "createdAt" from board_versions where board_id = $1 order by created_at desc limit 120`,
-      [board.id],
+  // Uploaded WebP LOD bitmaps so browser viewers get 60fps zoomed-out rendering on large boards.
+  app.put("/boards/:id/lods/:artboardId/:tier", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only editors can upload LOD snapshots.");
+    const artboardId = c.req.param("artboardId");
+    const tier = c.req.param("tier");
+    if (!/^[a-z0-9_-]{1,64}$/i.test(artboardId) || !/^(256|768|low|high)$/.test(tier)) {
+      throw new HttpError(400, "Invalid LOD parameters.");
+    }
+    const mime = (c.req.header("content-type") ?? "image/webp").split(";")[0].trim().toLowerCase();
+    if (!/^image\/(webp|png|jpeg)$/.test(mime)) throw new HttpError(415, "LOD snapshots must be WebP, PNG, or JPEG.");
+    const bytes = Buffer.from(await c.req.arrayBuffer());
+    if (!bytes.length || bytes.length > LOD_LIMIT) throw new HttpError(413, "Invalid LOD snapshot size.");
+    const rev = Number(c.req.query("rev") ?? access.board.rev) || access.board.rev;
+    await pool.query(
+      `insert into board_lods (board_id, artboard_id, tier, rev, mime, bytes, updated_at)
+       values ($1, $2, $3, $4, $5, $6, now())
+       on conflict (board_id, artboard_id, tier) do update
+       set rev = excluded.rev, mime = excluded.mime, bytes = excluded.bytes, updated_at = now()`,
+      [access.board.id, artboardId, tier, rev, mime, bytes],
     );
-    return c.json({ versions: r.rows, currentRev: board.rev });
+    return c.json({ ok: true, rev, size: bytes.length });
+  });
+
+  app.get("/boards/:id/lods/:artboardId/:tier", async (c) => {
+    const user = c.get("session")?.user ?? null;
+    const access = await accessForBoard(pool, user?.id ?? null, c.req.param("id"));
+    const r = await pool.query(
+      `select mime, bytes, rev from board_lods where board_id = $1 and artboard_id = $2 and tier = $3`,
+      [access.board.id, c.req.param("artboardId"), c.req.param("tier")],
+    );
+    if (!r.rows[0]) throw new HttpError(404, "No LOD snapshot yet.");
+    return new Response(r.rows[0].bytes, {
+      headers: {
+        "Content-Type": r.rows[0].mime,
+        "Cache-Control": "private, max-age=300",
+        "X-Board-Rev": String(r.rows[0].rev),
+      },
+    });
+  });
+
+  // Version history: editors see all versions; signed-in non-editor viewers see ONLY published versions (Pro/Team);
+  // anonymous visitors cannot view version history.
+  app.get("/boards/:id/versions", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canSeeAllVersions && !access.canSeePublishedVersions) {
+      throw new HttpError(403, "Version history isn't available on this board.");
+    }
+    const sql = access.canSeeAllVersions
+      ? `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", published, created_at as "createdAt"
+         from board_versions where board_id = $1 order by created_at desc limit 120`
+      : `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", published, created_at as "createdAt"
+         from board_versions where board_id = $1 and published = true order by created_at desc limit 120`;
+    const r = await pool.query(sql, [access.board.id]);
+    return c.json({ versions: r.rows, currentRev: access.board.rev });
   });
 
   app.post("/boards/:id/versions", async (c) => {
-    const u = me(c);
-    const { board } = await boardFor(pool, u.id, c.req.param("id"));
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only editors can save versions.");
     const body = z
       .object({
         kind: z.enum(["manual", "auto", "agent"]).optional(),
         label: z.string().trim().max(160).optional(),
         note: z.string().trim().max(1000).optional(),
         agent: z.string().max(40).optional(),
+        published: z.boolean().optional(),
       })
       .safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) throw new HttpError(400, "Invalid version metadata.");
+    if (body.data.published && !access.ownerHasPro) {
+      throw new HttpError(403, "Publishing version milestones requires a Pro or Team plan.");
+    }
     const vid = newId(12);
     const kind = body.data.kind ?? "manual";
+    const published = Boolean(body.data.published && access.ownerHasPro);
     const r = await pool.query(
-      `insert into board_versions (id, board_id, rev, kind, label, note, by_user, by_name, by_agent, doc)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       returning id, rev, kind, label, note, by_name as "by", by_agent as "agent", created_at as "createdAt"`,
-      [vid, board.id, board.rev, kind, body.data.label || null, body.data.note || null, u.id, u.name || u.email, body.data.agent || null, JSON.stringify(board.doc)],
+      `insert into board_versions (id, board_id, rev, kind, label, note, by_user, by_name, by_agent, published, doc)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       returning id, rev, kind, label, note, by_name as "by", by_agent as "agent", published, created_at as "createdAt"`,
+      [vid, access.board.id, access.board.rev, kind, body.data.label || null, body.data.note || null, u.id, u.name || u.email, body.data.agent || null, published, JSON.stringify(access.board.doc)],
     );
     return c.json({ entry: r.rows[0] }, 201);
   });
 
   app.get("/boards/:id/versions/:vid", async (c) => {
-    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canSeeAllVersions && !access.canSeePublishedVersions) {
+      throw new HttpError(403, "Version history isn't available on this board.");
+    }
     const r = await pool.query(
-      `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", created_at as "createdAt", doc from board_versions where board_id = $1 and id = $2`,
-      [board.id, c.req.param("vid")],
+      `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", published, created_at as "createdAt", doc
+       from board_versions where board_id = $1 and id = $2`,
+      [access.board.id, c.req.param("vid")],
     );
     if (!r.rows[0]) throw new HttpError(404, "That version doesn't exist.");
+    if (!access.canSeeAllVersions && !r.rows[0].published) throw new HttpError(404, "That version doesn't exist.");
     const { doc, ...entry } = r.rows[0];
     return c.json({ entry, board: doc });
   });
 
   app.patch("/boards/:id/versions/:vid", async (c) => {
-    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
-    const body = z.object({ label: z.string().trim().max(160).optional(), note: z.string().trim().max(1000).optional() }).safeParse(await c.req.json().catch(() => ({})));
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only editors can update versions.");
+    const body = z
+      .object({
+        label: z.string().trim().max(160).optional(),
+        note: z.string().trim().max(1000).optional(),
+        published: z.boolean().optional(),
+      })
+      .safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) throw new HttpError(400, "Invalid version update.");
+    if (body.data.published === true && !access.ownerHasPro) {
+      throw new HttpError(403, "Publishing version milestones requires a Pro or Team plan.");
+    }
     const r = await pool.query(
-      `update board_versions set label = coalesce($3, label), note = coalesce($4, note), kind = case when kind = 'auto' then 'manual' else kind end
+      `update board_versions
+       set label = coalesce($3, label),
+           note = coalesce($4, note),
+           published = coalesce($5, published),
+           kind = case when kind = 'auto' then 'manual' else kind end
        where board_id = $1 and id = $2
-       returning id, rev, kind, label, note, by_name as "by", by_agent as "agent", created_at as "createdAt"`,
-      [board.id, c.req.param("vid"), body.data.label ?? null, body.data.note ?? null],
+       returning id, rev, kind, label, note, by_name as "by", by_agent as "agent", published, created_at as "createdAt"`,
+      [access.board.id, c.req.param("vid"), body.data.label ?? null, body.data.note ?? null, body.data.published ?? null],
     );
     if (!r.rows[0]) throw new HttpError(404, "That version doesn't exist.");
     return c.json({ entry: r.rows[0] });
   });
 
   app.delete("/boards/:id/versions/:vid", async (c) => {
-    const { board } = await boardFor(pool, me(c).id, c.req.param("id"));
-    const r = await pool.query(`delete from board_versions where board_id = $1 and id = $2 returning id`, [board.id, c.req.param("vid")]);
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only editors can delete versions.");
+    const r = await pool.query(`delete from board_versions where board_id = $1 and id = $2 returning id`, [access.board.id, c.req.param("vid")]);
     if (!r.rows[0]) throw new HttpError(404, "That version doesn't exist.");
     return c.json({ deleted: r.rows[0].id });
   });
 
   app.post("/boards/:id/versions/:vid/restore", async (c) => {
-    const u = me(c);
-    const { board } = await boardFor(pool, u.id, c.req.param("id"));
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only editors can restore versions.");
+    const board = access.board;
     const vr = await pool.query(`select id, label, rev, doc from board_versions where board_id = $1 and id = $2`, [board.id, c.req.param("vid")]);
     if (!vr.rows[0]) throw new HttpError(404, "That version doesn't exist.");
     const snap = vr.rows[0].doc as Board;

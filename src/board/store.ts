@@ -22,7 +22,9 @@ export const validBoardId = (id: unknown): id is string => typeof id === "string
 
 export interface SyncMeta {
   boardId: string;
-  teamId: string;
+  teamId: string | null;
+  ownerId?: string | null;
+  scope?: "personal" | "team";
   teamName?: string;
   serverUrl: string;
   syncedRev: number;
@@ -33,7 +35,9 @@ export function getSyncMeta(id: string): SyncMeta | null {
   try {
     const raw = readFileSync(syncMetaFile(id), "utf8");
     const m = JSON.parse(raw) as SyncMeta;
-    return m && typeof m.boardId === "string" && typeof m.teamId === "string" ? m : null;
+    if (!m || typeof m.boardId !== "string") return null;
+    const teamId = typeof m.teamId === "string" && m.teamId ? m.teamId : null;
+    return { ...m, teamId, scope: teamId ? "team" : "personal" };
   } catch {
     return null;
   }
@@ -42,7 +46,12 @@ export function getSyncMeta(id: string): SyncMeta | null {
 export function setSyncMeta(meta: SyncMeta): void {
   const f = syncMetaFile(meta.boardId);
   const tmp = `${f}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(meta));
+  const normalized: SyncMeta = {
+    ...meta,
+    teamId: meta.teamId || null,
+    scope: meta.teamId ? "team" : "personal",
+  };
+  writeFileSync(tmp, JSON.stringify(normalized));
   renameSync(tmp, f);
 }
 
@@ -52,7 +61,8 @@ export function clearSyncMeta(id: string): void {
   rmSync(syncOutboxFile(id), { force: true });
 }
 
-export const isTeamBoard = (id: string): boolean => getSyncMeta(id) !== null;
+export const isSyncedBoard = (id: string): boolean => getSyncMeta(id) !== null;
+export const isTeamBoard = (id: string): boolean => Boolean(getSyncMeta(id)?.teamId);
 
 /** A board's file that's there but can't be read (cut short, edited by hand, not a board). */
 export class DamagedBoard extends Error {
@@ -189,7 +199,9 @@ export interface BoardSummary {
   /** Its file is there but can't be read: it can be deleted, or the file recovered by hand. */
   damaged?: boolean;
   file?: string;
-  /** Set when this board is synced with a team on the collaboration server. */
+  /** Set when this board is synced online (personal or team) on the collaboration server. */
+  synced?: boolean;
+  scope?: "personal" | "team";
   teamId?: string;
   teamName?: string;
 }
@@ -218,7 +230,7 @@ export function summarizeBoard(b: Board): BoardSummary {
     thumb: existsSync(thumb) ? thumb : undefined,
     thumbAt: existsSync(thumb) ? statSync(thumb).mtimeMs : undefined,
     working: workingNow(b.working, now),
-    ...(sync ? { teamId: sync.teamId, ...(sync.teamName ? { teamName: sync.teamName } : {}) } : {}),
+    ...(sync ? { synced: true, scope: sync.teamId ? "team" : "personal", ...(sync.teamId ? { teamId: sync.teamId } : {}), ...(sync.teamName ? { teamName: sync.teamName } : {}) } : {}),
   };
 }
 
@@ -368,8 +380,8 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
     const onlyWorking = ops.every((o) => o.op === "working" || o.op === "agent");
     const next: Board = onlyWorking ? board : { ...board, rev: current.rev + 1, updatedAt: new Date().toISOString(), by };
     write(next);
-    // An agent (MCP, another process) changed a synced team board: queue its ops for the Studio to push live.
-    if (by === "agent" && !onlyWorking && isTeamBoard(id)) {
+    // An agent (MCP, another process) changed a synced online board (personal or team): queue ops for Studio to push live.
+    if (by === "agent" && !onlyWorking && isSyncedBoard(id)) {
       const designOps = applied.filter((o) => o.op !== "working" && o.op !== "agent");
       if (designOps.length) {
         const agentStep = ops.find((o): o is Extract<Op, { op: "agent" }> => o.op === "agent");
