@@ -26,7 +26,11 @@ const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
 const NAME = (process.env.SCREENSHOTTER_APP_NAME || "Screenshotter").replace(/[^A-Za-z0-9 ._-]/g, "");
 const MAIN = NAME === "Screenshotter";
 const BUNDLE_ID = process.env.SCREENSHOTTER_BUNDLE_ID || (MAIN ? "com.screenshotter.studio" : `com.screenshotter.${NAME.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
-const ELECTRON = path.join(root, "node_modules", "electron", "dist", "Electron.app");
+const archArg = process.argv.find((a) => a.startsWith("--arch="))?.split("=")[1];
+const ARCH = archArg || process.env.SCREENSHOTTER_ARCH || process.arch;
+if (ARCH !== "arm64" && ARCH !== "x64") throw new Error(`Unsupported arch "${ARCH}". Use --arch=arm64 or --arch=x64.`);
+const ELECTRON_VER = JSON.parse(readFileSync(path.join(root, "node_modules", "electron", "package.json"), "utf8")).version;
+const CROSS = ARCH !== process.arch;
 
 const run = (cmd, args, opts = {}) => {
   const r = spawnSync(cmd, args, { cwd: root, stdio: "inherit", ...opts });
@@ -36,13 +40,33 @@ const run = (cmd, args, opts = {}) => {
 const step = (s) => console.log(`\n▸ ${s}`);
 const plist = (file, key, type, value) => run("plutil", ["-replace", key, `-${type}`, typeof value === "string" ? value : JSON.stringify(value), file]);
 
-if (!existsSync(ELECTRON)) throw new Error(`Electron isn't installed (${ELECTRON}): npm install (and node node_modules/electron/install.js if its download was skipped).`);
+function resolveElectronApp() {
+  if (!CROSS) {
+    const local = path.join(root, "node_modules", "electron", "dist", "Electron.app");
+    if (!existsSync(local)) throw new Error(`Electron isn't installed (${local}): npm install (and node node_modules/electron/install.js if its download was skipped).`);
+    return local;
+  }
+  const cacheDir = path.join(root, "build", "electron-cache", `v${ELECTRON_VER}-darwin-${ARCH}`);
+  const cachedApp = path.join(cacheDir, "Electron.app");
+  if (existsSync(cachedApp)) return cachedApp;
+  mkdirSync(cacheDir, { recursive: true });
+  const zip = path.join(cacheDir, `electron-v${ELECTRON_VER}-darwin-${ARCH}.zip`);
+  const url = `https://github.com/electron/electron/releases/download/v${ELECTRON_VER}/electron-v${ELECTRON_VER}-darwin-${ARCH}.zip`;
+  step(`Downloading Electron v${ELECTRON_VER} (darwin-${ARCH})`);
+  run("curl", ["-fSL", "--retry", "3", "-o", zip, url]);
+  run("ditto", ["-x", "-k", zip, cacheDir]);
+  rmSync(zip, { force: true });
+  if (!existsSync(cachedApp)) throw new Error(`Expected ${cachedApp} after extracting ${url}`);
+  return cachedApp;
+}
+
+const ELECTRON = resolveElectronApp();
 
 step("Building the engine and Studio UI");
 run("npm", ["run", "build"]);
 
-step(`Assembling build/${NAME}.app from Electron ${JSON.parse(readFileSync(path.join(root, "node_modules", "electron", "package.json"), "utf8")).version}`);
-const app = path.join(root, "build", `${NAME}.app`);
+step(`Assembling build/${CROSS ? `${NAME}-${ARCH}` : NAME}.app from Electron ${ELECTRON_VER} (${ARCH})`);
+const app = path.join(root, "build", `${CROSS ? `${NAME}-${ARCH}` : NAME}.app`);
 rmSync(app, { recursive: true, force: true }); // only this generated bundle
 mkdirSync(path.dirname(app), { recursive: true });
 run("ditto", [ELECTRON, app]);
@@ -73,7 +97,7 @@ for (const [key, type, value] of [
   ["CFBundleShortVersionString", "string", pkg.version],
   ["CFBundleVersion", "string", pkg.version],
   ["CFBundleIconFile", "string", "AppIcon"],
-  ["LSMinimumSystemVersion", "string", "14.0"],
+  ["LSMinimumSystemVersion", "string", "13.0"],
   ["LSApplicationCategoryType", "string", "public.app-category.graphics-design"],
   ["NSHumanReadableCopyright", "string", `${NAME} — design with your agent.`],
   [
@@ -198,8 +222,12 @@ if (identity) {
   run("codesign", ["--force", "--deep", "--sign", "-", app]);
 }
 
+const archs = execFileSync("lipo", ["-archs", path.join(contents, "MacOS", NAME)], { encoding: "utf8" }).trim();
+const wantMach = ARCH === "x64" ? "x86_64" : "arm64";
+if (!archs.split(/\s+/).includes(wantMach)) throw new Error(`Expected ${wantMach} binary, got "${archs}"`);
+
 const size = (p) => Number(execFileSync("du", ["-sk", p], { encoding: "utf8" }).split("\t")[0]) * 1024;
 const mb = (n) => `${(n / 1024 / 1024).toFixed(1)} MB`;
-console.log(`\n✓ Built ${path.relative(root, app)} (${mb(size(app))}: engine ${mb(size(engine))}, Electron ${mb(size(path.join(frameworks, "Electron Framework.framework")))})`);
+console.log(`\n✓ Built ${path.relative(root, app)} (${archs}, ${mb(size(app))}: engine ${mb(size(engine))}, Electron ${mb(size(path.join(frameworks, "Electron Framework.framework")))})`);
 console.log(`  Check it:    npx tsx scripts/desktop-check.ts --app`);
-console.log(`  Open it:     open "build/${NAME}.app"`);
+console.log(`  Open it:     open "${path.relative(root, app)}"`);

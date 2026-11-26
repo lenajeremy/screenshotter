@@ -6,7 +6,7 @@ import { AgentLogo, logoFor } from "./agent-logos.js";
 import { html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { openMenu } from "./menu.js";
-import { api, fail, toast } from "./store.js";
+import { api, fail, set, toast } from "./store.js";
 
 // =============================================================================================
 // Preview mode helpers (read-only snapshot viewing without mutating disk or live undo stack)
@@ -281,10 +281,35 @@ export function VersionHistoryPanel() {
     }
   };
 
+  const togglePublish = async (v) => {
+    if (!B.id) return;
+    try {
+      const next = !v.published;
+      await api("/api/board/versions/publish", { id: B.id, version: v.id, published: next });
+      await refresh();
+      toast({
+        kind: "ok",
+        icon: "globe",
+        title: next ? "Published for link viewers" : "Unpublished version",
+        text: next ? "Signed-in viewers can now switch to this milestone." : undefined,
+        timeout: 3000,
+      });
+    } catch (e) {
+      if (/Pro|Team|upgrade/i.test(e?.message || "")) {
+        set({ modal: { kind: "upgrade", plan: "pro" } });
+      } else {
+        fail(e, "Couldn't update published status");
+      }
+    }
+  };
+
   const openRowMenu = (ev, v) => {
     ev.stopPropagation();
     const r = ev.currentTarget.getBoundingClientRect();
     openMenu(r.right, r.bottom + 4, [
+      ...(B.live
+        ? [{ label: v.published ? "Unpublish from link viewers" : "Publish for link viewers", icon: "globe", run: () => togglePublish(v) }]
+        : []),
       { label: "Restore this version", icon: "history", run: async () => { const next = await restoreSavedVersion(v.id); if (next) setVersions(next); } },
       { label: "Duplicate as new board", icon: "duplicate", run: () => duplicateSavedVersion(v.id) },
       {
@@ -386,7 +411,7 @@ export function VersionHistoryPanel() {
                         : html`<i></i>`}
                   </span>
                   <span class="bd-vh-main">
-                    <b>${defaultTitleFor(v)}</b>
+                    <b>${defaultTitleFor(v)}${v.published && html`<span class="bd-vh-pub">Published</span>`}</b>
                     ${v.note && html`<p>${v.note}</p>`}
                     <small>${v.by} · ${clockTime(v.createdAt)} · ${relativeTime(v.createdAt)}</small>
                   </span>

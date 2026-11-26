@@ -1,14 +1,51 @@
 /**
- * The few pages people open in their browser: signing in (an emailed code, or Google), approving
- * the Mac app (the code it shows), and joining a team from an invitation. Each is a plain page
- * that calls Better Auth's own endpoints.
+ * Browser pages for Glassine (`glassine.thesunset.live`):
+ *   - `/`          Web Dashboard when signed in (or crisp sign-in landing when signed out)
+ *   - `/b/:id`     Web Board Viewer (desktop + mobile, anonymous view-only or signed-in full access)
+ *   - `/web/*`     Static browser assets (web.css, render.js, dashboard.js, viewer.js)
+ *   - `/signin`, `/device`, `/invite/:id`, `/privacy`
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
+import type pg from "pg";
 import type { Auth } from "./auth.js";
 import { APP_NAME } from "./auth.js";
 import type { Config } from "./config.js";
+import { accessForBoard } from "./entitlements.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIR = path.join(here, "web");
+const WEB_MIME: Record<string, string> = {
+  "icon.svg": "image/svg+xml; charset=utf-8",
+  "web.css": "text/css; charset=utf-8",
+  "render.js": "text/javascript; charset=utf-8",
+  "dashboard.js": "text/javascript; charset=utf-8",
+  "viewer.js": "text/javascript; charset=utf-8",
+};
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+function appShell(title: string, mountId: string, script: string, bootData: Record<string, unknown> = {}): string {
+  const safeJson = JSON.stringify(bootData).replace(/</g, "\\u003c");
+  return `<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <title>${esc(title)} · ${esc(APP_NAME)}</title>
+  <link rel="icon" type="image/svg+xml" href="/web/icon.svg">
+  <meta name="theme-color" content="#1c1c1e">
+  <link rel="stylesheet" href="/web/web.css">
+</head>
+<body class="gl-body">
+  <div id="${mountId}" class="gl-root"></div>
+  <script>window.__GLASSINE__ = ${safeJson};</script>
+  <script type="module" src="/web/${script}"></script>
+</body>
+</html>`;
+}
 
 function page(title: string, body: string, script = ""): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -38,14 +75,72 @@ const api = `async function api(path, body) {
   return j;
 }`;
 
-export function pageRoutes(auth: Auth, config: Config) {
+export function pageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
   const app = new Hono();
   const signedIn = async (h: Headers) => (await auth.api.getSession({ headers: h }))?.user ?? null;
   const back = (url: string) => `/signin?next=${encodeURIComponent(url)}`;
 
+  // Serve browser web-app static assets with strict allowlist.
+  app.get("/web/:file", (c) => {
+    const file = c.req.param("file");
+    const mime = WEB_MIME[file];
+    if (!mime) return c.text("Not found", 404);
+    try {
+      const body = readFileSync(path.join(WEB_DIR, file), "utf8");
+      return new Response(body, { headers: { "Content-Type": mime, "Cache-Control": "no-cache" } });
+    } catch (e) {
+      console.error("[web] failed to read static asset:", file, (e as Error).message);
+      return c.text("Not found", 404);
+    }
+  });
+
+  // Web Dashboard (`/`) when signed in; calm Glassine sign-in gate when signed out.
   app.get("/", async (c) => {
     const u = await signedIn(c.req.raw.headers);
-    return c.html(page(APP_NAME, u ? `<h1>You're signed in</h1><p>As ${esc(u.email)}. Open ${esc(APP_NAME)} on your Mac to design with your team.</p><form method="post" action="/signout"><button class="quiet">Sign out</button></form>` : `<h1>Design with your team</h1><p>Sign in to work on boards together, live.</p><a class="button" href="/signin">Sign in</a>`));
+    if (!u) {
+      return c.html(
+        page(
+          APP_NAME,
+          `<h1>Design live with your team and agents</h1><p>Sign in to open your boards, leave comments, inspect HTML &amp; CSS, or launch ${esc(APP_NAME)} on your Mac.</p><a class="button" href="/signin">Sign in</a>`,
+        ),
+      );
+    }
+    return c.html(appShell("Recents", "app", "dashboard.js", { appName: APP_NAME, baseUrl: config.baseUrl }));
+  });
+
+  // Web Board Viewer (`/b/:id` — desktop + mobile, anonymous view-only or signed-in full capabilities).
+  app.get("/b/:id", async (c) => {
+    const id = c.req.param("id");
+    const u = await signedIn(c.req.raw.headers);
+    try {
+      const access = await accessForBoard(pool, u?.id ?? null, id);
+      return c.html(
+        appShell(access.board.name || "Board", "app", "viewer.js", {
+          appName: APP_NAME,
+          baseUrl: config.baseUrl,
+          boardId: access.board.id,
+          signedIn: Boolean(u),
+        }),
+      );
+    } catch (e: any) {
+      const status = typeof e?.status === "number" ? e.status : 404;
+      if (!u) {
+        return c.html(
+          page(
+            "Sign in to view",
+            `<h1>This board is private</h1><p>Sign in to your ${esc(APP_NAME)} account to open it if you've been invited.</p><a class="button" href="${esc(back(`/b/${id}`))}">Sign in</a>`,
+          ),
+          status as 401 | 403 | 404,
+        );
+      }
+      return c.html(
+        page(
+          "Board not found",
+          `<h1>Couldn't open this board</h1><p>${esc(e?.message || "This link may have been turned off or removed.")}</p><a class="button quiet" href="/">Back to your boards</a>`,
+        ),
+        status as 403 | 404,
+      );
+    }
   });
 
   app.get("/privacy", (c) =>

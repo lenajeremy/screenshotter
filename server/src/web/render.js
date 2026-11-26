@@ -1,0 +1,276 @@
+/**
+ * Shared browser board renderer, board-scoped asset rewriter, WebP LOD support,
+ * HTML/CSS inspect serializer, and owner-gated PNG/SVG export.
+ */
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const UNSAFE_STYLE = /^(behavior|expression)$/i;
+
+export function kebab(k) {
+  if (k.startsWith("--")) return k;
+  return k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+}
+
+export function pxNum(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v !== "string") return undefined;
+  const m = /^(-?[\d.]+)px$/i.exec(v.trim());
+  return m ? Number(m[1]) : undefined;
+}
+
+/** Rewrite any Glassine board/team asset path to the board-scoped endpoint (`/api/boards/:id/assets/:hash`). */
+export function rewriteAssetUrl(url, boardId) {
+  if (!url || typeof url !== "string") return url;
+  const team = /^\/api\/assets\/[^/]+\/([a-f0-9]{16,64})$/i.exec(url);
+  if (team) return `/api/boards/${encodeURIComponent(boardId)}/assets/${team[1]}`;
+  const board = /^\/api\/boards\/([^/]+)\/assets\/([a-f0-9]{16,64})$/i.exec(url);
+  if (board) return `/api/boards/${encodeURIComponent(boardId)}/assets/${board[2]}`;
+  return url;
+}
+
+function rewriteCssUrls(val, boardId) {
+  if (typeof val !== "string" || !val.includes("/api/")) return val;
+  return val.replace(/url\((["']?)(\/api\/(?:assets\/[^/]+|boards\/[^/]+\/assets)\/[a-f0-9]{16,64})\1\)/gi, (_, q, u) => `url(${q}${rewriteAssetUrl(u, boardId)}${q})`);
+}
+
+/** Apply board design tokens (`tokens`) and custom `@font-face` declarations (`fonts`) once per document. */
+export function applyBoardHead(doc, boardId, styleId = "gl-board-head") {
+  let el = document.getElementById(styleId);
+  if (!el) {
+    el = document.createElement("style");
+    el.id = styleId;
+    document.head.appendChild(el);
+  }
+  const rules = [];
+  if (Array.isArray(doc?.tokens) && doc.tokens.length) {
+    const vars = doc.tokens
+      .filter((t) => t?.name && t?.value != null)
+      .map((t) => `  ${t.name.startsWith("--") ? t.name : `--${t.name}`}: ${rewriteCssUrls(String(t.value), boardId)};`)
+      .join("\n");
+    if (vars) rules.push(`.gl-board-scope {\n${vars}\n}`);
+  }
+  if (Array.isArray(doc?.fonts)) {
+    for (const f of doc.fonts) {
+      if (!f?.family || !f?.src) continue;
+      const src = rewriteAssetUrl(f.src, boardId);
+      rules.push(`@font-face { font-family: ${JSON.stringify(f.family)}; src: url(${JSON.stringify(src)}); font-weight: ${f.weight || "100 900"}; font-style: ${f.style || "normal"}; font-display: swap; }`);
+    }
+  }
+  el.textContent = rules.join("\n");
+}
+
+function applyNodeStyle(el, style, boardId, isRoot = false) {
+  if (!style || typeof style !== "object") return;
+  for (const [k, raw] of Object.entries(style)) {
+    if (raw == null || raw === "" || UNSAFE_STYLE.test(k)) continue;
+    if (isRoot && (k === "left" || k === "top" || k === "position")) continue;
+    const val = rewriteCssUrls(String(raw), boardId);
+    if (k.startsWith("--")) el.style.setProperty(k, val);
+    else el.style.setProperty(kebab(k), val);
+  }
+}
+
+/** Render a safe subset of inline formatted text (`<b>`, `<i>`, `<span>`, `<br>`) with zero script execution. */
+function setSafeInlineText(el, htmlText) {
+  const s = String(htmlText ?? "");
+  if (!s.includes("<")) {
+    el.textContent = s;
+    return;
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = s;
+  const ALLOWED = new Set(["B", "STRONG", "I", "EM", "U", "S", "SPAN", "BR", "CODE", "SUB", "SUP"]);
+  const clean = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return document.createTextNode(node.textContent || "");
+    if (node.nodeType !== Node.ELEMENT_NODE) return document.createTextNode("");
+    const tag = node.tagName.toUpperCase();
+    if (!ALLOWED.has(tag)) {
+      const frag = document.createDocumentFragment();
+      for (const c of [...node.childNodes]) frag.appendChild(clean(c));
+      return frag;
+    }
+    const out = document.createElement(tag.toLowerCase());
+    if (tag === "SPAN" && node.getAttribute("style")) {
+      const st = node.getAttribute("style");
+      if (!/url\(|expression|javascript:/i.test(st)) out.setAttribute("style", st);
+    }
+    for (const c of [...node.childNodes]) out.appendChild(clean(c));
+    return out;
+  };
+  el.textContent = "";
+  for (const c of [...tpl.content.childNodes]) el.appendChild(clean(c));
+}
+
+function renderSvgNode(node, nodes, boardId) {
+  if (typeof node.svg === "string" && node.svg.trim()) {
+    const wrap = document.createElement("div");
+    wrap.dataset.nodeId = node.id;
+    applyNodeStyle(wrap, node.style, boardId, false);
+    const parser = new DOMParser();
+    const parsed = parser.parseFromString(node.svg, "image/svg+xml");
+    const svg = parsed.documentElement;
+    if (svg && svg.tagName.toLowerCase() === "svg") {
+      // Strip scripts / event attributes defensively.
+      svg.querySelectorAll("script,foreignObject").forEach((x) => x.remove());
+      for (const el of [svg, ...svg.querySelectorAll("*")]) {
+        for (const attr of [...el.attributes]) {
+          if (/^on/i.test(attr.name) || /javascript:/i.test(attr.value)) el.removeAttribute(attr.name);
+        }
+      }
+      svg.style.width = "100%";
+      svg.style.height = "100%";
+      svg.style.display = "block";
+      wrap.appendChild(document.importNode(svg, true));
+    }
+    return wrap;
+  }
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.dataset.nodeId = node.id;
+  if (node.viewBox) svg.setAttribute("viewBox", node.viewBox);
+  if (node.attrs) {
+    for (const [k, v] of Object.entries(node.attrs)) if (v != null && !/^on/i.test(k)) svg.setAttribute(k, String(v));
+  }
+  applyNodeStyle(svg, node.style, boardId, false);
+  const appendVec = (parent, id) => {
+    const v = nodes[id];
+    if (!v || v.hidden) return;
+    const tag = (v.tag || "path").toLowerCase();
+    if (!/^(g|path|rect|circle|ellipse|line|polyline|polygon|text|tspan|defs|lineargradient|radialgradient|stop|clippath|mask)$/.test(tag)) return;
+    const el = document.createElementNS(SVG_NS, tag);
+    el.dataset.nodeId = v.id;
+    if (v.attrs) {
+      for (const [k, val] of Object.entries(v.attrs)) if (val != null && !/^on/i.test(k)) el.setAttribute(k, String(val));
+    }
+    if (v.text != null) el.textContent = String(v.text);
+    for (const cid of v.children ?? []) appendVec(el, cid);
+    parent.appendChild(el);
+  };
+  for (const cid of node.children ?? []) appendVec(svg, cid);
+  return svg;
+}
+
+/** Build a live DOM tree for any BoardNode subtree. */
+export function renderNodeTree(nodes, id, boardId, isRoot = false) {
+  const n = nodes?.[id];
+  if (!n || n.hidden) return null;
+
+  if (n.type === "svg") return renderSvgNode(n, nodes, boardId);
+
+  if (n.type === "image") {
+    const img = document.createElement("img");
+    img.dataset.nodeId = n.id;
+    img.src = rewriteAssetUrl(n.src || "", boardId);
+    img.alt = n.name || "";
+    img.draggable = false;
+    applyNodeStyle(img, n.style, boardId, isRoot);
+    return img;
+  }
+
+  if (n.type === "video") {
+    const vid = document.createElement("video");
+    vid.dataset.nodeId = n.id;
+    vid.src = rewriteAssetUrl(n.src || "", boardId);
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = "metadata";
+    applyNodeStyle(vid, n.style, boardId, isRoot);
+    return vid;
+  }
+
+  const el = document.createElement("div");
+  el.dataset.nodeId = n.id;
+  if (isRoot) el.className = "gl-board-scope";
+  applyNodeStyle(el, n.style, boardId, isRoot);
+  if (n.type === "text") {
+    setSafeInlineText(el, n.text ?? "");
+    return el;
+  }
+  if (Array.isArray(n.children)) {
+    for (const cid of n.children) {
+      const child = renderNodeTree(nodes, cid, boardId, false);
+      if (child) el.appendChild(child);
+    }
+  }
+  return el;
+}
+
+/** Format clean, copy-ready CSS declarations for Inspect mode. */
+export function formatNodeCss(node) {
+  const style = node?.style ?? {};
+  const lines = [];
+  for (const [k, v] of Object.entries(style)) {
+    if (v == null || v === "") continue;
+    lines.push(`${kebab(k)}: ${v};`);
+  }
+  return lines.join("\n") || "/* No styles */";
+}
+
+const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+/** Format clean, copy-ready HTML + inline CSS for a node subtree. */
+export function formatNodeHtml(nodes, id, depth = 0) {
+  const n = nodes?.[id];
+  if (!n || n.hidden) return "";
+  const pad = "  ".repeat(depth);
+  const stylePairs = Object.entries(n.style ?? {})
+    .filter(([, v]) => v != null && v !== "")
+    .map(([k, v]) => `${kebab(k)}:${v}`)
+    .join(";");
+  const stAttr = stylePairs ? ` style="${escHtml(stylePairs)}"` : "";
+  if (n.type === "text") return `${pad}<p${stAttr}>${n.text ?? ""}</p>`;
+  if (n.type === "image") return `${pad}<img src="${escHtml(n.src || "")}" alt="${escHtml(n.name || "")}"${stAttr} />`;
+  if (n.type === "svg" && n.svg) return `${pad}${n.svg.trim()}`;
+  const kids = (n.children ?? []).map((c) => formatNodeHtml(nodes, c, depth + 1)).filter(Boolean);
+  if (!kids.length) return `${pad}<div${stAttr}></div>`;
+  return `${pad}<div${stAttr}>\n${kids.join("\n")}\n${pad}</div>`;
+}
+
+/** Export a rendered DOM node as SVG (or PNG @2x via canvas) strictly on the client when owner enables allowExport. */
+export async function exportNodeElement(domEl, name, format = "png") {
+  if (!domEl) throw new Error("Select a layer to export.");
+  const rect = domEl.getBoundingClientRect();
+  const w = Math.max(1, Math.round(domEl.offsetWidth || rect.width));
+  const h = Math.max(1, Math.round(domEl.offsetHeight || rect.height));
+  const clone = domEl.cloneNode(true);
+  clone.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
+  const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><foreignObject width="100%" height="100%">${new XMLSerializer().serializeToString(clone)}</foreignObject></svg>`;
+  const slug = (name || "layer").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "export";
+
+  const downloadBlob = (blob, ext) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${slug}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  if (format === "svg") {
+    downloadBlob(new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" }), "svg");
+    return;
+  }
+
+  const img = new Image();
+  const svgUrl = URL.createObjectURL(new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" }));
+  try {
+    await new Promise((ok, no) => {
+      img.onload = ok;
+      img.onerror = () => no(new Error("Couldn't rasterize this layer as PNG."));
+      img.src = svgUrl;
+    });
+    const scale = 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = w * scale;
+    canvas.height = h * scale;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(scale, scale);
+    ctx.drawImage(img, 0, 0, w, h);
+    const blob = await new Promise((ok) => canvas.toBlob(ok, "image/png"));
+    if (!blob) throw new Error("PNG export failed.");
+    downloadBlob(blob, "png");
+  } finally {
+    URL.revokeObjectURL(svgUrl);
+  }
+}

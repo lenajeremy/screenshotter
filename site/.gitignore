@@ -1,3 +1,7 @@
 .vercel
 assets/*.mockup.json
 .pier
+downloads/Screenshotter*.dmg
+downloads/sources/
+downloads/Glassine-arm64.dmg
+downloads/Glassine-x64.dmg

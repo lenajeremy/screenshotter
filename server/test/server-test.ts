@@ -528,6 +528,67 @@ check(
   `@human mention persists userId and sends targeted mention email (${daveMentionMail[0]?.subject})`,
 );
 
+// Phase 2: Web Dashboard (`/`), Web Board Viewer (`/b/:id`), static web bundle, preview & LOD metadata.
+const anonHome = await call("/");
+check(anonHome.status === 200 && typeof anonHome.json === "string" && anonHome.json.includes("/signin"), "Signed-out GET / renders calm sign-in gate");
+
+const signedHome = await call("/", { token: carol });
+check(signedHome.status === 200 && typeof signedHome.json === "string" && signedHome.json.includes("/web/dashboard.js"), "Signed-in GET / renders Web Dashboard shell");
+
+const webCss = await call("/web/web.css");
+const webViewer = await call("/web/viewer.js");
+const webBlocked = await call("/web/pages.ts");
+check(
+  webCss.status === 200 &&
+    String(webCss.headers.get("content-type") || "").includes("text/css") &&
+    webViewer.status === 200 &&
+    String(webViewer.headers.get("content-type") || "").includes("javascript") &&
+    webBlocked.status === 404,
+  "Static /web/* serves allowlisted browser assets and blocks everything else",
+);
+
+// Public Pro board viewer page works anonymously AND signed-in; private board blocks anonymous viewers.
+const anonPublicViewer = await call(`/b/${pBoardId}`);
+check(anonPublicViewer.status === 200 && typeof anonPublicViewer.json === "string" && anonPublicViewer.json.includes("/web/viewer.js") && anonPublicViewer.json.includes(pBoardId), "Anonymous GET /b/:id serves Web Board Viewer for enabled link");
+
+const privBoard = await call("/api/boards", { token: carol, body: { name: "Private Draft" } });
+const anonPrivViewer = await call(`/b/${privBoard.json.id}`);
+const ownerPrivViewer = await call(`/b/${privBoard.json.id}`, { token: carol });
+check(anonPrivViewer.status === 404 && typeof anonPrivViewer.json === "string" && anonPrivViewer.json.includes("Sign in") && ownerPrivViewer.status === 200 && ownerPrivViewer.json.includes("/web/viewer.js"), "Private GET /b/:id prompts anonymous viewers to sign in while allowing owner");
+
+// LOD upload populates /api/boards/:id/lods and dashboard thumbUrl; boards without LOD get fallback preview subtree.
+const lodPut = await call(`/api/boards/${pBoardId}/lods/a1/768`, {
+  method: "PUT",
+  token: carol,
+  type: "image/webp",
+  raw: PNG_OPENAI,
+});
+const lodList = await call(`/api/boards/${pBoardId}/lods`, { token: carol });
+const carolDash = await call("/api/boards", { token: carol });
+const pBoardRow = carolDash.json.personal?.find((b: any) => b.id === pBoardId);
+const privBoardRow = carolDash.json.personal?.find((b: any) => b.id === privBoard.json.id);
+check(
+  lodPut.status === 200 &&
+    lodList.status === 200 &&
+    lodList.json.lods?.some((l: any) => l.artboardId === "a1" && l.tier === "768") &&
+    Boolean(pBoardRow?.thumbUrl?.includes("/lods/a1/768")) &&
+    privBoardRow?.artboardCount === 0,
+  "LOD upload surfaces in /api/boards/:id/lods and populates Web Dashboard card thumbUrl",
+);
+
+// Viewer metadata exposes ownerName, publishedVersionCount, lods, and viewer identity.
+const viewerMeta = await call(`/api/boards/${pBoardId}`, { token: dave });
+const anonMeta = await call(`/api/boards/${pBoardId}`);
+check(
+  viewerMeta.status === 200 &&
+    viewerMeta.json.viewer?.id === daveId &&
+    Array.isArray(viewerMeta.json.lods) &&
+    viewerMeta.json.lods.length >= 1 &&
+    anonMeta.status === 200 &&
+    anonMeta.json.viewer === null,
+  "GET /api/boards/:id returns viewer identity, LOD list, and anonymous viewer=null cleanly",
+);
+
 await server.close();
 mockUpstream.close();
 stopDb();

@@ -39,7 +39,7 @@ export async function startServer(config: Config) {
   app.route("/api/images", imageRoutes(auth, pool, config));
   app.route("/api/boards", comments.app);
   app.route("/api", boardRoutes(auth, pool));
-  app.route("/", pageRoutes(auth, config));
+  app.route("/", pageRoutes(auth, pool, config));
 
   const server = serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }) as http.Server;
   await new Promise<void>((ok) => (server.listening ? ok() : server.once("listening", () => ok())));

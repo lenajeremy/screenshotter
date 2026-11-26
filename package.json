@@ -27,7 +27,9 @@
     "studio:dev": "tsx src/index.ts studio",
     "desktop": "npm run build && electron desktop/main.js",
     "desktop:build": "node scripts/build-desktop.mjs",
+    "desktop:build:intel": "node scripts/build-desktop.mjs --arch=x64",
     "desktop:dmg": "node scripts/build-dmg.mjs --electron",
+    "desktop:dmg:intel": "node scripts/build-dmg.mjs --electron --arch=x64",
     "desktop:check": "tsx scripts/desktop-check.ts",
     "app:build": "node scripts/build-app.mjs",
     "app:start": "open build/Screenshotter.app",
@@ -39,6 +41,7 @@
     "app:dmg": "node scripts/build-dmg.mjs",
     "release:feed": "node scripts/release-feed.mjs",
     "site": "cd site && python3 -m http.server 4700 --bind 127.0.0.1",
+    "site:deploy": "node scripts/deploy-site.mjs",
     "test:agents": "npm run build && tsx scripts/agents-test.ts",
     "test:fig": "tsx scripts/fig-test.ts",
     "test:server": "cd server && npm test",
@@ -54,7 +57,7 @@
     "marked": "^18.0.14",
     "pathkit-wasm": "1.0.0",
     "puppeteer-core": "^25.12.0",
-    "ws": "^8.23.0",
+    "ws": "^8.22.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {

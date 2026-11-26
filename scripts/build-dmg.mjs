@@ -18,8 +18,9 @@
  * Chromium and WebKit) against a throwaway library; a failure stops the release.
  * SCREENSHOTTER_SKIP_TESTS=1 skips them.
  */
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, cpSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, cpSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,18 +58,24 @@ if (process.env.SCREENSHOTTER_SKIP_TESTS !== "1") {
 
 // --electron: the desktop app made with Electron (scripts/build-desktop.mjs) instead of the Swift one.
 const ELECTRON = process.argv.includes("--electron");
-run("node", [ELECTRON ? "scripts/build-desktop.mjs" : "scripts/build-app.mjs", ...process.argv.slice(2).filter((a) => a !== "--electron")]);
-const app = path.join(root, "build", `${NAME}.app`);
-if (!existsSync(app)) throw new Error(`build/${NAME}.app is missing`);
+const archArg = process.argv.find((a) => a.startsWith("--arch="))?.split("=")[1];
+const ARCH = archArg || process.env.SCREENSHOTTER_ARCH || process.arch;
+const CROSS = ELECTRON && ARCH !== process.arch;
+const passArgs = process.argv.slice(2).filter((a) => a !== "--electron");
+run("node", [ELECTRON ? "scripts/build-desktop.mjs" : "scripts/build-app.mjs", ...passArgs]);
+const app = path.join(root, "build", `${CROSS ? `${NAME}-${ARCH}` : NAME}.app`);
+if (!existsSync(app)) throw new Error(`${path.relative(root, app)} is missing`);
 // The Electron app, as built, on a throwaway library: it starts, its calls answer, it quits.
-if (ELECTRON && process.env.SCREENSHOTTER_SKIP_TESTS !== "1") run("npx", ["tsx", "scripts/desktop-check.ts", "--app"]);
+if (ELECTRON && !CROSS && process.env.SCREENSHOTTER_SKIP_TESTS !== "1") run("npx", ["tsx", "scripts/desktop-check.ts", "--app"]);
 // Stage the app next to an Applications shortcut, so the window says what to do.
+// Inside the DMG volume, always name the bundle `${NAME}.app` regardless of target arch.
 const stage = path.join(mkdtempSync(path.join(tmpdir(), "screenshotter-dmg-")), NAME);
 mkdirSync(stage, { recursive: true });
 cpSync(app, path.join(stage, `${NAME}.app`), { recursive: true, verbatimSymlinks: true });
 symlinkSync("/Applications", path.join(stage, "Applications"));
 
-const dmg = path.join(root, "build", `${NAME}-${version}.dmg`);
+const dmgName = ELECTRON ? `${NAME}-${version}-${ARCH}.dmg` : `${NAME}-${version}.dmg`;
+const dmg = path.join(root, "build", dmgName);
 rmSync(dmg, { force: true });
 run("hdiutil", ["create", "-volname", NAME, "-srcfolder", stage, "-ov", "-format", "ULMO", dmg]);
 rmSync(path.dirname(stage), { recursive: true, force: true });
@@ -92,9 +99,32 @@ if (identity) {
 
 const site = path.join(root, "site", "downloads");
 mkdirSync(site, { recursive: true });
-copyFileSync(dmg, path.join(site, `${NAME}.dmg`));
-const mb = (statSync(dmg).size / 1024 / 1024).toFixed(1);
-console.log(`\n✓ ${path.relative(root, dmg)} (${mb} MB, ${state}), copied to site/downloads/${NAME}.dmg`);
+// Canonical filenames: `<Name>.dmg` (Apple Silicon) and `<Name>-Intel.dmg` (Intel x86_64) to avoid duplicate DMG uploads.
+const siteArchFile = ELECTRON && ARCH === "x64" ? `${NAME}-Intel.dmg` : `${NAME}.dmg`;
+copyFileSync(dmg, path.join(site, siteArchFile));
+// Update site/downloads/manifest.json with exact version, sizes, and SHA-256 checksums.
+const bytes = statSync(dmg).size;
+const sha256 = createHash("sha256").update(readFileSync(dmg)).digest("hex");
+const manifestPath = path.join(site, "manifest.json");
+let manifest = { app: NAME, version, updatedAt: new Date().toISOString(), builds: {} };
+try {
+  const prev = JSON.parse(readFileSync(manifestPath, "utf8"));
+  if (prev && typeof prev === "object" && prev.builds) manifest = { ...prev, app: NAME, version, updatedAt: new Date().toISOString() };
+} catch {}
+manifest.builds[ARCH] = {
+  file: siteArchFile,
+  arch: ARCH === "x64" ? "x86_64" : "arm64",
+  label: ARCH === "x64" ? "Intel Mac" : "Apple Silicon",
+  bytes,
+  sizeMB: Number((bytes / 1024 / 1024).toFixed(1)),
+  sha256,
+  minMacOS: "13.0",
+  signed: state,
+};
+writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
+const mb = (bytes / 1024 / 1024).toFixed(1);
+console.log(`\n✓ ${path.relative(root, dmg)} (${mb} MB, ${state}), copied to site/downloads/${siteArchFile}`);
 if (identity && state === "signed") {
   console.log("  Not notarized: macOS will still warn people who download it. To notarize, either:");
   console.log("    name a notarytool profile you've already saved: SCREENSHOTTER_NOTARY_PROFILE=<name> npm run app:dmg");

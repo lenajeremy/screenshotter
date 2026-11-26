@@ -21,34 +21,42 @@ import {
   createTeam,
   createTeamBoard,
   deleteCloudComment,
+  deleteCloudVersion,
   deleteTeamBoard,
   deviceSignInStatus,
   downloadBoardAsset,
   downloadTeamAsset,
   editCloudCommentMessage,
   fetchBoardPeople,
+  fetchCloudBoard,
   fetchCloudComments,
   generateCloudImage,
   getAccount,
   getBoardCollaborators,
+  getCloudVersion,
   getImageGenModels,
   getTeamDetails,
   inviteBoardCollaborator,
   inviteToTeam,
   listCloudBoards,
+  listCloudVersions,
   listTeamBoards,
   moveLocalBoardToTeam,
   removeBoardCollaborator,
   renameTeamBoard,
   replyCloudComment,
   resolveCloudComment,
+  restoreCloudVersion,
+  saveCloudVersion,
   sendEmailCode,
+  serverUrl,
   setCloudVersionPublished,
   setServerUrl,
   signInWithEmailCode,
   signOut,
   startDeviceSignIn,
   updateBoardShare,
+  updateCloudVersion,
   updateProfile,
   uploadBoardLod,
 } from "../cloud/client.js";
@@ -662,13 +670,65 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     return send(200, { ...getComments(b.id), agents: b.agents ?? {} });
   }
+  if (req.method === "GET" && url.pathname === "/api/cloud/boards/share-info") {
+    const id = url.searchParams.get("id") ?? "";
+    if (!id || !isSyncedBoard(id) || !authToken()) {
+      return send(200, { synced: false });
+    }
+    const fetched = await fetchCloudBoard(id);
+    const shareUrl = `${serverUrl().replace(/\/+$/, "")}/b/${encodeURIComponent(id)}`;
+    if (fetched.teamId) {
+      const details = await getTeamDetails(fetched.teamId).catch(() => ({ id: fetched.teamId!, name: fetched.teamName || "Team", slug: "", members: [], invitations: [] }));
+      return send(200, {
+        synced: true,
+        id: fetched.id,
+        teamId: fetched.teamId,
+        teamName: fetched.teamName || details.name,
+        ownerId: fetched.ownerId ?? null,
+        ownerName: fetched.ownerName ?? null,
+        ownerImage: fetched.ownerImage ?? null,
+        share: fetched.share,
+        access: fetched.access,
+        publishedVersionCount: fetched.publishedVersionCount ?? 0,
+        shareUrl,
+        teamMembers: details.members,
+        teamInvitations: details.invitations,
+      });
+    }
+    const collab = await getBoardCollaborators(id).catch(() => ({ collaborators: [], invitations: [] }));
+    return send(200, {
+      synced: true,
+      id: fetched.id,
+      teamId: null,
+      ownerId: fetched.ownerId ?? null,
+      ownerName: fetched.ownerName ?? null,
+      ownerImage: fetched.ownerImage ?? null,
+      share: fetched.share,
+      access: fetched.access,
+      publishedVersionCount: fetched.publishedVersionCount ?? 0,
+      shareUrl,
+      collaborators: collab.collaborators,
+      invitations: collab.invitations,
+    });
+  }
   if (req.method === "GET" && url.pathname === "/api/board/versions") {
     const b = getBoard(url.searchParams.get("id"));
-    return send(200, { versions: listVersions(b.id), currentRev: b.rev });
+    if (isSyncedBoard(b.id) && authToken()) {
+      try {
+        const cloud = await listCloudVersions(b.id);
+        return send(200, { versions: cloud.versions, currentRev: cloud.currentRev, cloud: true });
+      } catch {}
+    }
+    return send(200, { versions: listVersions(b.id), currentRev: b.rev, cloud: false });
   }
   if (req.method === "GET" && url.pathname === "/api/board/version") {
     const id = url.searchParams.get("id") ?? "";
     const ver = url.searchParams.get("version") ?? "";
+    if (id && isSyncedBoard(id) && authToken()) {
+      try {
+        return send(200, await getCloudVersion(id, ver));
+      } catch {}
+    }
     return send(200, getVersionSnapshot(id, ver));
   }
   if (req.method === "GET" && url.pathname === "/api/board/lod") {
@@ -817,8 +877,14 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
           label: z.string().max(160).optional(),
           note: z.string().max(1000).optional(),
           kind: z.enum(["manual", "auto", "agent"]).optional(),
+          published: z.boolean().optional(),
         })
         .parse(await json(req));
+      if (isSyncedBoard(a.id) && authToken()) {
+        const saved = await saveCloudVersion(a.id, { kind: a.kind ?? "manual", label: a.label, note: a.note, published: a.published });
+        const list = await listCloudVersions(a.id);
+        return send(200, { entry: saved.entry, versions: list.versions, cloud: true });
+      }
       const entry = saveVersion(a.id, { kind: a.kind ?? "manual", label: a.label, note: a.note, by: "You", force: true });
       return send(200, { entry, versions: listVersions(a.id) });
     }
@@ -829,18 +895,36 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
           version: z.string().min(1),
           label: z.string().max(160).optional(),
           note: z.string().max(1000).optional(),
+          published: z.boolean().optional(),
         })
         .parse(await json(req));
+      if (isSyncedBoard(a.id) && authToken()) {
+        const updated = await updateCloudVersion(a.id, a.version, { label: a.label, note: a.note, published: a.published });
+        const list = await listCloudVersions(a.id);
+        return send(200, { entry: updated.entry, versions: list.versions, cloud: true });
+      }
       const entry = updateVersion(a.id, a.version, { label: a.label, note: a.note });
       return send(200, { entry, versions: listVersions(a.id) });
     }
     case "/api/board/versions/delete": {
       const a = z.object({ id: z.string().min(1), version: z.string().min(1) }).parse(await json(req));
+      if (isSyncedBoard(a.id) && authToken()) {
+        const deleted = await deleteCloudVersion(a.id, a.version);
+        const list = await listCloudVersions(a.id);
+        return send(200, { ...deleted, versions: list.versions, cloud: true });
+      }
       const resDel = deleteVersion(a.id, a.version);
       return send(200, { ...resDel, versions: listVersions(a.id) });
     }
     case "/api/board/versions/restore": {
       const a = z.object({ id: z.string().min(1), version: z.string().min(1) }).parse(await json(req));
+      if (isSyncedBoard(a.id) && authToken()) {
+        const restored = await restoreCloudVersion(a.id, a.version);
+        await openCloudBoard(a.id);
+        const list = await listCloudVersions(a.id);
+        scheduleBoardThumb(a.id, 0);
+        return send(200, { board: restored.board, rev: restored.rev, backup: true, versions: list.versions, cloud: true });
+      }
       const out = restoreVersion(a.id, a.version, { by: "You" });
       scheduleBoardThumb(a.id, 0);
       return send(200, { ...out, versions: listVersions(a.id) });

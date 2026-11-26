@@ -2284,28 +2284,50 @@ input.bd-token-name { margin-left: 0; height: 28px; font-size: 11.5px; padding: 
 .bd-face:first-child { margin-left: 0; }
 .bd-face.more { font-size: 9.5px; color: var(--text-2); }
 .share { display: flex; flex-direction: column; }
-.share-head { padding: 14px 16px 0; font-size: 14px; }
-.share-head b { font-weight: 600; letter-spacing: -0.01em; }
+.share-head { padding: 14px 16px 0; font-size: 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.share-head b { font-weight: 600; letter-spacing: -0.01em; min-width: 0; }
+.share-copy { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border: 0; border-radius: 6px; background: none; color: var(--text-2); font: 500 12px var(--sans); flex: none; }
+.share-copy:hover { background: rgb(var(--ink) / 0.06); color: var(--text); }
 .share-invite { display: flex; gap: 8px; padding: 12px 16px 14px; }
 .share-invite .input { flex: 1; height: 32px; }
 .share-invite .btn { height: 32px; padding: 0 14px; }
 .share-err { margin: -6px 16px 12px; font-size: 12px; color: var(--danger-fg); }
-.share-list { display: flex; flex-direction: column; padding: 4px 8px 8px; box-shadow: inset 0 1px 0 var(--line); }
+.share-list { display: flex; flex-direction: column; padding: 4px 8px 10px; box-shadow: inset 0 1px 0 var(--line); }
 .share-list > p { margin: 0; padding: 10px 8px 4px; font-size: 11.5px; font-weight: 500; color: var(--text-4); }
-.share-row { display: flex; align-items: center; gap: 12px; height: 46px; padding: 0 8px; border-radius: 8px; }
+.share-row { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 3px 8px; border-radius: 8px; }
 .share-row b { display: block; font-size: 12.5px; font-weight: 560; }
 .share-row b small { font-weight: 400; color: var(--text-4); font-size: inherit; }
 .share-row .grow { min-width: 0; }
-.share-row .grow span { display: block; font-size: 11.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.share-row em { font-size: 12px; font-style: normal; color: var(--text-3); }
+.share-row .grow span { display: block; font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-row em { font-size: 12px; font-style: normal; color: var(--text-3); flex: none; }
 .share-row .cloud-av { object-fit: cover; }
+.share-rm { opacity: 0; margin-left: 2px; }
+.share-row:hover .share-rm, .share-rm:focus-visible { opacity: 0.85; }
+.share-link-sep { height: 1px; margin: 6px 8px; background: var(--line); }
+.share-globe { width: 26px; height: 26px; border-radius: 7px; background: var(--panel-3); color: var(--text-3); display: grid; place-items: center; flex: none; }
+.share-globe.on { color: var(--text); }
+.share-link-state { border: 0; border-radius: 6px; padding: 3px 8px; background: none; font: 550 12px var(--sans); color: var(--text-3); }
+.share-link-state:hover { background: rgb(var(--ink) / 0.06); color: var(--text); }
+.share-link-state.on { color: var(--accent); }
+.share-caps { display: flex; flex-direction: column; gap: 2px; padding: 2px 8px 2px 44px; }
+.share-cap { display: flex; align-items: center; justify-content: space-between; height: 28px; font-size: 12px; color: var(--text-2); }
+.share-cap.locked { width: 100%; padding: 0 4px; margin: 0 -4px; border: 0; border-radius: 6px; background: none; color: var(--text-4); text-align: left; }
+.share-cap.locked:hover { background: rgb(var(--ink) / 0.05); color: var(--text-2); }
+.share-cap.locked em { font-style: normal; font-size: 11px; color: var(--text-4); }
 .share-solo { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
 .share-solo i { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 9px; background: var(--panel-3); color: var(--text-2); }
 .share-solo b { display: block; font-size: 13px; font-weight: 560; }
 .share-solo span { display: block; margin-top: 1px; font-size: 12px; line-height: 1.45; color: var(--text-3); }
-.share-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 12px; box-shadow: inset 0 1px 0 var(--line); }
-.share-foot > button:not(.btn) { display: inline-flex; align-items: center; gap: 7px; height: 26px; margin-right: auto; padding: 0 8px; border: 0; border-radius: 6px; background: none; color: var(--text-3); font: 500 12px var(--sans); transition: background 0.12s, color 0.12s; }
-.share-foot > button:not(.btn):hover { background: rgb(var(--ink) / 0.05); color: var(--text); }
+.share-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; box-shadow: inset 0 1px 0 var(--line); }
+.share-foot > button:not(.btn):not(.share-foot-cta) { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 6px; margin-left: -6px; border: 0; border-radius: 6px; background: none; color: var(--text-2); font: 500 12px var(--sans); transition: background 0.12s, color 0.12s; }
+.share-foot > button:not(.btn):not(.share-foot-cta):hover { background: rgb(var(--ink) / 0.05); color: var(--text); }
+.share-foot-hint { font-size: 11.5px; color: var(--text-4); }
+.share-foot-cta { border: 0; background: none; padding: 2px 4px; color: var(--accent); font: 600 12px var(--sans); }
+.share-foot-cta:hover { text-decoration: underline; }
+.plan-tiers { display: inline-flex; gap: 2px; padding: 2px; margin-bottom: 14px; border-radius: 999px; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); align-self: flex-start; }
+.plan-tiers button { height: 26px; padding: 0 12px; border: 0; border-radius: 999px; background: transparent; color: var(--text-3); font: 560 12px var(--sans); }
+.plan-tiers button.on { background: var(--panel-4); color: var(--text); }
+.bd-vh-pub { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: var(--lime-soft); color: var(--accent); font-size: 10px; font-weight: 600; vertical-align: middle; }
 @media (prefers-reduced-motion: reduce) { .bd-face { animation: none; } }
 
 /* The Code view of the selection */

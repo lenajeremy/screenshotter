@@ -261,6 +261,8 @@ function Settings() {
   }, [s.cloud?.serverUrl]);
   const user = s.cloud?.signedIn ? s.cloud.user : null;
   const teams = s.cloud?.teams ?? [];
+  const planId = s.cloud?.entitlements?.effectivePlan || (teams.length ? "team" : "free");
+  const planLabel = planId === "team" ? "Team" : planId === "pro" ? "Pro" : "Free";
   const saveName = async (e) => {
     const name = e.target.value.trim();
     if (!name || name === user?.name) return (e.target.value = user?.name ?? "");
@@ -278,7 +280,7 @@ function Settings() {
     <div class="sheet set-sheet" role="dialog" aria-label="Settings">
       <nav class="set-nav settings-tabs" role="tablist" aria-label="Settings">
         <p>Settings</p>
-        ${SETTINGS_NAV.map((t) => html`<button role="tab" aria-selected=${tab === t.value} class=${tab === t.value ? "on" : ""} onClick=${() => setTab(t.value)}><${Icon} n=${t.icon} s=${15} />${t.label}${t.value === "plan" && html`<small>${teams.length ? "Team" : "Free"}</small>`}</button>`)}
+        ${SETTINGS_NAV.map((t) => html`<button role="tab" aria-selected=${tab === t.value} class=${tab === t.value ? "on" : ""} onClick=${() => setTab(t.value)}><${Icon} n=${t.icon} s=${15} />${t.label}${t.value === "plan" && html`<small>${planLabel}</small>`}</button>`)}
         <span class="grow"></span>
         ${info?.version && html`<small class="set-version">${s.opts?.appName ?? "Glassine"} ${info.version}</small>`}
       </nav>
@@ -297,7 +299,7 @@ function Settings() {
                   ${teams.map((t) => html`<${SetRow} key=${t.id} label=${t.name} hint=${t.role === "owner" ? "Owner" : "Member"} lead=${html`<${TeamMark} team=${t} cls="gate-team sm" />`}>
                     <button class="btn sm" onClick=${() => set({ modal: { kind: "teamMembers", teamId: t.id } })}>Manage</button>
                   <//>`)}
-                  <${SetRow} label=${teams.length ? "Start another team" : "Start a team"} hint="$16 a person each month, billed yearly"><button class="btn sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>Create team</button><//>
+                  <${SetRow} label=${teams.length ? "Start another team" : "Start a team"} hint="$20 a seat each month, billed yearly"><button class="btn sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>Create team</button><//>
                 </section>
                 <section class="card set-sec"><h4>Session</h4>
                   <${SetRow} label="Sign out of this Mac" hint="Your boards stay in your account"><button class="btn sm" onClick=${() => signOutAccount().then(close)}>Sign out</button><//>
@@ -385,15 +387,15 @@ function Settings() {
           </div></section>`}
           ${tab === "plan" &&
           html`<section class="card set-sec"><h4>Your plan</h4>
-              <${SetRow} label=${teams.length ? "Team" : "Free"} hint=${teams.length ? "Shared boards, live editing and comments with your team" : "Unlimited boards, agents, imports and exports, for you"}>
-                ${teams.length ? html`<span class="set-tag">${teams.length} team${teams.length === 1 ? "" : "s"}</span>` : html`<button class="btn primary sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>See the Team plan</button>`}
+              <${SetRow} label=${planLabel} hint=${planId === "team" ? "Shared team workspaces, live multiplayer, comments, inspect and export" : planId === "pro" ? "Pro links with comments, inspect, export, published versions and co-editing" : "Unlimited boards, agents, imports, exports and view-only share links"}>
+                ${planId === "team" ? html`<span class="set-tag">${teams.length} team${teams.length === 1 ? "" : "s"}</span>` : html`<button class="btn primary sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>${planId === "pro" ? "See Team plan" : "Upgrade"}</button>`}
               <//>
             </section>
-            <section class="card set-sec"><h4>Team pricing</h4>
-              <${SetRow} label="Yearly" hint="$192 a person, billed once a year"><span class="set-price"><b>$16</b> a person / month</span><//>
-              <${SetRow} label="Monthly" hint="Billed each month"><span class="set-price"><b>$20</b> a person / month</span><//>
+            <section class="card set-sec"><h4>Plans</h4>
+              <${SetRow} label="Pro" hint="Billed yearly ($18 monthly)"><span class="set-price"><b>$15</b> / month</span><//>
+              <${SetRow} label="Team" hint="Billed yearly ($24 monthly)"><span class="set-price"><b>$20</b> / seat / month</span><//>
               <${SetRow} label="Billing" hint="Payments aren't switched on yet, so nothing is charged">
-                ${teams.length > 0 && html`<button class="btn sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>Start another team</button>`}
+                <button class="btn sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>${teams.length > 0 ? "Start another team" : "Compare plans"}</button>
               <//>
             </section>`}
         </div>

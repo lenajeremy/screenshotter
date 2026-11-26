@@ -97,6 +97,8 @@ create table if not exists assets (
   created_at timestamptz not null default now(),
   primary key (team_id, hash)
 );
+-- Drop legacy team-only FK on existing databases so Personal boards can store 'u:<owner_id>' scoped assets.
+alter table assets drop constraint if exists assets_team_id_fkey;
 
 -- Tiny WebP LOD bitmaps uploaded by desktop clients so large boards zoom at 60fps in the browser.
 create table if not exists board_lods (

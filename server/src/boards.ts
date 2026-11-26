@@ -63,7 +63,15 @@ export async function boardFor(pool: pg.Pool, userId: string, id: string): Promi
   return { board: access.board, role: access.role, canEdit: access.canEdit };
 }
 
-const NewBoard = z.object({ name: z.string().trim().min(1).max(200), board: z.record(z.string(), z.unknown()).optional() });
+const NewBoard = z.object({
+  id: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9_-]{4,32}$/i)
+    .optional(),
+  name: z.string().trim().min(1).max(200),
+  board: z.record(z.string(), z.unknown()).optional(),
+});
 
 const SharePatch = z.object({
   linkEnabled: z.boolean().optional(),
@@ -125,7 +133,13 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
     const u = requireUser(c);
     await claimPendingCollaboratorInvites(pool, u.id, u.email);
     const [teams, personalPlan, plan] = await Promise.all([
-      pool.query(`select o.id, o.name, o.slug, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [u.id]),
+      pool.query(
+        `select o.id, o.name, o.slug, m.role,
+                (select count(*)::int from member m2 where m2."organizationId" = o.id) as "memberCount"
+         from member m join organization o on o.id = m."organizationId"
+         where m."userId" = $1 order by o.name`,
+        [u.id],
+      ),
       getUserPlan(pool, u.id),
       effectivePlan(pool, u.id),
     ]);
@@ -137,20 +151,59 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
     });
   });
 
+  // Extract a tiny dashboard card summary + first artboard preview subtree without sending the whole board doc.
+  function boardCardMeta(doc: any, lodMap: Map<string, string>, boardId: string) {
+    const pages = Array.isArray(doc?.pages) ? doc.pages : [];
+    const nodes = doc?.nodes && typeof doc.nodes === "object" ? doc.nodes : {};
+    const artboardIds: string[] = [];
+    for (const p of pages) {
+      if (Array.isArray(p?.children)) {
+        for (const cid of p.children) if (nodes[cid]) artboardIds.push(cid);
+      }
+    }
+    const firstId = artboardIds[0] ?? null;
+    const lodTier = firstId ? lodMap.get(`${boardId}:${firstId}`) ?? null : null;
+    // Include a compact miniature preview tree (up to 45 nodes of the first artboard) when no LOD bitmap exists yet.
+    let preview: { rootId: string; nodes: Record<string, any>; tokens?: any[]; fonts?: any[] } | null = null;
+    if (firstId && !lodTier) {
+      const sub: Record<string, any> = {};
+      const queue = [firstId];
+      while (queue.length && Object.keys(sub).length < 48) {
+        const nid = queue.shift()!;
+        const n = nodes[nid];
+        if (!n || sub[nid]) continue;
+        sub[nid] = n;
+        if (Array.isArray(n.children)) for (const c of n.children) queue.push(c);
+      }
+      preview = { rootId: firstId, nodes: sub, ...(Array.isArray(doc?.tokens) ? { tokens: doc.tokens } : {}), ...(Array.isArray(doc?.fonts) ? { fonts: doc.fonts } : {}) };
+    }
+    return {
+      artboardCount: artboardIds.length,
+      pageCount: pages.length,
+      firstArtboardId: firstId,
+      thumbUrl: firstId && lodTier ? `/api/boards/${encodeURIComponent(boardId)}/lods/${encodeURIComponent(firstId)}/${lodTier}` : null,
+      ...(preview ? { preview } : {}),
+    };
+  }
+
   // Online-first dashboard: all Personal boards, boards shared with me, and Team boards.
+  // Lightweight SQL metadata avoids pulling multi-MB full board docs when LOD thumbnails already exist.
   app.get("/boards", async (c) => {
     const u = requireUser(c);
     await claimPendingCollaboratorInvites(pool, u.id, u.email);
+    const metaSql = `jsonb_array_length(coalesce(b.doc->'pages', '[]'::jsonb)) as "pageCount",
+      b.doc->'pages'->0->'children'->>0 as "firstArtboardId",
+      coalesce((select sum(jsonb_array_length(coalesce(p->'children', '[]'::jsonb)))::int from jsonb_array_elements(coalesce(b.doc->'pages', '[]'::jsonb)) p), 0) as "artboardCount"`;
     const [personalRes, sharedRes, teamRes] = await Promise.all([
       pool.query(
-        `select id, name, rev, comment_rev as "commentRev", link_enabled as "linkEnabled", allow_comments as "allowComments",
-                allow_inspect as "allowInspect", allow_export as "allowExport", updated_at as "updatedAt"
-         from boards where team_id is null and owner_id = $1 order by updated_at desc`,
+        `select b.id, b.name, b.rev, b.comment_rev as "commentRev", b.link_enabled as "linkEnabled", b.allow_comments as "allowComments",
+                b.allow_inspect as "allowInspect", b.allow_export as "allowExport", b.updated_at as "updatedAt", ${metaSql}
+         from boards b where b.team_id is null and b.owner_id = $1 order by b.updated_at desc`,
         [u.id],
       ),
       pool.query(
         `select b.id, b.name, b.rev, b.comment_rev as "commentRev", b.owner_id as "ownerId",
-                u.name as "ownerName", u.email as "ownerEmail", bc.role, b.updated_at as "updatedAt"
+                u.name as "ownerName", u.email as "ownerEmail", u.image as "ownerImage", bc.role, b.updated_at as "updatedAt", ${metaSql}
          from board_collaborators bc
          join boards b on b.id = bc.board_id
          left join "user" u on u.id = b.owner_id
@@ -161,7 +214,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
       pool.query(
         `select b.id, b.team_id as "teamId", o.name as "teamName", b.name, b.rev, b.comment_rev as "commentRev",
                 b.link_enabled as "linkEnabled", b.allow_comments as "allowComments",
-                b.allow_inspect as "allowInspect", b.allow_export as "allowExport", b.updated_at as "updatedAt"
+                b.allow_inspect as "allowInspect", b.allow_export as "allowExport", b.updated_at as "updatedAt", ${metaSql}
          from boards b
          join member m on m."organizationId" = b.team_id and m."userId" = $1
          join organization o on o.id = b.team_id
@@ -169,10 +222,48 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
         [u.id],
       ),
     ]);
+    const allRows = [...personalRes.rows, ...sharedRes.rows, ...teamRes.rows];
+    const allIds = [...new Set(allRows.map((r) => r.id))];
+    const lodMap = new Map<string, string>();
+    if (allIds.length) {
+      const lods = await pool.query(`select board_id, artboard_id, tier from board_lods where board_id = any($1::text[])`, [allIds]);
+      for (const r of lods.rows) {
+        const k = `${r.board_id}:${r.artboard_id}`;
+        // Prefer 768/high over 256/low for crisp Retina dashboard cards.
+        if (!lodMap.has(k) || r.tier === "768" || r.tier === "high") lodMap.set(k, r.tier);
+      }
+    }
+    // Only load doc JSONB for the small subset of boards that have artboards but no uploaded LOD thumbnail yet.
+    const needPreviewIds = [
+      ...new Set(
+        allRows
+          .filter((r) => r.firstArtboardId && !lodMap.has(`${r.id}:${r.firstArtboardId}`))
+          .map((r) => r.id),
+      ),
+    ].slice(0, 24);
+    const previewDocs = new Map<string, any>();
+    if (needPreviewIds.length) {
+      const dr = await pool.query(`select id, doc from boards where id = any($1::text[])`, [needPreviewIds]);
+      for (const row of dr.rows) previewDocs.set(row.id, row.doc);
+    }
+    const shape = (rows: any[]) =>
+      rows.map((r) => {
+        const doc = previewDocs.get(r.id);
+        if (doc) return { ...r, ...boardCardMeta(doc, lodMap, r.id) };
+        const firstId: string | null = r.firstArtboardId ?? null;
+        const lodTier = firstId ? lodMap.get(`${r.id}:${firstId}`) ?? null : null;
+        return {
+          ...r,
+          artboardCount: Number(r.artboardCount ?? 0),
+          pageCount: Number(r.pageCount ?? 0),
+          firstArtboardId: firstId,
+          thumbUrl: firstId && lodTier ? `/api/boards/${encodeURIComponent(r.id)}/lods/${encodeURIComponent(firstId)}/${lodTier}` : null,
+        };
+      });
     return c.json({
-      personal: personalRes.rows,
-      sharedWithMe: sharedRes.rows,
-      teamBoards: teamRes.rows,
+      personal: shape(personalRes.rows),
+      sharedWithMe: shape(sharedRes.rows),
+      teamBoards: shape(teamRes.rows),
     });
   });
 
@@ -183,7 +274,11 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
     if (raw.length > BOARD_LIMIT) throw new HttpError(413, "That board is too big to bring in whole.");
     const body = NewBoard.safeParse(JSON.parse(raw || "{}"));
     if (!body.success) throw new HttpError(400, "A board needs a name.");
-    const id = newId(12);
+    const id = body.data.id ?? newId(12);
+    if (body.data.id) {
+      const exists = await pool.query(`select 1 from boards where id = $1`, [id]);
+      if (exists.rows[0]) throw new HttpError(409, "A board with that ID already exists.");
+    }
     const now = new Date().toISOString();
     const base = emptyBoard(id, body.data.name, now);
     const given = body.data.board as Partial<Board> | undefined;
@@ -196,6 +291,48 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
       [id, u.id, body.data.name, JSON.stringify(doc)],
     );
     return c.json({ id, ownerId: u.id, teamId: null, name: body.data.name, rev: 0 }, 201);
+  });
+
+  // Replace a board's snapshot document (used during local-to-online migration after board-scoped asset upload).
+  app.put("/boards/:id/doc", async (c) => {
+    const u = requireUser(c);
+    const access = await accessForBoard(pool, u.id, c.req.param("id"));
+    if (!access.canEdit) throw new HttpError(403, "Only editors can update this board.");
+    const raw = await c.req.text();
+    if (raw.length > BOARD_LIMIT) throw new HttpError(413, "That board is too big to bring in whole.");
+    const parsed = z
+      .object({
+        name: z.string().trim().min(1).max(200).optional(),
+        board: z.record(z.string(), z.unknown()),
+      })
+      .safeParse(JSON.parse(raw || "{}"));
+    if (!parsed.success) throw new HttpError(400, "Invalid board document.");
+    const given = parsed.data.board as Partial<Board>;
+    if (!Array.isArray(given.pages) || typeof given.nodes !== "object" || !given.nodes) {
+      throw new HttpError(400, "That isn't a board.");
+    }
+    const nextRev = access.board.rev + 1;
+    const nextName = parsed.data.name || given.name || access.board.name;
+    const nextDoc: Board = {
+      ...access.board.doc,
+      ...given,
+      id: access.board.id,
+      name: nextName,
+      pages: given.pages,
+      nodes: given.nodes,
+      tokens: given.tokens ?? access.board.doc.tokens ?? [],
+      fonts: given.fonts ?? access.board.doc.fonts ?? [],
+      shaders: given.shaders ?? access.board.doc.shaders ?? [],
+      rev: nextRev,
+      updatedAt: new Date().toISOString(),
+    };
+    await pool.query(`update boards set name = $2, rev = $3, doc = $4, updated_at = now() where id = $1`, [
+      access.board.id,
+      nextName,
+      nextRev,
+      JSON.stringify(nextDoc),
+    ]);
+    return c.json({ id: access.board.id, name: nextName, rev: nextRev });
   });
 
   app.get("/teams/:team/boards", async (c) => {
@@ -238,16 +375,28 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
     const user = c.get("session")?.user ?? null;
     const access = await accessForBoard(pool, user?.id ?? null, c.req.param("id"));
     const b = access.board;
+    const [teamRes, ownerRes, lodsRes, pubRes] = await Promise.all([
+      b.team_id ? pool.query(`select name from organization where id = $1 limit 1`, [b.team_id]) : Promise.resolve({ rows: [] }),
+      b.owner_id ? pool.query(`select name, email, image from "user" where id = $1 limit 1`, [b.owner_id]) : Promise.resolve({ rows: [] }),
+      pool.query(`select artboard_id as "artboardId", tier, rev from board_lods where board_id = $1`, [b.id]),
+      pool.query(`select count(*)::int as n from board_versions where board_id = $1 and published = true`, [b.id]),
+    ]);
     return c.json({
       id: b.id,
       teamId: b.team_id,
+      teamName: teamRes.rows[0]?.name ?? null,
       ownerId: b.owner_id,
+      ownerName: ownerRes.rows[0]?.name || ownerRes.rows[0]?.email || null,
+      ownerImage: ownerRes.rows[0]?.image ?? null,
       name: b.name,
       rev: b.rev,
       commentRev: b.comment_rev,
       role: access.role,
       access: serializeAccess(access),
       share: access.share,
+      publishedVersionCount: pubRes.rows[0]?.n ?? 0,
+      lods: lodsRes.rows,
+      viewer: user ? { id: user.id, name: user.name, email: user.email, image: user.image ?? null } : null,
       doc: b.doc,
     });
   });
@@ -521,6 +670,13 @@ export function boardRoutes(auth: Auth, pool: pg.Pool) {
       [access.board.id, artboardId, tier, rev, mime, bytes],
     );
     return c.json({ ok: true, rev, size: bytes.length });
+  });
+
+  app.get("/boards/:id/lods", async (c) => {
+    const user = c.get("session")?.user ?? null;
+    const access = await accessForBoard(pool, user?.id ?? null, c.req.param("id"));
+    const r = await pool.query(`select artboard_id as "artboardId", tier, rev from board_lods where board_id = $1`, [access.board.id]);
+    return c.json({ lods: r.rows });
   });
 
   app.get("/boards/:id/lods/:artboardId/:tier", async (c) => {

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Download Glassine for Mac — Apple Silicon &amp; Intel</title>
+<meta name="description" content="Download Glassine for macOS (Apple Silicon M1–M4 and Intel Macs), or open your boards directly in any browser.">
+<meta property="og:title" content="Download Glassine for Mac">
+<meta property="og:description" content="Native Mac builds for Apple Silicon and Intel Macs, plus browser review on Windows, Linux, and mobile.">
+<meta property="og:image" content="../assets/glassine/hero-1440.webp">
+<meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
+<link rel="icon" href="../favicon.ico" sizes="48x48">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&display=swap">
+<link rel="stylesheet" href="../home.css">
+<link rel="stylesheet" href="../downloads.css">
+</head>
+<body>
+
+<header class="nav">
+  <div class="nav-in">
+    <a class="brand" href="../" aria-label="Glassine, home"><img src="../assets/icon.svg" alt="" width="22" height="22">Glassine</a>
+    <nav class="links" aria-label="Sections">
+      <a href="../#design">Product</a>
+      <a href="../#agents">Agents</a>
+      <a href="../#team">Teams</a>
+      <a href="../#pricing">Pricing</a>
+      <a href="./" style="color: var(--ink)">Downloads</a>
+      <a href="../changelog.html">Changelog</a>
+    </nav>
+    <div class="nav-acts">
+      <a class="btn ghost sm" href="https://glassine.thesunset.live">Sign in</a>
+      <a class="btn light sm" id="nav-dl" href="Glassine.dmg" download>Download</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="dl-hero">
+    <div class="dl-eyebrow"><span class="dot"></span><span id="dl-ver">v0.15.1 · macOS 13 or later</span></div>
+    <h1>Download Glassine</h1>
+    <p class="lede">Choose the native build for your Mac — Apple Silicon or Intel — or open shared boards directly in any browser with zero install.</p>
+  </section>
+
+  <section class="dl-cards" aria-label="macOS builds">
+    <article class="dl-card recommended" id="card-arm64">
+      <div class="dl-card-head">
+        <span class="dl-chip">M1 · M2 · M3 · M4</span>
+        <span class="dl-badge">Recommended for this Mac</span>
+      </div>
+      <h2>Mac · Apple Silicon</h2>
+      <p class="dl-desc">Native arm64 build for all Apple Silicon Macs. Signed with Developer ID and includes the built-in MCP agent bridge.</p>
+      <div class="dl-meta">
+        <span>macOS 13.0+</span>
+        <span id="meta-arm64-size">Apple Silicon · DMG</span>
+      </div>
+      <div class="dl-actions">
+        <a class="btn primary" id="btn-arm64" href="Glassine.dmg" download>Download for Apple Silicon</a>
+      </div>
+      <details class="dl-sha">
+        <summary>SHA-256 checksum</summary>
+        <code id="sha-arm64">Loading checksum…</code>
+      </details>
+    </article>
+
+    <article class="dl-card" id="card-x64">
+      <div class="dl-card-head">
+        <span class="dl-chip">x86_64 · Intel Core / Xeon</span>
+        <span class="dl-badge">Recommended for this Mac</span>
+      </div>
+      <h2>Mac · Intel</h2>
+      <p class="dl-desc">Native x86_64 build for Intel-based Macs. Same full canvas, live multiplayer, synced comments, and local coding agents.</p>
+      <div class="dl-meta">
+        <span>macOS 13.0+</span>
+        <span id="meta-x64-size">Intel x86_64 · DMG</span>
+      </div>
+      <div class="dl-actions">
+        <a class="btn ghost" id="btn-x64" href="Glassine-Intel.dmg" download>Download for Intel Mac</a>
+      </div>
+      <details class="dl-sha">
+        <summary>SHA-256 checksum</summary>
+        <code id="sha-x64">Loading checksum…</code>
+      </details>
+    </article>
+  </section>
+
+  <p class="dl-note">Not sure which Mac you have? Open <strong>Apple menu → About This Mac</strong>. If it says <strong>Chip: Apple M1–M4</strong>, choose Apple Silicon. If it says <strong>Processor: Intel</strong>, choose Intel Mac.</p>
+
+  <section class="dl-web" aria-label="Web and mobile viewer">
+    <div class="dl-web-copy">
+      <h3>On Windows, Linux, iPhone, or iPad?</h3>
+      <p>Every Glassine board syncs online automatically. Sign in from any browser to view boards, follow live cursors, inspect HTML &amp; CSS, and leave comments.</p>
+    </div>
+    <a class="btn ghost" href="https://glassine.thesunset.live">Open Web App <span aria-hidden="true" style="margin-left:6px">→</span></a>
+  </section>
+
+  <section class="dl-help" aria-label="Getting started">
+    <div class="dl-step">
+      <span class="dl-step-num">01</span>
+      <h3>Install the disk image</h3>
+      <p>Open the downloaded <code>.dmg</code> and drag <strong>Glassine</strong> into your Applications folder, then launch it from Spotlight or Applications.</p>
+    </div>
+    <div class="dl-step">
+      <span class="dl-step-num">02</span>
+      <h3>Sign in to sync online</h3>
+      <p>Unlimited personal boards sync online automatically at <strong>glassine.thesunset.live</strong> so you can share links with anyone in one click.</p>
+    </div>
+    <div class="dl-step">
+      <span class="dl-step-num">03</span>
+      <h3>Connect your coding agents</h3>
+      <p>Open <strong>Settings → Agents</strong> inside Glassine to wire Claude Code, Codex, opencode, or Antigravity onto your live canvas.</p>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="foot-brand">
+    <a class="brand" href="../"><img src="../assets/icon.svg" alt="" width="20" height="20">Glassine</a>
+    <span>macOS 13 or later · Apple Silicon &amp; Intel</span>
+  </div>
+  <nav aria-label="Product"><b>Product</b><a href="../#design">Design</a><a href="../#agents">Agents</a><a href="../#team">Teams</a><a href="../#pricing">Pricing</a></nav>
+  <nav aria-label="Downloads"><b>Downloads</b><a href="Glassine.dmg" download>Mac (Apple Silicon)</a><a href="Glassine-Intel.dmg" download>Mac (Intel)</a><a href="https://glassine.thesunset.live">Web App</a></nav>
+  <nav aria-label="More"><b>More</b><a href="../changelog.html">Changelog</a><a href="https://glassine.thesunset.live/privacy">Privacy</a></nav>
+</footer>
+
+<script>
+(() => {
+  // Subtle architecture hint (both cards stay visible and one click away).
+  function detectIntelMac() {
+    try {
+      const ua = navigator.userAgent || "";
+      if (!/Macintosh|Mac OS X/i.test(ua)) return false;
+      const c = document.createElement("canvas");
+      const gl = c.getContext("webgl") || c.getContext("experimental-webgl");
+      if (gl) {
+        const ext = gl.getExtension("WEBGL_debug_renderer_info");
+        const renderer = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || "") : "";
+        if (/Apple M|Apple GPU/i.test(renderer)) return false;
+        if (/Intel|AMD|Radeon|NVIDIA/i.test(renderer)) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  const isIntel = detectIntelMac();
+  const armCard = document.getElementById("card-arm64");
+  const x64Card = document.getElementById("card-x64");
+  const armBtn = document.getElementById("btn-arm64");
+  const x64Btn = document.getElementById("btn-x64");
+  const navDl = document.getElementById("nav-dl");
+  if (isIntel) {
+    armCard.classList.remove("recommended");
+    x64Card.classList.add("recommended");
+    armBtn.className = "btn ghost";
+    x64Btn.className = "btn primary";
+    navDl.href = "Glassine-Intel.dmg";
+  }
+
+  // Hydrate real build metadata (version, sizes, SHA-256) from manifest.json.
+  fetch("manifest.json", { cache: "no-cache" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((m) => {
+      if (!m) return;
+      if (m.version) {
+        document.getElementById("dl-ver").textContent = `v${m.version} · macOS 13 or later · Apple Silicon & Intel`;
+      }
+      const arm = m.builds?.arm64;
+      if (arm) {
+        document.getElementById("meta-arm64-size").textContent = `${arm.sizeMB} MB · ${arm.signed || "Signed"} DMG`;
+        document.getElementById("sha-arm64").textContent = arm.sha256;
+        armBtn.href = arm.file;
+      }
+      const x64 = m.builds?.x64;
+      if (x64) {
+        document.getElementById("meta-x64-size").textContent = `${x64.sizeMB} MB · ${x64.signed || "Signed"} DMG`;
+        document.getElementById("sha-x64").textContent = x64.sha256;
+        x64Btn.href = x64.file;
+      }
+    })
+    .catch(() => {});
+})();
+</script>
+</body>
+</html>

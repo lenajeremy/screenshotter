@@ -619,13 +619,17 @@ export async function createTeamBoard(teamId: string, name: string, board?: Part
 export interface FetchedCloudBoard {
   id: string;
   teamId: string | null;
+  teamName?: string | null;
   ownerId?: string | null;
+  ownerName?: string | null;
+  ownerImage?: string | null;
   name: string;
   rev: number;
   commentRev?: number;
   role: string;
   access?: BoardAccessInfo;
   share?: BoardShareSettings;
+  publishedVersionCount?: number;
   doc: Board;
 }
 
@@ -654,11 +658,46 @@ export async function removeBoardCollaborator(boardId: string, target: string): 
   return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/collaborators/${encodeURIComponent(target)}`, { method: "DELETE" });
 }
 
-export async function setCloudVersionPublished(boardId: string, versionId: string, published: boolean): Promise<{ entry: any }> {
+export async function listCloudVersions(boardId: string): Promise<{ versions: any[]; currentRev: number }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/versions`);
+}
+
+export async function saveCloudVersion(
+  boardId: string,
+  body: { kind?: "manual" | "auto" | "agent"; label?: string; note?: string; agent?: string; published?: boolean },
+): Promise<{ entry: any }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/versions`, { method: "POST", body });
+}
+
+export async function getCloudVersion(boardId: string, versionId: string): Promise<{ entry: any; board: Board }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/versions/${encodeURIComponent(versionId)}`);
+}
+
+export async function updateCloudVersion(
+  boardId: string,
+  versionId: string,
+  body: { label?: string; note?: string; published?: boolean },
+): Promise<{ entry: any }> {
   return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/versions/${encodeURIComponent(versionId)}`, {
     method: "PATCH",
-    body: { published },
+    body,
   });
+}
+
+export async function deleteCloudVersion(boardId: string, versionId: string): Promise<{ deleted: string }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/versions/${encodeURIComponent(versionId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function restoreCloudVersion(boardId: string, versionId: string): Promise<{ board: Board; rev: number }> {
+  return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}/versions/${encodeURIComponent(versionId)}/restore`, {
+    method: "POST",
+  });
+}
+
+export async function setCloudVersionPublished(boardId: string, versionId: string, published: boolean): Promise<{ entry: any }> {
+  return updateCloudVersion(boardId, versionId, { published });
 }
 
 export interface BoardPerson {

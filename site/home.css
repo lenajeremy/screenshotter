@@ -183,10 +183,13 @@ h2 span { color: var(--ink-4); }
 
 /* ------------------------------------------------------------------ pricing */
 .plans { display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; border-radius: 16px; background: var(--panel); box-shadow: 0 0 0 1px rgb(var(--tint) / 0.08); }
+.plans.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .plan { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: clamp(28px, 3vw, 40px); }
 .plan + .plan { box-shadow: inset 1px 0 0 rgb(var(--tint) / 0.08); }
 .plan h3 { font-size: 16px; font-weight: 500; color: var(--ink-2); }
-.team-plan h3 { color: var(--lime-text); }
+.pro-plan h3, .team-plan h3 { color: var(--lime-text); }
+.plan .btn { margin-top: auto; }
+.nav-acts { display: flex; align-items: center; gap: 10px; }
 .price { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: clamp(44px, 4vw, 56px); line-height: 1.1; font-weight: 600; letter-spacing: -0.04em; }
 .price span { font-size: 15px; font-weight: 400; letter-spacing: 0; color: var(--ink-4); }
 .plan ul { display: flex; flex-direction: column; gap: 10px; margin: 22px 0 32px; }
@@ -222,7 +225,7 @@ h2 span { color: var(--ink-4); }
   .ch-head { grid-template-columns: minmax(0, 1fr); margin-bottom: 36px; }
   .ch-head > p { margin-top: 0; }
   .pair { grid-template-columns: minmax(0, 1fr); }
-  .plans { grid-template-columns: minmax(0, 1fr); }
+  .plans, .plans.three { grid-template-columns: minmax(0, 1fr); }
   .plan + .plan { box-shadow: inset 0 1px 0 rgb(var(--tint) / 0.08); }
   .foot { grid-template-columns: 1fr 1fr; }
 }
