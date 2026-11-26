@@ -60,7 +60,7 @@ import {
   updateProfile,
   uploadBoardLod,
 } from "../cloud/client.js";
-import { closeAllLiveRooms, closeLiveRoom, openCloudBoard, openTeamBoard, pushSyncedOps, sendLivePresence, subscribeLive, type PeerPresence } from "../cloud/sync.js";
+import { closeAllLiveRooms, closeLiveRoom, openCloudBoard, openTeamBoard, pushSyncedOps, sendLivePresence, subscribeLive, triggerOutboxDrain, type PeerPresence } from "../cloud/sync.js";
 import { scheduleBoardThumb } from "../board/thumbs.js";
 import { cachedLodFile, ensureLodFile, lodStatus, warmLodBatch } from "../board/lod.js";
 import { drawLayers, maskFontsFor, previewDocument } from "../board/render.js";
@@ -68,7 +68,8 @@ import { importWebsite } from "../board/web-import.js";
 import { importFigma } from "../board/figma-import.js";
 import { importFig } from "../board/fig-import.js";
 import { installedAgents, type AgentId } from "../agent/agents.js";
-import { attachAgentBridge, closeAgentBridge, connectedBridgeAgents, renameBridgeAgent } from "../agent/bridge.js";
+import { attachAgentBridge, closeAgentBridge, connectedBridgeAgents, renameBridgeAgent, setBridgeBoardOpsListener } from "../agent/bridge.js";
+import { attachStudioLiveWs, broadcastLocalBoardEvent, closeStudioLiveWs } from "./live-ws.js";
 import { deleteThread, getThread, listThreads, send as sendChat, stop as stopChat } from "../agent/chat.js";
 import { VIDEO_EXT, readVideo } from "../board/video.js";
 import { runBooleanOp } from "../board/boolean.js";
@@ -1268,11 +1269,36 @@ export async function startStudio(port = Number(process.env.SCREENSHOTTER_STUDIO
     });
   });
   server.on("close", () => {
+    setBridgeBoardOpsListener(null);
+    closeStudioLiveWs();
     closeAgentBridge();
     closeAllLiveRooms();
     flushBoardSnapshots();
   });
   attachAgentBridge(server);
+  attachStudioLiveWs(server);
+  setBridgeBoardOpsListener((ev) => {
+    // 1. Trigger immediate cloud outbox flush for synced boards (eliminates 160ms polling lag).
+    if (!ev.onlyWorking) triggerOutboxDrain(ev.boardId);
+    // 2. Push delta directly to any open Studio UI tab over /studio-live (eliminates 700ms poll & full reload).
+    const bridge = new Map(connectedBridgeAgents(ev.boardId).map((a) => [a.connectionId, a]));
+    const presence = Array.isArray(ev.presence)
+      ? ev.presence.map((p: any) => {
+          const b = bridge.get(p?.session ?? p?.key);
+          return b ? { ...p, name: b.name, state: b.state, activeAt: Date.parse(b.lastSeenAt) } : p;
+        })
+      : undefined;
+    broadcastLocalBoardEvent(ev.boardId, {
+      t: "mcp_ops",
+      boardId: ev.boardId,
+      rev: ev.rev,
+      ops: ev.ops,
+      onlyWorking: Boolean(ev.onlyWorking),
+      agent: ev.agent,
+      ...(ev.working ? { working: ev.working } : {}),
+      ...(presence ? { presence } : {}),
+    });
+  });
   server.requestTimeout = 0;
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`Invalid port "${port}". Use --port <0-65535> (0 picks a free port).`);
   await new Promise<void>((resolve, reject) => {

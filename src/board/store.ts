@@ -9,6 +9,7 @@ import path from "node:path";
 import { ensureDir, resolveUserPath } from "../util/files.js";
 import { libraryFolder } from "../util/files.js";
 import { applyOps, emptyBoard, expandOps, mapCssUrls, mapSvgImages, newId, pxValue, reconcileOps, sizeWord, svgImageAttrs, upgradeBoard, type Board, type BoardNode, type Op } from "./core.js";
+import { attachAnchors, rebaseAndApplyOps, type HlcStamp } from "./crdt.js";
 import { deleteBoardHistory } from "./versions.js";
 
 const dir = () => ensureDir(path.join(libraryFolder(), ".studio", "boards"));
@@ -19,6 +20,7 @@ export const assetDir = () => ensureDir(path.join(dir(), "assets"));
 export const syncDir = () => ensureDir(path.join(dir(), ".sync"));
 export const syncMetaFile = (id: string) => path.join(syncDir(), `${id}.json`);
 export const syncOutboxFile = (id: string) => path.join(syncDir(), `${id}.outbox.jsonl`);
+export const syncPendingFile = (id: string) => path.join(syncDir(), `${id}.pending.jsonl`);
 export const validBoardId = (id: unknown): id is string => typeof id === "string" && /^[a-z0-9]{6,32}$/.test(id);
 
 export interface SyncMeta {
@@ -29,6 +31,16 @@ export interface SyncMeta {
   teamName?: string;
   serverUrl: string;
   syncedRev: number;
+}
+
+/** Durable outbound op batch kept on disk until acknowledged by the collaboration server (offline-safe). */
+export interface PendingSyncBatch {
+  id: string;
+  ops: Op[];
+  agent?: string;
+  baseRev: number;
+  hlc: HlcStamp;
+  createdAt: string;
 }
 
 export function getSyncMeta(id: string): SyncMeta | null {
@@ -60,6 +72,66 @@ export function clearSyncMeta(id: string): void {
   if (!validBoardId(id)) return;
   rmSync(syncMetaFile(id), { force: true });
   rmSync(syncOutboxFile(id), { force: true });
+  rmSync(syncPendingFile(id), { force: true });
+}
+
+export function readPendingSync(id: string): PendingSyncBatch[] {
+  if (!validBoardId(id)) return [];
+  const file = syncPendingFile(id);
+  if (!existsSync(file)) return [];
+  try {
+    const raw = readFileSync(file, "utf8");
+    const out: PendingSyncBatch[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const b = JSON.parse(line) as PendingSyncBatch;
+        if (b && typeof b.id === "string" && Array.isArray(b.ops) && b.ops.length) out.push(b);
+      } catch {
+        // Ignore torn trailing line.
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function appendPendingSync(id: string, batch: PendingSyncBatch): void {
+  if (!validBoardId(id)) return;
+  const file = syncPendingFile(id);
+  withFileLock(file, () => {
+    appendFileSync(file, `${JSON.stringify(batch)}\n`);
+  });
+}
+
+export function writePendingSync(id: string, batches: PendingSyncBatch[]): void {
+  if (!validBoardId(id)) return;
+  const file = syncPendingFile(id);
+  withFileLock(file, () => {
+    if (!batches.length) {
+      rmSync(file, { force: true });
+      return;
+    }
+    const tmp = `${file}.${process.pid}.${randomBytes(3).toString("hex")}.tmp`;
+    writeFileSync(tmp, batches.map((b) => JSON.stringify(b)).join("\n") + "\n");
+    renameSync(tmp, file);
+  });
+}
+
+export type BoardChangeListener = (info: {
+  id: string;
+  board: Board;
+  applied: Op[];
+  by: "agent" | "studio";
+  onlyWorking: boolean;
+  agentName?: string;
+}) => void;
+
+let boardChangeHook: BoardChangeListener | null = null;
+/** Register a process-local hook notified immediately after every `changeBoard()` commit (used by MCP bridge push). */
+export function setBoardChangeHook(fn: BoardChangeListener | null): void {
+  boardChangeHook = fn;
 }
 
 export const isSyncedBoard = (id: string): boolean => getSyncMeta(id) !== null;
@@ -715,12 +787,14 @@ export interface Changed {
  */
 export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?: number, { expand = true, reconcile = false } = {}): Changed {
   if (!validBoardId(id)) throw new Error("Unknown board");
-  return withLock(id, () => {
+  let hookPayload: Parameters<BoardChangeListener>[0] | null = null;
+  const result = withLock(id, () => {
     const current = read(id);
     if (!current) throw new Error("That board doesn't exist (it may have been deleted).");
     const expanded = expand ? expandOps(current, ops) : ops;
-    let { board, inverse } = applyOps(shallowForApply(current), expanded);
-    let applied: Op[] = expanded;
+    const anchored = attachAnchors(current, expanded);
+    let { board, inverse } = applyOps(shallowForApply(current), anchored);
+    let applied: Op[] = anchored;
     // Steps worked out elsewhere (the Studio's, its copies already followed) may predate a copy
     // someone else placed meanwhile: whatever they missed is put right here, in the same save.
     let repaired = false;
@@ -743,17 +817,29 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
       ops: applied,
       ...(onlyWorking ? { onlyWorking: true } : { by, updatedAt }),
     });
+    const agentStep = ops.find((o): o is Extract<Op, { op: "agent" }> => o.op === "agent");
+    const agentName =
+      by === "agent"
+        ? agentStep?.agent?.name || Object.values(next.agents ?? {}).sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]?.name || "Agent"
+        : undefined;
     // An agent (MCP, another process) changed a synced online board (personal or team): queue ops for Studio to push live.
     if (by === "agent" && !onlyWorking && isSyncedBoard(id)) {
       const designOps = applied.filter((o) => o.op !== "working" && o.op !== "agent");
       if (designOps.length) {
-        const agentStep = ops.find((o): o is Extract<Op, { op: "agent" }> => o.op === "agent");
-        const agentName = agentStep?.agent?.name || Object.values(next.agents ?? {}).sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]?.name || "Agent";
         appendFileSync(syncOutboxFile(id), `${JSON.stringify({ ops: designOps, agent: agentName })}\n`);
       }
     }
+    if (boardChangeHook) {
+      hookPayload = { id, board: next, applied, by, onlyWorking, ...(agentName ? { agentName } : {}) };
+    }
     return { board: next, inverse, applied, stale: base !== undefined && base !== current.rev, repaired };
   });
+  if (hookPayload && boardChangeHook) {
+    try {
+      boardChangeHook(hookPayload);
+    } catch {}
+  }
+  return result;
 }
 
 /** Write a team board snapshot received from the collaboration server under its file lock. */
@@ -768,10 +854,12 @@ export function applyRemoteOpsToDisk(id: string, ops: Op[], serverRev: number): 
   return withLock(id, () => {
     const current = read(id);
     if (!current) throw new Error("That board doesn't exist.");
-    const res = applyOps(shallowForApply(current), ops);
+    const res = rebaseAndApplyOps(shallowForApply(current), ops, { concurrent: true, recordClocks: false });
     const updatedAt = new Date().toISOString();
     const next: Board = { ...res.board, rev: Math.max(current.rev + 1, serverRev), updatedAt, by: "studio" };
-    commitChange(id, next, { rev: next.rev, ops, by: "studio", updatedAt });
+    if (res.applied.length || next.rev !== current.rev) {
+      commitChange(id, next, { rev: next.rev, ops: res.applied, by: "studio", updatedAt });
+    }
     return next;
   });
 }

@@ -1540,7 +1540,7 @@ export type Op =
    * adding artboards at once don't put them on top of each other. Their places relative to each
    * other are kept.
    */
-  | { op: "add"; nodes: Record<string, BoardNode>; ids: string[]; parent: string | null; page?: string; index?: number; sync?: boolean; place?: boolean }
+  | { op: "add"; nodes: Record<string, BoardNode>; ids: string[]; parent: string | null; page?: string; index?: number; afterId?: string | null; sync?: boolean; place?: boolean }
   /** Change a layer: style properties (null removes one), its name, words, picture, vector, visibility or lock. */
   | {
       op: "set";
@@ -1575,7 +1575,7 @@ export type Op =
     }
   | { op: "delete"; ids: string[]; sync?: boolean }
   /** Move a layer into another frame (or onto a page), at an index among its new siblings. */
-  | { op: "move"; id: string; parent: string | null; page?: string; index?: number; sync?: boolean }
+  | { op: "move"; id: string; parent: string | null; page?: string; index?: number; afterId?: string | null; sync?: boolean }
   | { op: "addPage"; page: BoardPage; index?: number }
   | { op: "setPage"; id: string; name: string }
   | { op: "deletePage"; id: string }

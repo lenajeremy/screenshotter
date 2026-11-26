@@ -270,6 +270,20 @@ const b3 = connect(bob, `board=${boardId}&since=3`);
 await b3.opened;
 const wb3 = await b3.next((m) => m.t === "welcome");
 check(!wb3.doc && Array.isArray(wb3.changes) && wb3.changes.length === 0 && wb3.rev === 3, "Bob connects with since === current rev: welcome carries empty changes and no duplicate doc");
+
+// Per-property LWW, delete-wins rebase, and batch-ID deduplication.
+const lwwNow = Date.now();
+a.send({ t: "ops", id: "lww-a", baseRev: 3, hlc: { ts: lwwNow + 500, client: "a" }, ops: [{ op: "set", id: "f1", style: { left: "140px" } }] });
+await a.next((m) => m.t === "ack" && m.id === "lww-a");
+await b3.next((m) => m.t === "ops" && m.rev === 4);
+b3.send({ t: "ops", id: "lww-b", baseRev: 3, hlc: { ts: lwwNow, client: "b" }, ops: [{ op: "set", id: "f1", style: { left: "20px", borderRadius: "8px" } }] });
+const lwwAck = await b3.next((m) => m.t === "ack" && m.id === "lww-b");
+const aGotLww = await a.next((m) => m.t === "ops" && m.rev === 5);
+check(Boolean(lwwAck.rebased) && !aGotLww.ops[0]?.style?.left && aGotLww.ops[0]?.style?.borderRadius === "8px", "per-property LWW drops stale conflicting style key while preserving disjoint keys");
+// Duplicate retry of lww-b returns an idempotent ack at rev 5 without creating rev 6.
+b3.send({ t: "ops", id: "lww-b", baseRev: 3, hlc: { ts: lwwNow, client: "b" }, ops: [{ op: "set", id: "f1", style: { left: "20px", borderRadius: "8px" } }] });
+const dupAck = await b3.next((m) => m.t === "ack" && m.id === "lww-b");
+check(dupAck.rev === 5, "retrying an already-applied batch id returns an idempotent ack at the same revision");
 b3.ws.close();
 
 // Who may connect.
@@ -280,7 +294,7 @@ check(await anon.opened.then(() => false, (e) => e.message === "401"), "nobody s
 const ticket = await call("/api/live/ticket", { body: { board: boardId }, token: bob });
 const t1 = connect("", `board=${boardId}&ticket=${ticket.json.ticket}`);
 await t1.opened;
-check((await t1.next((m) => m.t === "welcome")).rev === 3, "a browser gets in with a ticket");
+check((await t1.next((m) => m.t === "welcome")).rev === 5, "a browser gets in with a ticket");
 const t2 = connect("", `board=${boardId}&ticket=${ticket.json.ticket}`);
 check(await t2.opened.then(() => false, (e) => e.message === "401"), "once");
 for (const x of [a, b2, t1]) x.ws.close();
@@ -289,9 +303,9 @@ for (const x of [a, b2, t1]) x.ws.close();
 await server.close();
 server = await startServer(readConfig(env));
 const after = await call(`/api/boards/${boardId}`, { token: bob });
-check(after.json.rev === 3 && after.json.doc.nodes.f1?.name === "Pricing card" && after.json.doc.nodes.f1.style.backgroundColor === "#ff5500", "after a restart the board is as it was: revision 3, every change in it");
+check(after.json.rev === 5 && after.json.doc.nodes.f1?.name === "Pricing card" && after.json.doc.nodes.f1.style.backgroundColor === "#ff5500" && after.json.doc.nodes.f1.style.left === "140px" && after.json.doc.nodes.f1.style.borderRadius === "8px", "after a restart the board is as it was: revision 5, every LWW-merged change in it");
 const hist = await call(`/api/boards/${boardId}/changes?since=0`, { token: alice });
-check(hist.json.changes?.length === 3 && hist.json.changes[1].agent === "Claude", "and every change is kept, in order, with who (and which agent) made it");
+check(hist.json.changes?.length === 5 && hist.json.changes[1].agent === "Claude", "and every change is kept, in order, with who (and which agent) made it");
 check((await call(`/api/boards/${boardId}`, { method: "DELETE", token: bob })).status === 403 && (await call(`/api/boards/${boardId}`, { method: "DELETE", token: alice })).status === 200, "a member who didn't make it can't delete a board; its owner can");
 
 // AI image generation (OpenAI GPT Image + Google Gemini Nano Banana).

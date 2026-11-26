@@ -125,11 +125,29 @@ interface PendingAck {
   timer: NodeJS.Timeout;
 }
 
+export interface BridgeBoardOpsEvent {
+  connectionId: string;
+  boardId: string;
+  rev: number;
+  ops: unknown[];
+  onlyWorking?: boolean;
+  agent?: string;
+  working?: string[];
+  presence?: unknown[];
+}
+
+export type BridgeBoardOpsListener = (ev: BridgeBoardOpsEvent) => void;
+
 let wss: WebSocketServer | null = null;
 let heartbeat: NodeJS.Timeout | null = null;
+let boardOpsListener: BridgeBoardOpsListener | null = null;
 const byId = new Map<string, LiveConnection>();
 const byPid = new Map<number, LiveConnection>();
 const pendingAcks = new Map<string, PendingAck>();
+
+export function setBridgeBoardOpsListener(fn: BridgeBoardOpsListener | null): void {
+  boardOpsListener = fn;
+}
 
 const VALID_KINDS = new Set<BridgeAgentKind>(["claude", "codex", "opencode", "agy", "agent"]);
 const VALID_STATES = new Set<BridgeAgentState>(["idle", "working", "listening"]);
@@ -333,6 +351,24 @@ function handleSocket(ws: WebSocket) {
 
     if (msg.t === "attach" && typeof msg.boardId === "string" && msg.boardId) {
       conn.boardSet.add(msg.boardId);
+      return;
+    }
+    if (msg.t === "board_ops" && typeof msg.boardId === "string" && msg.boardId && Array.isArray(msg.ops)) {
+      conn.boardSet.add(msg.boardId);
+      if (boardOpsListener) {
+        try {
+          boardOpsListener({
+            connectionId: conn.info.connectionId,
+            boardId: msg.boardId,
+            rev: typeof msg.rev === "number" ? msg.rev : 0,
+            ops: msg.ops,
+            onlyWorking: Boolean(msg.onlyWorking),
+            agent: typeof msg.agent === "string" ? msg.agent : conn.info.name,
+            working: Array.isArray(msg.working) ? msg.working : undefined,
+            presence: Array.isArray(msg.presence) ? msg.presence : undefined,
+          });
+        } catch {}
+      }
       return;
     }
     if (msg.t === "state" && VALID_STATES.has(msg.state)) {

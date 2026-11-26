@@ -473,15 +473,22 @@ export async function loadComments() {
 
 let poll = 0;
 let lastHiddenPoll = 0;
+let lastWsFallbackPoll = 0;
 function startPolling() {
   clearInterval(poll);
   poll = setInterval(async () => {
     if (!B.id || saving() || B.versionPreview || Date.now() < mineUntil) return;
+    const now = Date.now();
+    // When /studio-live WS is active, relax /api/board/rev to a 3s calm safety net (comments & non-bridge scripts).
+    if (liveWsOpen && document.visibilityState === "visible") {
+      if (now - lastWsFallbackPoll < 3000) return;
+      lastWsFallbackPoll = now;
+    }
     // When the window is in the background, still poll calmly every ~2.5s so comment replies
     // and agent updates trigger native desktop notifications.
     if (document.visibilityState !== "visible") {
-      if (Date.now() - lastHiddenPoll < 2500) return;
-      lastHiddenPoll = Date.now();
+      if (now - lastHiddenPoll < 2500) return;
+      lastHiddenPoll = now;
     }
     try {
       const r = await api(`/api/board/rev?id=${encodeURIComponent(B.id)}`);
@@ -506,23 +513,35 @@ function startPolling() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Live team sync (SSE from engine ← WebSocket to collaboration server)
+// Local bidirectional WebSocket (/studio-live): carries zero-HTTP 60fps presence, cloud live
+// sync events, AND instant local MCP agent op deltas (for both synced and local-only boards).
 
-let liveStream = null;
+let liveWs = null;
+let liveWsOpen = false;
+let liveWsBoardId = null;
+let liveReconnectTimer = 0;
+let liveReconnectAttempt = 0;
 let presenceDraft = {};
 let presenceTimer = 0;
 
 function stopLiveStream() {
-  if (liveStream) {
-    liveStream.close();
-    liveStream = null;
+  liveWsBoardId = null;
+  liveWsOpen = false;
+  clearTimeout(liveReconnectTimer);
+  liveReconnectTimer = 0;
+  liveReconnectAttempt = 0;
+  if (liveWs) {
+    try {
+      liveWs.close();
+    } catch {}
+    liveWs = null;
   }
   clearTimeout(presenceTimer);
   presenceTimer = 0;
   presenceDraft = {};
 }
 
-/** Send our live cursor, selection or page to teammates on the open team board. */
+/** Send our live cursor, selection or page to teammates on the open synced board (zero-HTTP over WS). */
 export function sendLivePresence(patch, { immediate = false } = {}) {
   if (!B.id || !B.live) return;
   presenceDraft = { ...presenceDraft, ...patch };
@@ -530,6 +549,12 @@ export function sendLivePresence(patch, { immediate = false } = {}) {
     presenceTimer = 0;
     if (!B.id || !B.live) return;
     const p = { ...presenceDraft, page: B.page, selection: B.sel };
+    if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsBoardId === B.id) {
+      try {
+        liveWs.send(JSON.stringify({ t: "presence", p }));
+        return;
+      } catch {}
+    }
     fetch("/api/cloud/live/presence", {
       method: "POST",
       headers: { "x-screenshotter": "studio", "Content-Type": "application/json" },
@@ -540,94 +565,182 @@ export function sendLivePresence(patch, { immediate = false } = {}) {
     clearTimeout(presenceTimer);
     fire();
   } else if (!presenceTimer) {
-    presenceTimer = setTimeout(fire, 55);
+    // 33ms (~30fps) smooth cursor push over local WS without creating any HTTP requests.
+    presenceTimer = setTimeout(fire, liveWsOpen ? 33 : 55);
   }
 }
 
-function connectLive(boardId, teamInfo) {
-  stopLiveStream();
-  B.live = {
-    teamId: teamInfo?.teamId ?? "",
-    teamName: teamInfo?.teamName ?? "",
-    scope: teamInfo?.scope ?? (teamInfo?.teamId ? "team" : "personal"),
-    status: "connecting",
-    you: null,
+function handleLiveMessage(boardId, m) {
+  if (B.id !== boardId || !m) return;
+  if (m.t === "local_ready") return;
+  if (m.t === "mcp_ops") {
+    if (Array.isArray(m.working) && m.working.join() !== B.working.join()) bset({ working: m.working });
+    if (Array.isArray(m.presence)) {
+      const moved = m.presence.map((p) => `${p.key}@${p.at}:${p.state ?? ""}`).join();
+      if (moved !== B.presenceAt) {
+        B.presenceAt = moved;
+        bset({ presence: m.presence });
+      }
+    }
+    if (m.onlyWorking || !B.board || B.versionPreview || !Array.isArray(m.ops)) return;
+    if (typeof m.rev === "number" && m.rev <= B.board.rev) return;
+    const designOps = m.ops.filter((o) => o && o.op !== "working" && o.op !== "agent");
+    if (!designOps.length) return;
+    try {
+      const res = applyOps(B.board, designOps);
+      B.past.push({
+        ops: designOps,
+        inverse: res.inverse,
+        label: m.agent ? `${m.agent}'s change` : "An agent's change",
+      });
+      if (B.past.length > HISTORY) B.past.shift();
+      B.future = [];
+      lastKey = null;
+      B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: new Date().toISOString() };
+      keepSelection();
+      notify();
+      set({});
+    } catch {
+      reload({ agent: true });
+    }
+    return;
+  }
+  if (m.t === "state" || m.t === "welcome") {
+    B.live = {
+      teamId: m.teamId ?? B.live?.teamId ?? "",
+      teamName: m.teamName || B.live?.teamName || "",
+      scope: m.scope || B.live?.scope || (m.teamId ? "team" : "personal"),
+      access: m.access ?? B.live?.access,
+      share: m.share ?? B.live?.share,
+      status: m.status || "connected",
+      pendingCount: typeof m.pendingCount === "number" ? m.pendingCount : B.live?.pendingCount ?? 0,
+      you: m.you ?? B.live?.you ?? null,
+    };
+    B.peers = Array.isArray(m.peers) ? m.peers : [];
+    if (m.board && !B.versionPreview && (!B.board || m.board.rev >= B.board.rev)) {
+      B.board = m.board;
+      keepSelection();
+      notify();
+    } else {
+      notify(["live", "peers"]);
+    }
+    if (m.status === "connected" || m.t === "welcome") sendLivePresence({ page: B.page, selection: B.sel }, { immediate: true });
+  } else if (m.t === "comments") {
+    loadComments();
+  } else if (m.t === "status") {
+    if (B.live) {
+      B.live = {
+        ...B.live,
+        status: m.status ?? B.live.status,
+        ...(typeof m.pendingCount === "number" ? { pendingCount: m.pendingCount } : {}),
+      };
+    }
+    notify(["live"]);
+  } else if (m.t === "ops") {
+    if (!B.board || B.versionPreview || !Array.isArray(m.ops)) return;
+    try {
+      const res = applyOps(B.board, m.ops);
+      B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: m.updatedAt || new Date().toISOString() };
+      keepSelection();
+      notify();
+    } catch {
+      reload({ quiet: true });
+    }
+  } else if (m.t === "ack") {
+    if (B.live && typeof m.pendingCount === "number") {
+      B.live = { ...B.live, pendingCount: m.pendingCount };
+      notify(["live"]);
+    }
+    if (B.board && !B.versionPreview && Array.isArray(m.ops) && m.ops.length) {
+      try {
+        const res = applyOps(B.board, m.ops);
+        B.board = { ...res.board, rev: Math.max(B.board.rev, m.rev ?? B.board.rev), updatedAt: new Date().toISOString() };
+        keepSelection();
+        notify();
+      } catch {
+        reload({ quiet: true });
+      }
+    } else if (B.board && typeof m.rev === "number" && m.rev > B.board.rev) {
+      B.board = { ...B.board, rev: m.rev };
+    }
+  } else if (m.t === "reject" || m.t === "sync") {
+    if (B.live && typeof m.pendingCount === "number") B.live = { ...B.live, pendingCount: m.pendingCount };
+    if (m.board && !B.versionPreview) {
+      B.board = m.board;
+      B.future = [];
+      keepSelection();
+      notify();
+    }
+    if (m.t === "reject") toast({ kind: "info", title: "Board updated", text: m.reason || "A change conflicted with a teammate's edit.", timeout: 6000 });
+  } else if (m.t === "joined" && m.peer) {
+    B.peers = [...B.peers.filter((p) => p.id !== m.peer.id), m.peer];
+    notify(["peers"]);
+  } else if (m.t === "left" && m.peer) {
+    B.peers = B.peers.filter((p) => p.id !== m.peer);
+    if (B.following === `peer:${m.peer}`) B.following = null;
+    notify(["peers", "following"]);
+  } else if (m.t === "presence" && m.peer && m.p) {
+    B.peers = B.peers.map((p) => (p.id === m.peer ? { ...p, presence: m.p } : p));
+    notify(["peers"]);
+  }
+}
+
+function openStudioSocket(boardId) {
+  if (B.id !== boardId || liveWsBoardId !== boardId) return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const sock = new WebSocket(`${proto}//${location.host}/studio-live?board=${encodeURIComponent(boardId)}`);
+  liveWs = sock;
+  sock.onopen = () => {
+    if (liveWs !== sock || B.id !== boardId) return;
+    liveWsOpen = true;
+    liveReconnectAttempt = 0;
   };
-  B.peers = [];
-  const es = new EventSource(`/api/cloud/live/stream?board=${encodeURIComponent(boardId)}`);
-  liveStream = es;
-  es.onmessage = (ev) => {
-    if (B.id !== boardId) return;
+  sock.onmessage = (ev) => {
+    if (liveWs !== sock || B.id !== boardId) return;
     let m;
     try {
       m = JSON.parse(ev.data);
     } catch {
       return;
     }
-    if (m.t === "state" || m.t === "welcome") {
-      B.live = {
-        teamId: m.teamId ?? B.live?.teamId ?? "",
-        teamName: m.teamName || B.live?.teamName || "",
-        scope: m.scope || B.live?.scope || (m.teamId ? "team" : "personal"),
-        access: m.access ?? B.live?.access,
-        share: m.share ?? B.live?.share,
-        status: m.status || "connected",
-        you: m.you ?? B.live?.you ?? null,
-      };
-      B.peers = Array.isArray(m.peers) ? m.peers : [];
-      if (m.board && !B.versionPreview && (!B.board || m.board.rev > B.board.rev)) {
-        B.board = m.board;
-        keepSelection();
-        notify();
-      } else {
-        notify(["live", "peers"]);
+    handleLiveMessage(boardId, m);
+  };
+  sock.onclose = () => {
+    if (liveWs !== sock) return;
+    liveWs = null;
+    liveWsOpen = false;
+    if (B.id === boardId && liveWsBoardId === boardId) {
+      if (B.live) {
+        B.live = { ...B.live, status: "reconnecting" };
+        notify(["live"]);
       }
-      if (m.status === "connected" || m.t === "welcome") sendLivePresence({ page: B.page, selection: B.sel }, { immediate: true });
-    } else if (m.t === "comments") {
-      loadComments();
-    } else if (m.t === "status") {
-      if (B.live) B.live = { ...B.live, status: m.status };
-      notify(["live"]);
-    } else if (m.t === "ops") {
-      if (!B.board || B.versionPreview || !Array.isArray(m.ops)) return;
-      try {
-        const res = applyOps(B.board, m.ops);
-        B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: m.updatedAt || new Date().toISOString() };
-        keepSelection();
-        notify();
-      } catch {
-        reload({ quiet: true });
-      }
-    } else if (m.t === "ack") {
-      if (B.board && typeof m.rev === "number" && m.rev > B.board.rev) {
-        B.board = { ...B.board, rev: m.rev };
-      }
-    } else if (m.t === "reject" || m.t === "sync") {
-      if (m.board && !B.versionPreview) {
-        B.board = m.board;
-        B.future = [];
-        keepSelection();
-        notify();
-      }
-      if (m.t === "reject") toast({ kind: "info", title: "Board updated", text: m.reason || "A change conflicted with a teammate's edit.", timeout: 6000 });
-    } else if (m.t === "joined" && m.peer) {
-      B.peers = [...B.peers.filter((p) => p.id !== m.peer.id), m.peer];
-      notify(["peers"]);
-    } else if (m.t === "left" && m.peer) {
-      B.peers = B.peers.filter((p) => p.id !== m.peer);
-      if (B.following === `peer:${m.peer}`) B.following = null;
-      notify(["peers", "following"]);
-    } else if (m.t === "presence" && m.peer && m.p) {
-      B.peers = B.peers.map((p) => (p.id === m.peer ? { ...p, presence: m.p } : p));
-      notify(["peers"]);
+      const delay = Math.min(5000, 500 * 2 ** Math.min(liveReconnectAttempt++, 3));
+      liveReconnectTimer = setTimeout(() => {
+        liveReconnectTimer = 0;
+        openStudioSocket(boardId);
+      }, delay);
     }
   };
-  es.onerror = () => {
-    if (B.id === boardId && B.live) {
-      B.live = { ...B.live, status: "reconnecting" };
-      notify(["live"]);
-    }
-  };
+  sock.onerror = () => {};
+}
+
+function connectLive(boardId, teamInfo) {
+  stopLiveStream();
+  liveWsBoardId = boardId;
+  if (teamInfo) {
+    B.live = {
+      teamId: teamInfo?.teamId ?? "",
+      teamName: teamInfo?.teamName ?? "",
+      scope: teamInfo?.scope ?? (teamInfo?.teamId ? "team" : "personal"),
+      status: teamInfo?.status || "connecting",
+      pendingCount: teamInfo?.pendingCount ?? 0,
+      you: teamInfo?.you ?? null,
+    };
+  } else {
+    B.live = null;
+  }
+  B.peers = [];
+  openStudioSocket(boardId);
 }
 
 /** The boards open as tabs along the top, in the order they were opened; remembered between launches. */
@@ -697,8 +810,8 @@ function hydrateBoard(board, teamInfo) {
   commentsLoadedFor = null;
   startPolling();
   loadComments();
-  if (team) connectLive(id, team);
-  else stopLiveStream();
+  // Always open /studio-live so both synced boards (cloud WS + 60fps presence) and local boards (instant MCP push) stream live.
+  connectLive(id, team);
   notify();
 }
 

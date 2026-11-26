@@ -467,6 +467,34 @@ export function isBridgeConnected(): boolean {
   return isConnected && Boolean(ws && ws.readyState === WebSocket.OPEN);
 }
 
+/** Push a committed local MCP board change immediately to Studio over the singleton WS bridge. */
+export function notifyBridgeBoardOps(payload: {
+  boardId: string;
+  rev: number;
+  ops: unknown[];
+  onlyWorking?: boolean;
+  agent?: string;
+  working?: string[];
+  presence?: unknown[];
+}): boolean {
+  if (!payload.boardId) return false;
+  attachedBoards.add(payload.boardId);
+  if (!isBridgeConnected()) {
+    void ensureBridgeConnected(payload.boardId);
+    return false;
+  }
+  return sendJson({
+    t: "board_ops",
+    boardId: payload.boardId,
+    rev: payload.rev,
+    ops: payload.ops,
+    onlyWorking: Boolean(payload.onlyWorking),
+    agent: payload.agent || effectiveAgentName(),
+    ...(payload.working ? { working: payload.working } : {}),
+    ...(payload.presence ? { presence: payload.presence } : {}),
+  });
+}
+
 /** Drain any queued comment deliveries waiting for this MCP process. */
 export function drainQueuedBridgeComments(boardId?: string): QueuedBridgeDelivery[] {
   if (!pendingQueue.length) return [];

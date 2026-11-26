@@ -18,12 +18,13 @@ import type { Auth } from "./auth.js";
 import { HttpError, sessionOf, type Session } from "./boards.js";
 import { AccessError, accessForBoard } from "./entitlements.js";
 import { applyOps, type Board, type Op } from "./shared/core.js";
+import { normalizeStamp, rebaseAndApplyOps, type PropertyClockMap } from "./shared/crdt.js";
 
 /** Server → client. */
 export type Down =
   | { t: "welcome"; board: string; rev: number; canEdit: boolean; you: Peer; peers: Peer[]; doc?: Board; changes?: Change[] }
   | { t: "ops"; rev: number; ops: Op[]; by: string; agent?: string }
-  | { t: "ack"; id: string; rev: number }
+  | { t: "ack"; id: string; rev: number; rebased?: boolean; ops?: Op[] }
   | { t: "reject"; id: string; rev: number; reason: string }
   | { t: "joined"; peer: Peer }
   | { t: "left"; peer: string }
@@ -32,7 +33,10 @@ export type Down =
   | { t: "resync"; reason: string }
   | { t: "error"; reason: string };
 /** Client → server. */
-export type Up = { t: "ops"; id: string; ops: Op[]; agent?: string } | { t: "presence"; p: Presence } | { t: "ping" };
+export type Up =
+  | { t: "ops"; id: string; ops: Op[]; agent?: string; baseRev?: number; hlc?: { ts?: number; seq?: number; client?: string } }
+  | { t: "presence"; p: Presence }
+  | { t: "ping" };
 
 export interface Peer {
   /** This connection (one person can have the board open twice). */
@@ -76,6 +80,12 @@ interface Room {
   /** Full-board JSONB snapshots run off the hot op-relay & join path so multi-MB writes never stall live edits. */
   snapshotInFlight: Promise<void> | null;
   snapshotDirty: boolean;
+  /** Per-property Last-Write-Wins clock map for surgical concurrent edit merging. */
+  clocks: PropertyClockMap;
+  /** Node IDs deleted during this room session (enables remove-wins over stale concurrent edits). */
+  deletedNodes: Set<string>;
+  /** Bounded recent batch ID map for idempotent ack on duplicate retries after reconnect. */
+  seenBatchIds: Map<string, { rev: number; rebased?: boolean; ops?: Op[] }>;
   saveTimer?: NodeJS.Timeout;
   closeTimer?: NodeJS.Timeout;
   broken?: boolean;
@@ -84,6 +94,8 @@ interface Room {
 const COLORS = ["#e5484d", "#f76b15", "#ffb224", "#46a758", "#12a594", "#0090ff", "#3e63dd", "#8e4ec6", "#d6409f", "#ab4aba"];
 const colorOf = (s: string) => COLORS[[...s].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7) % COLORS.length];
 const MAX_OPS = 5000;
+const MAX_SEEN_BATCHES = 500;
+const MAX_CLOCK_ENTRIES = 50_000;
 const SNAPSHOT_EVERY_MS = 2000;
 const CLOSE_AFTER_MS = 30_000;
 
@@ -125,6 +137,9 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       changeQueue: Promise.resolve(),
       snapshotInFlight: null,
       snapshotDirty: false,
+      clocks: new Map(),
+      deletedNodes: new Set(),
+      seenBatchIds: new Map(),
     };
   }
   const open = (id: string) => {
@@ -196,37 +211,79 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     for (const c of room.clients) c.ws.close(1012, "resync");
   }
 
+  function rememberBatch(room: Room, id: string, info: { rev: number; rebased?: boolean; ops?: Op[] }) {
+    if (!id) return;
+    room.seenBatchIds.set(id, info);
+    if (room.seenBatchIds.size > MAX_SEEN_BATCHES) {
+      const oldest = room.seenBatchIds.keys().next().value;
+      if (oldest !== undefined) room.seenBatchIds.delete(oldest);
+    }
+    if (room.clocks.size > MAX_CLOCK_ENTRIES) {
+      let drop = 10_000;
+      for (const k of room.clocks.keys()) {
+        room.clocks.delete(k);
+        if (--drop <= 0) break;
+      }
+    }
+  }
+
   function change(room: Room, c: Client, m: Extract<Up, { t: "ops" }>) {
     const id = String(m.id ?? "").slice(0, 100);
     if (!c.canEdit) {
       return send(c, { t: "reject", id, rev: room.rev, reason: "You have view-only access to this board." });
     }
+    if (id) {
+      const already = room.seenBatchIds.get(id);
+      if (already) {
+        return send(c, { t: "ack", id, rev: already.rev, ...(already.rebased ? { rebased: true } : {}), ...(already.ops ? { ops: already.ops } : {}) });
+      }
+    }
     if (!Array.isArray(m.ops) || !m.ops.length || m.ops.length > MAX_OPS) {
       return send(c, { t: "reject", id, rev: room.rev, reason: "A change needs between 1 and 5000 operations." });
     }
-    let next: Board;
+    const concurrent = typeof m.baseRev === "number" && Number.isInteger(m.baseRev) && m.baseRev < room.rev;
+    const stamp = normalizeStamp(m.hlc, c.peer.id);
+    let result: ReturnType<typeof rebaseAndApplyOps>;
     try {
-      next = applyOps(room.doc, m.ops).board;
+      result = rebaseAndApplyOps(room.doc, m.ops, {
+        clocks: room.clocks,
+        stamp,
+        deletedNodes: room.deletedNodes,
+        concurrent,
+      });
     } catch (e) {
       return send(c, { t: "reject", id, rev: room.rev, reason: (e as Error).message });
     }
+    if (!result.applied.length) {
+      // Every op in the batch was cleanly superseded by concurrent delete-wins or newer LWW writes.
+      rememberBatch(room, id, { rev: room.rev, rebased: true, ops: [] });
+      return send(c, { t: "ack", id, rev: room.rev, rebased: true, ops: [] });
+    }
     room.rev += 1;
     const rev = room.rev;
-    room.doc = { ...next, rev, updatedAt: new Date().toISOString() };
+    room.doc = { ...result.board, rev, updatedAt: new Date().toISOString() };
     const agent = (m.agent ?? c.peer.agent)?.slice(0, 80) || undefined;
+    const ackOps = concurrent || result.rebased ? result.applied : undefined;
+    rememberBatch(room, id, { rev, ...(result.rebased ? { rebased: true } : {}), ...(ackOps ? { ops: ackOps } : {}) });
     // Relay validated delta immediately to connected peers (sub-ms server hop; DB insert persists asynchronously).
-    others(room, c, { t: "ops", rev, ops: m.ops, by: c.peer.id, ...(agent ? { agent } : {}) });
+    others(room, c, { t: "ops", rev, ops: result.applied, by: c.peer.id, ...(agent ? { agent } : {}) });
     later(room);
     room.changeQueue = room.changeQueue
       .then(async () => {
         if (room.broken) return;
         try {
-          await pool.query(`insert into board_changes (board_id, rev, ops, by_user, by_agent) values ($1, $2, $3, $4, $5)`, [room.id, rev, JSON.stringify(m.ops), c.peer.user.id, agent ?? null]);
+          await pool.query(`insert into board_changes (board_id, rev, ops, by_user, by_agent) values ($1, $2, $3, $4, $5)`, [
+            room.id,
+            rev,
+            JSON.stringify(result.applied),
+            c.peer.user.id,
+            agent ?? null,
+          ]);
         } catch (e) {
           if ((e as { code?: string }).code === "23505") return broken(room, "This board changed on another server: open it again.");
           throw e;
         }
-        send(c, { t: "ack", id, rev });
+        send(c, { t: "ack", id, rev, ...(result.rebased ? { rebased: true } : {}), ...(ackOps ? { ops: ackOps } : {}) });
       })
       .catch((e) => {
         console.error("[live] change", e);

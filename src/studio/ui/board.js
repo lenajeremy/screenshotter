@@ -240,16 +240,29 @@ function BoardTopbar() {
 function BoardHead() {
   const b = useBoard(CANVAS_ONLY);
   const isTeam = Boolean(b.live?.teamId);
+  const pendingCount = b.live?.pendingCount ?? 0;
   const liveLabel =
     b.live?.status === "connected"
-      ? isTeam
-        ? b.live.teamName || "Team"
-        : "Online"
+      ? pendingCount > 0
+        ? `Syncing ${pendingCount}…`
+        : isTeam
+          ? b.live.teamName || "Team"
+          : "Online"
       : b.live?.status === "reconnecting"
-        ? "Reconnecting…"
+        ? pendingCount > 0
+          ? `Reconnecting · ${pendingCount}`
+          : "Reconnecting…"
         : b.live?.status === "offline"
-          ? "Offline"
+          ? pendingCount > 0
+            ? `Offline · ${pendingCount} saved`
+            : "Offline"
           : "Connecting…";
+  const liveTitle =
+    pendingCount > 0
+      ? `${pendingCount} ${pendingCount === 1 ? "change" : "changes"} saved locally · will sync automatically`
+      : isTeam
+        ? "Team board · click for members and invites"
+        : "Online personal board · synced live";
   return html`<div class="bd-file-head">
     <input class="scene-name" value=${b.board.name} spellcheck=${false} title="Rename this board"
       onKeyDown=${(e) => {
@@ -265,8 +278,8 @@ function BoardHead() {
       }} />
     ${b.live
       ? isTeam
-        ? html`<button class="bd-team-pill ${b.live.status}" title="Team board · click for members and invites" onClick=${() => set({ modal: { kind: "teamMembers", teamId: b.live.teamId } })}><i></i>${liveLabel}</button>`
-        : html`<span class="bd-team-pill ${b.live.status}" title="Online personal board · synced live"><i></i>${liveLabel}</span>`
+        ? html`<button class="bd-team-pill ${b.live.status}" title=${liveTitle} onClick=${() => set({ modal: { kind: "teamMembers", teamId: b.live.teamId } })}><i></i>${liveLabel}</button>`
+        : html`<span class="bd-team-pill ${b.live.status}" title=${liveTitle}><i></i>${liveLabel}</span>`
       : html`<span class="bd-head-sub">${b.id === "scratchpad" ? "A page for each try" : "My boards"}</span>`}
   </div>`;
 }

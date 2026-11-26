@@ -55,9 +55,9 @@ import { NOTE_ATTACH, SHAPE_TYPES, shapeInBox } from "../render/shapes.js";
 import { cacheDir } from "../util/files.js";
 import { htmlToNodes, normalizeGridStyle, type BoardNode } from "./core.js";
 import { cssWithPhotos, dynamicPicture, isDynamicPicture, placePhotos } from "./photos.js";
-import { adoptCssPictures, adoptImage, adoptImages, changeBoard, createBoard, findBoard, getBoard, isSyncedBoard, listBoards, scratchPage, summarizeBoard } from "./store.js";
+import { adoptCssPictures, adoptImage, adoptImages, changeBoard, createBoard, findBoard, getBoard, isSyncedBoard, listBoards, scratchPage, setBoardChangeHook, summarizeBoard, workingNow } from "./store.js";
 import { addVideoStills } from "./video.js";
-import { bridgeIdentity, drainQueuedBridgeComments, ensureBridgeConnected, isBridgeConnected, setBridgeAgentName, waitForBridgeComments } from "../agent/bridge-client.js";
+import { bridgeIdentity, drainQueuedBridgeComments, ensureBridgeConnected, isBridgeConnected, notifyBridgeBoardOps, setBridgeAgentName, waitForBridgeComments } from "../agent/bridge-client.js";
 import { authToken, createCloudComment, fetchCloudComments, replyCloudComment } from "../cloud/client.js";
 import { importFigma } from "./figma-import.js";
 import { importFig } from "./fig-import.js";
@@ -670,6 +670,26 @@ async function checkShaders(b: Board, nodes: Record<string, BoardNode>, warnings
 }
 
 export function registerBoardTools(server: McpServer) {
+  // Push every committed MCP board change over the singleton /agent-bridge WebSocket immediately
+  // so Studio UI and cloud sync receive deltas in <2ms without polling disk.
+  setBoardChangeHook(({ id, board, applied, by, onlyWorking, agentName }) => {
+    if (by !== "agent") return;
+    const agents = Object.values(board.agents ?? {});
+    const presence = agents
+      .filter((a) => a.last)
+      .map((a) => ({ key: a.key, name: a.name, kind: a.kind, session: a.session, ...a.last! }))
+      .sort((x, y) => y.at.localeCompare(x.at))
+      .slice(0, 8);
+    notifyBridgeBoardOps({
+      boardId: id,
+      rev: board.rev,
+      ops: applied,
+      onlyWorking,
+      agent: agentName,
+      working: workingNow(board.working),
+      presence,
+    });
+  });
   server.registerTool(
     "board_list",
     {
