@@ -72,6 +72,7 @@ function envFor(name: string) {
       SCREENSHOTTER_CACHE_DIR: path.join(tmp, "cache"),
       SCREENSHOTTER_AGENTMAN_SOCKET: path.join(tmp, "none.sock"),
       SCREENSHOTTER_NO_KEYCHAIN: "1",
+      SCREENSHOTTER_NO_ACCOUNT: "1",
       // The engine draws board thumbnails with a browser: Playwright's own, not the person's Chrome.
       SCREENSHOTTER_CHROME_PATH: chromium.executablePath(),
     } as Record<string, string>,

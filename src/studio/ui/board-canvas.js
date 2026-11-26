@@ -644,7 +644,10 @@ function pumpLodWarm() {
 function pinnedRootsFor(board) {
   const pinned = new Set(forceLiveRoots);
   if (!board) return pinned;
-  for (const id of B.sel) if (board.nodes[id]) pinned.add(rootOf(board, id));
+  // Don't synchronously hydrate dozens of LOD artboards mid-marquee drag; hydrate cleanly on release.
+  if (B.dragging !== "marquee") {
+    for (const id of B.sel) if (board.nodes[id]) pinned.add(rootOf(board, id));
+  }
   if (B.editing && board.nodes[B.editing]) pinned.add(rootOf(board, B.editing));
   if (B.drop?.into && board.nodes[B.drop.into]) pinned.add(rootOf(board, B.drop.into));
   const anchor = B.draft ?? (B.thread && (B.comments?.threads ?? []).find((t) => t.id === B.thread));
@@ -3023,9 +3026,14 @@ function marquee(e, root, selectOnClick = false) {
       }
     }
   };
+  let hydratedRoot = false;
   drag(e, {
     kind: "marquee",
     move: (ev) => {
+      if (root && !hydratedRoot && elOf(root)?.dataset.lod === "1") {
+        hydratedRoot = true;
+        ensureLiveRoots([root]);
+      }
       const curW = toWorld(ev.clientX, ev.clientY);
       // Holding Space mid-marquee slides the entire marquee box without releasing (as in Figma).
       if (spaceDown) {
@@ -3056,8 +3064,12 @@ function marquee(e, root, selectOnClick = false) {
     up: (ev, moved) => {
       bset({ drop: null });
       if (!moved && root && selectOnClick) select(root);
+      if (virtStats.active) reconcileArtboardModes();
     },
-    cancel: () => bset({ drop: null }),
+    cancel: () => {
+      bset({ drop: null });
+      if (virtStats.active) reconcileArtboardModes();
+    },
   });
 }
 
