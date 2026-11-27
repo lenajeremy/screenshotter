@@ -106,6 +106,10 @@ export function vecTransform(ve = B.vecEdit) {
   const svgWrap = bridge.elOf(ve.svgId);
   const svgEl = partEl?.ownerSVGElement ?? svgWrap?.querySelector?.("svg") ?? null;
   const ctm = partEl?.getScreenCTM?.() ?? svgEl?.getScreenCTM?.();
+  // Chromium paints an <svg> at its box's place rounded to whole px of the board (before the zoom),
+  // while getScreenCTM is exact: zoomed in on a vector, the drawing and its outline parted by up to
+  // half a px times the zoom (13 px at 30×). The outline follows where the drawing is painted.
+  const snap = paintSnap(ve.svgId);
   if (ctm && Number.isFinite(ctm.a) && Math.abs(ctm.a * ctm.d - ctm.b * ctm.c) > 1e-8) {
     const M = new DOMMatrix([ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f]);
     const inv = M.inverse();
@@ -114,10 +118,10 @@ export function vecTransform(ve = B.vecEdit) {
       scale,
       toScreen(lx, ly) {
         const p = new DOMPoint(lx, ly).matrixTransform(M);
-        return { x: p.x - cr.left, y: p.y - cr.top };
+        return { x: p.x - cr.left + snap.x, y: p.y - cr.top + snap.y };
       },
       toLocal(clientX, clientY) {
-        const p = new DOMPoint(clientX, clientY).matrixTransform(inv);
+        const p = new DOMPoint(clientX - snap.x, clientY - snap.y).matrixTransform(inv);
         return { x: p.x, y: p.y };
       },
     };
@@ -134,12 +138,23 @@ export function vecTransform(ve = B.vecEdit) {
   return {
     scale: Math.max(1e-4, Math.hypot(sx, 0)),
     toScreen(lx, ly) {
-      return { x: ox + (lx - vb.x) * sx, y: oy + (ly - vb.y) * sy };
+      return { x: ox + (lx - vb.x) * sx + snap.x, y: oy + (ly - vb.y) * sy + snap.y };
     },
     toLocal(clientX, clientY) {
-      return { x: vb.x + (clientX - cr.left - ox) / sx, y: vb.y + (clientY - cr.top - oy) / sy };
+      return { x: vb.x + (clientX - cr.left - ox - snap.x) / sx, y: vb.y + (clientY - cr.top - oy - snap.y) / sy };
     },
   };
+}
+
+/**
+ * How far (screen px) Chromium moves an <svg>'s drawing from its exact place: its box is painted at
+ * whole px of the board, so the drawing sits up to half a board px off, times the zoom.
+ */
+function paintSnap(svgId) {
+  const wb = bridge?.worldBox?.(svgId);
+  if (!wb || !Number.isFinite(wb.x) || !Number.isFinite(wb.y)) return { x: 0, y: 0 };
+  const z = B.view.z;
+  return { x: (Math.round(wb.x) - wb.x) * z, y: (Math.round(wb.y) - wb.y) * z };
 }
 
 function findFirstEditablePart(svgId) {

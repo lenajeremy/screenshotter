@@ -2827,6 +2827,45 @@ const CHECKS: Record<string, Check> = {
     const bold = await S(page, () => [...document.querySelectorAll(".bd-right .bd-word")].some((b) => !(b as HTMLButtonElement).disabled));
     return bold ? "ok" : "with words picked, the panel's word buttons stay off";
   },
+  async "vector editing: zoomed in, the path's outline sits on the drawn path (an <svg> at a fractional place)"(page) {
+    // Chromium paints an <svg> at whole board px; the outline used to be drawn at the exact place, so
+    // at 30× it was up to 15 px off the drawing.
+    const t = await openMaskBoard(page, `<div data-name="Stage" style="position:relative;width:200px;height:120px;background:#ffffff"><svg data-name="Mark" style="position:absolute;left:40.42px;top:30.5px;width:24px;height:24px" viewBox="0 0 24 24"><path data-name="Shape" d="M2 2H22V22H2Z" fill="#ff0000"/></svg></div>`);
+    const shape = t.byName("Shape");
+    const mark = t.byName("Mark");
+    const r = await S(page, async ([shape, mark]: string[]) => {
+      const st = await import("/ui/board-state.js" as string);
+      const cv = await import("/ui/board-canvas.js" as string);
+      const vec = await import("/ui/board-vector.js" as string);
+      const box = cv.worldBox(mark);
+      const c = document.querySelector(".bd-stage")!.getBoundingClientRect();
+      const z = 30;
+      st.bset({ view: { x: c.width / 2 - (box.x + box.width / 2) * z, y: c.height / 2 - (box.y + box.height / 2) * z, z } });
+      await new Promise((ok) => setTimeout(ok, 700));
+      st.select([shape]);
+      vec.enterVectorEdit(shape);
+      await new Promise((ok) => setTimeout(ok, 700));
+      const segs = [...document.querySelectorAll(".bd-vec-ov .bd-vec-seg")].map((s) => s.getBoundingClientRect());
+      return { left: Math.min(...segs.map((s) => s.left)), top: Math.min(...segs.map((s) => s.top)) };
+    }, [shape, mark]);
+    await page.mouse.move(5, 5);
+    // Where the red is really painted: the box of the red pixels around the outline.
+    const png = decodePng(await page.screenshot());
+    const k = png.width / page.viewportSize()!.width;
+    let px = Infinity;
+    let py = Infinity;
+    for (let y = r.top - 60; y < r.top + 200; y += 1)
+      for (let x = r.left - 60; x < r.left + 200; x += 1) {
+        const [rr, g, b] = pixelAt(png, Math.round(x * k), Math.round(y * k));
+        if (rr > 200 && g < 70 && b < 70) {
+          px = Math.min(px, x);
+          py = Math.min(py, y);
+        }
+      }
+    await S(page, async () => (await import("/ui/board-vector.js" as string)).exitVectorEdit());
+    boards.deleteBoard(t.id);
+    return Math.abs(px - r.left) <= 2.5 && Math.abs(py - r.top) <= 2.5 ? "ok" : `outline at ${r.left.toFixed(1)},${r.top.toFixed(1)}; the path painted from ${px},${py}`;
+  },
   async "on a board, a vector part's size typed after zooming is in the board's units"(page) {
     const b = boards.createBoard("Vector zoom test", "studio");
     const made = boardCore.addHtmlOps(`<div data-name="Card" style="width:360px;height:240px;background:#fff;position:relative"><svg data-name="Art" style="position:absolute;left:20px;top:20px;width:320px;height:200px" viewBox="0 0 160 100"><rect data-name="Box" x="10" y="10" width="40" height="30" fill="#0a84ff"/></svg></div>`, null, { page: b.pages[0].id });
