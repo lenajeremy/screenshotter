@@ -4330,6 +4330,9 @@ button[data-clicked]:focus-visible, [role="tab"][data-clicked]:focus-visible { o
   gap: 8px;
   align-items: center;
 }
+.bd-app .bd-right .bd-ov-row.clip-check {
+  grid-template-columns: minmax(0, 1fr) 24px;
+}
 .bd-app .bd-right .bd-ov-row.split {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 24px;
   gap: 6px;

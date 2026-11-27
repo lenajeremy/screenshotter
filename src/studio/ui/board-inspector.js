@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { attrText, camel, cleanAttrs, freeSpot, inFlow, instanceRootOf, instancesOf, isFlex, newId, pageOf, parseHtml, parseStyle, pxValue, renameTokenOps, round, serializeSvg, sizeWord, styleText, subtree, vectorName, videoSettings } from "./board-core.js";
 import { B, CANVAS_ONLY, bset, commit as commitOps, currentPage, node, select, useBoard } from "./board-state.js";
-import { fit, scalePlan, shiftSteps, toggleVideo, useVideo, vectorSpace, vectorStep, worldBox } from "./board-canvas.js";
+import { fit, localSize, markExplicitAbsolute, placeOf, scalePlan, shiftSteps, toggleVideo, useVideo, vectorSpace, vectorStep, worldBox } from "./board-canvas.js";
 import { alignSelection, canAlign, detachCopy, distributeSelection, flattenVector, flipSelection, formatTransform, goToComponent, layerIcon, placeCopy, resetCopy, rotateBy90, selectCopies, setFlex, splitVector, stopComponent, transformOf } from "./board.js";
 import { maskSelection, removeMask, setMaskType, useAsMask } from "./board.js";
 import { maskOf, maskedBy } from "./board-core.js";
@@ -165,7 +165,7 @@ export function Inspector() {
       ${!many && html`<${ComponentSection} />`}
       <${LayoutSection} />
       ${allFrames && (list.every((id) => isGrid(node(id))) ? html`<${GridSection} />` : html`<${FlexSection} />`)}
-      ${!many && n.parent && isFlex(node(n.parent)) && html`<${ChildSection} />`}
+      ${!many && n.type !== "vector" && html`<${ChildSection} />`}
       ${n.parent && isGrid(node(n.parent)) && list.every((id) => node(id).parent === n.parent) && html`<${GridChildSection} />`}
       ${allText && html`<${TypeSection} />`}
       ${!many && n.type === "image" && html`<${ImageSection} />`}
@@ -479,7 +479,7 @@ function sizeStyle(id, axis, mode, value) {
   const flexP = p && isFlex(p) && !isAbsolute(n);
   const row = flexP && !(p.style.flexDirection ?? "row").startsWith("column");
   const main = flexP && (axis === "width") === row;
-  const box = worldBox(id) ?? { width: 100, height: 100 };
+  const box = localSize(id) ?? worldBox(id) ?? { width: 100, height: 100 };
   const style = {};
   const unfill = main ? { flexGrow: null, flexBasis: null, flex: null } : {};
   if (mode === "fixed") Object.assign(style, unfill, { [axis]: `${Math.max(0, Math.round(value ?? box[axis]))}px` });
@@ -491,7 +491,7 @@ function sizeStyle(id, axis, mode, value) {
     else if (p && isGrid(p) && !isAbsolute(n)) Object.assign(style, { [axis]: null, [axis === "width" ? "justifySelf" : "alignSelf"]: stretched(p.style[axis === "width" ? "justifyItems" : "alignItems"]) ? null : "stretch" });
     else style[axis] = "100%";
   } else {
-    const pb = p ? worldBox(p.id) : null;
+    const pb = p ? localSize(p.id) ?? worldBox(p.id) : null;
     const pct = value ?? (pb ? (box[axis] / Math.max(1, pb[axis])) * 100 : 50);
     Object.assign(style, unfill, { [axis]: `${round(pct, 1)}%` });
   }
@@ -503,7 +503,7 @@ function SizeField({ axis, label }) {
   const id = list[0];
   const n = node(id);
   const mode = shared((_, x) => modeOf(x, axis));
-  const box = worldBox(id);
+  const box = localSize(id) ?? worldBox(id);
   const shown = mode === "relative" ? parseFloat(n.style[axis]) : box ? Math.round(box[axis]) : undefined;
   const modes = n.parent ? SIZE_MODES : SIZE_MODES.filter((m) => m.value === "fixed" || m.value === "fit");
   return html`<div class="bd-size-field">
@@ -740,15 +740,15 @@ function LayoutSection() {
   const free = list.every((id) => !inFlow(B.board, id));
   const edges = parsePositionEdges(n.style);
   const ov = parseOverflow(n.style);
-  const [ovSplit, toggleOvSplit] = useEach(ov.split, selKey);
+  const ovAdvanced = ov.split || ov.x === "auto" || ov.x === "scroll" || ov.y === "auto" || ov.y === "scroll";
+  const [ovSplit, toggleOvSplit] = useEach(ovAdvanced, selKey);
   const pos = (axis) => {
     const k = axis === "x" ? "left" : "top";
     return shared((m, id) => {
       const v = px(m.style[k]);
       if (v !== undefined) return v;
-      const me = worldBox(id);
-      const p = m.parent ? worldBox(m.parent) : { x: 0, y: 0 };
-      return me ? Math.round((axis === "x" ? me.x - p.x : me.y - p.y)) : undefined;
+      const at = placeOf(id);
+      return at ? Math.round(at[k]) : undefined;
     });
   };
   const setPos = (k, v) =>
@@ -803,13 +803,13 @@ function LayoutSection() {
       </div>
     </div>
     ${n.type === "frame" &&
-    html`<div class="bd-ov-row ${ovSplit ? "split" : ""}" data-overflow-ctl="1">
+    html`<div class="bd-ov-row ${ovSplit ? "split" : "clip-check"}" data-overflow-ctl="1">
       ${ovSplit
         ? html`<div class="bd-ov-axis"><span class="lbl">X</span><${Dropdown} value=${ov.x} options=${OVERFLOW_OPTIONS} title="Horizontal overflow (overflow-x)" onChange=${(v) => setStyle(overflowToStyle(v, ov.y))} /></div>
           <div class="bd-ov-axis"><span class="lbl">Y</span><${Dropdown} value=${ov.y} options=${OVERFLOW_OPTIONS} title="Vertical overflow (overflow-y)" onChange=${(v) => setStyle(overflowToStyle(ov.x, v))} /></div>`
-        : html`<span class="lbl">Overflow</span>
-          <${Dropdown} value=${ov.x} options=${OVERFLOW_OPTIONS} title="Overflow on both axes" onChange=${(v) => setStyle(overflowToStyle(v, v))} />`}
-      <button class="icon-btn sm ${ovSplit ? "on" : ""}" title=${ovSplit ? "Same overflow on both axes" : "Separate X and Y overflow"} onClick=${toggleOvSplit}><${Icon} n="sides" s=${13} /></button>
+        : html`<label class="bd-check"><input type="checkbox" checked=${shared((m) => m.style.overflow === "hidden" || m.style.overflow === "clip") === true}
+            onChange=${(e) => setStyle(overflowToStyle(e.target.checked ? "hidden" : "visible", e.target.checked ? "hidden" : "visible"))} />Clip content</label>`}
+      <button class="icon-btn sm ${ovSplit ? "on" : ""}" title=${ovSplit ? "Back to Clip content checkbox" : "More overflow options (scroll, auto, separate X & Y)"} onClick=${toggleOvSplit}><${Icon} n="sides" s=${13} /></button>
     </div>`}
   <//>`;
 }
@@ -840,20 +840,54 @@ const ALIGN_SELF_OPTS = [
   { value: "baseline", label: "Baseline" },
 ];
 
-/** For a layer in a flex frame: whether it's placed by the frame or sits on its own. (Shrink/grow/order live in Advanced.) */
+/** Absolute positioning toggle for any non-vector layer (flex, grid, free, or root). */
 function ChildSection() {
   const id = ids()[0];
   const n = node(id);
   const abs = isAbsolute(n);
+  const p = n.parent ? node(n.parent) : null;
+  const inLayout = Boolean(p && (isFlex(p) || isGrid(p)));
   const toggle = (on) => {
+    markExplicitAbsolute(id, on);
     if (on) {
-      const p = worldBox(n.parent) ?? { x: 0, y: 0 };
-      const me = worldBox(id) ?? { ...p, width: 100 };
-      return commit([{ op: "set", id, style: { position: "absolute", left: `${Math.round(me.x - p.x)}px`, top: `${Math.round(me.y - p.y)}px`, width: n.style.width ?? `${Math.round(me.width)}px` } }, ...(node(n.parent).style.position ? [] : [{ op: "set", id: n.parent, style: { position: "relative" } }])], { label: "Absolute position" });
+      if (!p) return commit([{ op: "set", id, style: { position: "absolute" } }], { label: "Absolute position" });
+      const pb = worldBox(n.parent) ?? { x: 0, y: 0 };
+      const me = worldBox(id) ?? { ...pb, width: 100 };
+      const sz = localSize(id);
+      const at = placeOf(id);
+      return commit(
+        [
+          {
+            op: "set",
+            id,
+            style: {
+              position: "absolute",
+              left: `${Math.round(inLayout ? me.x - pb.x : at.left)}px`,
+              top: `${Math.round(inLayout ? me.y - pb.y : at.top)}px`,
+              width: n.style.width ?? `${Math.round(sz?.width ?? me.width)}px`,
+            },
+          },
+          ...(p.style.position ? [] : [{ op: "set", id: n.parent, style: { position: "relative" } }]),
+        ],
+        { label: "Absolute position" },
+      );
     }
-    commit([{ op: "set", id, style: { position: null, left: null, top: null, right: null, bottom: null } }], { label: "In the flow" });
+    if (!p) return commit([{ op: "set", id, style: { position: null } }], { label: "In the flow" });
+    if (inLayout) return commit([{ op: "set", id, style: { position: null, left: null, top: null, right: null, bottom: null } }], { label: "In the flow" });
+    return commit([{ op: "set", id, style: { position: null } }], { label: "In the flow" });
   };
-  return html`<label class="bd-check" title=${abs ? "Placed by X and Y, over its frame's layout" : "Placed by its frame's flex layout; tick to place it by hand"}><input type="checkbox" checked=${abs} onChange=${(e) => toggle(e.target.checked)} />Absolute position</label>`;
+  const tip = !p
+    ? abs
+      ? "Keeps position: absolute even when moved into a flex or grid frame"
+      : "Pin as position: absolute so moving it into a flex or grid frame keeps its exact placement"
+    : inLayout
+      ? abs
+        ? "Placed by X and Y, over its frame's layout"
+        : "Placed by its frame's layout; tick to place it by hand"
+      : abs
+        ? "Placed by X and Y (keeps position: absolute when moved into a flex frame)"
+        : "Unticked: joins flow if moved into a flex frame";
+  return html`<label class="bd-check" title=${tip}><input type="checkbox" checked=${abs} onChange=${(e) => toggle(e.target.checked)} />Absolute position</label>`;
 }
 
 // ---------------------------------------------------------------------------------------------

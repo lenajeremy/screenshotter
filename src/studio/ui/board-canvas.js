@@ -943,6 +943,247 @@ export function screenBox(id) {
   return box;
 }
 
+// ---------------------------------------------------------------------------------------------
+// 2D affine transform & Oriented Bounding Box (OBB) geometry: keeps selection outlines, resize
+// handles, cursors, corner radii, resizing, scaling, and nested dragging exact at ANY rotation,
+// flip, CSS scale, skew, transform-origin, or rotated ancestor chain.
+
+function parseCssRotateDeg(raw) {
+  if (!raw || raw === "none") return 0;
+  const m = /(-?[\d.]+)(deg|rad|grad|turn)\b/i.exec(raw);
+  if (!m) return 0;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return 0;
+  const u = m[2].toLowerCase();
+  if (u === "rad") return (v * 180) / Math.PI;
+  if (u === "turn") return v * 360;
+  if (u === "grad") return v * 0.9;
+  return v;
+}
+
+/** Pure 2×2 linear matrix (rotation, flip, scale, skew — zero translation) of one DOM element. */
+function elementLinearMatrix(el) {
+  if (!el) return new DOMMatrix();
+  const cs = getComputedStyle(el);
+  let m = new DOMMatrix();
+  if (cs.rotate && cs.rotate !== "none") {
+    const deg = parseCssRotateDeg(cs.rotate);
+    if (deg) m = m.rotate(deg);
+  }
+  if (cs.scale && cs.scale !== "none") {
+    const parts = cs.scale.trim().split(/\s+/).map(Number);
+    if (Number.isFinite(parts[0])) m = m.scale(parts[0], Number.isFinite(parts[1]) ? parts[1] : parts[0]);
+  }
+  if (cs.transform && cs.transform !== "none") {
+    try {
+      const t = new DOMMatrix(cs.transform);
+      m = m.multiply(new DOMMatrix([t.a, t.b, t.c, t.d, 0, 0]));
+    } catch {}
+  }
+  return m;
+}
+
+function isIdentityLinear(m) {
+  return Math.abs(m.a - 1) < 1e-4 && Math.abs(m.b) < 1e-4 && Math.abs(m.c) < 1e-4 && Math.abs(m.d - 1) < 1e-4;
+}
+
+function invertLinear(m) {
+  const det = m.a * m.d - m.b * m.c;
+  if (Math.abs(det) < 1e-6) return new DOMMatrix();
+  return new DOMMatrix([m.d / det, -m.b / det, -m.c / det, m.a / det, 0, 0]);
+}
+
+function nodeStyleLinearMatrix(n) {
+  let m = new DOMMatrix();
+  if (!n?.style) return m;
+  if (n.style.rotate && n.style.rotate !== "none") {
+    const deg = parseCssRotateDeg(n.style.rotate);
+    if (deg) m = m.rotate(deg);
+  }
+  if (n.style.scale && n.style.scale !== "none") {
+    const parts = n.style.scale.trim().split(/\s+/).map(Number);
+    if (Number.isFinite(parts[0])) m = m.scale(parts[0], Number.isFinite(parts[1]) ? parts[1] : parts[0]);
+  }
+  if (n.style.transform && n.style.transform !== "none") {
+    try {
+      const dm = new DOMMatrix(n.style.transform);
+      m = m.multiply(new DOMMatrix([dm.a, dm.b, dm.c, dm.d, 0, 0]));
+    } catch {}
+  }
+  return m;
+}
+
+/** Cumulative 2×2 linear matrix from `.bd-world` down to `id` (inclusive). */
+export function worldMatrixOf(id) {
+  const n = node(id);
+  if (!n || n.type === "vector") return new DOMMatrix();
+  const chain = [];
+  let cur = id;
+  while (cur) {
+    chain.push(cur);
+    cur = node(cur)?.parent ?? null;
+  }
+  chain.reverse();
+  let m = new DOMMatrix();
+  for (const cid of chain) {
+    const el = elOf(cid);
+    const lm = el && el.dataset.lod !== "1" && el.dataset.virtual !== "1" ? elementLinearMatrix(el) : nodeStyleLinearMatrix(node(cid));
+    if (!isIdentityLinear(lm)) m = m.multiply(lm);
+  }
+  return m;
+}
+
+/** Cumulative 2×2 linear matrix of `id`'s parent chain (identity for root artboards). */
+export function parentMatrixOf(id) {
+  const p = node(id)?.parent ?? null;
+  return p ? worldMatrixOf(p) : new DOMMatrix();
+}
+
+/** Own 2×2 linear matrix of `id` relative to its parent. */
+function ownMatrixOf(id) {
+  const el = elOf(id);
+  if (el && el.dataset.lod !== "1" && el.dataset.virtual !== "1") return elementLinearMatrix(el);
+  return nodeStyleLinearMatrix(node(id));
+}
+
+/** Resolve CSS `transform-origin` into `(w, h) => { ox, oy }` in local CSS px. */
+function transformOriginEval(n) {
+  const raw = (n?.style?.transformOrigin ?? "").trim();
+  if (!raw) return (w, h) => ({ ox: w * 0.5, oy: h * 0.5 });
+  const parts = raw.split(/\s+/);
+  const parseAxis = (tok, axis) => {
+    if (!tok) return (size) => size * 0.5;
+    const t = tok.toLowerCase();
+    if (t === "center") return (size) => size * 0.5;
+    if ((axis === "x" && t === "left") || (axis === "y" && t === "top")) return () => 0;
+    if ((axis === "x" && t === "right") || (axis === "y" && t === "bottom")) return (size) => size;
+    if (t.endsWith("%")) {
+      const f = parseFloat(t) / 100;
+      return Number.isFinite(f) ? (size) => size * f : (size) => size * 0.5;
+    }
+    const v = parseFloat(t);
+    return Number.isFinite(v) ? () => v : (size) => size * 0.5;
+  };
+  let tx = parts[0], ty = parts[1];
+  if (parts.length === 1 && /^(top|bottom)$/i.test(tx)) {
+    ty = tx;
+    tx = "center";
+  } else if (parts.length >= 2 && (/^(top|bottom)$/i.test(tx) || /^(left|right)$/i.test(ty))) {
+    [tx, ty] = [ty, tx];
+  }
+  const ex = parseAxis(tx, "x");
+  const ey = parseAxis(ty, "y");
+  return (w, h) => ({ ox: ex(w), oy: ey(h) });
+}
+
+/** True un-transformed CSS border-box size `{ width, height }` in board units (immune to rotation/scale/zoom). */
+export function localSize(id) {
+  const n = node(id);
+  if (!n) return null;
+  if (n.type === "vector") {
+    const wb = worldBox(id);
+    return wb ? { width: wb.width, height: wb.height } : null;
+  }
+  const el = elOf(id);
+  if (el && el.dataset.lod !== "1" && el.dataset.virtual !== "1") {
+    if (el instanceof HTMLElement && (el.offsetWidth > 0 || el.offsetHeight > 0)) {
+      return { width: el.offsetWidth, height: el.offsetHeight };
+    }
+    const cs = getComputedStyle(el);
+    const w = parseFloat(cs.width);
+    const h = parseFloat(cs.height);
+    if (Number.isFinite(w) && Number.isFinite(h) && (w > 0 || h > 0)) return { width: w, height: h };
+  }
+  const wb = worldBox(id);
+  if (!wb) return null;
+  return {
+    width: pxValue(n.style.width) ?? wb.width,
+    height: pxValue(n.style.height) ?? wb.height,
+  };
+}
+
+/** Oriented Bounding Box (OBB) of a layer on screen (relative to canvas top-left). */
+export function screenOBB(id) {
+  const aabb = screenBox(id);
+  if (!aabb) return null;
+  const n = node(id);
+  const z = B.view.z;
+  const cx = aabb.x + aabb.width / 2;
+  const cy = aabb.y + aabb.height / 2;
+  if (!n || n.type === "vector") {
+    return {
+      aabb,
+      cx,
+      cy,
+      lw: aabb.width / z,
+      lh: aabb.height / z,
+      matrix: new DOMMatrix(),
+      isAxisAligned: true,
+      screenPt: (u, v) => ({ x: aabb.x + u * z, y: aabb.y + v * z }),
+    };
+  }
+  const m = worldMatrixOf(id);
+  if (isIdentityLinear(m)) {
+    return {
+      aabb,
+      cx,
+      cy,
+      lw: aabb.width / z,
+      lh: aabb.height / z,
+      matrix: m,
+      isAxisAligned: true,
+      screenPt: (u, v) => ({ x: aabb.x + u * z, y: aabb.y + v * z }),
+    };
+  }
+  const sz = localSize(id);
+  const lw = sz?.width ?? aabb.width / z;
+  const lh = sz?.height ?? aabb.height / z;
+  return {
+    aabb,
+    cx,
+    cy,
+    lw,
+    lh,
+    matrix: m,
+    isAxisAligned: false,
+    screenPt: (u, v) => {
+      const du = u - lw / 2;
+      const dv = v - lh / 2;
+      return {
+        x: cx + (m.a * du + m.c * dv) * z,
+        y: cy + (m.b * du + m.d * dv) * z,
+      };
+    },
+  };
+}
+
+/** CSS style for drawing an oriented outline box matching `obb` with constant 1px stroke weight even under CSS scale. */
+function obbBoxStyle(obb) {
+  if (!obb) return null;
+  if (obb.isAxisAligned) {
+    const r = obb.aabb;
+    return { left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" };
+  }
+  const m = obb.matrix;
+  const z = B.view.z;
+  const sx = Math.hypot(m.a, m.b);
+  const sy = Math.hypot(m.c, m.d);
+  if (sx < 1e-4 || sy < 1e-4) {
+    const r = obb.aabb;
+    return { left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" };
+  }
+  const w = obb.lw * sx * z;
+  const h = obb.lh * sy * z;
+  return {
+    left: obb.cx - w / 2 + "px",
+    top: obb.cy - h / 2 + "px",
+    width: w + "px",
+    height: h + "px",
+    transform: `matrix(${m.a / sx}, ${m.b / sx}, ${m.c / sy}, ${m.d / sy}, 0, 0)`,
+    transformOrigin: "50% 50%",
+  };
+}
+
 /**
  * Glide the view to another place and zoom, as a Mac app does for its zoom commands (a quick
  * ease-out). Scrolling and pinching move it directly.
@@ -1863,8 +2104,50 @@ export function BoardCanvas() {
 
 const HANDLES = ["n", "e", "s", "w", "nw", "ne", "se", "sw"];
 const isCorner = (h) => h.length === 2;
-/** Position a resize handle on `box`: 4 crisp corner squares + 4 invisible full-edge hit strips. */
-function handleStyle(box, h) {
+const RESIZE_CURSORS = ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"];
+function cursorForVector(vx, vy) {
+  let deg = (Math.atan2(vy, vx) * 180) / Math.PI;
+  deg = ((deg % 180) + 180) % 180;
+  return RESIZE_CURSORS[Math.round(deg / 45) % 4];
+}
+/** Position a resize handle on an AABB `box` (groups) or oriented `obb` (single rotated/transformed layers). */
+function handleStyle(boxOrObb, h) {
+  if (boxOrObb && "aabb" in boxOrObb && !boxOrObb.isAxisAligned) {
+    const obb = boxOrObb;
+    const m = obb.matrix;
+    const z = B.view.z;
+    const u = h.includes("w") ? 0 : h.includes("e") ? obb.lw : obb.lw / 2;
+    const v = h.includes("n") ? 0 : h.includes("s") ? obb.lh : obb.lh / 2;
+    const pt = obb.screenPt(u, v);
+    const nu = h.includes("w") ? -1 : h.includes("e") ? 1 : 0;
+    const nv = h.includes("n") ? -1 : h.includes("s") ? 1 : 0;
+    if (isCorner(h)) {
+      const vx = m.a * nu + m.c * nv;
+      const vy = m.b * nu + m.d * nv;
+      const rotDeg = (Math.atan2(m.b, m.a) * 180) / Math.PI;
+      return {
+        left: pt.x + "px",
+        top: pt.y + "px",
+        transform: `rotate(${rotDeg}deg)`,
+        cursor: cursorForVector(vx, vy),
+      };
+    }
+    const isNS = h === "n" || h === "s";
+    const ex = isNS ? m.a * obb.lw * z : m.c * obb.lh * z;
+    const ey = isNS ? m.b * obb.lw * z : m.d * obb.lh * z;
+    const len = Math.max(8, Math.hypot(ex, ey) - 10);
+    const edgeDeg = (Math.atan2(ey, ex) * 180) / Math.PI;
+    return {
+      left: pt.x - len / 2 + "px",
+      top: pt.y - 4 + "px",
+      width: len + "px",
+      height: "8px",
+      transform: `rotate(${edgeDeg}deg)`,
+      transformOrigin: "50% 50%",
+      cursor: cursorForVector(-ey, ex),
+    };
+  }
+  const box = boxOrObb?.aabb ?? boxOrObb;
   if (isCorner(h)) {
     return {
       left: box.x + (h.includes("w") ? 0 : box.width) + "px",
@@ -1891,15 +2174,19 @@ function handleStyle(box, h) {
 /** The tools that pick and move layers: Move, and Scale (whose handles scale instead of resizing). */
 const picking = () => B.tool === "move" || B.tool === "scale";
 
-function sizeLabel(id, box) {
+function sizeLabel(id, boxOrObb) {
   const z = B.view.z;
+  const box = boxOrObb?.aabb ?? boxOrObb;
   if (node(id)?.type === "vector") return `${round(box.width / z, 1)} × ${round(box.height / z, 1)}`;
-  const word = (axis, px) => {
+  const sz = localSize(id);
+  const wPx = sz ? sz.width : box.width / z;
+  const hPx = sz ? sz.height : box.height / z;
+  const word = (axis, val) => {
     const w = sizeWord(B.board, id, axis);
-    const v = Math.round(px / z);
+    const v = Math.round(val);
     return w === "fit" ? `Hug ${v}` : w === "fill" ? `Fill ${v}` : w === "auto" ? `${v}` : /%$/.test(w) ? `${w} ${v}` : String(round(Number(w), 1)) === "NaN" ? `${v}` : w;
   };
-  return `${word("width", box.width)} × ${word("height", box.height)}`;
+  return `${word("width", wPx)} × ${word("height", hPx)}`;
 }
 
 /**
@@ -2049,13 +2336,16 @@ function spaceDrag(e, id, which) {
   const gap0 = px(row ? cs.columnGap : cs.rowGap);
   const opposite = { top: "bottom", bottom: "top", left: "right", right: "left" };
   const z = B.view.z;
+  const invM = invertLinear(worldMatrixOf(id));
   let ops = [];
   drag(e, {
     threshold: 0,
     kind: "spacing",
     move: (ev) => {
-      const dx = (ev.clientX - e.clientX) / z;
-      const dy = (ev.clientY - e.clientY) / z;
+      const wx = (ev.clientX - e.clientX) / z;
+      const wy = (ev.clientY - e.clientY) / z;
+      const dx = invM.a * wx + invM.c * wy;
+      const dy = invM.b * wx + invM.d * wy;
       if (which === "gap") {
         const v = Math.max(0, Math.round(gap0 + (row ? dx : dy)));
         B.spacing = { which, value: v };
@@ -2137,22 +2427,26 @@ const RADIUS_CORNERS = [
  * of a selected frame/rectangle. Dragging adjusts all four corners; ⌥-dragging adjusts just that
  * corner; double-clicking resets to 0.
  */
-function RadiusHandles({ id, box, active }) {
+function RadiusHandles({ id, obb, active }) {
   const n = node(id);
   const el = elOf(id);
-  if (!n || !el || n.type !== "frame" || box.width < 48 || box.height < 48) return null;
+  if (!n || !el || n.type !== "frame" || !obb) return null;
   const z = B.view.z;
+  const sw = obb.lw * z;
+  const sh = obb.lh * z;
+  if (sw < 48 || sh < 48) return null;
   const cs = getComputedStyle(el);
-  const maxOff = Math.max(11, Math.min(box.width, box.height) / 2 - 9);
+  const maxOff = Math.max(11 / z, Math.min(obb.lw, obb.lh) / 2 - 9 / z);
   return RADIUS_CORNERS.map((c) => {
     const r = parseFloat(cs[c.prop]) || 0;
-    const off = Math.max(11, Math.min(r * z, maxOff));
-    const x = c.sx > 0 ? box.x + off : box.x + box.width - off;
-    const y = c.sy > 0 ? box.y + off : box.y + box.height - off;
+    const off = Math.max(11 / z, Math.min(r, maxOff));
+    const u = c.sx > 0 ? off : obb.lw - off;
+    const v = c.sy > 0 ? off : obb.lh - off;
+    const pt = obb.screenPt(u, v);
     const on = Boolean(active && (active.all || active.corner === c.key));
     return html`<div key=${"rad-" + c.key} class="bd-rad ${on ? "on" : ""}">
-      <div class="bd-rad-h" data-radius=${c.key} onDblClick=${(e) => resetRadius(e, id)} title="Drag to round corners (⌥ single corner, double-click to reset)" style=${{ left: x + "px", top: y + "px" }}></div>
-      ${on && active.corner === c.key && html`<div class="bd-rad-v" style=${{ left: x + "px", top: y - 16 + "px" }}>${Math.round(active.value)}</div>`}
+      <div class="bd-rad-h" data-radius=${c.key} onDblClick=${(e) => resetRadius(e, id)} title="Drag to round corners (⌥ single corner, double-click to reset)" style=${{ left: pt.x + "px", top: pt.y + "px" }}></div>
+      ${on && active.corner === c.key && html`<div class="bd-rad-v" style=${{ left: pt.x + "px", top: pt.y - 16 + "px" }}>${Math.round(active.value)}</div>`}
     </div>`;
   });
 }
@@ -2162,21 +2456,24 @@ function radiusDrag(e, id, cornerKey) {
   const base = B.board;
   const n = node(id);
   const el = elOf(id);
-  const box = worldBox(id);
-  if (!n || !el || !box) return;
+  const sz = localSize(id);
+  if (!n || !el || !sz) return;
   const cDef = RADIUS_CORNERS.find((c) => c.key === cornerKey);
   if (!cDef) return;
   const cs = getComputedStyle(el);
   const r0 = Object.fromEntries(RADIUS_CORNERS.map((c) => [c.key, parseFloat(cs[c.prop]) || 0]));
-  const maxR = Math.floor(Math.min(box.width, box.height) / 2);
+  const maxR = Math.floor(Math.min(sz.width, sz.height) / 2);
   const z = B.view.z;
+  const invM = invertLinear(worldMatrixOf(id));
   let ops = [];
   drag(e, {
     threshold: 1,
     kind: "radius",
     move: (ev) => {
-      const dx = ((ev.clientX - e.clientX) / z) * cDef.sx;
-      const dy = ((ev.clientY - e.clientY) / z) * cDef.sy;
+      const wx = (ev.clientX - e.clientX) / z;
+      const wy = (ev.clientY - e.clientY) / z;
+      const dx = (invM.a * wx + invM.c * wy) * cDef.sx;
+      const dy = (invM.b * wx + invM.d * wy) * cDef.sy;
       // Diagonal projection inward increases radius, outward decreases.
       const delta = (dx + dy) * 0.65;
       const v = Math.max(0, Math.min(maxR, Math.round(r0[cornerKey] + delta)));
@@ -2476,9 +2773,11 @@ function Overlay() {
   const one = b.sel.length === 1 ? b.sel[0] : null;
   // While something is being dragged, only what helps with it shows: the size while resizing.
   const busy = b.dragging;
-  const hover = !busy && b.hover && !b.sel.includes(b.hover) ? screenBox(b.hover) : null;
-  const sel = b.sel.map((id) => [id, screenBox(id)]).filter(([, r]) => r);
-  const box = one ? screenBox(one) : null;
+  const hoverObb = !busy && b.hover && !b.sel.includes(b.hover) ? screenOBB(b.hover) : null;
+  const hover = hoverObb?.aabb ?? null;
+  const sel = b.sel.map((id) => [id, screenOBB(id)]).filter(([, r]) => r);
+  const boxObb = one ? screenOBB(one) : null;
+  const box = boxObb?.aabb ?? null;
   const locked = one && node(one)?.locked;
   const movable = b.sel.length > 1 && !b.editing ? b.sel.filter((id) => !node(id)?.locked) : [];
   const group = movable.length > 1 ? unionOf(movable.map(screenBox).filter(Boolean)) : null;
@@ -2530,15 +2829,15 @@ function Overlay() {
     ${!b.vecEdit && parentScopes.map(([id, r]) => html`<div key=${"ps" + id} class="bd-parent-scope" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
     ${!b.vecEdit && box && !busy && !altDown && !b.editing && html`<${ParentPins} id=${one} box=${box} />`}
     ${!b.vecEdit && hoverKids.map(([id, r]) => html`<div key=${"hk" + id} class="bd-hover-child" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
-    ${!b.vecEdit && hover && !altDown && html`<div class="bd-hover" style=${{ left: hover.x + "px", top: hover.y + "px", width: hover.width + "px", height: hover.height + "px" }}></div>`}
-    ${!b.vecEdit && sel.map(([id, r]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
+    ${!b.vecEdit && hoverObb && !altDown && html`<div class="bd-hover" style=${obbBoxStyle(hoverObb)}></div>`}
+    ${!b.vecEdit && sel.map(([id, obb]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${obbBoxStyle(obb)}></div>`)}
     ${!b.vecEdit && !busy && html`<${MaskLines} />`}
     ${!b.vecEdit && !busy && b.inspectHover && html`<${InspectHoverOverlay} hover=${b.inspectHover} />`}
-    ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
-    ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} box=${box} active=${b.radius} />`}
-    ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && picking() && !busy &&
-    HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} onDblClick=${(e) => hugOrFitHandle(e, one, h)} style=${handleStyle(box, h)}></div>`)}
-    ${!b.vecEdit && box && !b.editing && (!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 8 + "px" }}>${sizeLabel(one, box)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}
+    ${!b.vecEdit && !b.versionPreview && box && boxObb?.isAxisAligned && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
+    ${!b.vecEdit && !b.versionPreview && boxObb && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} obb=${boxObb} active=${b.radius} />`}
+    ${!b.vecEdit && !b.versionPreview && boxObb && !locked && !b.editing && picking() && !busy &&
+    HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} onDblClick=${(e) => hugOrFitHandle(e, one, h)} style=${handleStyle(boxObb, h)}></div>`)}
+    ${!b.vecEdit && box && !b.editing && (!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 8 + "px" }}>${sizeLabel(one, boxObb)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}
     ${!b.vecEdit && group && html`<div class="bd-group" style=${{ left: group.x + "px", top: group.y + "px", width: group.width + "px", height: group.height + "px" }}></div>
       ${!b.versionPreview && picking() && (!busy || busy === "smart") && html`<${SmartHandles} ids=${movable} active=${b.smart} />`}
       ${!b.versionPreview && picking() && !busy && HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} data-group="1" style=${handleStyle(group, h)}></div>`)}
@@ -3261,8 +3560,16 @@ export function placeOf(id) {
   const l = pxValue(n.style.left);
   const t = pxValue(n.style.top);
   if (l !== undefined && t !== undefined) return { left: l, top: t };
+  const el = elOf(id);
+  if (el instanceof HTMLElement && el.dataset.lod !== "1" && el.dataset.virtual !== "1") {
+    const pel = n.parent ? elOf(n.parent) : null;
+    if ((!n.parent && el.offsetParent) || (pel && el.offsetParent === pel)) {
+      return { left: l ?? Math.round(el.offsetLeft), top: t ?? Math.round(el.offsetTop) };
+    }
+  }
   const me = worldBox(id);
-  const p = n.parent ? worldBox(n.parent) : { x: 0, y: 0 };
+  if (!me) return { left: l ?? 0, top: t ?? 0 };
+  const p = n.parent ? worldBox(n.parent) ?? { x: 0, y: 0 } : { x: 0, y: 0 };
   const pel = n.parent ? elOf(n.parent) : null;
   const cs = pel ? getComputedStyle(pel) : null;
   return { left: l ?? round(me.x - p.x - (cs ? parseFloat(cs.borderLeftWidth) || 0 : 0)), top: t ?? round(me.y - p.y - (cs ? parseFloat(cs.borderTopWidth) || 0 : 0)) };
@@ -3324,7 +3631,10 @@ export function shiftSteps(ids, dx, dy) {
         return sp && vectorStep(n, sp, { ...sp.from, x: sp.from.x + dx * z, y: sp.from.y + dy * z });
       }
       const at = placeOf(id);
-      return { op: "set", id, style: { left: `${Math.round(at.left + dx)}px`, top: `${Math.round(at.top + dy)}px`, ...(n.parent && n.style.position !== "absolute" && n.style.position !== "fixed" ? { position: "absolute" } : {}) } };
+      const pInv = invertLinear(parentMatrixOf(id));
+      const pdx = pInv.a * dx + pInv.c * dy;
+      const pdy = pInv.b * dx + pInv.d * dy;
+      return { op: "set", id, style: { left: `${Math.round(at.left + pdx)}px`, top: `${Math.round(at.top + pdy)}px`, ...(n.parent && n.style.position !== "absolute" && n.style.position !== "fixed" ? { position: "absolute" } : {}) } };
     })
     .filter(Boolean);
 }
@@ -3361,7 +3671,29 @@ function placeIn(parent, wx, wy) {
   const pb = worldBox(parent);
   const pel = elOf(parent);
   const cs = pel ? getComputedStyle(pel) : null;
-  return { left: Math.round(wx - pb.x - (cs ? parseFloat(cs.borderLeftWidth) || 0 : 0)), top: Math.round(wy - pb.y - (cs ? parseFloat(cs.borderTopWidth) || 0 : 0)) };
+  const bl = cs ? parseFloat(cs.borderLeftWidth) || 0 : 0;
+  const bt = cs ? parseFloat(cs.borderTopWidth) || 0 : 0;
+  const pm = worldMatrixOf(parent);
+  if (!isIdentityLinear(pm)) {
+    const psz = localSize(parent);
+    if (psz) {
+      const pInv = invertLinear(pm);
+      const dwx = wx - (pb.x + pb.width / 2);
+      const dwy = wy - (pb.y + pb.height / 2);
+      const lx = pInv.a * dwx + pInv.c * dwy + psz.width / 2 - bl;
+      const ly = pInv.b * dwx + pInv.d * dwy + psz.height / 2 - bt;
+      return { left: Math.round(lx), top: Math.round(ly) };
+    }
+  }
+  return { left: Math.round(wx - pb.x - bl), top: Math.round(wy - pb.y - bt) };
+}
+
+/** Layers the user explicitly toggled to Absolute position (or dragged out of a flex/grid frame as absolute). */
+const explicitAbs = new Set();
+export function markExplicitAbsolute(id, on) {
+  if (!id) return;
+  if (on) explicitAbs.add(id);
+  else explicitAbs.delete(id);
 }
 
 /**
@@ -3849,14 +4181,27 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
   const oneParent = ids.every((id) => (base.nodes[id].parent ?? null) === parent0);
   const free = ids.filter((id) => !inFlow(base, id));
   const allFree = free.length === ids.length;
-  // Layers explicitly set to position: absolute/fixed inside a flex or grid frame (or explicitly on root)
-  // keep absolute positioning while dragged or Option-duplicated — never sucked back into flex/grid flow.
-  const keepAbsolute = ids.every((id) => {
-    const n = base.nodes[id];
-    const p = n?.parent ? base.nodes[n.parent] : null;
-    return (n.style.position === "absolute" || n.style.position === "fixed") && (!p || isFlex(p) || isGrid(p));
+  const fromFlowParent = ids.every((id) => {
+    const pId = base.nodes[id]?.parent;
+    const p = pId ? base.nodes[pId] : null;
+    if (!p || !(isFlex(p) || isGrid(p))) return false;
+    // A frame whose other children are all absolute is a hand-laid artboard, not a flowing flex/grid container.
+    const others = (p.children ?? []).filter((c) => !ids.includes(c)).map((c) => base.nodes[c]).filter(Boolean);
+    return others.length === 0 || others.some((k) => k.style.position !== "absolute" && k.style.position !== "fixed");
   });
+  // Layers with position: absolute/fixed keep absolute positioning when dragged or Option-duplicated
+  // inside or across flex/grid frames — never silently toggled off into flex/grid flow.
+  const keepAbsolute = ids.every((id) => {
+    const pos = base.nodes[id]?.style?.position;
+    return pos === "absolute" || pos === "fixed";
+  });
+  // Preserve position: absolute when moving onto the page if it was explicitly absolute (from a flex/grid
+  // parent, already absolute on the page, or explicitly checked via the Absolute position toggle).
+  const persistAbsOnPage =
+    keepAbsolute && (fromFlowParent || ids.every((id) => !base.nodes[id]?.parent || explicitAbs.has(id)));
+  const parent0Inv = parent0 ? invertLinear(worldMatrixOf(parent0)) : new DOMMatrix();
   const boxes = Object.fromEntries(ids.map((id) => [id, worldBox(id)]));
+  const lSizes = Object.fromEntries(ids.map((id) => [id, localSize(id)]));
   const radii = Object.fromEntries(ids.map((id) => [id, elOf(id) ? getComputedStyle(elOf(id)).borderRadius : ""]));
   const starts = Object.fromEntries(free.map((id) => [id, placeOf(id)]));
   const grab = toWorld(e.clientX, e.clientY);
@@ -3942,7 +4287,7 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
       if (skipNestInto && into && (into === skipNestInto || ancestors(base, into).includes(skipNestInto))) into = parent0;
       // An explicitly absolute-positioned layer inside a flex/grid frame stays in that parent frame while
       // dragged over sibling/descendant elements inside it instead of diving into them and losing absolute position.
-      if (keepAbsolute && oneParent && parent0 && into && ancestors(base, into).includes(parent0)) into = parent0;
+      if (keepAbsolute && fromFlowParent && oneParent && parent0 && into && ancestors(base, into).includes(parent0)) into = parent0;
       // A frame of its own on the page (an artboard) goes into another frame only if it fits in it: artboards side by side never nest.
       if (artboards && into) {
         const tb = worldBox(into);
@@ -3960,10 +4305,10 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
         dy += sn.dy;
         guides = sn.guides;
       }
-      dx = Math.round(dx);
-      dy = Math.round(dy);
+      const pdx = Math.round(parent0Inv.a * dx + parent0Inv.c * dy);
+      const pdy = Math.round(parent0Inv.b * dx + parent0Inv.d * dy);
       dimOriginals(false);
-      plan = { kind: "shift", dup: false, ops: ids.map((id) => ({ op: "set", id, style: { left: `${starts[id].left + dx}px`, top: `${starts[id].top + dy}px` } })) };
+      plan = { kind: "shift", dup: false, ops: ids.map((id) => ({ op: "set", id, style: { left: `${starts[id].left + pdx}px`, top: `${starts[id].top + pdy}px` } })) };
       B.guides = guides;
       B.drop = null;
       previewed = true;
@@ -4088,14 +4433,21 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
           for (const id of ids) {
             const b = boxes[id];
             if (!b) continue;
-            const at = placeIn(plan.into, b.x + plan.dx, b.y + plan.dy);
-            const st = { left: `${at.left}px`, top: `${at.top}px`, right: null, bottom: null, position: plan.into ? "absolute" : null, gridColumn: null, gridRow: null, gridArea: null };
+            const sz = lSizes[id];
+            const at = sz && !isIdentityLinear(ownMatrixOf(id))
+              ? (() => {
+                  const cPt = placeIn(plan.into, b.x + b.width / 2 + plan.dx, b.y + b.height / 2 + plan.dy);
+                  return { left: Math.round(cPt.left - sz.width / 2), top: Math.round(cPt.top - sz.height / 2) };
+                })()
+              : placeIn(plan.into, b.x + plan.dx, b.y + plan.dy);
+            const st = { left: `${at.left}px`, top: `${at.top}px`, right: null, bottom: null, position: plan.into || persistAbsOnPage ? "absolute" : null, gridColumn: null, gridRow: null, gridArea: null };
             if (inFlow(base, id) || (base.nodes[id].parent ?? null) !== plan.into) Object.assign(st, leaveFlowStyle(base, id, b));
             addClone(id, plan.into, undefined, st);
           }
           if (plan.into && !node(plan.into).style.position) ops.push({ op: "set", id: plan.into, style: { position: "relative" } });
         }
         if (ops.length && commit(ops, { label: "Duplicate" }) !== false) {
+          if (persistAbsOnPage) for (const cid of made) explicitAbs.add(cid);
           select(made);
           if (plan.into && ids.some((id) => (base.nodes[id]?.parent ?? null) !== plan.into)) flashDrop(plan.into);
         } else notify();
@@ -4144,12 +4496,19 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
         for (const id of ids) {
           const b = boxes[id];
           if (!b) continue;
-          const at = placeIn(plan.into, b.x + plan.dx, b.y + plan.dy);
+          const sz = lSizes[id];
+          const at = sz && !isIdentityLinear(ownMatrixOf(id))
+            ? (() => {
+                const cPt = placeIn(plan.into, b.x + b.width / 2 + plan.dx, b.y + b.height / 2 + plan.dy);
+                return { left: Math.round(cPt.left - sz.width / 2), top: Math.round(cPt.top - sz.height / 2) };
+              })()
+            : placeIn(plan.into, b.x + plan.dx, b.y + plan.dy);
           const n = base.nodes[id];
           if ((n.parent ?? null) !== plan.into) ops.push({ op: "move", id, parent: plan.into, ...(plan.into ? {} : { page: B.page }) });
-          const style = { left: `${at.left}px`, top: `${at.top}px`, right: null, bottom: null, position: plan.into ? "absolute" : null };
+          const style = { left: `${at.left}px`, top: `${at.top}px`, right: null, bottom: null, position: plan.into || persistAbsOnPage ? "absolute" : null };
           if (inFlow(base, id) || (n.parent ?? null) !== plan.into) Object.assign(style, leaveFlowStyle(base, id, b));
           ops.push({ op: "set", id, style }, ...leaveGridOps(id, plan.into));
+          if (persistAbsOnPage) explicitAbs.add(id);
         }
         if (plan.into && !node(plan.into).style.position) ops.push({ op: "set", id: plan.into, style: { position: "relative" } });
       }
@@ -4202,10 +4561,19 @@ function resize(e, id, h, keep = false) {
   const base = B.board;
   const n = node(id);
   const box0 = worldBox(id);
+  const sz0 = localSize(id);
+  const lw0 = sz0?.width ?? box0.width;
+  const lh0 = sz0?.height ?? box0.height;
+  const mWorld = worldMatrixOf(id);
+  const mWorldInv = invertLinear(mWorld);
+  const mOwn = ownMatrixOf(id);
+  const isUnrotated = isIdentityLinear(mWorld);
+  const ownUnrotated = isIdentityLinear(mOwn);
+  const originAt = transformOriginEval(n);
   const free = !inFlow(base, id);
   const start = free ? placeOf(id) : null;
   const z = B.view.z;
-  const ratio = box0.width / Math.max(1, box0.height);
+  const ratio = lw0 / Math.max(1, lh0);
   const parent = n.parent ? node(n.parent) : null;
   const parentRow = parent && isFlex(parent) && !(parent.style.flexDirection ?? "row").startsWith("column");
   const refs = snapRefsFor(n.parent ?? null, [id]);
@@ -4218,15 +4586,18 @@ function resize(e, id, h, keep = false) {
     kind: "resize",
     move: (ev) => {
       const cur = toWorld(ev.clientX, ev.clientY);
-      const dx = cur.x - grab.x;
-      const dy = cur.y - grab.y;
+      const dwx = cur.x - grab.x;
+      const dwy = cur.y - grab.y;
+      // Project pointer delta into the layer's own local (unrotated, unflipped, unscaled) axes.
+      const du = mWorldInv.a * dwx + mWorldInv.c * dwy;
+      const dv = mWorldInv.b * dwx + mWorldInv.d * dwy;
       // ⌥ resizes symmetrically from the layer's centre (as in Figma).
       const center = Boolean(ev.altKey);
       const mult = center ? 2 : 1;
-      let w = box0.width + mult * (h.includes("e") ? dx : h.includes("w") ? -dx : 0);
-      let hh = box0.height + mult * (h.includes("s") ? dy : h.includes("n") ? -dy : 0);
+      let w = lw0 + mult * (h.includes("e") ? du : h.includes("w") ? -du : 0);
+      let hh = lh0 + mult * (h.includes("s") ? dv : h.includes("n") ? -dv : 0);
       const guides = [];
-      if (!ev.metaKey && !center && !(ev.shiftKey && h.length === 2) && allRefs.length) {
+      if (isUnrotated && !ev.metaKey && !center && !(ev.shiftKey && h.length === 2) && allRefs.length) {
         const { x: vx, y: vy } = B.view;
         const sx = (wx) => wx * z + vx;
         const sy = (wy) => wy * z + vy;
@@ -4279,30 +4650,49 @@ function resize(e, id, h, keep = false) {
           }
         }
       }
-      if (ev.shiftKey && h.length === 2) {
-        if (Math.abs(dx) > Math.abs(dy)) hh = w / ratio;
+      if ((keep || ev.shiftKey) && h.length === 2) {
+        if (Math.abs(du) / Math.max(1, lw0) > Math.abs(dv) / Math.max(1, lh0)) hh = w / ratio;
         else w = hh * ratio;
       }
       w = Math.max(1, Math.round(w));
       hh = Math.max(1, Math.round(hh));
       const style = {};
-      if (h.includes("e") || h.includes("w") || ev.shiftKey) {
+      const changedW = h.includes("e") || h.includes("w") || ((keep || ev.shiftKey) && h.length === 2);
+      const changedH = h.includes("n") || h.includes("s") || ((keep || ev.shiftKey) && h.length === 2);
+      if (changedW) {
         style.width = `${w}px`;
         // A layer that filled its row stops growing once it has a width of its own.
         if (parentRow && !free) Object.assign(style, { flexGrow: null, flexBasis: null, flex: null });
         if (parent && !parentRow && !free && n.style.alignSelf === "stretch") style.alignSelf = null;
       }
-      if (h.includes("n") || h.includes("s") || ev.shiftKey) {
+      if (changedH) {
         style.height = `${hh}px`;
         if (parent && !parentRow && isFlex(parent) && !free) Object.assign(style, { flexGrow: null, flexBasis: null, flex: null });
       }
       if (free) {
-        if (center) {
-          if (h.includes("w") || h.includes("e") || ev.shiftKey) style.left = `${Math.round(start.left + (box0.width - w) / 2)}px`;
-          if (h.includes("n") || h.includes("s") || ev.shiftKey) style.top = `${Math.round(start.top + (box0.height - hh) / 2)}px`;
+        if (ownUnrotated) {
+          if (center) {
+            if (changedW) style.left = `${Math.round(start.left + (lw0 - w) / 2)}px`;
+            if (changedH) style.top = `${Math.round(start.top + (lh0 - hh) / 2)}px`;
+          } else {
+            if (h.includes("w")) style.left = `${Math.round(start.left + lw0 - w)}px`;
+            if (h.includes("n")) style.top = `${Math.round(start.top + lh0 - hh)}px`;
+          }
         } else {
-          if (h.includes("w")) style.left = `${Math.round(start.left + box0.width - w)}px`;
-          if (h.includes("n")) style.top = `${Math.round(start.top + box0.height - hh)}px`;
+          // Solve for (left, top) in parent space so the opposite edge/corner (or centre with ⌥) stays
+          // pinned in world space regardless of rotation, flips, scale, skew, or transform-origin.
+          const auFrac = center ? 0.5 : h.includes("w") ? 1 : h.includes("e") ? 0 : 0.5;
+          const avFrac = center ? 0.5 : h.includes("n") ? 1 : h.includes("s") ? 0 : 0.5;
+          const finalW = changedW ? w : lw0;
+          const finalH = changedH ? hh : lh0;
+          const o0 = originAt(lw0, lh0);
+          const o1 = originAt(finalW, finalH);
+          const dxLoc = auFrac * lw0 - o0.ox - (auFrac * finalW - o1.ox);
+          const dyLoc = avFrac * lh0 - o0.oy - (avFrac * finalH - o1.oy);
+          const dRotX = mOwn.a * dxLoc + mOwn.c * dyLoc;
+          const dRotY = mOwn.b * dxLoc + mOwn.d * dyLoc;
+          style.left = `${Math.round(start.left + (o0.ox - o1.ox) + dRotX)}px`;
+          style.top = `${Math.round(start.top + (o0.oy - o1.oy) + dRotY)}px`;
         }
       }
       B.guides = guides;
@@ -4336,6 +4726,11 @@ function resizeMany(e, ids, h, keep = false) {
   if (!list.length) return;
   const g = unionOf(Object.values(boxes));
   const starts = Object.fromEntries(list.filter((id) => !inFlow(base, id) && !isVector(id)).map((id) => [id, placeOf(id)]));
+  const localSz = Object.fromEntries(list.map((id) => [id, localSize(id)]));
+  const worldMats = Object.fromEntries(list.map((id) => [id, worldMatrixOf(id)]));
+  const parentInvs = Object.fromEntries(list.map((id) => [id, invertLinear(parentMatrixOf(id))]));
+  const ownMats = Object.fromEntries(list.map((id) => [id, ownMatrixOf(id)]));
+  const originEvals = Object.fromEntries(list.map((id) => [id, transformOriginEval(base.nodes[id])]));
   const spaces = Object.fromEntries(list.filter(isVector).map((id) => [id, vectorSpace(id)]).filter(([, sp]) => sp));
   const z = B.view.z;
   const p0 = base.nodes[list[0]]?.parent ?? null;
@@ -4430,11 +4825,42 @@ function resizeMany(e, ids, h, keep = false) {
           return vectorStep(base.nodes[id], sp, { x: c.left + vx + nb.x * z, y: c.top + vy + nb.y * z, width: nb.width * z, height: nb.height * z });
         }
         const style = {};
-        if (sx !== 1) style.width = `${Math.max(1, Math.round(b.width * sx))}px`;
-        if (sy !== 1 && n.type !== "text") style.height = `${Math.max(1, Math.round(b.height * sy))}px`;
-        if (starts[id]) {
-          style.left = `${Math.round(starts[id].left + gx + (b.x - g.x) * sx - b.x)}px`;
-          style.top = `${Math.round(starts[id].top + gy + (b.y - g.y) * sy - b.y)}px`;
+        const wm = worldMats[id];
+        const sz = localSz[id];
+        if (!sz || isIdentityLinear(wm)) {
+          if (sx !== 1) style.width = `${Math.max(1, Math.round(b.width * sx))}px`;
+          if (sy !== 1 && n.type !== "text") style.height = `${Math.max(1, Math.round(b.height * sy))}px`;
+          if (starts[id]) {
+            style.left = `${Math.round(starts[id].left + gx + (b.x - g.x) * sx - b.x)}px`;
+            style.top = `${Math.round(starts[id].top + gy + (b.y - g.y) * sy - b.y)}px`;
+          }
+        } else {
+          // Project group scale (sx, sy) onto the layer's rotated local X/Y axes so a 90°-rotated layer
+          // stretches along its true visual axis without swapping CSS width and height.
+          const lx = Math.hypot(wm.a, wm.b) || 1;
+          const ly = Math.hypot(wm.c, wm.d) || 1;
+          const kX = Math.hypot((wm.a / lx) * sx, (wm.b / lx) * sy);
+          const kY = Math.hypot((wm.c / ly) * sx, (wm.d / ly) * sy);
+          const newW = Math.max(1, Math.round(sz.width * kX));
+          const newH = n.type === "text" ? sz.height : Math.max(1, Math.round(sz.height * kY));
+          if (Math.abs(kX - 1) > 1e-4) style.width = `${newW}px`;
+          if (Math.abs(kY - 1) > 1e-4 && n.type !== "text") style.height = `${newH}px`;
+          if (starts[id]) {
+            const oldCx = b.x + b.width / 2;
+            const oldCy = b.y + b.height / 2;
+            const newCx = gx + (oldCx - g.x) * sx;
+            const newCy = gy + (oldCy - g.y) * sy;
+            const pInv = parentInvs[id];
+            const dCxP = pInv.a * (newCx - oldCx) + pInv.c * (newCy - oldCy);
+            const dCyP = pInv.b * (newCx - oldCx) + pInv.d * (newCy - oldCy);
+            const o0 = originEvals[id](sz.width, sz.height);
+            const o1 = originEvals[id](newW, newH);
+            const om = ownMats[id];
+            const dxLoc = sz.width / 2 - o0.ox - (newW / 2 - o1.ox);
+            const dyLoc = sz.height / 2 - o0.oy - (newH / 2 - o1.oy);
+            style.left = `${Math.round(starts[id].left + dCxP + (o0.ox - o1.ox) + (om.a * dxLoc + om.c * dyLoc))}px`;
+            style.top = `${Math.round(starts[id].top + dCyP + (o0.oy - o1.oy) + (om.b * dxLoc + om.d * dyLoc))}px`;
+          }
         }
         return { op: "set", id, style };
       }).filter(Boolean);
@@ -4482,6 +4908,10 @@ export function scalePlan(ids) {
   const list = Object.keys(boxes);
   const g = list.length ? unionOf(Object.values(boxes)) : null;
   const starts = Object.fromEntries(list.filter((id) => !inFlow(base, id)).map((id) => [id, placeOf(id)]));
+  const localSz = Object.fromEntries(list.map((id) => [id, localSize(id)]));
+  const parentInvs = Object.fromEntries(list.map((id) => [id, invertLinear(parentMatrixOf(id))]));
+  const ownMats = Object.fromEntries(list.map((id) => [id, ownMatrixOf(id)]));
+  const originEvals = Object.fromEntries(list.map((id) => [id, transformOriginEval(base.nodes[id])]));
   const measured = Object.fromEntries(list.map((id) => [id, inheritedOf(id)]));
   let ops = [];
   return {
@@ -4497,7 +4927,31 @@ export function scalePlan(ids) {
         const s = starts[id];
         if (!s) continue;
         const b = boxes[id];
-        ops.push({ op: "set", id, style: { left: `${round(s.left + px + (b.x - px) * k - b.x, 2)}px`, top: `${round(s.top + py + (b.y - py) * k - b.y, 2)}px` } });
+        const sz = localSz[id];
+        const om = ownMats[id];
+        const pInv = parentInvs[id];
+        if (!sz || (isIdentityLinear(om) && isIdentityLinear(pInv))) {
+          ops.push({ op: "set", id, style: { left: `${round(s.left + px + (b.x - px) * k - b.x, 2)}px`, top: `${round(s.top + py + (b.y - py) * k - b.y, 2)}px` } });
+        } else {
+          const oldCx = b.x + b.width / 2;
+          const oldCy = b.y + b.height / 2;
+          const dCxW = (oldCx - px) * (k - 1);
+          const dCyW = (oldCy - py) * (k - 1);
+          const dCxP = pInv.a * dCxW + pInv.c * dCyW;
+          const dCyP = pInv.b * dCxW + pInv.d * dCyW;
+          const o0 = originEvals[id](sz.width, sz.height);
+          const o1 = originEvals[id](sz.width * k, sz.height * k);
+          const dxLoc = sz.width / 2 - o0.ox - ((sz.width * k) / 2 - o1.ox);
+          const dyLoc = sz.height / 2 - o0.oy - ((sz.height * k) / 2 - o1.oy);
+          ops.push({
+            op: "set",
+            id,
+            style: {
+              left: `${round(s.left + dCxP + (o0.ox - o1.ox) + (om.a * dxLoc + om.c * dyLoc), 2)}px`,
+              top: `${round(s.top + dCyP + (o0.oy - o1.oy) + (om.b * dxLoc + om.d * dyLoc), 2)}px`,
+            },
+          });
+        }
       }
       B.scaling = k;
       preview(base, ops);
@@ -4519,19 +4973,40 @@ function scaleDrag(e, ids, h) {
   const plan = scalePlan(ids);
   const g = plan.box;
   if (!g) return;
-  const own = ids.length === 1 ? pxValue(node(ids[0])?.style.width) : undefined;
+  const single = ids.length === 1 ? ids[0] : null;
+  const obb = single ? screenOBB(single) : null;
+  const rotSingle = Boolean(obb && !obb.isAxisAligned);
+  const mInv = rotSingle ? invertLinear(obb.matrix) : null;
+  const own = single ? pxValue(node(single)?.style.width) : undefined;
   const z = B.view.z;
+  const cr = getCanvasRect();
   drag(e, {
     threshold: 0,
     kind: "scale",
     move: (ev) => {
       const both = ev.altKey ? 2 : 1;
-      const kx = (g.width + both * (h.includes("e") ? 1 : h.includes("w") ? -1 : 0) * ((ev.clientX - e.clientX) / z)) / g.width;
-      const ky = (g.height + both * (h.includes("s") ? 1 : h.includes("n") ? -1 : 0) * ((ev.clientY - e.clientY) / z)) / g.height;
+      const dwx = (ev.clientX - e.clientX) / z;
+      const dwy = (ev.clientY - e.clientY) / z;
+      const du = rotSingle ? mInv.a * dwx + mInv.c * dwy : dwx;
+      const dv = rotSingle ? mInv.b * dwx + mInv.d * dwy : dwy;
+      const refW = rotSingle ? obb.lw : g.width;
+      const refH = rotSingle ? obb.lh : g.height;
+      const kx = (refW + both * (h.includes("e") ? 1 : h.includes("w") ? -1 : 0) * du) / Math.max(1, refW);
+      const ky = (refH + both * (h.includes("s") ? 1 : h.includes("n") ? -1 : 0) * dv) / Math.max(1, refH);
       const byX = h.length === 2 ? Math.abs(kx - 1) > Math.abs(ky - 1) : h === "e" || h === "w";
       // Whole pixels: the width its CSS gives it, or else the side being dragged.
-      const k = own ? Math.round(own * (byX ? kx : ky)) / own : byX ? Math.round(g.width * kx) / g.width : Math.round(g.height * ky) / g.height;
-      const anchor = ev.altKey ? [0.5, 0.5] : [h.includes("w") ? 1 : h.includes("e") ? 0 : 0.5, h.includes("n") ? 1 : h.includes("s") ? 0 : 0.5];
+      const k = own ? Math.round(own * (byX ? kx : ky)) / own : byX ? Math.round(refW * kx) / refW : Math.round(refH * ky) / refH;
+      let anchor;
+      if (ev.altKey) anchor = [0.5, 0.5];
+      else if (rotSingle) {
+        const au = h.includes("w") ? obb.lw : h.includes("e") ? 0 : obb.lw / 2;
+        const av = h.includes("n") ? obb.lh : h.includes("s") ? 0 : obb.lh / 2;
+        const spt = obb.screenPt(au, av);
+        const wpt = toWorld(cr.left + spt.x, cr.top + spt.y);
+        anchor = [(wpt.x - g.x) / Math.max(1e-6, g.width), (wpt.y - g.y) / Math.max(1e-6, g.height)];
+      } else {
+        anchor = [h.includes("w") ? 1 : h.includes("e") ? 0 : 0.5, h.includes("n") ? 1 : h.includes("s") ? 0 : 0.5];
+      }
       plan.to(k, anchor);
     },
     up: (ev, moved) => (moved ? plan.done() : (B.scaling = null)),
