@@ -569,8 +569,8 @@ function rotationOf(n) {
 
 const OVERFLOW_OPTIONS = [
   { value: "visible", label: "Visible" },
-  { value: "hidden", label: "Hidden" },
   { value: "clip", label: "Clip" },
+  { value: "hidden", label: "Hidden" },
   { value: "auto", label: "Auto" },
   { value: "scroll", label: "Scroll" },
 ];
@@ -742,6 +742,16 @@ function LayoutSection() {
   const ov = parseOverflow(n.style);
   const ovAdvanced = ov.split || ov.x === "auto" || ov.x === "scroll" || ov.y === "auto" || ov.y === "scroll";
   const [ovSplit, toggleOvSplit] = useEach(ovAdvanced, selKey);
+  const clipState = shared((m) => {
+    const o = parseOverflow(m.style);
+    if (o.clipped) return "all";
+    if (o.x === "hidden" || o.x === "clip" || o.y === "hidden" || o.y === "clip") return "some";
+    return "none";
+  });
+  const clipChecked = clipState === "all";
+  const clipIndeterminate = clipState === "some" || clipState === "mixed";
+  const ovCoercedHidden = (ov.x === "visible" && ov.y === "hidden") || (ov.y === "visible" && ov.x === "hidden");
+  const ovCoercedScroll = (ov.x === "visible" && (ov.y === "auto" || ov.y === "scroll")) || (ov.y === "visible" && (ov.x === "auto" || ov.x === "scroll"));
   const pos = (axis) => {
     const k = axis === "x" ? "left" : "top";
     return shared((m, id) => {
@@ -807,10 +817,17 @@ function LayoutSection() {
       ${ovSplit
         ? html`<div class="bd-ov-axis"><span class="lbl">X</span><${Dropdown} value=${ov.x} options=${OVERFLOW_OPTIONS} title="Horizontal overflow (overflow-x)" onChange=${(v) => setStyle(overflowToStyle(v, ov.y))} /></div>
           <div class="bd-ov-axis"><span class="lbl">Y</span><${Dropdown} value=${ov.y} options=${OVERFLOW_OPTIONS} title="Vertical overflow (overflow-y)" onChange=${(v) => setStyle(overflowToStyle(ov.x, v))} /></div>`
-        : html`<label class="bd-check"><input type="checkbox" checked=${shared((m) => m.style.overflow === "hidden" || m.style.overflow === "clip") === true}
-            onChange=${(e) => setStyle(overflowToStyle(e.target.checked ? "hidden" : "visible", e.target.checked ? "hidden" : "visible"))} />Clip content</label>`}
+        : html`<label class="bd-check"><input type="checkbox" checked=${clipChecked} ref=${(el) => { if (el) el.indeterminate = clipIndeterminate; }}
+            onChange=${(e) => setStyle(overflowToStyle(e.target.checked ? "clip" : "visible", e.target.checked ? "clip" : "visible"))} />Clip content</label>`}
       <button class="icon-btn sm ${ovSplit ? "on" : ""}" title=${ovSplit ? "Back to Clip content checkbox" : "More overflow options (scroll, auto, separate X & Y)"} onClick=${toggleOvSplit}><${Icon} n="sides" s=${13} /></button>
+    </div>
+    ${ovSplit && ovCoercedHidden &&
+    html`<div class="bd-ov-note" data-overflow-note="hidden">
+      <span>CSS clips both axes for Visible + Hidden.</span>
+      <button type="button" onClick=${() => setStyle(overflowToStyle(ov.x, ov.y))}>Use Clip</button>
     </div>`}
+    ${ovSplit && ovCoercedScroll &&
+    html`<p class="bd-note bd-ov-note" data-overflow-note="scroll">CSS clips both axes when one scrolls. Use Clip to clip a single axis.</p>`}`}
   <//>`;
 }
 
@@ -2703,7 +2720,7 @@ function FramePresets() {
     const page = currentPage();
     const spot = freeSpot(B.board, page.id, w);
     const id = newId();
-    commit([{ op: "add", nodes: { [id]: { id, type: "frame", name, parent: null, style: { position: "relative", width: `${w}px`, height: `${h}px`, backgroundColor: "#ffffff", overflow: "hidden", left: `${spot.left}px`, top: `${spot.top}px` }, children: [] } }, ids: [id], parent: null, page: page.id }], { label: "Add artboard" });
+    commit([{ op: "add", nodes: { [id]: { id, type: "frame", name, parent: null, style: { position: "relative", width: `${w}px`, height: `${h}px`, backgroundColor: "#ffffff", overflow: "clip", left: `${spot.left}px`, top: `${spot.top}px` }, children: [] } }, ids: [id], parent: null, page: page.id }], { label: "Add artboard" });
     select(id);
     requestAnimationFrame(() => fit([id]));
   };

@@ -5184,7 +5184,7 @@ function create(e) {
             ...posStyle,
             width: `${w}px`,
             height: `${h}px`,
-            ...(artboard ? { backgroundColor: "#ffffff", overflow: "hidden" } : {}),
+            ...(artboard ? { backgroundColor: "#ffffff", overflow: "clip" } : {}),
           },
           children: [],
         };
@@ -5229,7 +5229,7 @@ function create(e) {
         layer = { id, type: "frame", name: `Rectangle ${++counter.rect}`, parent: null, style: { width: `${w ?? 120}px`, height: `${h ?? 120}px`, backgroundColor: "#d9d9de", flexShrink: "0" }, children: [] };
       } else {
         const artboard = !into;
-        layer = { id, type: "frame", name: artboard ? `Artboard ${++counter.frame}` : `Frame ${++counter.frame}`, parent: null, style: { position: "relative", width: `${w ?? (artboard ? 390 : 160)}px`, height: `${h ?? (artboard ? 844 : 120)}px`, ...(artboard ? { backgroundColor: "#ffffff", overflow: "hidden" } : { flexShrink: "0" }) }, children: [] };
+        layer = { id, type: "frame", name: artboard ? `Artboard ${++counter.frame}` : `Frame ${++counter.frame}`, parent: null, style: { position: "relative", width: `${w ?? (artboard ? 390 : 160)}px`, height: `${h ?? (artboard ? 844 : 120)}px`, ...(artboard ? { backgroundColor: "#ffffff", overflow: "clip" } : { flexShrink: "0" }) }, children: [] };
       }
       placeNew([layer], into, origin, ev);
       if (tool === "text") startTextEdit(id);

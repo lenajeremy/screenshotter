@@ -768,9 +768,14 @@ export function parseOverflow(style = {}) {
 }
 
 export function overflowToStyle(x, y) {
-  const nx = normOverflow(x);
-  const ny = normOverflow(y);
+  let nx = normOverflow(x);
+  let ny = normOverflow(y);
   if (nx === "visible" && ny === "visible") return { overflow: null, overflowX: null, overflowY: null };
+  // Per CSS Overflow Level 3, pairing `visible` on one axis with `hidden` on the other
+  // silently coerces `visible` to `auto` and clips BOTH axes. Promote `hidden` to `clip`
+  // so single-axis clipping genuinely leaves the `visible` axis unclipped.
+  if (nx === "visible" && ny === "hidden") ny = "clip";
+  else if (ny === "visible" && nx === "hidden") nx = "clip";
   if (nx === ny) return { overflow: nx, overflowX: null, overflowY: null };
   return {
     overflow: null,
