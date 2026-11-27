@@ -260,7 +260,10 @@ function measureRoots() {
       height: r.height / v.z,
     };
     worldRects.set(id, box);
-    if (box.width > 0 && box.height > 0) knownRootBoxes.set(id, { ...box, nodeRef: n });
+    const explicitW = pxValue(n.style?.width) !== undefined;
+    const explicitH = pxValue(n.style?.height) !== undefined;
+    const hasPendingImg = (!explicitW || !explicitH) && Array.from(el.querySelectorAll("img")).some((im) => !im.complete || im.naturalWidth === 0);
+    if (box.width > 0 && box.height > 0 && !hasPendingImg) knownRootBoxes.set(id, { ...box, nodeRef: n });
   }
 }
 
@@ -413,11 +416,24 @@ function rootBoxOf(board, id) {
   if (live && el?.isConnected && el.dataset.virtual !== "1" && el.dataset.lod !== "1") {
     return { x: lx ?? live.x, y: ty ?? live.y, width: live.width, height: live.height, exact: true };
   }
+  // When displaying an LOD bitmap, prefer its fresh server-measured dimensions (measured after all
+  // fonts & height:auto images decoded) so an LOD image is never squashed by a stale box.
+  const wantEdge = rootLodEdge.get(id) ?? LOD_HIGH_EDGE;
+  const fallbackEdge = wantEdge === LOD_HIGH_EDGE ? LOD_LOW_EDGE : LOD_HIGH_EDGE;
+  const lodFirst = lodEntry(id, wantEdge);
+  const lodFallback = lodEntry(id, fallbackEdge);
+  const freshLod =
+    (isFreshLod(board, id, lodFirst) && lodFirst.ready && lodFirst.width > 0 && lodFirst.height > 0 && lodFirst) ||
+    (isFreshLod(board, id, lodFallback) && lodFallback.ready && lodFallback.width > 0 && lodFallback.height > 0 && lodFallback) ||
+    null;
+  if (freshLod && (rootModes.get(id) === "lod" || el?.dataset.lod === "1")) {
+    return { x: lx ?? 0, y: ty ?? 0, width: freshLod.width, height: freshLod.height, exact: true };
+  }
   const known = knownRootBoxes.get(id);
   if (known && known.width > 0 && known.height > 0) {
     return { x: lx ?? known.x, y: ty ?? known.y, width: known.width, height: known.height, exact: true };
   }
-  const lod = lodEntry(id, LOD_HIGH_EDGE) ?? lodEntry(id, LOD_LOW_EDGE);
+  const lod = freshLod ?? (lodFirst?.width > 0 && lodFirst?.height > 0 ? lodFirst : lodFallback);
   if (lod && lod.width > 0 && lod.height > 0) {
     return { x: lx ?? 0, y: ty ?? 0, width: lod.width, height: lod.height, exact: true };
   }
@@ -539,9 +555,15 @@ function applyLodMetaItems(snapBoard, edge, items) {
       globalsSig: gSig,
     };
     map.set(id, next);
-    if (next.width > 0 && next.height > 0 && !knownRootBoxes.has(id)) {
-      knownRootBoxes.set(id, { x: pxValue(n.style?.left) ?? 0, y: pxValue(n.style?.top) ?? 0, width: next.width, height: next.height, nodeRef: n });
-      updated = true;
+    if (next.width > 0 && next.height > 0) {
+      const prevBox = knownRootBoxes.get(id);
+      const curEl = nodeEls.get(id);
+      const isLiveDom = Boolean(curEl?.isConnected && curEl.dataset.virtual !== "1" && curEl.dataset.lod !== "1");
+      if (!prevBox || (!isLiveDom && next.ready && (Math.abs(prevBox.width - next.width) > 0.5 || Math.abs(prevBox.height - next.height) > 0.5))) {
+        knownRootBoxes.set(id, { x: pxValue(n.style?.left) ?? 0, y: pxValue(n.style?.top) ?? 0, width: next.width, height: next.height, nodeRef: n });
+        worldRects.delete(id);
+        updated = true;
+      }
     }
     if (ready && !decoded) queueLodDecode(next);
     if (!sameHash || next.ready !== Boolean(prev?.ready) || next.decoded !== Boolean(prev?.decoded)) updated = true;
@@ -1359,6 +1381,7 @@ class VirtualRoot extends Component {
 class LodRoot extends Component {
   el = null;
   lastUrl = "";
+  opaqueBg = "";
   setRef = (el) => {
     const id = this.props.n?.id;
     if (this.el && this.el !== el && id && nodeEls.get(id) === this.el) nodeEls.delete(id);
@@ -1369,6 +1392,7 @@ class LodRoot extends Component {
     if (this.el && this.el.style.backgroundImage) {
       this.el.style.backgroundImage = "";
       this.el.style.backgroundSize = "";
+      if (this.opaqueBg) this.el.style.background = this.opaqueBg;
     }
   };
   componentWillUnmount() {
@@ -1392,6 +1416,7 @@ class LodRoot extends Component {
     if (imgUrl) this.lastUrl = imgUrl;
     const bg = n.style.backgroundColor || n.style.background || "";
     const opaqueBg = bg && !/transparent/i.test(bg) ? bg : "";
+    this.opaqueBg = opaqueBg;
     const style = {
       position: "absolute",
       left: `${box.x}px`,
@@ -1639,11 +1664,14 @@ export function BoardCanvas() {
       notify();
     };
     document.fonts.addEventListener?.("loadingdone", fonts);
-    // A picture sized by its file moves what's around it when it arrives.
+    // A picture sized by its file (including `height: auto` or `width: auto`) moves what's around it when it arrives.
     let loadedSoon = 0;
     const loaded = (e) => {
       const t = e.target;
-      if (!(t instanceof HTMLImageElement) || t.classList.contains("bd-lod-img") || (t.style.width && t.style.height)) return;
+      if (!(t instanceof HTMLImageElement) || t.classList.contains("bd-lod-img")) return;
+      if (pxValue(t.style.width) !== undefined && pxValue(t.style.height) !== undefined) return;
+      const rootEl = t.closest?.(".bd-world > [data-bid]");
+      if (rootEl?.dataset.bid) knownRootBoxes.delete(rootEl.dataset.bid);
       clearTimeout(loadedSoon);
       loadedSoon = setTimeout(() => (invalidateWorldCache(), notify()), 50);
     };
@@ -3021,10 +3049,11 @@ function down(e) {
       }
     }
   }
-  // Press on an artboard's empty background: dragging marquee-selects its children; clicking deselects
-  // (populated artboards are picked by their title label, as in Paper/Figma; empty frames still select on click).
-  if (!n.parent && n.type === "frame" && hit.dataset.bid === id && !B.sel.includes(id) && !e.shiftKey) {
-    return marquee(e, id, (n.children?.length ?? 0) === 0);
+  // Press on a populated artboard's empty background: dragging marquee-selects its children; clicking
+  // deselects (populated artboards are picked by their title label, as in Paper/Figma). Empty frames
+  // and rectangles have no children to marquee, so holding and dragging selects and moves them directly.
+  if (!n.parent && n.type === "frame" && (n.children?.length ?? 0) > 0 && hit.dataset.bid === id && !B.sel.includes(id) && !e.shiftKey) {
+    return marquee(e, id, false);
   }
   if (e.shiftKey) {
     select(id, { toggle: true });

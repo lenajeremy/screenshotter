@@ -63,6 +63,9 @@ export async function getBrowser(): Promise<Browser> {
       "--hide-scrollbars",
       "--no-first-run",
       "--no-default-browser-check",
+      // Start with a generous window size so macOS --headless=new never clamps compositor capture
+      // surfaces to Chrome's 800x600 default window (outerWidth ~756px) during wide LOD batches.
+      "--window-size=4096,4096",
       // Never throttle or occlude background tabs when multiple renders (LOD, thumbs, exports) share
       // the headless browser — occluded-tab throttling corrupts Page.captureScreenshot tiles on macOS.
       "--disable-backgrounding-occluded-windows",
@@ -86,6 +89,21 @@ export async function closeBrowser(): Promise<void> {
   if (!p) return;
   const b = await p.catch(() => undefined);
   await b?.close().catch(() => undefined);
+}
+
+let browserLock: Promise<void> = Promise.resolve();
+
+/**
+ * Serialize headless Chrome screenshot captures (LOD batches, board thumbnails, exports) so two
+ * tabs in the shared browser window never steal focus or occlude each other mid-capture.
+ */
+export function withBrowserLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = browserLock.then(fn, fn);
+  browserLock = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
 }
 
 /**

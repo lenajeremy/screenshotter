@@ -14,14 +14,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ensureBoardTeamAssets } from "../cloud/client.js";
-import { newPage } from "../render/browser.js";
+import { newPage, withBrowserLock } from "../render/browser.js";
 import { scaledImage } from "../studio/assets.js";
 import { cacheDir } from "../util/files.js";
 import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, mapCssUrls, nodeHtml, subtree, tokenCss, type Board } from "./core.js";
 import { effectsScript, maskFontsFor, shaderScript } from "./render.js";
 import { getBoard } from "./store.js";
 
-const LOD_VERSION = "v3";
+const LOD_VERSION = "v4";
 const LOD_BUCKETS = [256, 512, 768];
 // Single active capture worker prevents concurrent tabs from occluding each other during
 // Page.captureScreenshot (which triggers Chromium tile-wrapping corruption on tall artboards).
@@ -270,7 +270,6 @@ async function renderBatch(batch: PendingJob[]) {
 
   const dir = await mkdtemp(path.join(tmpdir(), "glassine-lod-"));
   const file = path.join(dir, "batch.html");
-  let page: Awaited<ReturnType<typeof newPage>> | null = null;
   try {
     const teamAssets = await ensureBoardTeamAssets(board).catch(() => new Map<string, string>());
     await maskFontsFor(board);
@@ -304,103 +303,139 @@ async function renderBatch(batch: PendingJob[]) {
     const html = `<!doctype html><html><head><meta charset="utf-8">${shaderScript(board, roots, "still")}${effectsScript(board, roots)}${links}<style>${fontFaceCss(board, resolve)}${BOARD_CSS}html,body{margin:0;background:transparent}:root{${tokenCss(board)}}#bd-batch{position:relative}.lod-slot{position:relative;display:inline-block;vertical-align:top}.lod-inner>*{position:relative!important;left:auto!important;top:auto!important}</style></head><body><div id="bd-batch">${slots}</div></body></html>`;
     await writeFile(file, html);
 
-    page = await newPage();
-    await page.setViewport({ width: 1600, height: 1200, deviceScaleFactor: 1 });
-    await page.goto(pathToFileURL(file).href, { waitUntil: "load", timeout: 45_000 });
-    await page.evaluate(async () => {
-      await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 4000))]);
-      await Promise.all(Array.from(document.images).map((img) => (img.complete ? Promise.resolve() : img.decode().catch(() => undefined))));
-    });
-    await page.evaluate("(async () => { if (window.BoardShaders) await BoardShaders.ready(); if (window.BoardEffects) await BoardEffects.ready(); })()");
-
-    // Pack scaled slots into a compact 2D grid (always well under Chromium's 16,384px GPU texture
-    // limit). Scale artboards by their shorter edge up to `edge`, capping long edge per tier so
-    // overview LODs (w=256, maxLong=768) keep GPU RAM tiny across 160+ artboards while mid-zoom
-    // LODs (w=768, maxLong=3072) keep tall 1440×5500 web pages Retina-crisp through ~36% zoom.
-    const layout = await page.evaluate(
-      (edge: number, maxLong: number, maxRowW: number) => {
-        const GAP = 16;
-        const out: Array<{ hash: string; width: number; height: number; sw: number; sh: number; x: number; y: number }> = [];
-        let x = 0;
-        let y = 0;
-        let rowH = 0;
-        let maxW = 100;
-        for (const slot of Array.from(document.querySelectorAll<HTMLElement>(".lod-slot"))) {
-          const inner = slot.firstElementChild as HTMLElement | null;
-          const art = inner?.firstElementChild as HTMLElement | null;
-          if (!inner || !art) continue;
-          const r = art.getBoundingClientRect();
-          const width = Math.round(r.width * 100) / 100;
-          const height = Math.round(r.height * 100) / 100;
-          if (width < 0.5 || height < 0.5) continue;
-          const shortEdge = Math.min(width, height);
-          const longEdge = Math.max(width, height);
-          const s = Math.min(1, edge / shortEdge, maxLong / longEdge);
-          const sw = Math.max(1, Math.round(width * s));
-          const sh = Math.max(1, Math.round(height * s));
-          if (x > 0 && x + sw > maxRowW) {
-            x = 0;
-            y += rowH + GAP;
-            rowH = 0;
-          }
-          slot.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${sw}px;height:${sh}px;overflow:hidden`;
-          inner.style.cssText = `transform-origin:0 0;transform:scale(${s});width:${width}px;height:${height}px`;
-          out.push({ hash: slot.dataset.lodHash!, width, height, sw, sh, x, y });
-          x += sw + GAP;
-          maxW = Math.max(maxW, x);
-          rowH = Math.max(rowH, sh);
-        }
-        const totalH = Math.max(100, y + rowH + GAP);
-        document.body.style.minWidth = `${maxW}px`;
-        document.body.style.minHeight = `${totalH}px`;
-        return { items: out, maxW, totalH };
-      },
-      maxEdge,
-      maxLongForEdge(maxEdge),
-      maxRowWForEdge(maxEdge),
-    );
-
-    // Resize viewport to encompass the compact 2D grid so all clips capture directly without
-    // captureBeyondViewport's per-clip device-metrics thrashing.
-    await page.setViewport({ width: Math.ceil(layout.maxW), height: Math.ceil(layout.totalH), deviceScaleFactor: 1 });
-    await page.bringToFront().catch(() => undefined);
-    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-
-    // Set transparent background ONCE via CDP (avoids 2x full-page repaints per clip) and use fast WebP encoding.
-    const cdp = await page.createCDPSession();
-    await cdp.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
-
-    const done = new Set<string>();
-    for (const item of layout.items) {
+    await withBrowserLock(async () => {
+      const page = await newPage();
       try {
-        const { data } = await cdp.send("Page.captureScreenshot", {
-          format: "webp",
-          quality: 85,
-          clip: { x: item.x, y: item.y, width: item.sw, height: item.sh, scale: 1 },
-          captureBeyondViewport: false,
-          optimizeForSpeed: true,
-        });
-        const { webp, meta } = lodPaths(item.hash);
-        const suffix = `${process.pid}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-        const tmpWebp = `${webp}.${suffix}`;
-        const tmpMeta = `${meta}.${suffix}`;
-        writeFileSync(tmpWebp, Buffer.from(data, "base64"));
-        writeFileSync(tmpMeta, JSON.stringify({ width: item.width, height: item.height, sw: item.sw, sh: item.sh }));
-        renameSync(tmpWebp, webp);
-        renameSync(tmpMeta, meta);
-        done.add(item.hash);
-        for (const j of byHash.get(item.hash) ?? []) j.resolve(webp);
-      } catch {
-        for (const j of byHash.get(item.hash) ?? []) j.resolve(null);
-        done.add(item.hash);
+        await page.setViewport({ width: 1600, height: 1200, deviceScaleFactor: 1 });
+      await page.goto(pathToFileURL(file).href, { waitUntil: "load", timeout: 45_000 });
+      await page.evaluate(async () => {
+        await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 4000))]);
+        // Always decode every <img> unconditionally: local file:// images below the initial fold
+        // report `img.complete === true` before Blink decodes their pixels.
+        await Promise.all(
+          Array.from(document.images).map((img) =>
+            Promise.race([
+              (img.complete
+                ? Promise.resolve()
+                : new Promise<void>((res) => {
+                    img.addEventListener("load", () => res(), { once: true });
+                    img.addEventListener("error", () => res(), { once: true });
+                  })
+              ).then(() => (img.decode ? img.decode().catch(() => undefined) : undefined)),
+              new Promise<void>((res) => setTimeout(res, 4000)),
+            ]),
+          ),
+        );
+      });
+      await page.evaluate("(async () => { if (window.BoardShaders) await BoardShaders.ready(); if (window.BoardEffects) await BoardEffects.ready(); })()");
+
+      // Pack scaled slots into a compact 2D grid (always well under Chromium's 16,384px GPU texture
+      // limit). Scale artboards by their shorter edge up to `edge`, capping long edge per tier so
+      // overview LODs (w=256, maxLong=768) keep GPU RAM tiny across 160+ artboards while mid-zoom
+      // LODs (w=768, maxLong=3072) keep tall 1440×5500 web pages Retina-crisp through ~36% zoom.
+      const layout = await page.evaluate(
+        (edge: number, maxLong: number, maxRowW: number) => {
+          const GAP = 16;
+          const out: Array<{ hash: string; width: number; height: number; sw: number; sh: number; x: number; y: number }> = [];
+          let x = 0;
+          let y = 0;
+          let rowH = 0;
+          let maxW = 100;
+          for (const slot of Array.from(document.querySelectorAll<HTMLElement>(".lod-slot"))) {
+            const inner = slot.firstElementChild as HTMLElement | null;
+            const art = inner?.firstElementChild as HTMLElement | null;
+            if (!inner || !art) continue;
+            const r = art.getBoundingClientRect();
+            const width = Math.round(r.width * 100) / 100;
+            const height = Math.round(r.height * 100) / 100;
+            if (width < 0.5 || height < 0.5) continue;
+            const shortEdge = Math.min(width, height);
+            const longEdge = Math.max(width, height);
+            const s = Math.min(1, edge / shortEdge, maxLong / longEdge);
+            const sw = Math.max(1, Math.round(width * s));
+            const sh = Math.max(1, Math.round(height * s));
+            if (x > 0 && x + sw > maxRowW) {
+              x = 0;
+              y += rowH + GAP;
+              rowH = 0;
+            }
+            slot.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${sw}px;height:${sh}px;overflow:hidden`;
+            inner.style.cssText = `transform-origin:0 0;transform:scale(${s});width:${width}px;height:${height}px`;
+            out.push({ hash: slot.dataset.lodHash!, width, height, sw, sh, x, y });
+            x += sw + GAP;
+            maxW = Math.max(maxW, x);
+            rowH = Math.max(rowH, sh);
+          }
+          const totalH = Math.max(100, y + rowH + GAP);
+          document.body.style.minWidth = `${maxW}px`;
+          document.body.style.minHeight = `${totalH}px`;
+          return { items: out, maxW, totalH };
+        },
+        maxEdge,
+        maxLongForEdge(maxEdge),
+        maxRowWForEdge(maxEdge),
+      );
+
+      // Resize BOTH the OS Chrome window (Browser.setWindowBounds) and the emulated viewport to
+      // encompass the full 2D grid so macOS --headless=new never clips wide rows at the default
+      // 800x600 window width (outerWidth ~756px).
+      const cdp = await page.createCDPSession();
+      const targetW = Math.max(800, Math.ceil(layout.maxW));
+      const targetH = Math.max(600, Math.ceil(layout.totalH));
+      const { windowId } = await cdp.send("Browser.getWindowForTarget").catch(() => ({ windowId: 0 }));
+      if (windowId) {
+        await cdp.send("Browser.setWindowBounds", { windowId, bounds: { width: targetW + 80, height: targetH + 140 } }).catch(() => undefined);
       }
-    }
-    await cdp.detach().catch(() => undefined);
-    for (const [hash, list] of byHash) if (!done.has(hash)) for (const j of list) j.resolve(null);
+      await page.setViewport({ width: targetW, height: targetH, deviceScaleFactor: 1 });
+      await page.bringToFront().catch(() => undefined);
+      await cdp.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
+      await page.evaluate(
+        () =>
+          new Promise<void>((r) => {
+            void document.body.offsetHeight;
+            requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+          }),
+      );
+      const fitsWindow = await page.evaluate(
+        (w: number, h: number) => window.innerWidth >= w && window.innerHeight >= h && window.outerWidth >= w && window.outerHeight >= h,
+        targetW,
+        targetH,
+      );
+
+      const done = new Set<string>();
+      for (const item of layout.items) {
+        try {
+          const { data } = await cdp.send("Page.captureScreenshot", {
+            format: "webp",
+            quality: 85,
+            clip: { x: item.x, y: item.y, width: item.sw, height: item.sh, scale: 1 },
+            captureBeyondViewport: !fitsWindow,
+            optimizeForSpeed: true,
+          });
+          const { webp, meta } = lodPaths(item.hash);
+          const suffix = `${process.pid}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+          const tmpWebp = `${webp}.${suffix}`;
+          const tmpMeta = `${meta}.${suffix}`;
+          writeFileSync(tmpWebp, Buffer.from(data, "base64"));
+          writeFileSync(tmpMeta, JSON.stringify({ width: item.width, height: item.height, sw: item.sw, sh: item.sh }));
+          renameSync(tmpWebp, webp);
+          renameSync(tmpMeta, meta);
+          done.add(item.hash);
+          for (const j of byHash.get(item.hash) ?? []) j.resolve(webp);
+        } catch {
+          for (const j of byHash.get(item.hash) ?? []) j.resolve(null);
+          done.add(item.hash);
+        }
+      }
+      await cdp.detach().catch(() => undefined);
+      for (const [hash, list] of byHash) if (!done.has(hash)) for (const j of list) j.resolve(null);
+      } finally {
+        await page.close().catch(() => undefined);
+      }
+    });
   } catch {
     failAll();
   } finally {
-    await page?.close().catch(() => undefined);
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

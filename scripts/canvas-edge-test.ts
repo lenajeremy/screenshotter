@@ -69,11 +69,13 @@ copyFileSync(path.join(root, "scripts", "fixtures", "clip.mp4"), A.clip);
 const b = boards.createBoard("Canvas Edge Suite", "studio");
 const page1Id = b.pages[0].id;
 const page2Id = core.newId();
+const page3Id = core.newId();
 boards.changeBoard(
   b.id,
   [
     { op: "token", name: "--brand", value: "#2563eb" },
     { op: "addPage", page: { id: page2Id, name: "Page 2", children: [] } },
+    { op: "addPage", page: { id: page3Id, name: "Wide Auto-Height", children: [] } },
   ],
   "studio",
 );
@@ -131,6 +133,33 @@ boards.changeBoard(
   core.addHtmlOps(`<div data-name="Page Two Screen" style="position:absolute;left:0px;top:0px;width:1200px;height:900px;background:#312e81;padding:48px"><span style="color:#fff;font-size:40px">Second Page</span></div>`, null, { page: page2Id }).ops,
   "studio",
 );
+
+// Page 3: 4 wide 2720px fit-content artboards with height:auto PNG images + 4 tall sibling artboards
+// (>1,200 total nodes so virtualization + w=256 horizontal batching >2600px wide activates, matching
+// the exact geometry that previously triggered macOS 756px window clipping & squashed fit-content height).
+for (let i = 0; i < 4; i++) {
+  const wideHtml = `<div data-name="Wide Panel ${i}" style="position:absolute;left:0px;top:${i * 1300}px;width:2720px;height:fit-content;background:radial-gradient(60% 55% at 12% 0%, rgba(30,44,98,0.65), transparent 70%), #07090F;padding:72px 64px 80px;display:flex;flex-direction:column;gap:40px;color:#ECEEF4">
+    <div style="display:flex;flex-direction:column;gap:12px;max-width:980px">
+      <div style="font-size:14px;color:#8A92A8">direction ${i + 1}</div>
+      <div style="font-size:40px;font-weight:600">Wide Panel ${i + 1}</div>
+      <div style="font-size:17px;color:#A3ABBE">Three side-by-side height:auto PNG screenshots inside a 2720px fit-content flex artboard.</div>
+    </div>
+    <div style="display:flex;gap:40px;align-items:flex-start">
+      ${[0, 1, 2]
+        .map(
+          (k) => `<div style="display:flex;flex-direction:column;gap:14px;width:848px">
+            <img src="${A.photos[(i + k) % A.photos.length]}" style="width:848px;height:auto;display:block;object-fit:cover" />
+            <div style="font-size:15px;color:#A3ABBE">Panel ${i + 1}.${k + 1}</div>
+          </div>`,
+        )
+        .join("")}
+    </div>
+  </div>`;
+  boards.changeBoard(b.id, core.addHtmlOps(wideHtml, null, { page: page3Id }).ops, "studio");
+}
+for (let i = 0; i < 4; i++) {
+  boards.changeBoard(b.id, core.addHtmlOps(desktop(20 + i, { x: 2900 + i * 1600, y: 0 }), null, { page: page3Id }).ops, "studio");
+}
 
 const initialBoard = boards.getBoard(b.id);
 const totalLayers = Object.keys(initialBoard.nodes).length;
@@ -266,8 +295,13 @@ try {
         const g = c.getContext("2d")!;
         g.drawImage(im, 0, 0);
         const sample = g.getImageData(0, 0, Math.min(64, im.naturalWidth), Math.min(64, im.naturalHeight)).data;
-        let painted = false;
-        for (let i = 3; i < sample.length; i += 4) if (sample[i] > 20) { painted = true; break; }
+        const rightX = Math.max(0, im.naturalWidth - Math.min(64, im.naturalWidth));
+        const rightSample = g.getImageData(rightX, 0, Math.min(64, im.naturalWidth), Math.min(64, im.naturalHeight)).data;
+        let paintedL = false;
+        let paintedR = false;
+        for (let i = 3; i < sample.length; i += 4) if (sample[i] > 20) { paintedL = true; break; }
+        for (let i = 3; i < rightSample.length; i += 4) if (rightSample[i] > 20) { paintedR = true; break; }
+        const painted = paintedL && paintedR;
         let minDiff = 999;
         if (im.naturalHeight > 900) {
           const top = g.getImageData(0, 0, im.naturalWidth, 120).data;
@@ -748,6 +782,74 @@ try {
   check(
     onP2.roots === 1 && !onP2.active && backOnP1.lods >= 3 && backOnP1.blankLods === 0,
     `switching pages on a virtualized board resets cleanly and re-hydrates Page 1 LODs (${backOnP1.lods} LODs, ${backOnP1.blankLods} blank)`,
+  );
+
+  // -------------------------------------------------------------------------------------------
+  // 11b. Wide 2720px fit-content + height:auto PNG LODs at 9% & 13% + direct hold-drag empty rect
+  // -------------------------------------------------------------------------------------------
+  await page.evaluate(async (p3) => (await import("/ui/board-state.js" as string)).bset({ page: p3, sel: [] }), page3Id);
+  await gotoWorld(1360, 2400, 0.09, 400);
+  await waitForVisibleLods(25_000, "w=256");
+  const wideCheck = await page.evaluate(async () => {
+    const bs = await import("/ui/board-state.js" as string);
+    const wideRoots = bs.currentPage().children.filter((id: string) => (bs.B.board.nodes[id]?.name ?? "").startsWith("Wide Panel "));
+    const out = [];
+    for (const id of wideRoots) {
+      const el = document.querySelector<HTMLElement>(`[data-bid="${id}"]`);
+      const im = el?.querySelector<HTMLImageElement>(".bd-lod-img");
+      let leftOk = false, rightOk = false;
+      if (im && im.complete && im.naturalWidth > 0) {
+        const c = document.createElement("canvas");
+        c.width = im.naturalWidth;
+        c.height = im.naturalHeight;
+        const g = c.getContext("2d")!;
+        g.drawImage(im, 0, 0);
+        const l = g.getImageData(4, Math.floor(im.naturalHeight / 2), 32, 16).data;
+        const r = g.getImageData(Math.max(0, im.naturalWidth - 36), Math.floor(im.naturalHeight / 2), 32, 16).data;
+        for (let i = 3; i < l.length; i += 4) if (l[i] > 200) { leftOk = true; break; }
+        for (let i = 3; i < r.length; i += 4) if (r[i] > 200) { rightOk = true; break; }
+      }
+      out.push({ id, h: parseFloat(el?.style.height || "0"), natW: im?.naturalWidth ?? 0, leftOk, rightOk });
+    }
+    return out;
+  });
+  const wideAllOk = wideCheck.length === 4 && wideCheck.every((w) => w.h > 850 && w.natW >= 600 && w.leftOk && w.rightOk);
+  check(wideAllOk, `wide 2720px fit-content + height:auto PNG artboards render full-width and unsquashed at 9% w=256 (${JSON.stringify(wideCheck)})`);
+
+  // Direct hold-and-drag on an unselected empty rectangle (no click-first required)
+  await page.evaluate(async (p2) => {
+    const bs = await import("/ui/board-state.js" as string);
+    bs.bset({ page: p2, sel: [] });
+    bs.commit([{
+      op: "add",
+      page: p2,
+      parent: null,
+      ids: ["emptyrect1"],
+      nodes: { emptyrect1: { id: "emptyrect1", type: "frame", name: "Rectangle 1", parent: null, style: { left: "1400px", top: "100px", width: "220px", height: "160px", backgroundColor: "#ef4444" }, children: [] } },
+    }], { label: "Add empty rect" });
+    bs.select([]);
+  }, page2Id);
+  await gotoWorld(1510, 180, 1.0, 250);
+  const erBox = await page.locator('[data-bid="emptyrect1"]').boundingBox();
+  if (!erBox) throw new Error("emptyrect1 missing");
+  await page.mouse.move(erBox.x + 80, erBox.y + 60);
+  await page.mouse.down();
+  await page.mouse.move(erBox.x + 190, erBox.y + 130, { steps: 8 });
+  await page.mouse.up();
+  await sleep(150);
+  const erAfter = await page.evaluate(async (p1) => {
+    const bs = await import("/ui/board-state.js" as string);
+    const n = bs.B.board.nodes["emptyrect1"];
+    const res = { sel: bs.B.sel.slice(), left: parseFloat(n?.style?.left || "0"), top: parseFloat(n?.style?.top || "0") };
+    bs.undo();
+    bs.undo();
+    bs.bset({ page: p1, sel: [] });
+    return res;
+  }, page1Id);
+  await gotoWorld(4000, 1400, 0.16, 350);
+  check(
+    erAfter.sel.includes("emptyrect1") && Math.abs(erAfter.left - 1510) <= 6 && Math.abs(erAfter.top - 170) <= 6,
+    `holding and dragging an unselected empty rectangle moves it directly without clicking first (${JSON.stringify(erAfter)})`,
   );
 
   // -------------------------------------------------------------------------------------------

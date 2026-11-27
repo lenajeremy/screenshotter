@@ -10,7 +10,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { newPage } from "../render/browser.js";
+import { newPage, withBrowserLock } from "../render/browser.js";
 import { ensureBoardTeamAssets } from "../cloud/client.js";
 import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, nodeHtml, pxValue, rootOf, styleText, tokenCss, type Board } from "./core.js";
 import { loadMaskFonts, subtree } from "./core.js";
@@ -152,58 +152,79 @@ export async function drawArtboard(board: Board, rootId: string, ids: string[], 
   const teamAssets = await ensureBoardTeamAssets(board).catch(() => new Map<string, string>());
   await maskFontsFor(board);
   await writeFile(file, artboardDocument(board, rootId, teamAssets));
-  const page = await newPage();
   try {
-    await page.setViewport({ width: 1600, height: 1000, deviceScaleFactor: 1 });
-    await page.goto(pathToFileURL(file).href, { waitUntil: "load", timeout: 60_000 });
-    const settle = () =>
-      page.evaluate(async () => {
-        await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 6000))]);
-        await Promise.all(Array.from(document.images).map((img) => (img.complete ? Promise.resolve() : img.decode().catch(() => undefined))));
-      }).then(() => page.evaluate("(async () => { if (window.BoardShaders) await BoardShaders.ready(); if (window.BoardEffects) await BoardEffects.ready(); })()"));
-    await settle();
-    const measure = () =>
-      page.evaluate(() => {
-        const out: Record<string, { x: number; y: number; width: number; height: number; columns?: string; rows?: string }> = {};
-        const root = document.querySelector("#bd-root > [data-id]") as HTMLElement | null;
-        const o = root?.getBoundingClientRect() ?? { left: 0, top: 0 };
-        for (const el of Array.from(document.querySelectorAll<HTMLElement>("[data-id]"))) {
-          const r = el.getBoundingClientRect();
-          out[el.dataset.id!] = { x: Math.round((r.left - o.left) * 100) / 100, y: Math.round((r.top - o.top) * 100) / 100, width: Math.round(r.width * 100) / 100, height: Math.round(r.height * 100) / 100 };
-          // A grid's tracks as drawn (px), for agents measuring one.
-          const cs = getComputedStyle(el);
-          if (/grid/.test(cs.display)) Object.assign(out[el.dataset.id!], { columns: cs.gridTemplateColumns, rows: cs.gridTemplateRows });
+    return await withBrowserLock(async () => {
+      const page = await newPage();
+      try {
+        await page.setViewport({ width: 1600, height: 1000, deviceScaleFactor: 1 });
+        await page.goto(pathToFileURL(file).href, { waitUntil: "load", timeout: 60_000 });
+        const settle = () =>
+          page
+            .evaluate(async () => {
+              await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 6000))]);
+              await Promise.all(
+                Array.from(document.images).map((img) =>
+                  Promise.race([
+                    (img.complete
+                      ? Promise.resolve()
+                      : new Promise<void>((res) => {
+                          img.addEventListener("load", () => res(), { once: true });
+                          img.addEventListener("error", () => res(), { once: true });
+                        })
+                    ).then(() => (img.decode ? img.decode().catch(() => undefined) : undefined)),
+                    new Promise<void>((res) => setTimeout(res, 4000)),
+                  ]),
+                ),
+              );
+            })
+            .then(() => page.evaluate("(async () => { if (window.BoardShaders) await BoardShaders.ready(); if (window.BoardEffects) await BoardEffects.ready(); })()"));
+        await settle();
+        const measure = () =>
+          page.evaluate(() => {
+            const out: Record<string, { x: number; y: number; width: number; height: number; columns?: string; rows?: string }> = {};
+            const root = document.querySelector("#bd-root > [data-id]") as HTMLElement | null;
+            const o = root?.getBoundingClientRect() ?? { left: 0, top: 0 };
+            for (const el of Array.from(document.querySelectorAll<HTMLElement>("[data-id]"))) {
+              const r = el.getBoundingClientRect();
+              out[el.dataset.id!] = { x: Math.round((r.left - o.left) * 100) / 100, y: Math.round((r.top - o.top) * 100) / 100, width: Math.round(r.width * 100) / 100, height: Math.round(r.height * 100) / 100 };
+              // A grid's tracks as drawn (px), for agents measuring one.
+              const cs = getComputedStyle(el);
+              if (/grid/.test(cs.display)) Object.assign(out[el.dataset.id!], { columns: cs.gridTemplateColumns, rows: cs.gridTemplateRows });
+            }
+            return out;
+          });
+        let boxes = await measure();
+        const art = boxes[rootId] ?? { x: 0, y: 0, width: 1, height: 1 };
+        // Room for the whole artboard, drawn at the scale asked for.
+        let scale = opts.scale ?? 1;
+        if (opts.maxEdge) {
+          const longest = Math.max(1, ...ids.map((id) => Math.max(boxes[id]?.width ?? 0, boxes[id]?.height ?? 0)));
+          scale = Math.min(scale, opts.maxEdge / longest);
         }
-        return out;
-      });
-    let boxes = await measure();
-    const art = boxes[rootId] ?? { x: 0, y: 0, width: 1, height: 1 };
-    // Room for the whole artboard, drawn at the scale asked for.
-    let scale = opts.scale ?? 1;
-    if (opts.maxEdge) {
-      const longest = Math.max(1, ...ids.map((id) => Math.max(boxes[id]?.width ?? 0, boxes[id]?.height ?? 0)));
-      scale = Math.min(scale, opts.maxEdge / longest);
-    }
-    scale = Math.max(0.05, Math.min(4, scale));
-    await page.setViewport({ width: Math.max(1, Math.ceil(art.width)), height: Math.max(1, Math.ceil(art.height)), deviceScaleFactor: scale });
-    await settle();
-    boxes = await measure();
-    const images: Record<string, Buffer> = {};
-    for (const id of ids) {
-      const b = boxes[id];
-      if (!b || b.width < 0.5 || b.height < 0.5) continue;
-      const data = await page.screenshot({
-        type: opts.format ?? "png",
-        quality: opts.format === "jpeg" ? opts.quality ?? 90 : undefined,
-        clip: { x: b.x, y: b.y, width: b.width, height: b.height },
-        omitBackground: opts.transparent ?? true,
-        captureBeyondViewport: true,
-      });
-      images[id] = Buffer.from(data);
-    }
-    return { boxes, images };
+        scale = Math.max(0.05, Math.min(4, scale));
+        await page.setViewport({ width: Math.max(1, Math.ceil(art.width)), height: Math.max(1, Math.ceil(art.height)), deviceScaleFactor: scale });
+        await page.bringToFront().catch(() => undefined);
+        await settle();
+        boxes = await measure();
+        const images: Record<string, Buffer> = {};
+        for (const id of ids) {
+          const b = boxes[id];
+          if (!b || b.width < 0.5 || b.height < 0.5) continue;
+          const data = await page.screenshot({
+            type: opts.format ?? "png",
+            quality: opts.format === "jpeg" ? opts.quality ?? 90 : undefined,
+            clip: { x: b.x, y: b.y, width: b.width, height: b.height },
+            omitBackground: opts.transparent ?? true,
+            captureBeyondViewport: true,
+          });
+          images[id] = Buffer.from(data);
+        }
+        return { boxes, images };
+      } finally {
+        await page.close().catch(() => undefined);
+      }
+    });
   } finally {
-    await page.close().catch(() => undefined);
     await rm(dir, { recursive: true, force: true });
   }
 }
