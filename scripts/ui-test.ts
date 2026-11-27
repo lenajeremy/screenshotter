@@ -737,7 +737,7 @@ const CHECKS: Record<string, Check> = {
     await page.waitForTimeout(160);
     const sHover = await state();
     await picture(page, "paper-hover-children");
-    // 2. Hovering empty background inside a populated artboard doesn't flash a hover outline on the artboard.
+    // 2. Hovering empty background inside a populated artboard highlights the artboard so it can be clicked or dragged from anywhere.
     const sb = await boxOf(page, stage);
     await page.mouse.move(sb.x + sb.width - 30, sb.y + sb.height - 30);
     await page.waitForTimeout(120);
@@ -760,7 +760,7 @@ const CHECKS: Record<string, Check> = {
     await page.mouse.click(tb.x + tb.width / 2, tb.y + tb.height / 2);
     await page.waitForTimeout(150);
     const sUncleClick = await state();
-    // 5. Keyboard hierarchy navigation: Shift+Enter steps up to parent Column; Enter enters its children; clicking empty artboard space deselects.
+    // 5. Keyboard hierarchy navigation: Shift+Enter steps up to parent Column; Enter enters its children; clicking artboard background selects Stage; clicking empty canvas deselects.
     await page.keyboard.press("Shift+Enter");
     await page.waitForTimeout(150);
     const sUp = await state();
@@ -768,6 +768,9 @@ const CHECKS: Record<string, Check> = {
     await page.waitForTimeout(150);
     const sDown = await state();
     await page.mouse.click(sb.x + sb.width - 30, sb.y + sb.height - 30);
+    await page.waitForTimeout(150);
+    const sStageClick = await state();
+    await page.mouse.click(Math.max(12, sb.x - 40), Math.max(80, sb.y + 40));
     await page.waitForTimeout(150);
     const sEmptyClick = await state();
     // 6. ⌥ measurement between side-by-side siblings shows distance AND dashed alignment extension lines.
@@ -782,12 +785,13 @@ const CHECKS: Record<string, Check> = {
     await page.keyboard.up("Alt");
     boards.deleteBoard(t.id);
     if (sHover.hover !== "Column" || sHover.hoverKids !== 3) return `hover over Inner: ${JSON.stringify(sHover)}`;
-    if (sBgHover.hover !== null) return `empty artboard background hovered: ${sBgHover.hover}`;
+    if (sBgHover.hover !== "Stage") return `artboard background hover: ${sBgHover.hover}`;
     if (sCol.sel !== "Column" || sCol.pins < 2) return `Column selected pins: ${JSON.stringify(sCol)}`;
     if (sInner.sel !== "Inner" || sInner.parentScopes !== 1) return `Inner selected scope: ${JSON.stringify(sInner)}`;
     if (sUncleHover.hover !== "Title" || sUncleClick.sel !== "Title") return `uncle hover/click: ${JSON.stringify({ sUncleHover, sUncleClick })}`;
     if (sUp.sel !== "Column" || sDown.sel !== "Title,Box,Footer") return `Shift+Enter / Enter: ${JSON.stringify({ sUp, sDown })}`;
-    if (sEmptyClick.sel !== "") return `empty artboard click left selected: ${sEmptyClick.sel}`;
+    if (sStageClick.sel !== "Stage") return `artboard background click did not select Stage: ${sStageClick.sel}`;
+    if (sEmptyClick.sel !== "") return `empty canvas click left selected: ${sEmptyClick.sel}`;
     if (sAlt.measures < 2 || sAlt.measureExts < 1) return `⌥ measurement: ${JSON.stringify(sAlt)}`;
     return "ok";
   },

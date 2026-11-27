@@ -1071,7 +1071,12 @@ export function applyView() {
   clearTimeout(virtSoon);
   // Only re-rasterize .bd-world when the zoom actually changed (s !== 1), never after a pure pan.
   if (s !== 1) sharpenSoon = setTimeout(sharpen, 150);
-  else sharpenSoon = setTimeout(upgradeVisibleImages, 220);
+  else {
+    sharpenSoon = setTimeout(() => {
+      upgradeVisibleImages();
+      if (B.id && picking() && pointer && !B.dragging) hoverAt(pointer.x, pointer.y, cmdDown);
+    }, 220);
+  }
   if (virtStats.active) {
     // Reconcile virtual/LOD artboards after the gesture settles; during a long continuous pan,
     // only hydrate lightweight LOD bitmaps (never mounting heavy live DOM trees mid-gesture, and
@@ -1105,6 +1110,7 @@ function sharpen() {
   clearTimeout(sharpenSoon);
   gestureUntil = 0;
   upgradeVisibleImages();
+  if (B.id && picking() && pointer && !B.dragging) hoverAt(pointer.x, pointer.y, cmdDown);
   if (virtStats.active) {
     // Settling zoom commits cleanly: release temporary force-live pins and reconcile right away
     // instead of waiting another 190ms for the gesture timer.
@@ -2722,21 +2728,13 @@ export function pickFor(e, id) {
   return chain.length >= 2 ? chain[chain.length - 2] : chain[0];
 }
 
-/** Whether hovering `id` is empty background inside a populated artboard (which doesn't flash a hover ring; artboards are picked by their title label). */
-function isArtboardBg(hitId, pickedId, deep) {
-  if (deep || !pickedId || hitId !== pickedId) return false;
-  const n = node(pickedId);
-  return Boolean(n && !n.parent && n.type === "frame" && (n.children?.length ?? 0) > 0 && !B.sel.includes(pickedId));
-}
-
 // Where the pointer last was, so holding ⌘ or changing selection updates hover immediately without a move.
 let pointer = null;
 function hoverAt(clientX, clientY, deep) {
   const el = document.elementFromPoint(clientX, clientY);
   if (!el?.closest?.(".bd-canvas") || el.closest("[data-label]")) return;
   const hit = el.closest("[data-bid]");
-  let id = hit ? (deep ? deepestFor(hit.dataset.bid) : pickFor({}, hit.dataset.bid)) : null;
-  if (hit && !altDown && isArtboardBg(hit.dataset.bid, id, deep)) id = null;
+  const id = hit ? (deep ? deepestFor(hit.dataset.bid) : pickFor({}, hit.dataset.bid)) : null;
   if (id !== B.hover) bset({ hover: id });
 }
 for (const [type, deep] of [["keydown", true], ["keyup", false]])
@@ -2771,8 +2769,7 @@ function hoverMove(e) {
   const hit = e.target.closest?.("[data-bid]");
   const label = e.target.closest?.("[data-label]");
   // With the comment tool, the layer a click would pin a comment to (until one is being written).
-  let id = B.tool === "comment" ? (hit && !B.draft && !B.thread ? commentTarget(hit.dataset.bid) : null) : label ? label.dataset.label : hit ? pickFor(e, hit.dataset.bid) : null;
-  if (B.tool !== "comment" && !label && hit && !altDown && isArtboardBg(hit.dataset.bid, id, cmdDown)) id = null;
+  const id = B.tool === "comment" ? (hit && !B.draft && !B.thread ? commentTarget(hit.dataset.bid) : null) : label ? label.dataset.label : hit ? pickFor(e, hit.dataset.bid) : null;
   if (id !== B.hover) bset({ hover: id });
 }
 
@@ -3023,18 +3020,28 @@ function down(e) {
   const hit = e.target.closest?.("[data-bid]");
   if (!hit) return marquee(e, null, false);
   if (hit.dataset.lod === "1" && (e.metaKey || e.ctrlKey)) {
+    const lodId = hit.dataset.bid;
     const cx = e.clientX, cy = e.clientY;
-    ensureLiveRoots([hit.dataset.bid]);
-    requestAnimationFrame(() => {
-      const deep = document.elementFromPoint(cx, cy)?.closest?.("[data-bid]");
-      const picked = deep ? deepestFor(deep.dataset.bid) : hit.dataset.bid;
-      if (picked) select(picked);
+    // ⌘+click on an LOD artboard hydrates & deep-picks the child under the pointer;
+    // ⌘+drag hydrates & marquee-selects children inside that artboard.
+    return marquee(e, lodId, false, {
+      onClickNoDrag: () => {
+        ensureLiveRoots([lodId]);
+        requestAnimationFrame(() => {
+          const deep = document.elementFromPoint(cx, cy)?.closest?.("[data-bid]");
+          const picked = deep ? deepestFor(deep.dataset.bid) : lodId;
+          if (picked) select(picked);
+        });
+      },
     });
-    return;
   }
   const id = pickFor(e, hit.dataset.bid);
   if (!id) return marquee(e, null, false);
   const n = node(id);
+  // ⌘+drag starting on a populated root frame's empty background marquee-selects children inside it.
+  if ((e.metaKey || e.ctrlKey) && !n.parent && n.type === "frame" && (n.children?.length ?? 0) > 0 && hit.dataset.bid === id && !e.shiftKey) {
+    return marquee(e, id, false);
+  }
   // Figma-style underneath-layer drag: if an already-selected unlocked layer sits underneath the
   // topmost hit at the pointer (and is not simply an ancestor frame of the hit), dragging moves
   // the current selection while a clean click without dragging switches selection to `id`.
@@ -3054,19 +3061,10 @@ function down(e) {
       if (movable.length) {
         return moveLayers(e, movable, {
           skipNestInto: id,
-          onClickNoDrag: () => {
-            if (!n.parent && n.type === "frame" && hit.dataset.bid === id && (n.children?.length ?? 0) > 0) select([]);
-            else select(id);
-          },
+          onClickNoDrag: () => select(id),
         });
       }
     }
-  }
-  // Press on a populated artboard's empty background: dragging marquee-selects its children; clicking
-  // deselects (populated artboards are picked by their title label, as in Paper/Figma). Empty frames
-  // and rectangles have no children to marquee, so holding and dragging selects and moves them directly.
-  if (!n.parent && n.type === "frame" && (n.children?.length ?? 0) > 0 && hit.dataset.bid === id && !B.sel.includes(id) && !e.shiftKey) {
-    return marquee(e, id, false);
   }
   if (e.shiftKey) {
     select(id, { toggle: true });
@@ -3078,10 +3076,10 @@ function down(e) {
   moveLayers(e, B.sel.filter((x) => !node(x)?.locked), { onClickNoDrag: narrowOnClick ? () => select(id) : null });
 }
 
-function marquee(e, root, selectOnClick = false) {
+function marquee(e, root, selectOnClick = false, { onClickNoDrag = null } = {}) {
   const startSel = B.sel.slice();
   const keep = e.shiftKey ? B.sel.slice() : [];
-  if (!e.shiftKey && (!root || !selectOnClick)) select([], { record: false });
+  if (!e.shiftKey && (!root || (!selectOnClick && !onClickNoDrag))) select([], { record: false });
   const w0 = toWorld(e.clientX, e.clientY);
   let prevW = { ...w0 };
   // Deep marquee (⌘ held): collect the deepest visible unlocked layers intersecting `r`.
@@ -3138,8 +3136,12 @@ function marquee(e, root, selectOnClick = false) {
     },
     up: (ev, moved) => {
       bset({ drop: null });
-      if (!moved && root && selectOnClick) select(root, { record: false });
-      recordSelectionUndo(startSel, B.sel, B.page);
+      if (!moved && onClickNoDrag) {
+        onClickNoDrag();
+      } else {
+        if (!moved && root && selectOnClick) select(root, { record: false });
+        recordSelectionUndo(startSel, B.sel, B.page);
+      }
       if (virtStats.active) reconcileArtboardModes();
     },
     cancel: () => {

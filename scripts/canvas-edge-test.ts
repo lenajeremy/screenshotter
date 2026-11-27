@@ -211,7 +211,7 @@ try {
   await ctx.addInitScript("window.__name = (f) => f");
   const page = await ctx.newPage();
   const errors: string[] = [];
-  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("pageerror", (e) => errors.push(e.stack || e.message));
 
   await page.goto(base, { waitUntil: "networkidle" });
   await page.evaluate(async (id) => (await import("/ui/board-state.js" as string)).openBoard(id), b.id);
@@ -634,23 +634,25 @@ try {
   await gotoWorld(20400, 400, 0.2, 500);
   await sleep(300);
   const beforeInnerMarquee = await page.evaluate((id) => document.querySelector<HTMLElement>(`[data-bid="${id}"]`)?.dataset.lod === "1", edgeArtId);
-  // 7b. Marquee starting inside an LOD artboard across Box Alpha & Box Beta
+  // 7b. ⌘+marquee starting inside an LOD artboard across Box Alpha & Box Beta
   const edgeScreen2 = await page.evaluate(async (id) => {
     const bc = await import("/ui/board-canvas.js" as string);
     const cr = document.querySelector(".bd-canvas")!.getBoundingClientRect();
     const sb = bc.screenBox(id);
     return { x: cr.left + sb.x, y: cr.top + sb.y, z: (await import("/ui/board-state.js" as string)).B.view.z };
   }, edgeArtId);
+  await page.keyboard.down("Meta");
   await page.mouse.move(edgeScreen2.x + 20 * edgeScreen2.z, edgeScreen2.y + 20 * edgeScreen2.z);
   await page.mouse.down();
   await page.mouse.move(edgeScreen2.x + 650 * edgeScreen2.z, edgeScreen2.y + 300 * edgeScreen2.z, { steps: 10 });
   await sleep(100);
   await page.mouse.up();
+  await page.keyboard.up("Meta");
   await sleep(150);
   const innerMarqueeSel = await page.evaluate(async () => (await import("/ui/board-state.js" as string)).B.sel.slice());
   check(
     beforeInnerMarquee && innerMarqueeSel.length >= 1,
-    `marquee starting inside an LOD artboard hydrates and selects children (wasLod=${beforeInnerMarquee}, sel=${JSON.stringify(innerMarqueeSel)})`,
+    `⌘+marquee starting inside an LOD artboard hydrates and selects children (wasLod=${beforeInnerMarquee}, sel=${JSON.stringify(innerMarqueeSel)})`,
   );
 
   // 7c. Double-click on LOD artboard over text enters text editing
@@ -887,23 +889,41 @@ try {
     const grpDy = Math.abs(grp.top - hw1.top);
     return { ok: dy1 < 2 && dy2 < 2 && grpDy < 2, dy1: Math.round(dy1), dy2: Math.round(dy2), grpDy: Math.round(grpDy) };
   });
-  // 4) Clean-clicking hw2 while [hw1, hw2] are multi-selected narrows directly to [hw2]
+  // 4) Clean-clicking hw2 while [hw1, hw2] are multi-selected narrows directly to [hw2],
+  //    and hovering / hold-and-dragging a populated artboard (abalign1) directly from its body works in 1 motion!
   const hw2Box = await page.locator('[data-bid="hw2"]').boundingBox();
   if (!hw2Box) throw new Error("hw2 missing");
   await page.mouse.click(hw2Box.x + hw2Box.width / 2, hw2Box.y + hw2Box.height / 2);
   await sleep(80);
-  const afterNarrow = await page.evaluate(async (p1) => {
+  const afterNarrow = await page.evaluate(async () => (await import("/ui/board-state.js" as string)).B.sel.slice());
+  const ab1Box = await page.locator('[data-bid="abalign1"]').boundingBox();
+  if (!ab1Box) throw new Error("abalign1 missing");
+  // Hover populated artboard body (bottom-right empty area inside abalign1) -> MUST highlight abalign1!
+  await page.mouse.move(ab1Box.x + ab1Box.width - 30, ab1Box.y + ab1Box.height - 30);
+  await sleep(60);
+  const ab1Hover = await page.evaluate(async () => (await import("/ui/board-state.js" as string)).B.hover);
+  // Hold and drag abalign1 directly from its body while hw2 is selected -> selects & moves abalign1 in 1 motion!
+  await page.mouse.down();
+  await page.mouse.move(ab1Box.x + ab1Box.width - 30 - 85, ab1Box.y + ab1Box.height - 30 + 51, { steps: 8 });
+  await page.mouse.up();
+  await sleep(100);
+  const ab1After = await page.evaluate(async (p1) => {
     const bs = await import("/ui/board-state.js" as string);
-    const sel = bs.B.sel.slice();
-    // Undo commit(align), move, add
-    bs.undo(); bs.undo(); bs.undo(); bs.undo(); bs.undo();
+    const n = bs.B.board.nodes["abalign1"];
+    const res = { sel: bs.B.sel.slice(), left: parseFloat(n?.style?.left || "0"), top: parseFloat(n?.style?.top || "0") };
+    const cleanupIds = ["emptyrect1", "emptyrect2", "abalign1", "abalign2"].filter((id) => bs.B.board.nodes[id]);
+    if (cleanupIds.length) bs.commit([{ op: "delete", ids: cleanupIds }], { label: "Clean up test fixtures" });
     bs.bset({ page: p1, sel: [] });
-    return sel;
+    return res;
   }, page1Id);
   await gotoWorld(4000, 1400, 0.16, 350);
   check(
     afterDirectClick.length === 1 && afterDirectClick[0] === "emptyrect1" && erAfter.sel.includes("emptyrect2") && erAfter.left > 1750 && erAfter.top > 140,
     `empty frames select directly in 1 click and hold-and-drag without clicking first (click1=${JSON.stringify(afterDirectClick)}, drag=${JSON.stringify(erAfter)})`,
+  );
+  check(
+    ab1Hover === "abalign1" && ab1After.sel.includes("abalign1") && ab1After.left < 1330 && ab1After.top > 360,
+    `populated root frames highlight on hover and select + drag from anywhere on their body in 1 motion (hover=${ab1Hover}, after=${JSON.stringify(ab1After)})`,
   );
   check(
     overlaySyncRes.ok && afterNarrow.length === 1 && afterNarrow[0] === "hw2",

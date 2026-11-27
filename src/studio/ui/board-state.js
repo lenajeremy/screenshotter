@@ -331,6 +331,7 @@ function keepSelection() {
   const b = B.board;
   const sel = B.sel.filter((id) => b.nodes[id]);
   if (sel.length !== B.sel.length) B.sel = sel;
+  if (B.hover && !b.nodes[B.hover]) B.hover = null;
   if (B.editing && !b.nodes[B.editing]) B.editing = null;
   if (B.vecEdit && (!b.nodes[B.vecEdit.id] || !b.nodes[B.vecEdit.svgId])) B.vecEdit = null;
   if (!b.pages.some((p) => p.id === B.page)) B.page = b.pages[0]?.id ?? null;

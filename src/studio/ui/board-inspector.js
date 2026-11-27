@@ -1934,7 +1934,7 @@ const USER_SELECT_OPTS = [
 function AdvancedSection() {
   const id = ids()[0];
   const n = node(id);
-  const s = n.style ?? {};
+  const s = n?.style ?? {};
   const [open, setOpen] = useState(false);
   const [added, setAdded] = useState({});
   const originRef = useRef();
@@ -1951,15 +1951,16 @@ function AdvancedSection() {
   const closeBlock = (k) => setAdded((p) => ({ ...p, [k]: false }));
   const set = (patch, key) => setStyle(patch, key, [id]);
 
-  const isText = n.type === "text";
-  const isFrame = n.type === "frame";
-  const flexCont = isFlex(n);
-  const abs = isAbsolute(n);
-  const inFlex = Boolean(n.parent && isFlex(node(n.parent)));
+  const isText = n?.type === "text";
+  const isFrame = n?.type === "frame";
+  const flexCont = Boolean(n && isFlex(n));
+  const abs = Boolean(n && isAbsolute(n));
+  const inFlex = Boolean(n?.parent && isFlex(node(n.parent)));
 
   // Active state detection for every advanced group
   const marg = parseMargins(s);
   const [mFour, toggleMFour] = useEach(marg.uneven, id);
+  if (!n) return null;
   const hasMinMax = Boolean(s.minWidth || s.maxWidth || s.minHeight || s.maxHeight);
   const hasRatio = Boolean(s.aspectRatio);
   const hasPos = Boolean(s.zIndex !== undefined || s.position === "sticky" || s.position === "fixed" || (s.position === "relative" && (s.top || s.right || s.bottom || s.left)));
