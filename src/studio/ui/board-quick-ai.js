@@ -228,7 +228,7 @@ export function QuickAiOverlay({ selBox, picking, canvasRect }) {
   }, [activeRun?.threadId, runWorking]);
 
   // Compute clamped popover coordinates next to top-right corner of selection.
-  const popW = 304;
+  const popW = 316;
   const popX = selBox ? clamp(selBox.x + selBox.width + CHIP_GAP, 12, Math.max(12, canvasRect.width - popW - 12)) : 12;
   const popY = selBox ? clamp(selBox.y, 12, Math.max(12, canvasRect.height - 130)) : 12;
 
@@ -256,48 +256,48 @@ export function QuickAiOverlay({ selBox, picking, canvasRect }) {
         onPointerDown=${(e) => e.stopPropagation()}
         onWheel=${(e) => e.stopPropagation()}
       >
-        <div class="bd-ai-head">
-          <span class="bd-ai-target"><${Icon} n="spark" s=${12} />${targetSummary(b.aiPrompt.ids)}</span>
-          ${effectiveTarget && html`
+        <textarea
+          ref=${taRef}
+          rows="1"
+          class="bd-ai-input"
+          value=${text}
+          placeholder=${`Ask ${effectiveTarget?.name || "agent"} to edit ${targetSummary(b.aiPrompt.ids)}…`}
+          onInput=${(e) => setText(e.target.value)}
+          onKeyDown=${(e) => {
+            e.stopPropagation();
+            if (e.key === "Escape") {
+              e.preventDefault();
+              bset({ aiPrompt: null });
+            } else if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              submit();
+            }
+          }}
+        />
+        <div class="bd-ai-bar">
+          <span class="bd-ai-target" title=${targetSummary(b.aiPrompt.ids)}><${Icon} n="spark" s=${11} /><span>${targetSummary(b.aiPrompt.ids)}</span></span>
+          <div class="bd-ai-end">
+            ${effectiveTarget && html`
+              <button
+                type="button"
+                class="bd-ai-agent ${targets.length > 1 ? "multi" : ""}"
+                title=${targets.length > 1 ? "Click to switch agent" : effectiveTarget.name}
+                onClick=${cycleTarget}
+              >
+                <${AgentLogo} id=${effectiveTarget.logoKind} s=${11} />
+                <span>${effectiveTarget.name}</span>
+              </button>
+            `}
             <button
               type="button"
-              class="bd-ai-agent ${targets.length > 1 ? "multi" : ""}"
-              title=${targets.length > 1 ? "Click to switch agent" : effectiveTarget.name}
-              onClick=${cycleTarget}
+              class="bd-ai-send"
+              disabled=${sending || !text.trim()}
+              title="Send (↵)"
+              onClick=${submit}
             >
-              <${AgentLogo} id=${effectiveTarget.logoKind} s=${11} />
-              <span>${effectiveTarget.name}</span>
+              <${Icon} n="up" s=${13} w=${2.4} />
             </button>
-          `}
-        </div>
-        <div class="bd-ai-row">
-          <textarea
-            ref=${taRef}
-            rows="1"
-            class="bd-ai-input"
-            value=${text}
-            placeholder=${`Ask ${effectiveTarget?.name || "agent"} to edit ${targetSummary(b.aiPrompt.ids)}…`}
-            onInput=${(e) => setText(e.target.value)}
-            onKeyDown=${(e) => {
-              e.stopPropagation();
-              if (e.key === "Escape") {
-                e.preventDefault();
-                bset({ aiPrompt: null });
-              } else if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                submit();
-              }
-            }}
-          />
-          <button
-            type="button"
-            class="bd-ai-send"
-            disabled=${sending || !text.trim()}
-            title="Send (↵)"
-            onClick=${submit}
-          >
-            <${Icon} n="up" s=${12} w=${2.4} />
-          </button>
+          </div>
         </div>
       </div>
     `}
