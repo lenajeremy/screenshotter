@@ -626,22 +626,54 @@ function PendingPop({ list, close }) {
 /** Who gets the comments that don't tag anyone: the board's agents, and Agentman's others. */
 function ToPop({ list, plan }) {
   const active = ownActiveAgents();
+  // Snapshot initial selection & agent order ONCE on open so toggling recipients never jumps rows
+  // out from under the pointer until the menu closes and reopens.
+  const orderRef = useRef(null);
+  if (!orderRef.current) {
+    const initialSel = new Set(plan.to);
+    orderRef.current = active
+      .slice()
+      .sort((a, b) => Number(initialSel.has(b.key)) - Number(initialSel.has(a.key)))
+      .map((a) => a.key);
+  }
+  const byKey = new Map(active.map((a) => [a.key, a]));
+  const ordered = [
+    ...orderRef.current.map((k) => byKey.get(k)).filter(Boolean),
+    ...active.filter((a) => !orderRef.current.includes(a.key)),
+  ];
+  const [focusIdx, setFocusIdx] = useState(0);
   const toggle = (key) => {
     const now = new Set(chosenTo(list));
     now.has(key) ? now.delete(key) : now.add(key);
     Object.assign(sendTo, { board: B.id, keys: [...now] });
     bset({});
   };
-  const row = (a, hint) => html`<button key=${a.key} role="menuitemcheckbox" aria-checked=${plan.to.includes(a.key)} class=${plan.to.includes(a.key) ? "on" : ""} onClick=${() => toggle(a.key)}>
+  const onKey = (e) => {
+    if (!ordered.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      setFocusIdx((i) => (i + 1) % ordered.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      setFocusIdx((i) => (i - 1 + ordered.length) % ordered.length);
+    } else if ((e.key === "Enter" || e.key === " ") && ordered[focusIdx]) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggle(ordered[focusIdx].key);
+    }
+  };
+  const row = (a, hint, i) => html`<button key=${a.key} role="menuitemcheckbox" aria-checked=${plan.to.includes(a.key)} class="${plan.to.includes(a.key) ? "on" : ""} ${i === focusIdx ? "kb-active" : ""}" onMouseEnter=${() => setFocusIdx(i)} onClick=${() => toggle(a.key)}>
     <span class="box">${plan.to.includes(a.key) && html`<${Icon} n="check" s=${11} w=${2.6} />`}</span>
     <${AgentMark} a=${a} s=${13} />
     <span class="bd-picker-info"><span class="nm">${a.name}</span><span class="k">${hint}</span></span>
   </button>`;
   const tagged = [...new Set(list.flatMap(({ m }) => m.to ?? []))];
-  return html`<div class="bd-sendbar-pop bd-picker" role="menu">
+  return html`<div class="bd-sendbar-pop bd-picker" role="menu" data-stable-picker="1" tabIndex=${-1} onKeyDown=${onKey}>
     ${plan.untagged
-      ? html`${active.map((a) => row(a, agentSubtitle(a)))}
-        ${!active.length && html`<p class="bd-sent">No agents with an active connection right now. Connect Claude Code, Codex, Antigravity, or opencode via MCP.</p>`}`
+      ? html`${ordered.map((a, i) => row(a, agentSubtitle(a), i))}
+        ${!ordered.length && html`<p class="bd-sent">No agents with an active connection right now. Connect Claude Code, Codex, Antigravity, or opencode via MCP.</p>`}`
       : null}
     ${tagged.length > 0 && html`<p class="bd-sendbar-note">${plan.untagged ? "Comments that @ an agent go to it." : `Each comment goes to the agent it tags: ${tagged.map((k) => agentName(k)).join(", ")}.`}</p>`}
   </div>`;

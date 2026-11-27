@@ -6,7 +6,7 @@ import { openGenerateImage } from "./image-gen.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ancestors, canHold, cloneTree, componentOps, copyTree, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, resetOps, rootOf, siblingsOf, splitSvgOps, subtree, uncomponentOps } from "./board-core.js";
 import { maskGroupOps, maskOps, maskRuns } from "./board-core.js";
-import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, node, pulseNudge, redo, select, selectedArtboards, sendLivePresence, undo, useBoard, useBoardPick } from "./board-state.js";
+import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, undo, useBoard, useBoardPick } from "./board-state.js";
 import { BoardCanvas, canvasEl, elOf, finishText, fit, placeNew, placeOf, shiftSteps, toWorld, worldBox, zoomBy, zoomTo } from "./board-canvas.js";
 import { Inspector } from "./board-inspector.js";
 import { AgentDot, AgentPanel, boardOpened } from "./board-agent.js";
@@ -35,11 +35,20 @@ export function BoardApp() {
   const b = useBoard(CANVAS_ONLY);
   useEffect(() => {
     addEventListener("keydown", onKey);
+    addEventListener("keyup", onKeyUp);
+    addEventListener("pointerdown", onSpringPointerDown, true);
+    addEventListener("pointerup", onSpringPointerUp, true);
+    addEventListener("blur", clearSpringTool);
     addEventListener("copy", onCopy);
     addEventListener("cut", onCut);
     addEventListener("paste", onPaste);
     return () => {
+      clearSpringTool();
       removeEventListener("keydown", onKey);
+      removeEventListener("keyup", onKeyUp);
+      removeEventListener("pointerdown", onSpringPointerDown, true);
+      removeEventListener("pointerup", onSpringPointerUp, true);
+      removeEventListener("blur", clearSpringTool);
       removeEventListener("copy", onCopy);
       removeEventListener("cut", onCut);
       removeEventListener("paste", onPaste);
@@ -92,8 +101,10 @@ const savedWidth = (name) => {
 
 /** The left edge of a panel on the right (the Design panel, the chat): drag it wider or narrower; double-click for the usual width. */
 function EdgeResizer({ name, min, max }) {
+  const [custom, setCustom] = useState(() => Boolean(savedWidth(name)));
   const reset = (ev) => {
     ev.currentTarget.closest(".bd-app").style.removeProperty(`--bd-${name}-w`);
+    setCustom(false);
     try {
       localStorage.removeItem(`board:${name}W`);
     } catch {}
@@ -116,18 +127,22 @@ function EdgeResizer({ name, min, max }) {
       removeEventListener("pointermove", move);
       removeEventListener("pointerup", up);
       app.classList.remove("resizing");
-      try {
-        localStorage.setItem(`board:${name}W`, String(w));
-      } catch {}
+      if (w !== w0) {
+        setCustom(true);
+        try {
+          localStorage.setItem(`board:${name}W`, String(w));
+        } catch {}
+      }
     };
     addEventListener("pointermove", move);
     addEventListener("pointerup", up);
   };
-  return html`<div class="bd-edge" title="Drag to resize. Double-click for the usual width." onPointerDown=${down} onDblClick=${reset}></div>`;
+  return html`<div class="bd-edge" data-resized=${custom ? "1" : "0"} title=${custom ? "Drag to resize · Double-click to reset" : "Drag to resize"} onPointerDown=${down} onDblClick=${reset}></div>`;
 }
 
 /** The left panel's edge: drag it wider for deep layers or long names; double-click for the usual width. */
 function LeftResizer() {
+  const custom = useBoardPick((b) => b.leftW != null);
   const down = (ev) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
@@ -151,7 +166,7 @@ function LeftResizer() {
     addEventListener("pointermove", move);
     addEventListener("pointerup", up);
   };
-  return html`<div class="bd-resizer" title="Drag to resize. Double-click for the usual width." onPointerDown=${down} onDblClick=${() => keepLeftWidth(null)}></div>`;
+  return html`<div class="bd-resizer" data-resized=${custom ? "1" : "0"} title=${custom ? "Drag to resize · Double-click to reset" : "Drag to resize"} onPointerDown=${down} onDblClick=${() => keepLeftWidth(null)}></div>`;
 }
 
 function keepLeftWidth(w) {
@@ -223,6 +238,40 @@ function ZoomLabel() {
   });
 }
 
+/** Stateful sidebar toggle icon whose inner pane animates open/collapsed via GPU-friendly transform. */
+function SidebarIcon({ side = "left", open = true }) {
+  const isRight = side === "right";
+  const shift = open ? 0 : isRight ? 2.2 : -2.2;
+  return html`<svg class="sb-ico ${open ? "sb-open" : "sb-closed"} ${isRight ? "sb-right" : "sb-left"}" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="1.75" y="2.5" width="12.5" height="11" rx="2.2" stroke="currentColor" stroke-width="1.4" />
+    <rect
+      class="sb-ico-pane"
+      x=${isRight ? 10 : 2.5}
+      y="3.2"
+      width="3.5"
+      height="9.6"
+      rx="0.9"
+      fill="currentColor"
+      style=${{
+        transformOrigin: isRight ? "13.5px 8px" : "2.5px 8px",
+        transform: `scaleX(${open ? 1 : 0.25})`,
+        opacity: open ? 0.3 : 0.06,
+      }}
+    />
+    <line
+      class="sb-ico-rule"
+      x1=${isRight ? 10 : 6}
+      y1="2.9"
+      x2=${isRight ? 10 : 6}
+      y2="13.1"
+      stroke="currentColor"
+      stroke-width="1.3"
+      stroke-linecap="round"
+      style=${{ transform: `translateX(${shift}px)` }}
+    />
+  </svg>`;
+}
+
 function BoardTopbar() {
   const b = useBoard(CANVAS_ONLY);
   return html`<${TabBar} name=${b.board.name} right=${html`<div class="hstack" data-nodrag>
@@ -231,8 +280,8 @@ function BoardTopbar() {
       <button class="icon-btn" title="Redo (⇧⌘Z)" disabled=${!b.future.length || Boolean(b.versionPreview)} onClick=${redo}><${Icon} n="redo" s=${16} /></button>
       <button class="icon-btn ${b.historyOpen ? "on" : ""}" data-history-btn="1" title="Version history (⌥⌘H)" aria-pressed=${b.historyOpen} onClick=${toggleVersionHistory}><${Icon} n="history" s=${16} /></button>
       <span class="topbar-sep"></span>
-      <button class="icon-btn ${b.leftOpen ? "on" : ""}" title="Pages and layers (⌥⌘S)" onClick=${() => bset({ leftOpen: !B.leftOpen })}><${Icon} n="sidebar" s=${16} /></button>
-      <button class="icon-btn ${b.rightOpen ? "on" : ""}" title="Design (⌥⌘I)" onClick=${() => bset({ rightOpen: !B.rightOpen })}><${Icon} n="sidebarR" s=${16} /></button>
+      <button class="icon-btn ${b.leftOpen ? "on" : ""}" data-sidebar-toggle="left" title=${b.leftOpen ? "Hide pages & layers (⌥⌘S)" : "Show pages & layers (⌥⌘S)"} aria-pressed=${b.leftOpen} onClick=${() => bset({ leftOpen: !B.leftOpen })}><${SidebarIcon} side="left" open=${b.leftOpen} /></button>
+      <button class="icon-btn ${b.rightOpen ? "on" : ""}" data-sidebar-toggle="right" title=${b.rightOpen ? "Hide design panel (⌥⌘I)" : "Show design panel (⌥⌘I)"} aria-pressed=${b.rightOpen} onClick=${() => bset({ rightOpen: !B.rightOpen })}><${SidebarIcon} side="right" open=${b.rightOpen} /></button>
     </div>`} />`;
 }
 
@@ -281,6 +330,40 @@ function BoardHead() {
         ? html`<button class="bd-team-pill ${b.live.status}" title=${liveTitle} onClick=${() => set({ modal: { kind: "teamMembers", teamId: b.live.teamId } })}><i></i>${liveLabel}</button>`
         : html`<span class="bd-team-pill ${b.live.status}" title=${liveTitle}><i></i>${liveLabel}</span>`
       : html`<span class="bd-head-sub">${b.id === "scratchpad" ? "A page for each try" : "My boards"}</span>`}
+  </div>`;
+}
+
+/** Contextual pill when undo/redo affects layers outside the visible viewport or on another page. */
+function UndoCue() {
+  const cue = useBoardPick((b) => b.undoCue);
+  if (!cue) return null;
+  const verb = cue.kind === "redo" ? "Redid" : "Undid";
+  const jump = () => {
+    const targetIds = cue.ids.filter((id) => B.board?.nodes[id]);
+    const targetPage = cue.pageId && B.board?.pages.some((p) => p.id === cue.pageId) ? cue.pageId : null;
+    setUndoCue(null);
+    if (targetPage && targetPage !== B.page) {
+      bset({ page: targetPage, sel: targetIds });
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          fit(targetIds);
+          if (targetIds[0]) setTimeout(() => flashDrop(targetIds[0]), 220);
+        }),
+      );
+      return;
+    }
+    if (targetIds.length) {
+      fit(targetIds);
+      select(targetIds, { record: false });
+      setTimeout(() => flashDrop(targetIds[0]), 220);
+    }
+  };
+  return html`<div class="bd-undo-cue" role="status" aria-live="polite" data-undo-cue=${cue.kind}>
+    <span class="bd-undo-cue-ico"><${Icon} n=${cue.kind === "redo" ? "redo" : "undo"} s=${13} /></span>
+    <span class="bd-undo-cue-txt"><b>${verb}</b>${cue.label ? ` ${cue.label}` : ""}</span>
+    <span class="bd-undo-cue-where">${cue.pageName ? `on ${cue.pageName}` : "off-screen"}</span>
+    <button type="button" class="bd-undo-cue-jump" onClick=${jump}>Jump</button>
+    <button type="button" class="bd-undo-cue-x" title="Dismiss" aria-label="Dismiss" onClick=${() => setUndoCue(null)}><${Icon} n="x" s=${11} /></button>
   </div>`;
 }
 
@@ -338,6 +421,7 @@ function ToolDock() {
   const activeBool = BOOL_ITEMS.find((x) => x.id === remembered.bool) ?? BOOL_ITEMS[0];
 
   return html`<div class="bd-dock" ref=${dockRef}>
+    <${UndoCue} />
     ${hint && html`<div class="bd-dock-hint" role="status" aria-live="polite">
       <span class="bd-hint-tag">${hint.tag}</span>
       <span class="bd-hint-txt">${hint.text}</span>
@@ -590,12 +674,13 @@ function LayersList() {
   const [scroll, setScroll] = useState({ top: 0, h: 600 });
   const rows = [];
   const picked = new Set(b.sel);
+  const flashId = b.dropFlash?.id ?? null;
   let deepest = 0;
   const walk = (id, depth, masked, inside) => {
     const n = b.board.nodes[id];
     if (!n) return;
     const on = picked.has(id);
-    rows.push({ id, depth, n, on, under: inside && !on, open: b.open.has(id), hovered: b.hover === id, renaming: b.renaming === id, masked });
+    rows.push({ id, depth, n, on, under: inside && !on, open: b.open.has(id), hovered: b.hover === id, renaming: b.renaming === id, masked, dropSettled: flashId === id });
     if (depth > deepest) deepest = depth;
     if (!n.children?.length || !b.open.has(id)) return;
     const marks = maskMarks(b.board, n);
@@ -717,14 +802,14 @@ function reveal(list, row, { vertical = true } = {}) {
 class Row extends Component {
   shouldComponentUpdate(next) {
     const p = this.props;
-    return next.n !== p.n || next.depth !== p.depth || next.on !== p.on || next.open !== p.open || next.hovered !== p.hovered || next.renaming !== p.renaming || next.masked !== p.masked || next.under !== p.under || next.cap !== p.cap;
+    return next.n !== p.n || next.depth !== p.depth || next.on !== p.on || next.open !== p.open || next.hovered !== p.hovered || next.renaming !== p.renaming || next.masked !== p.masked || next.under !== p.under || next.cap !== p.cap || next.dropSettled !== p.dropSettled;
   }
   render(props) {
     return LayerRow(props);
   }
 }
 
-function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, cap }) {
+function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, cap, dropSettled }) {
   const toggle = (e) => {
     e.stopPropagation();
     const o = new Set(B.open);
@@ -737,7 +822,7 @@ function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, ca
   };
   const name = n.type === "text" && /^Text$|^Text \d+$/.test(n.name) ? plainText(n.text).slice(0, 40) || n.name : n.name;
   // Each level steps in by the chevron and its gap, so a layer's chevron sits under its parent's icon.
-  return html`<div class="bd-row ${on ? "on" : ""} ${under ? "under" : ""} ${cap ? `cap-${cap}` : ""} ${hovered ? "hover" : ""} ${n.hidden ? "hidden" : ""} ${!n.parent ? "root" : ""} ${n.hidden || n.locked ? "kept" : ""}" data-lid=${id} style=${{ "--d": depth }}
+  return html`<div class="bd-row ${on ? "on" : ""} ${under ? "under" : ""} ${cap ? `cap-${cap}` : ""} ${hovered ? "hover" : ""} ${dropSettled ? "drop-settled" : ""} ${n.hidden ? "hidden" : ""} ${!n.parent ? "root" : ""} ${n.hidden || n.locked ? "kept" : ""}" data-lid=${id} style=${{ "--d": depth }}
       onPointerEnter=${() => bset({ hover: id })} onPointerLeave=${() => B.hover === id && bset({ hover: null })}
       onDblClick=${(e) => (e.stopPropagation(), bset({ renaming: id }))}
       onContextMenu=${(e) => {
@@ -820,6 +905,7 @@ function layerDown(e) {
     const wrong = ids.find((x) => !canHold(parent ? node(parent) : null, node(x)));
     if (wrong) return toast({ kind: "info", title: node(wrong).type === "vector" ? "Parts of a vector stay in a vector" : "That goes in a frame", text: node(wrong).type === "vector" ? "Move them within their vector, or into a group in it." : "Only a vector's parts go inside a vector layer.", timeout: 3200 });
     const pageId = parent ? undefined : currentPage().id;
+    const changedParent = Boolean(parent && ids.some((x) => (node(x)?.parent ?? null) !== parent));
     for (const [k, x] of ids.entries()) {
       ops.push({ op: "move", id: x, parent, page: pageId, index: index + k });
       // Leaving a frame for the page: it keeps its place on the board.
@@ -828,7 +914,7 @@ function layerDown(e) {
         if (wb) ops.push({ op: "set", id: x, style: { position: null, left: `${Math.round(wb.x)}px`, top: `${Math.round(wb.y)}px` } });
       } else if (parent && !node(x).parent) ops.push({ op: "set", id: x, style: { left: null, top: null } });
     }
-    commit(ops, { label: "Move" });
+    if (commit(ops, { label: "Move" }) !== false && changedParent) flashDrop(parent);
   };
   addEventListener("pointermove", move);
   addEventListener("pointerup", up);
@@ -1825,16 +1911,16 @@ export function toggleMask() {
 // =============================================================================================
 // The layer menu
 
+function layerStackItems(stack) {
+  return stack.slice(0, 16).map((id) => {
+    const n = node(id);
+    return { label: n.name, icon: layerIcon(n), disabled: n.locked, run: () => select(id), hover: (on) => bset({ hover: on ? id : null }) };
+  });
+}
+
 /** Every layer under the pointer, deepest first, to pick one however deep it is. */
 function selectLayerMenu(x, y, stack) {
-  openMenu(
-    x,
-    y,
-    stack.slice(0, 16).map((id) => {
-      const n = node(id);
-      return { label: n.name, icon: layerIcon(n), disabled: n.locked, run: () => select(id), hover: (on) => bset({ hover: on ? id : null }) };
-    }),
-  );
+  openMenu(x, y, layerStackItems(stack));
 }
 
 /** ⌘\ (or ⌘|): both side panels away for room on the canvas, or both back. */
@@ -1850,7 +1936,7 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
   const any = s.length > 0;
   const vectors = any && s.every((id) => node(id).type === "vector");
   openMenu(x, y, [
-    stack.length > 1 && { label: "Select layer…", icon: "layers", run: () => setTimeout(() => selectLayerMenu(x, y, stack)) },
+    stack.length > 1 && { label: "Select layer…", icon: "layers", children: layerStackItems(stack), run: () => setTimeout(() => selectLayerMenu(x, y, stack)) },
     stack.length > 1 && "-",
     any && { label: "Copy", icon: "copy", kbd: "⌘C", run: () => document.execCommand("copy") },
     { label: "Paste", icon: "paste", kbd: "⌘V", run: () => navigator.clipboard?.readText?.().then((t) => t && onPaste({ preventDefault() {}, clipboardData: { files: [], getData: (k) => (k === "text/plain" ? t : "") } })).catch(() => toast({ kind: "info", title: "Press ⌘V to paste", timeout: 2400 })) },
@@ -1889,8 +1975,16 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     one && instanceRootOf(B.board, one.id) && { label: "Detach the copy", icon: "x", kbd: "⌥⌘B", run: () => detachCopy(one.id) },
     one?.isComponent && { label: "Stop being a component", icon: "x", run: () => stopComponent(one.id) },
     any && "-",
-    any && { label: "Bring to front", icon: "front", kbd: "]", run: () => restack("front") },
-    any && { label: "Send to back", icon: "back", kbd: "[", run: () => restack("back") },
+    any && {
+      label: "Arrange",
+      icon: "front",
+      children: [
+        { label: "Bring to front", icon: "front", kbd: "]", run: () => restack("front") },
+        { label: "Bring forward", icon: "front", kbd: "⌘]", run: () => restack("forward") },
+        { label: "Send backward", icon: "back", kbd: "⌘[", run: () => restack("backward") },
+        { label: "Send to back", icon: "back", kbd: "[", run: () => restack("back") },
+      ],
+    },
     any && { label: s.every((id) => node(id).hidden) ? "Show" : "Hide", icon: "eye", kbd: "⇧⌘H", run: () => toggleAll("hidden") },
     any && { label: s.every((id) => node(id).locked) ? "Unlock" : "Lock", icon: "lock", kbd: "⇧⌘L", run: () => toggleAll("locked") },
     any && "-",
@@ -1903,6 +1997,41 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
 // Keys
 
 const TOOL_KEYS = { v: "move", k: "scale", f: "frame", r: "rect", o: "ellipse", l: "line", p: "pen", t: "text", c: "comment", h: "hand" };
+// Tap H / K to stay on Hand / Scale; hold (>220ms or drag) and release to snap back to the previous tool.
+const SPRING_TOOLS = { h: "hand", k: "scale" };
+const SPRING_HOLD_MS = 220;
+let springTool = null; // { key, tool, prev, downAt, acted, deferred }
+
+function clearSpringTool() {
+  springTool = null;
+}
+function onSpringPointerDown() {
+  if (springTool) springTool.acted = true;
+}
+function onSpringPointerUp() {
+  if (springTool?.deferred) {
+    const { tool, prev } = springTool;
+    springTool = null;
+    if (B.tool === tool) bset({ tool: prev });
+  }
+}
+function onKeyUp(e) {
+  if (!springTool) return;
+  const k = e.key.toLowerCase();
+  if (k !== springTool.key) return;
+  const held = performance.now() - springTool.downAt;
+  const { tool, prev, acted } = springTool;
+  if (held >= SPRING_HOLD_MS || acted) {
+    if (B.dragging) {
+      springTool.deferred = true;
+      return;
+    }
+    springTool = null;
+    if (B.tool === tool) bset({ tool: prev });
+  } else {
+    springTool = null;
+  }
+}
 
 function onKey(e) {
   if (!S.boardId || S.modal || S.menu) return;
@@ -1974,7 +2103,17 @@ function onKey(e) {
   if (e.shiftKey && !e.altKey && (k === "v" || e.code === "KeyV")) return take(), flipSelection("y");
   if (k === "]") return take(), restack("front");
   if (k === "[") return take(), restack("back");
-  if (TOOL_KEYS[k] && !e.altKey) return take(), bset({ tool: TOOL_KEYS[k] });
+  if (SPRING_TOOLS[k] && !e.altKey && !e.shiftKey) {
+    take();
+    if (e.repeat) return;
+    const targetTool = SPRING_TOOLS[k];
+    if (B.tool !== targetTool) {
+      springTool = { key: k, tool: targetTool, prev: B.tool, downAt: performance.now(), acted: false, deferred: false };
+      bset({ tool: targetTool });
+    }
+    return;
+  }
+  if (TOOL_KEYS[k] && !e.altKey) return take(), clearSpringTool(), bset({ tool: TOOL_KEYS[k] });
   if (k === "backspace" || k === "delete") return take(), deleteSelection();
   if (k === "escape" && B.aiPrompt) return take(), bset({ aiPrompt: null });
   if (k === "escape" && B.versionPreview) return take(), exitVersionPreview();

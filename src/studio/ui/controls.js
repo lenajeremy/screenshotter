@@ -370,26 +370,50 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
       // Inside something transformed (a panel sliding in), "fixed" is measured from that thing, not
       // the window: take its corner off, or the popover lands a panel's width away.
       const host = el.offsetParent && el.offsetParent !== document.body ? el.offsetParent.getBoundingClientRect() : null;
-      const at = (p) => setPos(host ? { left: p.left - host.left, top: p.top - host.top } : p);
+      const at = (p, side = "bottom") => {
+        const anchorCx = a.left + a.width / 2;
+        const anchorCy = a.top + a.height / 2;
+        let ox = `${Math.round(clamp(anchorCx - p.left, 12, Math.max(12, w - 12)))}px`;
+        let oy = side === "top" ? "100%" : "0%";
+        let dx = "0px";
+        let dy = side === "top" ? "4px" : "-4px";
+        if (side === "right") {
+          ox = "0%";
+          oy = `${Math.round(clamp(anchorCy - p.top, 12, Math.max(12, hgt - 12)))}px`;
+          dx = "-4px";
+          dy = "0px";
+        } else if (side === "left") {
+          ox = "100%";
+          oy = `${Math.round(clamp(anchorCy - p.top, 12, Math.max(12, hgt - 12)))}px`;
+          dx = "4px";
+          dy = "0px";
+        }
+        const next = host ? { left: p.left - host.left, top: p.top - host.top, side, ox, oy, dx, dy } : { ...p, side, ox, oy, dx, dy };
+        setPos(next);
+      };
       // `avoid`: an element to keep in view (what the popover changes). Try below, above, then
       // either side of the anchor, and take the first spot that fits and leaves it uncovered.
       if (avoid) {
         const k = avoid.getBoundingClientRect();
         const spots = [
-          { left, top: a.bottom + offset },
-          { left, top: a.top - offset - hgt },
-          { left: a.right + offset, top: a.top },
-          { left: a.left - offset - w, top: a.top },
+          { left, top: a.bottom + offset, side: "bottom" },
+          { left, top: a.top - offset - hgt, side: "top" },
+          { left: a.right + offset, top: a.top, side: "right" },
+          { left: a.left - offset - w, top: a.top, side: "left" },
         ];
         const fits = (p) => p.left >= 8 && p.top >= 8 && p.left + w <= window.innerWidth - 8 && p.top + hgt <= window.innerHeight - 8;
         const clear = (p) => p.left >= k.right || p.left + w <= k.left || p.top >= k.bottom || p.top + hgt <= k.top;
         const spot = spots.find((p) => fits(p) && clear(p));
-        if (spot) return at(spot);
+        if (spot) return at({ left: spot.left, top: spot.top }, spot.side);
       }
       let top = a.bottom + offset;
-      if (top + hgt > window.innerHeight - 8 && a.top - offset - hgt > 8) top = a.top - offset - hgt;
+      let side = "bottom";
+      if (top + hgt > window.innerHeight - 8 && a.top - offset - hgt > 8) {
+        top = a.top - offset - hgt;
+        side = "top";
+      }
       // Kept whole on screen: a tall one near the bottom moves up rather than running off it.
-      at({ left, top: clamp(top, 8, Math.max(8, window.innerHeight - hgt - 8)) });
+      at({ left, top: clamp(top, 8, Math.max(8, window.innerHeight - hgt - 8)) }, side);
     };
     place();
     const ro = new ResizeObserver(place);
@@ -437,22 +461,58 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
       window.removeEventListener("keydown", key, true);
     };
   }, [anchor, onClose]);
-  return html`<div class="pop ${cls}" ref=${ref} style=${{ left: (pos?.left ?? -9999) + "px", top: (pos?.top ?? -9999) + "px", width: width ? width + "px" : undefined, minWidth: !width && anchor ? anchor.offsetWidth + "px" : undefined }}>${children}</div>`;
+  return html`<div class="pop ${cls}" data-side=${pos?.side ?? "bottom"} ref=${ref} style=${{
+    left: (pos?.left ?? -9999) + "px",
+    top: (pos?.top ?? -9999) + "px",
+    width: width ? width + "px" : undefined,
+    minWidth: !width && anchor ? anchor.offsetWidth + "px" : undefined,
+    "--pop-ox": pos?.ox ?? "50%",
+    "--pop-oy": pos?.oy ?? "0%",
+    "--pop-dx": pos?.dx ?? "0px",
+    "--pop-dy": pos?.dy ?? "-4px",
+  }}>${children}</div>`;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Dropdown: options [{value, label, hint, group}] with optional search.
 
 /** A menu of options to pick one from. `trigger` replaces the button's contents (a bare icon button, say). */
-export function Dropdown({ value, options, onChange, placeholder = "Choose…", search = false, icon, render, trigger, btnClass = "dd-btn", title }) {
+export function Dropdown({ value, options, onChange, placeholder = "Choose…", search = false, selectedFirst = false, icon, render, trigger, btnClass = "dd-btn", title }) {
   const btn = useRef();
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
   const field = useRef();
   const list = useRef();
+  // Snapshot initial ordering once on open so selected-first pickers never jump under the pointer.
+  const openOrderRef = useRef(null);
+  if (open && !openOrderRef.current) {
+    if (selectedFirst) {
+      const sel = options.filter((o) => o.value === value);
+      const rest = options.filter((o) => o.value !== value);
+      openOrderRef.current = [...sel, ...rest].map((o) => o.value);
+    } else {
+      openOrderRef.current = options.map((o) => o.value);
+    }
+  }
+  if (!open && openOrderRef.current) openOrderRef.current = null;
+  const ordered = openOrderRef.current
+    ? (() => {
+        const byVal = new Map(options.map((o) => [o.value, o]));
+        const seen = new Set();
+        const out = [];
+        for (const v of openOrderRef.current) {
+          if (byVal.has(v) && !seen.has(v)) {
+            out.push(byVal.get(v));
+            seen.add(v);
+          }
+        }
+        for (const o of options) if (!seen.has(o.value)) out.push(o);
+        return out;
+      })()
+    : options;
   const current = options.find((o) => o.value === value);
-  const filtered = q ? options.filter((o) => `${o.label} ${o.hint ?? ""} ${o.group ?? ""}`.toLowerCase().includes(q.toLowerCase())) : options;
+  const filtered = q ? ordered.filter((o) => `${o.label} ${o.hint ?? ""} ${o.group ?? ""}`.toLowerCase().includes(q.toLowerCase())) : ordered;
   /** Scroll the highlighted row into sight, in the menu's own scroll. */
   const showActive = () => {
     const item = list.current?.querySelector(".menu-item.active");

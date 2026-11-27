@@ -593,18 +593,74 @@ const RATIO_PRESETS = [
 /** Compact "+" popover menu in a section header for adding optional CSS property groups. */
 function AddPropMenu({ items, title = "Add property", testId }) {
   const ref = useRef();
+  const inputRef = useRef();
+  const orderRef = useRef(null);
   const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const [activeIdx, setActiveIdx] = useState(0);
   const avail = items.filter((it) => !it.active);
-  if (!avail.length) return null;
+
+  // Snapshot available item order once on open so Shift-clicking multiple properties never jumps rows.
+  if (open && !orderRef.current) {
+    orderRef.current = avail.map((it) => it.id);
+  }
+  if (!open && orderRef.current) orderRef.current = null;
+
+  useEffect(() => {
+    if (!open) {
+      setQ("");
+      setActiveIdx(0);
+      return;
+    }
+    requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+  }, [open]);
+
+  if (!avail.length && !open) return null;
+  const byId = new Map(items.map((it) => [it.id, it]));
+  const ordered = orderRef.current
+    ? orderRef.current.map((id) => byId.get(id)).filter(Boolean)
+    : avail;
+  const query = q.trim().toLowerCase();
+  const shown = query
+    ? ordered.filter((it) => `${it.label} ${it.hint ?? ""}`.toLowerCase().includes(query))
+    : ordered;
+  const showSearch = ordered.length >= 6 || Boolean(q);
+
+  const pick = (it, keepOpen = false) => {
+    if (!it || it.active) return;
+    it.onAdd();
+    if (!keepOpen) setOpen(false);
+  };
+
+  const onKey = (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveIdx((i) => Math.min(Math.max(0, shown.length - 1), i + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      setActiveIdx((i) => Math.max(0, i - 1));
+    } else if (e.key === "Enter" && shown[activeIdx]) {
+      e.preventDefault();
+      e.stopPropagation();
+      pick(shown[activeIdx], e.shiftKey);
+    }
+  };
+
   return html`<button type="button" ref=${ref} class="icon-btn sm ${open ? "on" : ""}" data-add-prop=${testId} title=${title} onClick=${() => setOpen(!open)}><${Icon} n="plus" s=${14} /></button>
     ${open &&
-    html`<${Popover} anchor=${ref.current} onClose=${() => setOpen(false)} width=${204} align="end">
-      <div class="bd-prop-menu" role="menu">
-        ${avail.map(
-          (it) => html`<button type="button" role="menuitem" class="bd-prop-item" data-prop-pick=${it.id} onClick=${() => (setOpen(false), it.onAdd())}>
-            <span>${it.label}</span>${it.hint && html`<small>${it.hint}</small>`}
+    html`<${Popover} anchor=${ref.current} onClose=${() => setOpen(false)} width=${224} align="end">
+      <div class="bd-prop-menu" role="menu" data-stable-picker="1" onKeyDown=${onKey}>
+        ${showSearch &&
+        html`<div class="menu-search"><div class="input-wrap"><${Icon} n="search" s=${13} /><input class="input sm" ref=${inputRef} placeholder="Filter properties…" value=${q}
+          onInput=${(e) => (setQ(e.target.value), setActiveIdx(0))} /></div></div>`}
+        ${shown.map(
+          (it, i) => html`<button type="button" key=${it.id} role="menuitem" class="bd-prop-item ${i === activeIdx ? "active" : ""} ${it.active ? "added" : ""}" data-prop-pick=${it.id} aria-disabled=${it.active || undefined} onMouseEnter=${() => setActiveIdx(i)} onClick=${(e) => pick(it, e.shiftKey)}>
+            <span>${it.label}</span>${it.active ? html`<span class="bd-prop-chk"><${Icon} n="check" s=${12} w=${2.4} /></span>` : it.hint && html`<small>${it.hint}</small>`}
           </button>`,
         )}
+        ${!shown.length && html`<div class="menu-group">No matching properties</div>`}
       </div>
     <//>`}`;
 }

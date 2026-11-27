@@ -7,7 +7,7 @@ import { ancestors, cleanAttrs, copyTree, fontFaceCss, fontFamilies, fontLinks, 
 import { loadMaskFonts, maskActive, maskCss, maskOf, maskRuns, onMaskFonts, styleText } from "./board-core.js";
 import { mapSvgImages, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
 import { CANVAS_ONLY } from "./board-state.js";
-import { B, bset, clearNudge, commit, currentPage, node, notify, onBoard, preview, recordSelectionUndo, select, sendLivePresence, useBoard, useMeasure } from "./board-state.js";
+import { B, bset, clearNudge, commit, currentPage, flashDrop, node, notify, onBoard, preview, recordSelectionUndo, select, sendLivePresence, setHistoryStepHook, setUndoCue, useBoard, useMeasure } from "./board-state.js";
 import { QuickAiOverlay } from "./board-quick-ai.js";
 import { html } from "./controls.js";
 import { Icon } from "./icons.js";
@@ -1687,7 +1687,59 @@ export function BoardCanvas() {
       loadedSoon = setTimeout(() => (invalidateWorldCache(), notify()), 50);
     };
     el.addEventListener("load", loaded, true);
+    // Notify the user with a quiet off-screen cue if undo/redo changed layers outside the viewport.
+    let historyCheckRaf = 0;
+    setHistoryStepHook(({ kind, label, ids }) => {
+      cancelAnimationFrame(historyCheckRaf);
+      if (!ids?.length) return setUndoCue(null);
+      historyCheckRaf = requestAnimationFrame(() => {
+        historyCheckRaf = 0;
+        const board = B.board;
+        const c = refreshCanvasRect();
+        if (!board || !c || !c.width || !c.height) return;
+        const curPage = currentPage();
+        if (!curPage) return;
+        const pageOfNode = (nid) => {
+          const rid = rootOf(board, nid);
+          return board.pages.find((p) => p.children.includes(rid)) ?? null;
+        };
+        const onCur = [];
+        let otherPage = null;
+        const onOther = [];
+        for (const nid of ids) {
+          if (!board.nodes[nid]) continue;
+          const pg = pageOfNode(nid);
+          if (!pg) continue;
+          if (pg.id === curPage.id) onCur.push(nid);
+          else {
+            otherPage ??= pg;
+            if (pg.id === otherPage.id) onOther.push(nid);
+          }
+        }
+        if (onCur.length) {
+          const visible = onCur.some((nid) => {
+            let r = screenBox(nid);
+            if (!r) {
+              const rb = rootBoxOf(board, rootOf(board, nid));
+              if (rb) r = { x: rb.x * B.view.z + B.view.x, y: rb.y * B.view.z + B.view.y, width: rb.width * B.view.z, height: rb.height * B.view.z };
+            }
+            if (!r) return false;
+            const ix = Math.min(r.x + r.width, c.width) - Math.max(r.x, 0);
+            const iy = Math.min(r.y + r.height, c.height) - Math.max(r.y, 0);
+            return ix > 6 && iy > 6;
+          });
+          if (visible) setUndoCue(null);
+          else setUndoCue({ kind, label, ids: onCur, pageId: curPage.id, pageName: null, at: Date.now() });
+        } else if (otherPage && onOther.length) {
+          setUndoCue({ kind, label, ids: onOther, pageId: otherPage.id, pageName: otherPage.name, at: Date.now() });
+        } else {
+          setUndoCue(null);
+        }
+      });
+    });
     return () => {
+      cancelAnimationFrame(historyCheckRaf);
+      setHistoryStepHook(null);
       virtListener = null;
       el.removeEventListener("load", loaded, true);
       clearTimeout(loadedSoon);
@@ -2451,6 +2503,10 @@ function Overlay() {
       return r && html`<div class="bd-drop-into" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}>
         ${nm && r.width >= 36 && r.height >= 20 && b.drop.showTag !== false && html`<span class="bd-drop-tag">${nm}</span>`}
       </div>`;
+    })()}
+    ${b.dropFlash?.id && (() => {
+      const r = screenBox(b.dropFlash.id);
+      return r && html`<div key=${`df-${b.dropFlash.id}-${b.dropFlash.at}`} class="bd-drop-settled" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`;
     })()}
     ${b.drop?.willWrap?.map((wid) => {
       const r = screenBox(wid);
@@ -3981,8 +4037,10 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
           }
           if (plan.into && !node(plan.into).style.position) ops.push({ op: "set", id: plan.into, style: { position: "relative" } });
         }
-        if (ops.length && commit(ops, { label: "Duplicate" }) !== false) select(made);
-        else notify();
+        if (ops.length && commit(ops, { label: "Duplicate" }) !== false) {
+          select(made);
+          if (plan.into && ids.some((id) => (base.nodes[id]?.parent ?? null) !== plan.into)) flashDrop(plan.into);
+        } else notify();
         return;
       }
       if (plan.kind === "shift") ops.push(...plan.ops);
@@ -4037,8 +4095,9 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
         }
         if (plan.into && !node(plan.into).style.position) ops.push({ op: "set", id: plan.into, style: { position: "relative" } });
       }
-      if (ops.length) commit(ops, { label: "Move" });
-      else notify();
+      if (ops.length && commit(ops, { label: "Move" }) !== false) {
+        if (plan.into && ids.some((id) => (base.nodes[id]?.parent ?? null) !== plan.into)) flashDrop(plan.into);
+      } else notify();
     },
   });
 }

@@ -6,6 +6,7 @@ import { Dropdown, Popover, Seg, html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { Avatar, TeamMark } from "./avatars.js";
 import { ContextMenu } from "./menu.js";
+import { TooltipHost } from "./tooltip.js";
 import { BoardApp, boardCommand, importToBoard, pickImages } from "./board.js";
 import { bset, closeBoard, newBoard, openBoard, restoreTabs, saved as boardSaved } from "./board-state.js";
 import { TabBar } from "./tabs.js";
@@ -496,12 +497,14 @@ function App() {
     if (!s.cloud.signedIn || (s.gate !== false && !onboarded(s.cloud.user)))
       return html`<${Gate} />
         ${Modal && html`<${Modal} key=${s.modal.kind} />`}
+        <${TooltipHost} />
         <${Toasts} />`;
   }
   return html`${s.boardId ? html`<${BoardApp} key=${s.boardId} />` : html`<${Home} />`}
     ${Modal && html`<${Modal} key=${s.modal.kind} />`}
     ${s.dropping && !s.boardId && html`<div class="drop-veil"><div><${Icon} n="upload" s=${22} /><b>Drop to start a board with these</b></div></div>`}
     <${ContextMenu} />
+    <${TooltipHost} />
     <${Toasts} />`;
 }
 

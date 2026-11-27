@@ -86,6 +86,10 @@ export const B = {
   nudging: false,
   /** Active on-canvas selection AI prompt ({ ids, anchor }) or null. */
   aiPrompt: null,
+  /** Brief drop-settle confirmation highlight on a frame receiving reparented layers ({ id, at }). */
+  dropFlash: null,
+  /** Contextual cue when undo/redo modifies layers currently off-screen ({ kind, label, ids, pageId, pageName, at }). */
+  undoCue: null,
 };
 
 // Each component that draws from the board, and the keys of B it doesn't draw from (null: it
@@ -121,7 +125,47 @@ export function bset(patch) {
  * What (nearly) only the canvas draws from, changing many times a second as the pointer moves:
  * keys of B, and "words", the words picked in a text being typed in (for the inspector).
  */
-export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt"];
+export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt"];
+
+let dropFlashTimer = 0;
+/** Flash a brief ~240ms settle confirmation on a container frame that just received dropped layers. */
+export function flashDrop(id) {
+  if (!id || !B.board?.nodes[id]) return;
+  clearTimeout(dropFlashTimer);
+  B.dropFlash = { id, at: Date.now() };
+  notify(["dropFlash"]);
+  dropFlashTimer = setTimeout(() => {
+    dropFlashTimer = 0;
+    if (B.dropFlash) {
+      B.dropFlash = null;
+      notify(["dropFlash"]);
+    }
+  }, 260);
+}
+
+let undoCueTimer = 0;
+/** Show or clear a transient off-screen undo/redo cue pill with a Jump action. */
+export function setUndoCue(cue) {
+  clearTimeout(undoCueTimer);
+  undoCueTimer = 0;
+  B.undoCue = cue || null;
+  notify(["undoCue"]);
+  if (cue) {
+    undoCueTimer = setTimeout(() => {
+      undoCueTimer = 0;
+      if (B.undoCue === cue) {
+        B.undoCue = null;
+        notify(["undoCue"]);
+      }
+    }, 3800);
+  }
+}
+
+let historyStepHook = null;
+/** Register a canvas-level observer invoked after undo/redo steps with affected node IDs. */
+export function setHistoryStepHook(fn) {
+  historyStepHook = fn;
+}
 
 let nudgeHideTimer = 0;
 /** Briefly fade selection bounds & handles while arrow-key nudging (Figma-style pixel alignment). */
@@ -253,6 +297,7 @@ export function commit(ops, { key = null, label } = {}) {
   lastAt = now;
   B.future = [];
   B.board = res.board;
+  if (B.undoCue) setUndoCue(null);
   keepSelection();
   notify();
   // A run of changes to one thing (a number scrubbed, a colour dragged) is saved a few times a
@@ -292,6 +337,18 @@ export function undo() {
 export function redo() {
   step(B.future, B.past, "ops", "inverse");
 }
+function collectOpNodeIds(ops) {
+  const ids = new Set();
+  for (const op of ops ?? []) {
+    if (!op || typeof op !== "object") continue;
+    if (typeof op.id === "string") ids.add(op.id);
+    if (Array.isArray(op.ids)) for (const x of op.ids) if (typeof x === "string") ids.add(x);
+    if (op.nodes && typeof op.nodes === "object") for (const k of Object.keys(op.nodes)) ids.add(k);
+    if (typeof op.parent === "string") ids.add(op.parent);
+  }
+  return [...ids];
+}
+
 function step(from, to, use, other) {
   while (from.length) {
     const entry = from.pop();
@@ -308,13 +365,16 @@ function step(from, to, use, other) {
       return;
     }
     try {
-      const res = applyOps(B.board, entry[use]);
+      const opsToApply = entry[use];
+      const res = applyOps(B.board, opsToApply);
       B.board = res.board;
       to.push(entry);
       lastKey = null;
       keepSelection();
       notify();
-      send(entry[use]);
+      send(opsToApply);
+      const affected = collectOpNodeIds(opsToApply).filter((id) => B.board.nodes[id]);
+      historyStepHook?.({ kind: use === "inverse" ? "undo" : "redo", label: entry.label || "edit", ids: affected });
     } catch (e) {
       // The layers it was about have gone (an agent deleted them): that step can't be undone.
       if (e instanceof OpError) {
