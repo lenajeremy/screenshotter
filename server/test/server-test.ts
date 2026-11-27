@@ -19,7 +19,7 @@ const { startServer } = await import("../src/app.js");
 const { readConfig } = await import("../src/config.js");
 const { outbox } = await import("../src/mail.js");
 const { MAC_CLIENT_ID } = await import("../src/auth.js");
-const { setUserPlan } = await import("../src/entitlements.js");
+const { setUserPlan, setTeamPlan } = await import("../src/entitlements.js");
 
 let failed = 0;
 const check = (ok: unknown, what: string) => {
@@ -105,7 +105,9 @@ const mockPort = (mockUpstream.address() as net.AddressInfo).port;
 const mockBase = `http://127.0.0.1:${mockPort}`;
 
 const port = await freePort();
-const env = {
+const env: Record<string, string> = {
+  // Plans enforced: the checks below are of who can do what on each plan. The preview is checked at the end.
+  PLANS: "enforce",
   DATABASE_URL: dbUrl,
   PORT: String(port),
   BASE_URL: `http://localhost:${port}`,
@@ -187,6 +189,13 @@ const accept = await call("/api/auth/organization/accept-invitation", { body: { 
 const meB = await call("/api/me", { token: bob });
 check(accept.status === 200 && meB.json.teams.some((t: any) => t.id === teamId && t.role === "member"), "Bob joins: the team is his too, as a member");
 const carol = await signIn("carol@example.com");
+
+// Plans enforced: a team without a Team plan can't start boards, and says so in the app's /api/me.
+const noPlan = await call(`/api/teams/${teamId}/boards`, { body: { name: "Not yet" }, token: alice });
+const meNoPlan = await call("/api/me", { token: alice });
+check(noPlan.status === 402 && meNoPlan.json.plans?.mode === "enforce" && meNoPlan.json.teams?.find((t: any) => t.id === teamId)?.plan?.active === false, `once plans are enforced, a team without Team can't start boards (${noPlan.status}), and the app is told it has no plan`);
+await setTeamPlan(server.pool, teamId, { seats: 5 });
+check((await call("/api/me", { token: alice })).json.teams?.find((t: any) => t.id === teamId)?.plan?.active === true, "with a Team plan, it has Team");
 
 // Team boards.
 const made = await call(`/api/teams/${teamId}/boards`, { body: { name: "Landing page" }, token: alice });
@@ -609,6 +618,35 @@ check(
     anonMeta.json.viewer === null,
   "GET /api/boards/:id returns viewer identity, LOD list, and anonymous viewer=null cleanly",
 );
+
+// The preview: every account has Pro and every team has Team; a team started now is the preview's.
+await server.close();
+server = await startServer(readConfig({ ...env, PLANS: "preview" }));
+const erin = await signIn("erin@example.com");
+const meCarol = await call("/api/me", { token: erin });
+check(meCarol.json.plans?.mode === "preview" && meCarol.json.effectivePlan === "pro" && meCarol.json.plan === "free", `in the preview, a free account has Pro (${meCarol.json.effectivePlan}), its own plan still Free`);
+const pteam = await call("/api/auth/organization/create", { body: { name: "Preview team", slug: "preview-team" }, token: erin });
+const pteamId = pteam.json.id;
+const pboard = await call(`/api/teams/${pteamId}/boards`, { body: { name: "Tried in the preview" }, token: erin });
+const marked = await server.pool.query(`select source from team_plans where team_id = $1`, [pteamId]);
+check(pteam.status === 200 && pboard.status === 201 && marked.rows[0]?.source === "preview", "in the preview, anyone can start a team, it's marked as the preview's, and it starts boards");
+// Enforced with a grace date: the preview's teams keep Team until then.
+await server.close();
+const graceUntil = new Date(Date.now() + 7 * 864e5);
+server = await startServer(readConfig({ ...env, PLANS: "enforce", PLANS_GRACE_UNTIL: graceUntil.toISOString() }));
+const inGrace = await call(`/api/boards/${pboard.json.id}`, { token: erin });
+const meGrace = await call("/api/me", { token: erin });
+check(inGrace.json.access?.canEdit === true && meGrace.json.teams?.find((t: any) => t.id === pteamId)?.plan?.endsAt?.slice(0, 10) === graceUntil.toISOString().slice(0, 10) && meGrace.json.effectivePlan === "team", "enforced with a grace date: the preview's team keeps Team until then, and the app is told when it ends");
+// Enforced, the grace over: the preview's team has its boards to look at, not to change; Erin is Free again.
+await server.close();
+server = await startServer(readConfig({ ...env, PLANS: "enforce" }));
+const lapsed = await call(`/api/boards/${pboard.json.id}`, { token: erin });
+const meLapsed = await call("/api/me", { token: erin });
+check(lapsed.status === 200 && lapsed.json.access?.canEdit === false && lapsed.json.access?.upgradeRequiredForEdit === true && meLapsed.json.effectivePlan === "free", `the grace over, the preview's team's boards are there to look at, not to change (${JSON.stringify(lapsed.json.access)}), and Erin is Free`);
+const ended = new Date(Date.now() - 864e5);
+const erinId = meCarol.json.user.id;
+await setUserPlan(server.pool, erinId, "pro", { endsAt: ended });
+check((await call("/api/me", { token: erin })).json.effectivePlan === "free", "a Pro plan that has ended counts as Free");
 
 await server.close();
 mockUpstream.close();

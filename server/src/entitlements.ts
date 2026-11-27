@@ -14,6 +14,32 @@ import type { Board } from "./shared/core.js";
 
 export type UserPlan = "free" | "pro";
 export type EffectivePlan = "free" | "pro" | "team";
+export type PlansMode = "preview" | "enforce";
+
+/**
+ * The plans' phase (see Config.plans): in "preview" everyone signed in has Pro and every team has
+ * Team; in "enforce" the plans in the database decide. Set once as the server starts.
+ */
+let plans: { mode: PlansMode; graceUntil?: Date } = { mode: "preview" };
+export function configurePlans(p: { mode: PlansMode; graceUntil?: Date }) {
+  plans = { ...p };
+}
+export const plansPhase = () => ({ mode: plans.mode, graceUntil: plans.graceUntil ? plans.graceUntil.toISOString() : null });
+
+interface PlanRow {
+  source: string;
+  ends_at: Date | string | null;
+}
+/**
+ * Whether a plan counts now. A team's plan from the preview counts while the preview lasts, and once
+ * plans are enforced, until the grace date if there is one; any other plan until it ends.
+ */
+function planActive(row: PlanRow | undefined): boolean {
+  if (!row) return false;
+  const now = Date.now();
+  if (row.source === "preview") return plans.mode === "preview" || Boolean(plans.graceUntil && plans.graceUntil.getTime() > now);
+  return !row.ends_at || new Date(row.ends_at).getTime() > now;
+}
 
 export class AccessError extends Error {
   constructor(
@@ -64,18 +90,71 @@ export interface BoardAccess {
   share: BoardShareSettings;
 }
 
+/** An account's own plan as the database has it: Pro only while it hasn't ended. */
 export async function getUserPlan(pool: pg.Pool, userId: string): Promise<UserPlan> {
-  const r = await pool.query(`select plan from user_plans where user_id = $1 limit 1`, [userId]);
-  return r.rows[0]?.plan === "pro" ? "pro" : "free";
+  const r = await pool.query(`select plan, source, ends_at from user_plans where user_id = $1 limit 1`, [userId]);
+  const row = r.rows[0];
+  return row?.plan === "pro" && planActive(row) ? "pro" : "free";
 }
 
-export async function setUserPlan(pool: pg.Pool, userId: string, plan: UserPlan): Promise<UserPlan> {
+/** An account's own plan with where it came from and when it ends, for the app to show. */
+export async function userPlanDetails(pool: pg.Pool, userId: string): Promise<{ plan: UserPlan; source: string | null; endsAt: string | null }> {
+  const r = await pool.query(`select plan, source, ends_at from user_plans where user_id = $1 limit 1`, [userId]);
+  const row = r.rows[0];
+  const active = row?.plan === "pro" && planActive(row);
+  return { plan: active ? "pro" : "free", source: row?.source ?? null, endsAt: row?.ends_at ? new Date(row.ends_at).toISOString() : null };
+}
+
+export async function setUserPlan(pool: pg.Pool, userId: string, plan: UserPlan, opts: { source?: string; endsAt?: Date | null } = {}): Promise<UserPlan> {
   await pool.query(
-    `insert into user_plans (user_id, plan, updated_at) values ($1, $2, now())
-     on conflict (user_id) do update set plan = excluded.plan, updated_at = now()`,
-    [userId, plan],
+    `insert into user_plans (user_id, plan, source, ends_at, updated_at) values ($1, $2, $3, $4, now())
+     on conflict (user_id) do update set plan = excluded.plan, source = excluded.source, ends_at = excluded.ends_at, updated_at = now()`,
+    [userId, plan, opts.source ?? "manual", opts.endsAt ?? null],
   );
   return plan;
+}
+
+/** A team's plan (Team, with seats, where it came from, when it ends). */
+export async function setTeamPlan(pool: pg.Pool, teamId: string, opts: { seats?: number | null; source?: string; endsAt?: Date | null } = {}) {
+  await pool.query(
+    `insert into team_plans (team_id, plan, seats, source, ends_at, updated_at) values ($1, 'team', $2, $3, $4, now())
+     on conflict (team_id) do update set seats = excluded.seats, source = excluded.source, ends_at = excluded.ends_at, updated_at = now()`,
+    [teamId, opts.seats ?? null, opts.source ?? "manual", opts.endsAt ?? null],
+  );
+}
+
+/** Whether a team has Team now: always in the preview; once enforced, only with a plan that counts. */
+export async function teamPlanActive(pool: pg.Pool, teamId: string): Promise<boolean> {
+  if (plans.mode === "preview") return true;
+  const r = await pool.query(`select source, ends_at from team_plans where team_id = $1 limit 1`, [teamId]);
+  return planActive(r.rows[0]);
+}
+
+/** Each of a person's teams: whether it has Team now, where its plan came from and when it ends. */
+export async function teamPlanDetails(pool: pg.Pool, userId: string): Promise<Array<{ teamId: string; active: boolean; source: string | null; endsAt: string | null }>> {
+  const r = await pool.query(
+    `select m."organizationId" as team_id, tp.source, tp.ends_at
+     from member m left join team_plans tp on tp.team_id = m."organizationId" where m."userId" = $1`,
+    [userId],
+  );
+  return r.rows.map((row) => ({
+    teamId: row.team_id,
+    active: plans.mode === "preview" || planActive(row.source ? row : undefined),
+    source: row.source ?? null,
+    endsAt: row.source === "preview" && plans.mode === "enforce" ? (plans.graceUntil?.toISOString() ?? null) : row.ends_at ? new Date(row.ends_at).toISOString() : null,
+  }));
+}
+
+/** While the preview lasts, a team started now is marked as one of the preview's (for its grace later). */
+export async function notePreviewTeam(pool: pg.Pool, teamId: string) {
+  if (plans.mode !== "preview") return;
+  await pool.query(`insert into team_plans (team_id, plan, source) values ($1, 'team', 'preview') on conflict do nothing`, [teamId]);
+}
+
+/** In the preview, teams started before plans were kept are marked as the preview's too. */
+export async function markPreviewTeams(pool: pg.Pool) {
+  if (plans.mode !== "preview") return;
+  await pool.query(`insert into team_plans (team_id, plan, source) select o.id, 'team', 'preview' from organization o where not exists (select 1 from team_plans tp where tp.team_id = o.id)`);
 }
 
 export async function hasTeamMembership(pool: pg.Pool, userId: string): Promise<boolean> {
@@ -83,8 +162,20 @@ export async function hasTeamMembership(pool: pg.Pool, userId: string): Promise<
   return r.rows.length > 0;
 }
 
+/** Whether a person is in a team that has Team now. */
+export async function hasPaidTeamMembership(pool: pg.Pool, userId: string): Promise<boolean> {
+  if (plans.mode === "preview") return await hasTeamMembership(pool, userId);
+  const r = await pool.query(
+    `select tp.source, tp.ends_at from member m join team_plans tp on tp.team_id = m."organizationId" where m."userId" = $1`,
+    [userId],
+  );
+  return r.rows.some((row) => planActive(row));
+}
+
+/** What a person has: Team (in a team that has it), else their own plan; everyone has Pro in the preview. */
 export async function effectivePlan(pool: pg.Pool, userId: string): Promise<EffectivePlan> {
-  if (await hasTeamMembership(pool, userId)) return "team";
+  if (await hasPaidTeamMembership(pool, userId)) return "team";
+  if (plans.mode === "preview") return "pro";
   return await getUserPlan(pool, userId);
 }
 
@@ -94,7 +185,7 @@ export async function hasPaidAccess(pool: pg.Pool, userId: string): Promise<bool
 }
 
 export async function boardOwnerHasPaid(pool: pg.Pool, board: Pick<BoardRow, "team_id" | "owner_id">): Promise<boolean> {
-  if (board.team_id) return true;
+  if (board.team_id) return await teamPlanActive(pool, board.team_id);
   if (!board.owner_id) return false;
   return await hasPaidAccess(pool, board.owner_id);
 }
@@ -150,7 +241,8 @@ export async function accessForBoard(pool: pg.Pool, userId: string | null, board
 
   // Team board
   if (board.team_id) {
-    const ownerHasPro = true;
+    // A team without Team (once plans are enforced) keeps its boards to look at, not to change.
+    const ownerHasPro = await teamPlanActive(pool, board.team_id);
     const share = shareSettingsOf(board, ownerHasPro);
     if (userId) {
       const teamRole = await roleIn(pool, userId, board.team_id);
@@ -160,16 +252,16 @@ export async function accessForBoard(pool: pg.Pool, userId: string | null, board
           board,
           role,
           ownerHasPro,
-          canEdit: true,
+          canEdit: ownerHasPro,
           canAdmin: role === "owner" || role === "admin",
           canManageShare: true,
-          canComment: true,
+          canComment: ownerHasPro,
           canInspect: true,
           canExport: true,
           canSeeLiveCursors: true,
-          canSeeAllVersions: true,
+          canSeeAllVersions: ownerHasPro,
           canSeePublishedVersions: true,
-          upgradeRequiredForEdit: false,
+          upgradeRequiredForEdit: !ownerHasPro,
           share,
         };
       }

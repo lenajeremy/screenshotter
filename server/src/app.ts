@@ -3,6 +3,7 @@
  * boards (/api), synced comments (/api/boards/:id/comments), AI image generation (/api/images),
  * live WebSocket sync (/live), and browser pages (/signin, /device, /invite).
  */
+import { configurePlans, markPreviewTeams } from "./entitlements.js";
 import type http from "node:http";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
@@ -19,6 +20,10 @@ export async function startServer(config: Config) {
   const pool = makePool(config.databaseUrl);
   const auth = makeAuth(config, pool);
   await migrate(auth, pool);
+  // Plans: everything unlocked while testing, or as each plan says (see Config.plans).
+  configurePlans(config.plans);
+  await markPreviewTeams(pool);
+  console.log(`[plans] ${config.plans.mode === "preview" ? "preview: every account has Pro, every team has Team" : `enforced${config.plans.graceUntil ? `; teams from the preview keep Team until ${config.plans.graceUntil.toISOString().slice(0, 10)}` : ""}`}`);
 
   const app = new Hono();
   const live: { now?: ReturnType<typeof attachLive> } = {};

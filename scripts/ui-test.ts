@@ -1845,7 +1845,7 @@ const CHECKS: Record<string, Check> = {
     await page.locator(".set-nav button", { hasText: "Shortcuts" }).click();
     const b = await size();
     await page.locator(".set-nav button", { hasText: "Plan" }).click();
-    await page.locator(".set-row button", { hasText: "See the Team plan" }).click();
+    await page.locator(".set-row button", { hasText: /^(See Team plan|Upgrade)$/ }).first().click();
     await page.waitForSelector(".plan-sheet");
     const total = async () => (await page.waitForTimeout(350), S(page, () => document.querySelector(".plan-total")?.textContent ?? ""));
     const yearly = await total();
@@ -1855,7 +1855,7 @@ const CHECKS: Record<string, Check> = {
     await page.keyboard.press("Escape");
     await page.waitForTimeout(200);
     const closed = await S(page, () => !document.querySelector(".plan-sheet"));
-    return a === b && yearly === "$576.00" && monthly === "$80.00" && closed ? "ok" : `sheet ${a} then ${b}, yearly for 3: ${yearly}, monthly for 4: ${monthly}, Esc closes: ${closed}`;
+    return a === b && yearly === "$720.00" && monthly === "$96.00" && closed ? "ok" : `sheet ${a} then ${b}, yearly for 3: ${yearly}, monthly for 4: ${monthly}, Esc closes: ${closed}`;
   },
   async "the theme: picked in Settings, there from the first frame after a reload, and System follows the Mac"(page) {
     await S(page, async () => (await import("/ui/store.js" as string)).set({ modal: { kind: "settings" } }));
@@ -2312,6 +2312,28 @@ const CHECKS: Record<string, Check> = {
       return { before, now, saved: Boolean(saved?.ui?.touched?.[key]) };
     });
     return !r.before && r.now && r.saved ? "ok" : JSON.stringify(r);
+  },
+  async "Settings › Plan: the preview's note while everything is unlocked, then each team's plan once plans are enforced"(page) {
+    const show = async (cloud: unknown) => {
+      await S(page, async (cloud: unknown) => {
+        const st = await import("/ui/store.js" as string);
+        st.set({ cloud, modal: null });
+        await new Promise((ok) => setTimeout(ok, 50));
+        st.set({ modal: { kind: "settings", tab: "plan" } });
+      }, cloud);
+      await page.waitForTimeout(400);
+      return S(page, () => document.querySelector(".set-body, .settings, .sheet")?.textContent ?? "");
+    };
+    const user = { id: "u1", email: "maya@example.com", name: "Maya" };
+    const was = await S(page, async () => (await import("/ui/store.js" as string)).S.cloud);
+    const preview = await show({ loaded: true, signedIn: true, serverUrl: "", user: { ...user, plan: "free", effectivePlan: "pro", plans: { mode: "preview", graceUntil: null, personal: { plan: "free", source: null, endsAt: null } } }, teams: [{ id: "t1", name: "Northwind", slug: "northwind", role: "owner", plan: { active: true, source: "preview", endsAt: null } }] });
+    await picture(page, "settings-plan-preview");
+    const enforced = await show({ loaded: true, signedIn: true, serverUrl: "", user: { ...user, plan: "pro", effectivePlan: "pro", plans: { mode: "enforce", graceUntil: null, personal: { plan: "pro", source: "manual", endsAt: "2027-01-31T00:00:00.000Z" } } }, teams: [{ id: "t1", name: "Northwind", slug: "northwind", role: "owner", plan: { active: false, source: "preview", endsAt: null } }, { id: "t2", name: "Acme", slug: "acme", role: "member", plan: { active: true, source: "manual", endsAt: null } }] });
+    await picture(page, "settings-plan-enforced");
+    await S(page, async (was: unknown) => (await import("/ui/store.js" as string)).set({ cloud: was, modal: null }), was);
+    const ok1 = /Everything is unlocked/.test(preview) && /Pro/.test(preview);
+    const ok2 = !/Everything is unlocked/.test(enforced) && /Pro until/.test(enforced) && /No plan: its boards can be looked at, not changed/.test(enforced) && /Get Team/.test(enforced);
+    return ok1 && ok2 ? "ok" : `preview: ${ok1}; enforced: ${ok2} (${enforced.slice(0, 300)})`;
   },
   async "the welcome board walks through the app card by card, over real screenshots, with agents' sticky notes on it"(page) {
     const made = await S(page, async () => (await import("/ui/store.js" as string)).api("/api/board/welcome", {}));

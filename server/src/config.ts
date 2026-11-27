@@ -24,6 +24,13 @@ export interface Config {
     geminiModel?: string;
   };
   production: boolean;
+  /**
+   * Plans. "preview" (PLANS=preview, the default while Glassine is being tested): every signed-in
+   * account has Pro, teams are free to start and every team has Team. "enforce" (PLANS=enforce):
+   * each account and team has what its plan in the database says. PLANS_GRACE_UNTIL (a date):
+   * once enforced, teams started during the preview keep Team until then.
+   */
+  plans: { mode: "preview" | "enforce"; graceUntil?: Date };
 }
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -40,7 +47,12 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     env.GOOGLE_API_KEY?.trim() ||
     env.GOOGLE_GENERATIVE_AI_API_KEY?.trim() ||
     undefined;
+  const mode = (env.PLANS || "preview").trim().toLowerCase();
+  if (mode !== "preview" && mode !== "enforce") throw new Error(`PLANS must be "preview" or "enforce", not "${env.PLANS}".`);
+  const grace = env.PLANS_GRACE_UNTIL?.trim() ? new Date(env.PLANS_GRACE_UNTIL.trim()) : undefined;
+  if (grace && Number.isNaN(grace.getTime())) throw new Error(`PLANS_GRACE_UNTIL isn't a date: "${env.PLANS_GRACE_UNTIL}".`);
   return {
+    plans: { mode, ...(grace ? { graceUntil: grace } : {}) },
     port,
     baseUrl,
     databaseUrl,

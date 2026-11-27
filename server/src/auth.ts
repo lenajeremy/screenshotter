@@ -9,6 +9,7 @@ import { bearer, deviceAuthorization, emailOTP, organization } from "better-auth
 import type { Pool } from "pg";
 import type { Config } from "./config.js";
 import { letter, mailer } from "./mail.js";
+import { notePreviewTeam } from "./entitlements.js";
 
 export const APP_NAME = process.env.APP_NAME || "Glassine";
 /** The Mac app's client id in the device sign-in. */
@@ -47,6 +48,12 @@ export function makeAuth(config: Config, pool: Pool) {
         allowUserToCreateOrganization: true,
         creatorRole: "owner",
         invitationExpiresIn: 60 * 60 * 24 * 7,
+        // A team started while everything is unlocked for testing is marked as the preview's.
+        organizationHooks: {
+          afterCreateOrganization: async ({ organization }) => {
+            await notePreviewTeam(pool, organization.id).catch((e) => console.error("[plans] couldn't mark a preview team:", (e as Error).message));
+          },
+        },
         async sendInvitationEmail(data) {
           const url = `${config.baseUrl}/invite/${encodeURIComponent(data.id)}`;
           const who = data.inviter.user.name || data.inviter.user.email;

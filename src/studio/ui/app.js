@@ -262,7 +262,10 @@ function Settings() {
   }, [s.cloud?.serverUrl]);
   const user = s.cloud?.signedIn ? s.cloud.user : null;
   const teams = s.cloud?.teams ?? [];
-  const planId = s.cloud?.entitlements?.effectivePlan || (teams.length ? "team" : "free");
+  // What the account has (the server works it out: its own plan, its teams', or the preview's Pro).
+  const planId = user?.effectivePlan || s.cloud?.entitlements?.effectivePlan || (teams.length ? "team" : "free");
+  const phase = user?.plans;
+  const day = (iso) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
   const planLabel = planId === "team" ? "Team" : planId === "pro" ? "Pro" : "Free";
   const saveName = async (e) => {
     const name = e.target.value.trim();
@@ -387,11 +390,25 @@ function Settings() {
             ].map(([a, b]) => html`<span>${a}</span><span class="kbd">${b}</span>`)}
           </div></section>`}
           ${tab === "plan" &&
-          html`<section class="card set-sec"><h4>Your plan</h4>
+          html`${phase?.mode === "preview" &&
+            html`<section class="card set-sec set-preview"><h4>Preview</h4>
+              <p class="set-note">Everything is unlocked while ${s.opts?.appName ?? "Glassine"} is being tested: you have Pro, and every team you're in has Team. Nothing is charged.</p>
+            </section>`}
+            <section class="card set-sec"><h4>Your plan</h4>
               <${SetRow} label=${planLabel} hint=${planId === "team" ? "Shared team workspaces, live multiplayer, comments, inspect and export" : planId === "pro" ? "Pro links with comments, inspect, export, published versions and co-editing" : "Unlimited boards, agents, imports, exports and view-only share links"}>
                 ${planId === "team" ? html`<span class="set-tag">${teams.length} team${teams.length === 1 ? "" : "s"}</span>` : html`<button class="btn primary sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>${planId === "pro" ? "See Team plan" : "Upgrade"}</button>`}
               <//>
             </section>
+            ${phase?.mode !== "preview" && phase?.personal?.plan === "pro" && phase.personal.endsAt && html`<p class="set-note">Pro until ${day(phase.personal.endsAt)}.</p>`}
+            ${teams.length > 0 &&
+            html`<section class="card set-sec"><h4>Your teams</h4>
+              ${teams.map(
+                (t) => html`<${SetRow} key=${t.id} label=${t.name}
+                  hint=${phase?.mode === "preview" ? "Team, while everything is unlocked for testing" : t.plan?.active ? (t.plan.endsAt ? `Team until ${day(t.plan.endsAt)}${t.plan.source === "preview" ? ", kept from the preview" : ""}` : "Team") : "No plan: its boards can be looked at, not changed"}>
+                  ${phase?.mode !== "preview" && !t.plan?.active ? html`<button class="btn sm" onClick=${() => set({ modal: { kind: "upgrade", plan: "team" } })}>Get Team</button>` : html`<span class="set-tag">Team</span>`}
+                <//>`,
+              )}
+            </section>`}
             <section class="card set-sec"><h4>Plans</h4>
               <${SetRow} label="Pro" hint="Billed yearly ($18 monthly)"><span class="set-price"><b>$15</b> / month</span><//>
               <${SetRow} label="Team" hint="Billed yearly ($24 monthly)"><span class="set-price"><b>$20</b> / seat / month</span><//>

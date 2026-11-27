@@ -14,10 +14,23 @@ export function makePool(url: string): pg.Pool {
 }
 
 const OWN = `
+-- Plans have a source ('preview' for teams started while everything was unlocked for testing,
+-- 'manual', later 'stripe') and an end (null: they don't end).
 -- Personal plan per account ('free' | 'pro'). Team memberships confer Team entitlements separately.
 create table if not exists user_plans (
   user_id text primary key references "user"(id) on delete cascade,
   plan text not null default 'free',
+  updated_at timestamptz not null default now()
+);
+alter table user_plans add column if not exists source text not null default 'manual';
+alter table user_plans add column if not exists ends_at timestamptz;
+create table if not exists team_plans (
+  team_id text primary key references organization(id) on delete cascade,
+  plan text not null default 'team',
+  seats integer,
+  source text not null default 'manual',
+  ends_at timestamptz,
+  created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 

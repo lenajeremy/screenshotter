@@ -22,6 +22,8 @@ export interface CloudUser {
   image?: string | null;
   plan?: "free" | "pro";
   effectivePlan?: "free" | "pro" | "team";
+  /** The plans' phase ("preview": everything unlocked for testing) and the account's own plan. */
+  plans?: { mode: "preview" | "enforce"; graceUntil: string | null; personal?: { plan: "free" | "pro"; source: string | null; endsAt: string | null } };
 }
 
 export interface CloudTeam {
@@ -29,6 +31,8 @@ export interface CloudTeam {
   name: string;
   slug: string;
   role: string;
+  /** Whether the team has Team now, where its plan came from and when it ends. */
+  plan?: { active: boolean; source: string | null; endsAt: string | null };
 }
 
 export interface BoardShareSettings {
@@ -488,11 +492,12 @@ export async function getAccount(): Promise<AccountInfo> {
   const tok = authToken();
   if (!tok) return { signedIn: false, serverUrl: base, teams: [] };
   try {
-    const me = await cloudFetch<{ user: CloudUser; plan?: "free" | "pro"; effectivePlan?: "free" | "pro" | "team"; teams: CloudTeam[] }>("/api/me");
+    const me = await cloudFetch<{ user: CloudUser; plan?: "free" | "pro"; effectivePlan?: "free" | "pro" | "team"; plans?: CloudUser["plans"]; teams: CloudTeam[] }>("/api/me");
     const user: CloudUser = {
       ...me.user,
       ...(me.plan ? { plan: me.plan } : {}),
       ...(me.effectivePlan ? { effectivePlan: me.effectivePlan } : {}),
+      ...(me.plans ? { plans: me.plans } : {}),
     };
     const cur = readStored();
     writeStored({ ...cur, serverUrl: base, user, teams: me.teams });

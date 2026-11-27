@@ -19,6 +19,10 @@ import {
   claimPendingCollaboratorInvites,
   effectivePlan,
   getUserPlan,
+  plansPhase,
+  teamPlanActive,
+  teamPlanDetails,
+  userPlanDetails,
   hasPaidAccess,
   loadBoardRow,
   shareSettingsOf,
@@ -143,7 +147,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
   app.get("/me", async (c) => {
     const u = requireUser(c);
     await claimPendingCollaboratorInvites(pool, u.id, u.email);
-    const [teams, personalPlan, plan] = await Promise.all([
+    const [teams, personalPlan, plan, own, teamPlans] = await Promise.all([
       pool.query(
         `select o.id, o.name, o.slug, m.role,
                 (select count(*)::int from member m2 where m2."organizationId" = o.id) as "memberCount"
@@ -153,12 +157,17 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
       ),
       getUserPlan(pool, u.id),
       effectivePlan(pool, u.id),
+      userPlanDetails(pool, u.id),
+      teamPlanDetails(pool, u.id),
     ]);
+    const teamPlan = new Map(teamPlans.map((t) => [t.teamId, t]));
     return c.json({
       user: { ...u, plan: personalPlan, effectivePlan: plan },
       plan: personalPlan,
       effectivePlan: plan,
-      teams: teams.rows,
+      // What the app shows in Settings: the phase, the account's own plan, and each team's.
+      plans: { ...plansPhase(), personal: own },
+      teams: teams.rows.map((t: { id: string }) => ({ ...t, plan: teamPlan.get(t.id) ?? { active: false, source: null, endsAt: null } })),
     });
   });
 
@@ -362,6 +371,8 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
     const u = requireUser(c);
     const team = c.req.param("team");
     await member(u.id, team);
+    // Once plans are enforced, a team needs Team to start boards (its boards stay there to look at).
+    if (!(await teamPlanActive(pool, team))) throw new HttpError(402, "This team needs a Team plan to start boards.");
     const raw = await c.req.text();
     if (raw.length > BOARD_LIMIT) throw new HttpError(413, "That board is too big to bring in whole.");
     const body = NewBoard.safeParse(JSON.parse(raw || "{}"));

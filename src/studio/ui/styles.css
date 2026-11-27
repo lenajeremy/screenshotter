@@ -4754,3 +4754,7 @@ button[data-clicked]:focus-visible, [role="tab"][data-clicked]:focus-visible { o
 .bd-ih-pin.v {
   border-left: 1px dashed var(--guide);
 }
+
+/* Settings › Plan: what an account has, and the note while everything is unlocked for testing. */
+.set-note { margin: 4px 0 10px; font: 12.5px/1.5 var(--sans); color: var(--text-3); }
+.set-preview .set-note { padding: 10px 12px; border-radius: 9px; background: var(--lime-soft); color: var(--text-2); }
