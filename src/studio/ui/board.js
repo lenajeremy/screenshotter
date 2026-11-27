@@ -340,22 +340,24 @@ function UndoCue() {
   const verb = cue.kind === "redo" ? "Redid" : "Undid";
   const jump = () => {
     const targetIds = cue.ids.filter((id) => B.board?.nodes[id]);
+    const fitIds = (cue.jumpIds?.length ? cue.jumpIds : cue.ids).filter((id) => B.board?.nodes[id]);
+    const extraBoxes = cue.extraBoxes ?? [];
     const targetPage = cue.pageId && B.board?.pages.some((p) => p.id === cue.pageId) ? cue.pageId : null;
     setUndoCue(null);
     if (targetPage && targetPage !== B.page) {
       bset({ page: targetPage, sel: targetIds });
       requestAnimationFrame(() =>
         requestAnimationFrame(() => {
-          fit(targetIds);
+          fit(fitIds, { extraBoxes, maxZoom: 2 });
           if (targetIds[0]) setTimeout(() => flashDrop(targetIds[0]), 220);
         }),
       );
       return;
     }
-    if (targetIds.length) {
-      fit(targetIds);
-      select(targetIds, { record: false });
-      setTimeout(() => flashDrop(targetIds[0]), 220);
+    if (fitIds.length || extraBoxes.length) {
+      fit(fitIds, { extraBoxes, maxZoom: 2 });
+      if (targetIds.length) select(targetIds, { record: false });
+      if (targetIds[0]) setTimeout(() => flashDrop(targetIds[0]), 220);
     }
   };
   return html`<div class="bd-undo-cue" role="status" aria-live="polite" data-undo-cue=${cue.kind}>

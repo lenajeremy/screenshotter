@@ -2669,7 +2669,7 @@ function FramePresets() {
     const page = currentPage();
     const spot = freeSpot(B.board, page.id, w);
     const id = newId();
-    commit([{ op: "add", nodes: { [id]: { id, type: "frame", name, parent: null, style: { display: "flex", flexDirection: "column", width: `${w}px`, height: `${h}px`, backgroundColor: "#ffffff", overflow: "hidden", left: `${spot.left}px`, top: `${spot.top}px` }, children: [] } }, ids: [id], parent: null, page: page.id }], { label: "Add artboard" });
+    commit([{ op: "add", nodes: { [id]: { id, type: "frame", name, parent: null, style: { position: "relative", width: `${w}px`, height: `${h}px`, backgroundColor: "#ffffff", overflow: "hidden", left: `${spot.left}px`, top: `${spot.top}px` }, children: [] } }, ids: [id], parent: null, page: page.id }], { label: "Add artboard" });
     select(id);
     requestAnimationFrame(() => fit([id]));
   };

@@ -162,9 +162,9 @@ export function setUndoCue(cue) {
 }
 
 let historyStepHook = null;
-/** Register a canvas-level observer invoked after undo/redo steps with affected node IDs. */
-export function setHistoryStepHook(fn) {
-  historyStepHook = fn;
+/** Register a canvas-level observer invoked before/after undo/redo steps with affected node IDs. */
+export function setHistoryStepHook(hook) {
+  historyStepHook = hook;
 }
 
 let nudgeHideTimer = 0;
@@ -337,16 +337,39 @@ export function undo() {
 export function redo() {
   step(B.future, B.past, "ops", "inverse");
 }
-function collectOpNodeIds(ops) {
-  const ids = new Set();
-  for (const op of ops ?? []) {
+function analyzeHistoryOps(opsToApply, opsOpposite, boardBefore) {
+  const moveIds = new Set();
+  const addIds = new Set();
+  const setIds = new Set();
+  const parents = new Set();
+  for (const op of opsToApply ?? []) {
     if (!op || typeof op !== "object") continue;
-    if (typeof op.id === "string") ids.add(op.id);
-    if (Array.isArray(op.ids)) for (const x of op.ids) if (typeof x === "string") ids.add(x);
-    if (op.nodes && typeof op.nodes === "object") for (const k of Object.keys(op.nodes)) ids.add(k);
-    if (typeof op.parent === "string") ids.add(op.parent);
+    if (op.op === "move") {
+      if (typeof op.id === "string") {
+        moveIds.add(op.id);
+        const prevP = boardBefore?.nodes[op.id]?.parent;
+        if (prevP) parents.add(prevP);
+      }
+      if (typeof op.parent === "string") parents.add(op.parent);
+    } else if (op.op === "add") {
+      if (Array.isArray(op.ids)) for (const x of op.ids) if (typeof x === "string") addIds.add(x);
+      if (typeof op.parent === "string") parents.add(op.parent);
+    } else if (op.op === "set") {
+      if (typeof op.id === "string") setIds.add(op.id);
+    }
   }
-  return [...ids];
+  for (const op of opsOpposite ?? []) {
+    if (!op || typeof op !== "object") continue;
+    if ((op.op === "move" || op.op === "add") && typeof op.parent === "string") parents.add(op.parent);
+  }
+  const primary = moveIds.size || addIds.size ? new Set([...moveIds, ...addIds]) : setIds;
+  // Exclude primary nodes themselves from related parent context list.
+  for (const id of primary) parents.delete(id);
+  return {
+    primaryIds: [...primary],
+    relatedParentIds: [...parents],
+    hasMove: moveIds.size > 0,
+  };
 }
 
 function step(from, to, use, other) {
@@ -366,6 +389,9 @@ function step(from, to, use, other) {
     }
     try {
       const opsToApply = entry[use];
+      const opsOpposite = entry[other];
+      const info = analyzeHistoryOps(opsToApply, opsOpposite, B.board);
+      const beforeBoxes = historyStepHook?.before?.(info.primaryIds) ?? [];
       const res = applyOps(B.board, opsToApply);
       B.board = res.board;
       to.push(entry);
@@ -373,8 +399,27 @@ function step(from, to, use, other) {
       keepSelection();
       notify();
       send(opsToApply);
-      const affected = collectOpNodeIds(opsToApply).filter((id) => B.board.nodes[id]);
-      historyStepHook?.({ kind: use === "inverse" ? "undo" : "redo", label: entry.label || "edit", ids: affected });
+      const primaryIds = info.primaryIds.filter((id) => B.board.nodes[id]);
+      const parentSet = new Set(info.relatedParentIds);
+      if (info.hasMove) {
+        for (const id of primaryIds) {
+          const p = B.board.nodes[id]?.parent;
+          if (p) parentSet.add(p);
+        }
+      }
+      const relatedParentIds = [...parentSet].filter((id) => B.board.nodes[id] && !primaryIds.includes(id));
+      const sameParentIds = !info.hasMove && entry.label === "Move"
+        ? [...new Set(primaryIds.map((id) => B.board.nodes[id]?.parent).filter((p) => p && B.board.nodes[p] && !primaryIds.includes(p)))]
+        : [];
+      historyStepHook?.after?.({
+        kind: use === "inverse" ? "undo" : "redo",
+        label: entry.label || "edit",
+        primaryIds,
+        relatedParentIds,
+        sameParentIds,
+        beforeBoxes,
+        hasMove: info.hasMove || entry.label === "Move",
+      });
     } catch (e) {
       // The layers it was about have gone (an agent deleted them): that step can't be undone.
       if (e instanceof OpError) {

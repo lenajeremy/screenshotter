@@ -1172,15 +1172,18 @@ export function frameBox(box, { ms = 650, zoom, focus } = {}) {
 }
 
 /** Fit layers (default: everything on the page) in the canvas, gliding there unless `instant`. */
-export function fit(ids, { instant = false } = {}) {
+export function fit(ids, { instant = false, extraBoxes = [], maxZoom = null } = {}) {
   const c = refreshCanvasRect();
   const page = currentPage();
   if (!c || !c.width || !page) return;
   const list = ids?.length ? ids : page.children;
   if (ids?.length && virtStats.active) ensureLiveRoots(ids);
-  const boxes = list
-    .map((id) => worldBox(id) ?? (B.board?.nodes[id] ? rootBoxOf(B.board, rootOf(B.board, id)) : null))
-    .filter(Boolean);
+  const boxes = [
+    ...list
+      .map((id) => worldBox(id) ?? (B.board?.nodes[id] ? rootBoxOf(B.board, rootOf(B.board, id)) : null))
+      .filter(Boolean),
+    ...(extraBoxes ?? []).filter((b) => b && Number.isFinite(b.x) && Number.isFinite(b.y)),
+  ];
   if (!boxes.length) return setView({ x: c.width / 2 - 200, y: 120, z: 1 }, !instant);
   const minX = Math.min(...boxes.map((b) => b.x));
   const minY = Math.min(...boxes.map((b) => b.y));
@@ -1191,7 +1194,8 @@ export function fit(ids, { instant = false } = {}) {
   const foot = 82;
   // 24px above the first artboard is its name.
   const room = c.height - pad - foot - 24;
-  const z = Math.max(MIN_ZOOM, Math.min(ids?.length ? 4 : 1, (c.width - pad * 2) / Math.max(1, maxX - minX), room / Math.max(1, maxY - minY)));
+  const cap = maxZoom ?? (ids?.length ? 4 : 1);
+  const z = Math.max(MIN_ZOOM, Math.min(cap, (c.width - pad * 2) / Math.max(1, maxX - minX), room / Math.max(1, maxY - minY)));
   setView({ z, x: (c.width - (maxX - minX) * z) / 2 - minX * z, y: pad + 24 + (room - (maxY - minY) * z) / 2 - minY * z }, !instant);
 }
 
@@ -1689,53 +1693,97 @@ export function BoardCanvas() {
     el.addEventListener("load", loaded, true);
     // Notify the user with a quiet off-screen cue if undo/redo changed layers outside the viewport.
     let historyCheckRaf = 0;
-    setHistoryStepHook(({ kind, label, ids }) => {
-      cancelAnimationFrame(historyCheckRaf);
-      if (!ids?.length) return setUndoCue(null);
-      historyCheckRaf = requestAnimationFrame(() => {
-        historyCheckRaf = 0;
-        const board = B.board;
-        const c = refreshCanvasRect();
-        if (!board || !c || !c.width || !c.height) return;
-        const curPage = currentPage();
-        if (!curPage) return;
-        const pageOfNode = (nid) => {
-          const rid = rootOf(board, nid);
-          return board.pages.find((p) => p.children.includes(rid)) ?? null;
-        };
-        const onCur = [];
-        let otherPage = null;
-        const onOther = [];
-        for (const nid of ids) {
-          if (!board.nodes[nid]) continue;
-          const pg = pageOfNode(nid);
-          if (!pg) continue;
-          if (pg.id === curPage.id) onCur.push(nid);
-          else {
-            otherPage ??= pg;
-            if (pg.id === otherPage.id) onOther.push(nid);
-          }
-        }
-        if (onCur.length) {
-          const visible = onCur.some((nid) => {
-            let r = screenBox(nid);
-            if (!r) {
-              const rb = rootBoxOf(board, rootOf(board, nid));
-              if (rb) r = { x: rb.x * B.view.z + B.view.x, y: rb.y * B.view.z + B.view.y, width: rb.width * B.view.z, height: rb.height * B.view.z };
+    const isClearlyVisible = (r, c) => {
+      if (!r || r.width <= 0 || r.height <= 0) return false;
+      const ix = Math.max(0, Math.min(r.x + r.width, c.width) - Math.max(r.x, 0));
+      const iy = Math.max(0, Math.min(r.y + r.height, c.height) - Math.max(r.y, 0));
+      if (ix <= 0 || iy <= 0) return false;
+      // A tiny sliver peeking in from the viewport edge does NOT count as actually seeing the layer.
+      const minW = Math.min(r.width * 0.4, 36);
+      const minH = Math.min(r.height * 0.4, 36);
+      if (ix < minW || iy < minH) return false;
+      const areaRatio = (ix * iy) / Math.max(1, r.width * r.height);
+      return areaRatio >= 0.25 || (ix >= 64 && iy >= 64);
+    };
+    setHistoryStepHook({
+      before: (primaryIds) =>
+        (primaryIds ?? [])
+          .map((nid) => worldBox(nid) ?? (B.board?.nodes[nid] ? rootBoxOf(B.board, rootOf(B.board, nid)) : null))
+          .filter(Boolean),
+      after: ({ kind, label, primaryIds, relatedParentIds, sameParentIds, beforeBoxes, hasMove }) => {
+        cancelAnimationFrame(historyCheckRaf);
+        if (!primaryIds?.length) return setUndoCue(null);
+        historyCheckRaf = requestAnimationFrame(() => {
+          historyCheckRaf = 0;
+          const board = B.board;
+          const c = refreshCanvasRect();
+          if (!board || !c || !c.width || !c.height) return;
+          const curPage = currentPage();
+          if (!curPage) return;
+          const pageOfNode = (nid) => {
+            const rid = rootOf(board, nid);
+            return board.pages.find((p) => p.children.includes(rid)) ?? null;
+          };
+          const onCur = [];
+          let otherPage = null;
+          const onOther = [];
+          for (const nid of primaryIds) {
+            if (!board.nodes[nid]) continue;
+            const pg = pageOfNode(nid);
+            if (!pg) continue;
+            if (pg.id === curPage.id) onCur.push(nid);
+            else {
+              otherPage ??= pg;
+              if (pg.id === otherPage.id) onOther.push(nid);
             }
-            if (!r) return false;
-            const ix = Math.min(r.x + r.width, c.width) - Math.max(r.x, 0);
-            const iy = Math.min(r.y + r.height, c.height) - Math.max(r.y, 0);
-            return ix > 6 && iy > 6;
-          });
-          if (visible) setUndoCue(null);
-          else setUndoCue({ kind, label, ids: onCur, pageId: curPage.id, pageName: null, at: Date.now() });
-        } else if (otherPage && onOther.length) {
-          setUndoCue({ kind, label, ids: onOther, pageId: otherPage.id, pageName: otherPage.name, at: Date.now() });
-        } else {
-          setUndoCue(null);
-        }
-      });
+          }
+          if (onCur.length) {
+            const rectOf = (nid) => {
+              let r = screenBox(nid);
+              if (!r) {
+                const rb = rootBoxOf(board, rootOf(board, nid));
+                if (rb) r = { x: rb.x * B.view.z + B.view.x, y: rb.y * B.view.z + B.view.y, width: rb.width * B.view.z, height: rb.height * B.view.z };
+              }
+              return r;
+            };
+            const visible = onCur.every((nid) => isClearlyVisible(rectOf(nid), c));
+            if (visible) return setUndoCue(null);
+            // Frame the moved/edited layer(s) TOGETHER with both their source and destination frames
+            // (plus pre-step world boxes for moves), so jumping reveals the entire move context at once.
+            const curParents = (relatedParentIds ?? []).filter((pid) => board.nodes[pid] && pageOfNode(pid)?.id === curPage.id);
+            const compactSameParents = (sameParentIds ?? []).filter((pid) => {
+              if (!board.nodes[pid] || pageOfNode(pid)?.id !== curPage.id) return false;
+              const wb = worldBox(pid);
+              return wb && wb.width <= 1000 && wb.height <= 1000;
+            });
+            const jumpIds = [...new Set([...onCur, ...curParents, ...compactSameParents])];
+            setUndoCue({
+              kind,
+              label,
+              ids: onCur,
+              jumpIds,
+              extraBoxes: hasMove ? beforeBoxes ?? [] : [],
+              pageId: curPage.id,
+              pageName: null,
+              at: Date.now(),
+            });
+          } else if (otherPage && onOther.length) {
+            const otherParents = (relatedParentIds ?? []).filter((pid) => board.nodes[pid] && pageOfNode(pid)?.id === otherPage.id);
+            setUndoCue({
+              kind,
+              label,
+              ids: onOther,
+              jumpIds: [...new Set([...onOther, ...otherParents])],
+              extraBoxes: hasMove ? beforeBoxes ?? [] : [],
+              pageId: otherPage.id,
+              pageName: otherPage.name,
+              at: Date.now(),
+            });
+          } else {
+            setUndoCue(null);
+          }
+        });
+      },
     });
     return () => {
       cancelAnimationFrame(historyCheckRaf);
@@ -3801,6 +3849,13 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
   const oneParent = ids.every((id) => (base.nodes[id].parent ?? null) === parent0);
   const free = ids.filter((id) => !inFlow(base, id));
   const allFree = free.length === ids.length;
+  // Layers explicitly set to position: absolute/fixed inside a flex or grid frame (or explicitly on root)
+  // keep absolute positioning while dragged or Option-duplicated — never sucked back into flex/grid flow.
+  const keepAbsolute = ids.every((id) => {
+    const n = base.nodes[id];
+    const p = n?.parent ? base.nodes[n.parent] : null;
+    return (n.style.position === "absolute" || n.style.position === "fixed") && (!p || isFlex(p) || isGrid(p));
+  });
   const boxes = Object.fromEntries(ids.map((id) => [id, worldBox(id)]));
   const radii = Object.fromEntries(ids.map((id) => [id, elOf(id) ? getComputedStyle(elOf(id)).borderRadius : ""]));
   const starts = Object.fromEntries(free.map((id) => [id, placeOf(id)]));
@@ -3885,6 +3940,9 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
       into = dropFrameAt(ev.clientX, ev.clientY, ids, held);
       // When pulling a selected underneath layer out from behind an overlapping upper layer, don't accidentally nest into that covering layer.
       if (skipNestInto && into && (into === skipNestInto || ancestors(base, into).includes(skipNestInto))) into = parent0;
+      // An explicitly absolute-positioned layer inside a flex/grid frame stays in that parent frame while
+      // dragged over sibling/descendant elements inside it instead of diving into them and losing absolute position.
+      if (keepAbsolute && oneParent && parent0 && into && ancestors(base, into).includes(parent0)) into = parent0;
       // A frame of its own on the page (an artboard) goes into another frame only if it fits in it: artboards side by side never nest.
       if (artboards && into) {
         const tb = worldBox(into);
@@ -3918,7 +3976,7 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
     }
     // Originals stay opaque & untouched when duplicating; dimmed when moving.
     dimOriginals(!dup);
-    if (frame && !byHand(into) && isGrid(frame)) {
+    if (frame && !byHand(into) && !keepAbsolute && isGrid(frame)) {
       B.guides = [];
       const ghosts = makeGhosts(dx, dy);
       if (ids.length === 1) {
@@ -3930,7 +3988,7 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
       plan = { kind: "grid-many", dup, into, mdrop, dx, dy };
       return bset({ drop: mdrop?.rect ? { grid: into, cell: mdrop.rect, into, ghosts, dup } : { grid: into, into, ghosts, dup } });
     }
-    if (frame && !byHand(into)) {
+    if (frame && !byHand(into) && !keepAbsolute) {
       B.guides = [];
       const slot = flowSlot(into, ev.clientX, ev.clientY, dup ? [] : ids);
       const ghosts = makeGhosts(dx, dy);
@@ -4696,7 +4754,7 @@ function create(e) {
         layer = { id, type: "frame", name: `Rectangle ${++counter.rect}`, parent: null, style: { width: `${w ?? 120}px`, height: `${h ?? 120}px`, backgroundColor: "#d9d9de", flexShrink: "0" }, children: [] };
       } else {
         const artboard = !into;
-        layer = { id, type: "frame", name: artboard ? `Artboard ${++counter.frame}` : `Frame ${++counter.frame}`, parent: null, style: { display: "flex", flexDirection: "column", width: `${w ?? (artboard ? 390 : 160)}px`, height: `${h ?? (artboard ? 844 : 120)}px`, ...(artboard ? { backgroundColor: "#ffffff", overflow: "hidden" } : { flexShrink: "0" }) }, children: [] };
+        layer = { id, type: "frame", name: artboard ? `Artboard ${++counter.frame}` : `Frame ${++counter.frame}`, parent: null, style: { position: "relative", width: `${w ?? (artboard ? 390 : 160)}px`, height: `${h ?? (artboard ? 844 : 120)}px`, ...(artboard ? { backgroundColor: "#ffffff", overflow: "hidden" } : { flexShrink: "0" }) }, children: [] };
       }
       placeNew([layer], into, origin, ev);
       if (tool === "text") startTextEdit(id);
