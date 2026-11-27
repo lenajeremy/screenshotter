@@ -816,7 +816,8 @@ try {
   const wideAllOk = wideCheck.length === 4 && wideCheck.every((w) => w.h > 850 && w.natW >= 600 && w.leftOk && w.rightOk);
   check(wideAllOk, `wide 2720px fit-content + height:auto PNG artboards render full-width and unsquashed at 9% w=256 (${JSON.stringify(wideCheck)})`);
 
-  // Direct hold-and-drag on an unselected empty rectangle (no click-first required)
+  // Direct hold-and-drag + 1-click switching on empty frames/rectangles, multi-sel click narrow,
+  // and instant zero-lag selection overlay sync after repositioning (Align / commit).
   await page.evaluate(async (p2) => {
     const bs = await import("/ui/board-state.js" as string);
     bs.bset({ page: p2, sel: [] });
@@ -824,32 +825,89 @@ try {
       op: "add",
       page: p2,
       parent: null,
-      ids: ["emptyrect1"],
-      nodes: { emptyrect1: { id: "emptyrect1", type: "frame", name: "Rectangle 1", parent: null, style: { left: "1400px", top: "100px", width: "220px", height: "160px", backgroundColor: "#ef4444" }, children: [] } },
-    }], { label: "Add empty rect" });
-    bs.select([]);
+      ids: ["emptyrect1", "emptyrect2", "abalign1", "abalign2"],
+      nodes: {
+        emptyrect1: { id: "emptyrect1", type: "frame", name: "Rectangle 1", parent: null, style: { left: "1400px", top: "100px", width: "200px", height: "140px", backgroundColor: "#ef4444" }, children: [] },
+        emptyrect2: { id: "emptyrect2", type: "frame", name: "Rectangle 2", parent: null, style: { left: "1680px", top: "100px", width: "200px", height: "140px", backgroundColor: "#3b82f6" }, children: [] },
+        abalign1: { id: "abalign1", type: "frame", name: "Artboard A", parent: null, style: { left: "1400px", top: "320px", width: "320px", height: "400px", backgroundColor: "#ffffff", position: "relative" }, children: ["hw1"] },
+        hw1: { id: "hw1", type: "text", name: "Hello 1", parent: "abalign1", style: { position: "absolute", left: "40px", top: "20px", fontSize: "24px", color: "#000000" }, text: "Hello World" },
+        abalign2: { id: "abalign2", type: "frame", name: "Artboard B", parent: null, style: { left: "1780px", top: "320px", width: "320px", height: "400px", backgroundColor: "#ffffff", position: "relative" }, children: ["hw2"] },
+        hw2: { id: "hw2", type: "text", name: "Hello 2", parent: "abalign2", style: { position: "absolute", left: "40px", top: "20px", fontSize: "24px", color: "#000000" }, text: "Hello World" },
+      },
+    }], { label: "Add drag & overlay sync fixtures" });
+    bs.select(["emptyrect2"]);
   }, page2Id);
-  await gotoWorld(1510, 180, 1.0, 250);
-  const erBox = await page.locator('[data-bid="emptyrect1"]').boundingBox();
-  if (!erBox) throw new Error("emptyrect1 missing");
-  await page.mouse.move(erBox.x + 80, erBox.y + 60);
+  await gotoWorld(1700, 380, 0.85, 250);
+  // 1) With emptyrect2 selected, click directly on emptyrect1 (with realistic 4px mouse jitter) -> selects in 1 click without deselecting!
+  const er1Box = await page.locator('[data-bid="emptyrect1"]').boundingBox();
+  if (!er1Box) throw new Error("emptyrect1 missing");
+  await page.mouse.move(er1Box.x + 60, er1Box.y + 50);
   await page.mouse.down();
-  await page.mouse.move(erBox.x + 190, erBox.y + 130, { steps: 8 });
+  await page.mouse.move(er1Box.x + 64, er1Box.y + 52, { steps: 2 });
   await page.mouse.up();
-  await sleep(150);
-  const erAfter = await page.evaluate(async (p1) => {
+  await sleep(60);
+  const afterDirectClick = await page.evaluate(async () => (await import("/ui/board-state.js" as string)).B.sel.slice());
+  // 2) With emptyrect1 selected, hold & drag emptyrect2 directly without clicking first!
+  const er2Box = await page.locator('[data-bid="emptyrect2"]').boundingBox();
+  if (!er2Box) throw new Error("emptyrect2 missing");
+  await page.mouse.move(er2Box.x + 70, er2Box.y + 50);
+  await page.mouse.down();
+  await page.mouse.move(er2Box.x + 155, er2Box.y + 101, { steps: 8 });
+  await page.mouse.up();
+  await sleep(100);
+  const erAfter = await page.evaluate(async () => {
     const bs = await import("/ui/board-state.js" as string);
-    const n = bs.B.board.nodes["emptyrect1"];
-    const res = { sel: bs.B.sel.slice(), left: parseFloat(n?.style?.left || "0"), top: parseFloat(n?.style?.top || "0") };
-    bs.undo();
-    bs.undo();
+    const n = bs.B.board.nodes["emptyrect2"];
+    return { sel: bs.B.sel.slice(), left: parseFloat(n?.style?.left || "0"), top: parseFloat(n?.style?.top || "0") };
+  });
+  // 3) Select both hw1 & hw2, reposition both via commit (like Align Vertical Center), and immediately verify
+  //    .bd-sel boxes match the NEW DOM position on the very next paint (never lingering at the old top!).
+  await page.evaluate(async () => {
+    const bs = await import("/ui/board-state.js" as string);
+    bs.select(["hw1", "hw2"]);
+  });
+  await sleep(80);
+  await page.evaluate(async () => {
+    const bs = await import("/ui/board-state.js" as string);
+    bs.commit([
+      { op: "set", id: "hw1", style: { top: "200px" } },
+      { op: "set", id: "hw2", style: { top: "200px" } },
+    ], { label: "Align middle" });
+  });
+  // Wait just 2 animation frames (zero mouse movement!) and check .bd-sel aligns with hw1/hw2 immediately!
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const overlaySyncRes = await page.evaluate(() => {
+    const hw1 = document.querySelector('[data-bid="hw1"]')?.getBoundingClientRect();
+    const hw2 = document.querySelector('[data-bid="hw2"]')?.getBoundingClientRect();
+    const sels = [...document.querySelectorAll(".bd-sel")].map((el) => el.getBoundingClientRect());
+    const grp = document.querySelector(".bd-group")?.getBoundingClientRect();
+    if (!hw1 || !hw2 || sels.length !== 2 || !grp) return { ok: false, sels: sels.length };
+    const dy1 = Math.min(...sels.map((s) => Math.abs(s.top - hw1.top)));
+    const dy2 = Math.min(...sels.map((s) => Math.abs(s.top - hw2.top)));
+    const grpDy = Math.abs(grp.top - hw1.top);
+    return { ok: dy1 < 2 && dy2 < 2 && grpDy < 2, dy1: Math.round(dy1), dy2: Math.round(dy2), grpDy: Math.round(grpDy) };
+  });
+  // 4) Clean-clicking hw2 while [hw1, hw2] are multi-selected narrows directly to [hw2]
+  const hw2Box = await page.locator('[data-bid="hw2"]').boundingBox();
+  if (!hw2Box) throw new Error("hw2 missing");
+  await page.mouse.click(hw2Box.x + hw2Box.width / 2, hw2Box.y + hw2Box.height / 2);
+  await sleep(80);
+  const afterNarrow = await page.evaluate(async (p1) => {
+    const bs = await import("/ui/board-state.js" as string);
+    const sel = bs.B.sel.slice();
+    // Undo commit(align), move, add
+    bs.undo(); bs.undo(); bs.undo(); bs.undo(); bs.undo();
     bs.bset({ page: p1, sel: [] });
-    return res;
+    return sel;
   }, page1Id);
   await gotoWorld(4000, 1400, 0.16, 350);
   check(
-    erAfter.sel.includes("emptyrect1") && Math.abs(erAfter.left - 1510) <= 6 && Math.abs(erAfter.top - 170) <= 6,
-    `holding and dragging an unselected empty rectangle moves it directly without clicking first (${JSON.stringify(erAfter)})`,
+    afterDirectClick.length === 1 && afterDirectClick[0] === "emptyrect1" && erAfter.sel.includes("emptyrect2") && erAfter.left > 1750 && erAfter.top > 140,
+    `empty frames select directly in 1 click and hold-and-drag without clicking first (click1=${JSON.stringify(afterDirectClick)}, drag=${JSON.stringify(erAfter)})`,
+  );
+  check(
+    overlaySyncRes.ok && afterNarrow.length === 1 && afterNarrow[0] === "hw2",
+    `repositioning updates selection overlay immediately with zero stale frame and clicking inside multi-sel narrows cleanly (overlay=${JSON.stringify(overlaySyncRes)}, narrow=${JSON.stringify(afterNarrow)})`,
   );
 
   // -------------------------------------------------------------------------------------------

@@ -331,6 +331,7 @@ let virtSoon = 0;
 let lastReconcileView = null;
 let lastCatchupAt = 0;
 let virtListener = null;
+let overlayListener = null;
 let virtPageKey = "";
 
 const lodEntry = (id, edge) => lodTiers.get(edge)?.get(id);
@@ -1599,6 +1600,9 @@ export function BoardCanvas() {
     const moved = applyView();
     if (rootsDirty && b.board && page) measureRoots();
     if (moved) notify();
+    // After BoardCanvas commits updated layer DOM styles/positions and clears stale worldRects,
+    // immediately re-sync Overlay before browser paint so selection boxes never linger at old spots.
+    else if (switched || mutated) overlayListener?.();
     if (switched) {
       setTimeout(upgradeVisibleImages, 260);
     } else if (mutated && !B.dragging && getPageVirtInfo(b.board, page).active) {
@@ -1632,6 +1636,7 @@ export function BoardCanvas() {
     const onResize = () => {
       refreshCanvasRect();
       if (virtStats.active) reconcileArtboardModes();
+      overlayListener?.();
     };
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(onResize);
@@ -2351,6 +2356,13 @@ function hugOrFitHandle(e, id, h) {
 function Overlay() {
   // It follows everything: the view, the pointer, the selection.
   const b = useBoard();
+  const [, setOverlayTick] = useState(0);
+  useLayoutEffect(() => {
+    overlayListener = () => setOverlayTick((t) => t + 1);
+    return () => {
+      overlayListener = null;
+    };
+  }, []);
   const page = currentPage();
   if (!canvasEl.current || !page) return null;
   // Artboards (frames on the page) carry their names above them; a loose picture or shape doesn't.
@@ -3003,9 +3015,10 @@ function down(e) {
   const label = e.target.closest?.("[data-label]");
   if (label) {
     const id = label.dataset.label;
+    const narrowOnClick = !e.shiftKey && B.sel.length > 1 && B.sel.includes(id);
     if (e.shiftKey) select(id, { toggle: true });
     else if (!B.sel.includes(id)) select(id);
-    return moveLayers(e, B.sel.slice());
+    return moveLayers(e, B.sel.slice(), { onClickNoDrag: narrowOnClick ? () => select(id) : null });
   }
   const hit = e.target.closest?.("[data-bid]");
   if (!hit) return marquee(e, null, false);
@@ -3059,9 +3072,10 @@ function down(e) {
     select(id, { toggle: true });
     return;
   }
+  const narrowOnClick = B.sel.length > 1 && B.sel.includes(id);
   if (!B.sel.includes(id)) select(id);
   if (n.locked) return;
-  moveLayers(e, B.sel.filter((x) => !node(x)?.locked));
+  moveLayers(e, B.sel.filter((x) => !node(x)?.locked), { onClickNoDrag: narrowOnClick ? () => select(id) : null });
 }
 
 function marquee(e, root, selectOnClick = false) {
