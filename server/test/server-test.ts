@@ -1,11 +1,12 @@
 // The server end to end, against a Postgres of its own (Homebrew's initdb in a temporary folder):
 // signing in with an emailed code, the Mac's sign-in by approving its code, a team, an invitation
 // and joining it, team boards and who can see them, two people editing one board live (and a
-// change that can't apply), catching up after a reconnect, a restart that keeps everything, and a
-// browser's ticket in.
+// change that can't apply), catching up after a reconnect, a restart that keeps everything, a
+// browser's ticket in, and board files moving from Postgres into a bucket (a fake R2).
 //
 //   npm test                      (DATABASE_URL=… uses that database instead: it must be empty)
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -619,6 +620,93 @@ check(
   "GET /api/boards/:id returns viewer identity, LOD list, and anonymous viewer=null cleanly",
 );
 
+// Files in a bucket. A fake R2: PUT and GET (with ranges), refusing anything not signed with SigV4.
+const md5 = (b: Buffer) => createHash("md5").update(b).digest("hex");
+const bucketFiles = new Map<string, { bytes: Buffer; type: string }>();
+let bucketRefuses = "";
+let bucketPuts = 0;
+let unsigned = 0;
+const fakeBucket = http.createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  const body = Buffer.concat(chunks);
+  const auth = String(req.headers.authorization ?? "");
+  const sha = String(req.headers["x-amz-content-sha256"] ?? "");
+  if (!auth.startsWith("AWS4-HMAC-SHA256 Credential=test-key/") || !auth.includes("Signature=") || !req.headers["x-amz-date"] || sha !== (req.method === "GET" ? "UNSIGNED-PAYLOAD" : createHash("sha256").update(body).digest("hex"))) {
+    unsigned++;
+    res.writeHead(403);
+    return res.end("SignatureDoesNotMatch");
+  }
+  const key = decodeURIComponent(new URL(req.url ?? "/", "http://bucket").pathname);
+  if (bucketRefuses && key.includes(bucketRefuses)) {
+    res.writeHead(403);
+    return res.end("AccessDenied");
+  }
+  if (req.method === "PUT") {
+    bucketPuts++;
+    bucketFiles.set(key, { bytes: body, type: String(req.headers["content-type"]) });
+    res.writeHead(200, { ETag: `"${md5(body)}"` });
+    return res.end();
+  }
+  const f = bucketFiles.get(key);
+  if (req.method !== "GET" || !f) {
+    res.writeHead(404);
+    return res.end("NoSuchKey");
+  }
+  const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ""));
+  if (range) {
+    const start = Number(range[1]);
+    const end = range[2] ? Number(range[2]) : f.bytes.length - 1;
+    res.writeHead(206, { "Content-Type": f.type, "Content-Length": end - start + 1, "Content-Range": `bytes ${start}-${end}/${f.bytes.length}`, "Accept-Ranges": "bytes" });
+    return res.end(f.bytes.subarray(start, end + 1));
+  }
+  res.writeHead(200, { "Content-Type": f.type, "Content-Length": f.bytes.length, "Accept-Ranges": "bytes", ETag: `"${md5(f.bytes)}"` });
+  res.end(f.bytes);
+});
+await new Promise<void>((ok) => fakeBucket.listen(0, "127.0.0.1", () => ok()));
+const bucketEnv = {
+  STORAGE_BUCKET: "glassine-files",
+  STORAGE_ENDPOINT: `http://127.0.0.1:${(fakeBucket.address() as net.AddressInfo).port}`,
+  STORAGE_ACCESS_KEY_ID: "test-key",
+  STORAGE_SECRET_ACCESS_KEY: "test-secret",
+  STORAGE_REGION: "auto",
+};
+const inPostgres = async () => Number((await server.pool.query(`select count(*) from assets where bytes is not null`)).rows[0].count);
+const filesBefore = await inPostgres();
+check(filesBefore >= 3, `without a bucket, files are kept in Postgres (${filesBefore})`);
+// The bucket refuses one file: the move stops there, and that file keeps its bytes.
+bucketRefuses = unusedAsset.json.hash;
+await server.close();
+Object.assign(env, bucketEnv);
+server = await startServer(readConfig(env));
+const stopped = await server.moving;
+const refusedRow = await server.pool.query(`select bytes is not null as kept from assets where hash = $1`, [unusedAsset.json.hash]);
+check(Boolean(stopped.error?.includes("refused")) && stopped.waiting >= 1 && refusedRow.rows[0]?.kept === true, `a file the bucket refuses stops the move and stays in Postgres (${stopped.error})`);
+// Started again, the rest move: each file in the bucket, byte for byte, its row's bytes cleared.
+bucketRefuses = "";
+await server.close();
+server = await startServer(readConfig(env));
+const movedAll = await server.moving;
+const teamKey = `/glassine-files/teams/${teamId}/${up.json.hash}`;
+check(!movedAll.error && movedAll.waiting === 0 && (await inPostgres()) === 0 && bucketFiles.get(teamKey)?.bytes.equals(png) === true && bucketFiles.get(teamKey)?.type === "image/png", `started with a bucket, every file moves into it, byte for byte (${stopped.moved} + ${movedAll.moved} of ${filesBefore})`);
+// Links don't change: each file comes from the bucket, to those who may see it and no one else.
+const fromBucket = await fetch(base + up.json.url, { headers: { Authorization: `Bearer ${bob}` } });
+const anonFromBucket = await fetch(base + pAsset.json.url);
+check(fromBucket.status === 200 && Buffer.from(await fromBucket.arrayBuffer()).equals(png) && fromBucket.headers.get("content-type") === "image/png" && fromBucket.headers.get("cache-control")?.includes("immutable") && anonFromBucket.status === 200 && Buffer.from(await anonFromBucket.arrayBuffer()).equals(png), "from the bucket, a file comes back the same, at the same link, with the same type and caching");
+check((await fetch(base + up.json.url, { headers: { Authorization: `Bearer ${carol}` } })).status === 404 && (await fetch(base + unusedAsset.json.url)).status === 404, "and still not to anyone outside the team, or for a file the shared board doesn't use");
+const ranged = await fetch(base + up.json.url, { headers: { Authorization: `Bearer ${bob}`, Range: "bytes=0-7" } });
+check(ranged.status === 206 && ranged.headers.get("content-range") === `bytes 0-7/${png.length}` && Buffer.from(await ranged.arrayBuffer()).equals(png.subarray(0, 8)), "a range of a file (how videos play) comes from the bucket as that range");
+// New files go straight into the bucket, once each.
+const newPicture = Buffer.from("a picture added once there's a bucket");
+const putsBefore = bucketPuts;
+const added = await call(`/api/teams/${teamId}/assets`, { raw: newPicture, type: "image/webp", token: alice });
+const addedAgain = await call(`/api/teams/${teamId}/assets`, { raw: newPicture, type: "image/webp", token: bob });
+const addedRow = await server.pool.query(`select bytes is null as in_bucket, size from assets where team_id = $1 and hash = $2`, [teamId, added.json.hash]);
+const addedDown = await fetch(base + added.json.url, { headers: { Authorization: `Bearer ${alice}` } });
+check(added.status === 201 && addedAgain.status === 201 && bucketPuts === putsBefore + 1 && addedRow.rows[0]?.in_bucket === true && addedRow.rows[0]?.size === newPicture.length && Buffer.from(await addedDown.arrayBuffer()).equals(newPicture), "a new file goes into the bucket (sent once, however often it's added), with its row as the index");
+bucketFiles.delete(`/glassine-files/teams/${teamId}/${added.json.hash}`);
+check((await fetch(base + added.json.url, { headers: { Authorization: `Bearer ${alice}` } })).status === 404 && unsigned === 0, "a file missing from the bucket is a 404, and every request to the bucket was signed");
+
 // The preview: every account has Pro and every team has Team; a team started now is the preview's.
 await server.close();
 server = await startServer(readConfig({ ...env, PLANS: "preview" }));
@@ -650,6 +738,7 @@ check((await call("/api/me", { token: erin })).json.effectivePlan === "free", "a
 
 await server.close();
 mockUpstream.close();
+fakeBucket.close();
 stopDb();
 if (failed) {
   console.log(`${failed} failed`);

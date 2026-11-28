@@ -2,6 +2,8 @@
  * The server's settings, from its environment. In production (on Pier) they're the project's
  * variables; locally, a .env file or the shell.
  */
+import type { BucketConfig } from "./files.js";
+
 export interface Config {
   port: number;
   /** Where people reach the server, e.g. https://glassine.thesunset.live (sign-in links, the Mac's sign-in page). */
@@ -31,6 +33,11 @@ export interface Config {
    * once enforced, teams started during the preview keep Team until then.
    */
   plans: { mode: "preview" | "enforce"; graceUntil?: Date };
+  /**
+   * Where board files keep their bytes: the project's bucket on Pier (STORAGE_BUCKET, _ENDPOINT,
+   * _ACCESS_KEY_ID, _SECRET_ACCESS_KEY, _REGION, which Pier sets). Without it, Postgres.
+   */
+  bucket?: BucketConfig;
 }
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -51,7 +58,19 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (mode !== "preview" && mode !== "enforce") throw new Error(`PLANS must be "preview" or "enforce", not "${env.PLANS}".`);
   const grace = env.PLANS_GRACE_UNTIL?.trim() ? new Date(env.PLANS_GRACE_UNTIL.trim()) : undefined;
   if (grace && Number.isNaN(grace.getTime())) throw new Error(`PLANS_GRACE_UNTIL isn't a date: "${env.PLANS_GRACE_UNTIL}".`);
+  const bucketName = env.STORAGE_BUCKET?.trim();
+  let bucket: BucketConfig | undefined;
+  if (bucketName) {
+    const endpoint = env.STORAGE_ENDPOINT?.trim() || env.AWS_ENDPOINT_URL_S3?.trim();
+    const accessKeyId = env.STORAGE_ACCESS_KEY_ID?.trim() || env.AWS_ACCESS_KEY_ID?.trim();
+    const secretAccessKey = env.STORAGE_SECRET_ACCESS_KEY?.trim() || env.AWS_SECRET_ACCESS_KEY?.trim();
+    if (!endpoint || !accessKeyId || !secretAccessKey) {
+      throw new Error("STORAGE_BUCKET is set, so STORAGE_ENDPOINT, STORAGE_ACCESS_KEY_ID and STORAGE_SECRET_ACCESS_KEY must be too.");
+    }
+    bucket = { bucket: bucketName, endpoint, accessKeyId, secretAccessKey, region: env.STORAGE_REGION?.trim() || env.AWS_REGION?.trim() || "auto" };
+  }
   return {
+    ...(bucket ? { bucket } : {}),
     plans: { mode, ...(grace ? { graceUntil: grace } : {}) },
     port,
     baseUrl,

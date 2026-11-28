@@ -101,6 +101,7 @@ create table if not exists board_changes (
 );
 
 -- Pictures, videos and fonts boards use, content-addressed by SHA-1 per scope (team_id or 'u:<owner_id>').
+-- The index of them all; their bytes are here, or in the project's bucket when bytes is null.
 create table if not exists assets (
   team_id text not null,
   hash text not null,
@@ -112,6 +113,8 @@ create table if not exists assets (
 );
 -- Drop legacy team-only FK on existing databases so Personal boards can store 'u:<owner_id>' scoped assets.
 alter table assets drop constraint if exists assets_team_id_fkey;
+-- With a bucket (see files.ts), a file's bytes live there and its row keeps bytes null.
+alter table assets alter column bytes drop not null;
 
 -- Tiny WebP LOD bitmaps uploaded by desktop clients so large boards zoom at 60fps in the browser.
 create table if not exists board_lods (

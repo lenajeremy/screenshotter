@@ -11,6 +11,7 @@ import type pg from "pg";
 import { z } from "zod";
 import type { Auth } from "./auth.js";
 import { roleIn } from "./db.js";
+import type { Files } from "./files.js";
 import {
   AccessError,
   accessForBoard,
@@ -112,7 +113,7 @@ export interface LiveBoardLookup {
   };
 }
 
-export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
+export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: LiveBoardLookup) {
   const app = new Hono<{ Variables: { session: Session | null } }>();
   const latestOf = (b: BoardRow) => {
     const snap = live?.now?.currentBoard(b.id);
@@ -618,8 +619,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
     if (!bytes.length) throw new HttpError(400, "That file is empty.");
     if (bytes.length > ASSET_LIMIT) throw new HttpError(413, "That file is larger than 25 MB.");
     const hash = createHash("sha1").update(bytes).digest("hex");
-    const scope = assetScopeForBoard(access.board);
-    await pool.query(`insert into assets (team_id, hash, mime, size, bytes) values ($1, $2, $3, $4, $5) on conflict do nothing`, [scope, hash, mime, bytes.length, bytes]);
+    await files.keep(assetScopeForBoard(access.board), hash, mime, bytes);
     return c.json({ hash, url: `/api/boards/${access.board.id}/assets/${hash}`, size: bytes.length }, 201);
   });
 
@@ -640,10 +640,9 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
         if (!inPublished) throw new HttpError(404, "There's no such file.");
       }
     }
-    const scope = assetScopeForBoard(access.board);
-    const r = await pool.query(`select mime, bytes from assets where team_id = $1 and hash = $2`, [scope, hash]);
-    if (!r.rows[0]) throw new HttpError(404, "There's no such file.");
-    return new Response(r.rows[0].bytes, { headers: { "Content-Type": r.rows[0].mime, "Cache-Control": "private, max-age=31536000, immutable" } });
+    const file = await files.send(assetScopeForBoard(access.board), hash, c.req.header("range"));
+    if (!file) throw new HttpError(404, "There's no such file.");
+    return file;
   });
 
   // Legacy team-scoped asset endpoints (kept for backwards compatibility with existing boards/clients).
@@ -657,7 +656,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
     if (!bytes.length) throw new HttpError(400, "That file is empty.");
     if (bytes.length > ASSET_LIMIT) throw new HttpError(413, "That file is larger than 25 MB.");
     const hash = createHash("sha1").update(bytes).digest("hex");
-    await pool.query(`insert into assets (team_id, hash, mime, size, bytes) values ($1, $2, $3, $4, $5) on conflict do nothing`, [team, hash, mime, bytes.length, bytes]);
+    await files.keep(team, hash, mime, bytes);
     return c.json({ hash, url: `/api/assets/${team}/${hash}`, size: bytes.length }, 201);
   });
 
@@ -665,9 +664,9 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, live?: LiveBoardLookup) {
     const u = requireUser(c);
     const team = c.req.param("team");
     await member(u.id, team);
-    const r = await pool.query(`select mime, bytes from assets where team_id = $1 and hash = $2`, [team, c.req.param("hash")]);
-    if (!r.rows[0]) throw new HttpError(404, "There's no such file.");
-    return new Response(r.rows[0].bytes, { headers: { "Content-Type": r.rows[0].mime, "Cache-Control": "private, max-age=31536000, immutable" } });
+    const file = await files.send(team, c.req.param("hash"), c.req.header("range"));
+    if (!file) throw new HttpError(404, "There's no such file.");
+    return file;
   });
 
   // Uploaded WebP LOD bitmaps so browser viewers get 60fps zoomed-out rendering on large boards.

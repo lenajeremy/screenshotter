@@ -12,6 +12,7 @@ import { boardRoutes, sessionOf } from "./boards.js";
 import { commentRoutes } from "./comments.js";
 import type { Config } from "./config.js";
 import { makePool, migrate } from "./db.js";
+import { Bucket, Files } from "./files.js";
 import { imageRoutes } from "./images.js";
 import { attachLive } from "./live.js";
 import { pageRoutes } from "./pages.js";
@@ -24,6 +25,18 @@ export async function startServer(config: Config) {
   configurePlans(config.plans);
   await markPreviewTeams(pool);
   console.log(`[plans] ${config.plans.mode === "preview" ? "preview: every account has Pro, every team has Team" : `enforced${config.plans.graceUntil ? `; teams from the preview keep Team until ${config.plans.graceUntil.toISOString().slice(0, 10)}` : ""}`}`);
+
+  // Board files: in the project's bucket when there is one, else in Postgres (see files.ts).
+  const files = new Files(pool, config.bucket ? new Bucket(config.bucket) : undefined);
+  console.log(config.bucket ? `[files] kept in the bucket ${config.bucket.bucket}` : "[files] kept in Postgres (no STORAGE_BUCKET)");
+  const stopMoving = new AbortController();
+  const moving = files.moveIntoBucket(stopMoving.signal).then((r) => {
+    if (r.skipped) return r;
+    if (r.moved || r.waiting || r.error) {
+      console.log(`[files] moved ${r.moved} into the bucket (${(r.bytes / 1048576).toFixed(1)} MB)${r.waiting ? `; ${r.waiting} still in Postgres` : ""}${r.error ? `; stopped: ${r.error}` : ""}`);
+    }
+    return r;
+  });
 
   const app = new Hono();
   const live: { now?: ReturnType<typeof attachLive> } = {};
@@ -43,7 +56,7 @@ export async function startServer(config: Config) {
   const comments = commentRoutes(auth, pool, config, live);
   app.route("/api/images", imageRoutes(auth, pool, config));
   app.route("/api/boards", comments.app);
-  app.route("/api", boardRoutes(auth, pool, live));
+  app.route("/api", boardRoutes(auth, pool, files, live));
   app.route("/", pageRoutes(auth, pool, config));
 
   const server = serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }) as http.Server;
@@ -56,8 +69,12 @@ export async function startServer(config: Config) {
     auth,
     pool,
     port,
+    /** Moving files still in Postgres into the bucket, started with the server: what it did. */
+    moving,
     /** Keep every open board, close every connection, and stop. */
     async close() {
+      stopMoving.abort();
+      await moving;
       await comments.close();
       await live.now?.close();
       await new Promise<void>((ok) => server.close(() => ok()));
