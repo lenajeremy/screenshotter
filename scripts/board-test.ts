@@ -1357,9 +1357,13 @@ await fake.close();
   const rgba = Buffer.alloc(64 * 64 * 4);
   for (let i = 0; i < rgba.length; i += 4) rgba.set([42, 157, 143, 255], i);
   const png = encodePng({ width: 64, height: 64, rgba });
-  // Somewhere else on this Mac that the page asks for: it must never be reached.
-  let elsewhere = 0;
-  const other = http.createServer((_q, r) => (elsewhere++, r.end("no")));
+  // Another port on this Mac, as a site in development has (a storage stand-in): a signed link to an
+  // upload with no extension, sent as octet-stream.
+  const other = http.createServer((q, r) => {
+    if (!/^\/bucket\/upload-7f3a\?X-Amz-Algorithm=AWS4-HMAC-SHA256&.*X-Amz-Signature=/.test(q.url ?? "") || q.headers.origin) return r.writeHead(403), r.end("signature");
+    r.writeHead(200, { "Content-Type": "application/octet-stream" });
+    r.end(png);
+  });
   await new Promise<void>((done) => other.listen(0, "127.0.0.1", done));
   const otherPort = (other.address() as import("node:net").AddressInfo).port;
   const page = `<!doctype html><html><head><title>Fixture shop</title><meta name="viewport" content="width=device-width, initial-scale=1"><style>
@@ -1387,7 +1391,7 @@ await fake.close();
       <div class="card"><h3>Three</h3><canvas width="60" height="30"></canvas></div>
     </div>
     <p class="hidden">Never shown</p><span class="sr">Screen reader only</span><p class="reveal">Revealed later</p>
-    <img src="http://127.0.0.1:${otherPort}/x.png" alt="Elsewhere" width="10" height="10">
+    <img src="http://127.0.0.1:${otherPort}/bucket/upload-7f3a?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=K%2F20261128%2Fauto%2Fs3%2Faws4_request&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=0f1e2d" alt="Stored upload" width="10" height="10">
     <script>const c = document.querySelector("canvas").getContext("2d"); c.fillStyle = "#e63946"; c.fillRect(0, 0, 60, 30);</script>
   </body></html>`;
   // A page that tells a story as it's scrolled: a pinned section with a tall runway, words that fade
@@ -1416,7 +1420,41 @@ await fake.close();
       document.querySelectorAll(".fade").forEach((f) => io.observe(f));
     </script>
   </body></html>`;
+  // A dashboard in a dark theme: boxes with heights of their own (a tab bar whose tabs stretch to
+  // fill it, 32px buttons round one line of words, a segmented control), and empty fields showing
+  // placeholders in their own colour, type and opacity.
+  const dash = `<!doctype html><html><head><title>Dash</title><style>
+    *{box-sizing:border-box} body{margin:0;background:#0b0d10;color:#e6e8eb;font:14px/20px Helvetica, Arial, sans-serif}
+    .header{display:flex;align-items:center;justify-content:space-between;height:56px;padding:0 20px;border-bottom:1px solid #1f2328}
+    .hbtn{height:32px;padding:0 12px;border:1px solid #2a2f36;border-radius:8px;background:#15181c;color:#e6e8eb;font:inherit;transition:all .3s}
+    .tabs{display:flex;height:40px;border-bottom:1px solid #1f2328;padding:0 20px;gap:4px}
+    .tab{display:flex;align-items:center;padding:0 12px;color:#8b949e} .tab.active{color:#fff;box-shadow:inset 0 -2px 0 #fff}
+    .row{display:flex;gap:12px;align-items:center;padding:16px 20px}
+    .btn{height:32px;padding:0 14px;border-radius:6px;border:0;background:#2f81f7;color:#fff;font:500 13px Helvetica, Arial, sans-serif;transition:all .2s}
+    .seg{display:inline-flex;border:1px solid #2a2f36;border-radius:8px;padding:2px;height:32px}
+    .seg button{border:0;background:transparent;color:#8b949e;padding:0 10px;border-radius:6px;font:inherit} .seg button.on{background:#2a2f36;color:#fff}
+    input{height:36px;width:220px;padding:0 12px;border-radius:8px;border:1px solid #2a2f36;background:#0f1216;color:#fff;font:14px Helvetica, Arial, sans-serif}
+    .search::placeholder{color:#6e7681;font-style:italic} .faded::placeholder{color:currentColor;opacity:.4}
+    .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:0 20px} .card{height:120px;border:1px solid #1f2328;border-radius:10px;padding:16px;background:#111418}
+  </style></head><body>
+    <div class="header"><div>Pier</div><button class="hbtn">Deploy</button></div>
+    <div class="tabs"><div class="tab active">Overview</div><div class="tab">Deployments</div><div class="tab">Logs</div></div>
+    <div class="row"><button class="btn">New project</button><div class="seg"><button class="on">Day</button><button>Week</button></div><input class="search" placeholder="Files starting with…"><input class="faded" placeholder="Faded hint"></div>
+    <div class="grid"><div class="card">Card one</div><div class="card">Card two</div><div class="card">Card three</div></div>
+  </body></html>`;
+  // Behind a sign-in (a session cookie, or a token header), and a dialog a script opens late.
+  const signedIn = (q: import("node:http").IncomingMessage) => /(^|;\s*)session=s3cret(;|$)/.test(q.headers.cookie ?? "") || q.headers["x-token"] === "t0ken";
+  const inside = `<!doctype html><html><head><title>Inside</title></head><body style="margin:0;font:16px sans-serif"><h1>Your projects</h1><img src="/private/pic.png" alt="Private picture" width="20" height="20"></body></html>`;
+  const late = `<!doctype html><html><head><title>Late</title><style>.dialog{position:fixed;inset:100px;background:#fff;box-shadow:0 10px 40px #0004;padding:24px;transition:opacity .4s;opacity:0}.dialog.in{opacity:1}</style></head><body style="margin:0;background:#ddd;font:16px sans-serif"><p>Page</p>
+    <script>setTimeout(() => { const d = document.createElement("div"); d.className = "dialog"; d.textContent = "Rename the project"; document.body.appendChild(d); requestAnimationFrame(() => requestAnimationFrame(() => d.classList.add("in"))); }, 2500);</script></body></html>`;
   const site = http.createServer((q, r) => {
+    if (q.url === "/dash") return r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }), r.end(dash);
+    if (q.url === "/late") return r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }), r.end(late);
+    if (q.url?.startsWith("/private")) {
+      if (!signedIn(q)) return r.writeHead(401, { "Content-Type": "text/plain" }), r.end("sign in");
+      if (q.url === "/private/pic.png") return r.writeHead(200, { "Content-Type": "image/png" }), r.end(png);
+      return r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }), r.end(inside);
+    }
     if (q.url === "/story") return r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }), r.end(story);
     if (q.url === "/pic.png") return r.writeHead(200, { "Content-Type": "image/png" }), r.end(png);
     if (q.url === "/font.ttf") return r.writeHead(200, { "Content-Type": "font/ttf" }), r.end(readFileSync(fontFile));
@@ -1434,6 +1472,12 @@ await fake.close();
     refused = (e as Error).message;
   }
   check(/Only web pages/.test(refused), "only web pages can be brought in, never files");
+  {
+    const { mayReach } = await import("../src/board/web-import.js");
+    const reach = (page: string, u: string) => mayReach(new URL(page), new URL(u));
+    check(!reach("https://example.com/", "http://127.0.0.1:5432/") && !reach("https://example.com/", "http://localhost:3000/x.png") && !reach("https://example.com/", "http://192.168.1.4/") && reach("https://example.com/", "https://cdn.example.net/a.png"), "a site on the web never reaches this Mac or its network");
+    check(reach("http://127.0.0.1:27900/", "http://127.0.0.1:27802/b/k?X-Amz-Signature=1") && reach("http://localhost:3000/", "http://127.0.0.1:9000/") && reach("http://192.168.1.4:3000/", "http://192.168.1.4:9000/") && !reach("http://192.168.1.4:3000/", "http://127.0.0.1:9000/") && !reach("http://192.168.1.4:3000/", "http://192.168.1.5/"), "a site on this Mac reaches this Mac's other ports; one on the network reaches only its own host");
+  }
 
   const shop = store.createBoard("Shop", "studio");
   const steps: number[] = [];
@@ -1464,7 +1508,8 @@ await fake.close();
   check(Boolean(vec) && /42, 157, 143|2a9d8f/i.test(JSON.stringify(vec)), "an SVG keeps the colours its stylesheet gave it");
   check(pics.some((n) => n.src?.startsWith(lib) && n.style.width === "60px" && n.style.height === "30px"), "a <canvas> comes in as a picture of itself");
   check((b.fonts ?? []).some((f) => f.family === "Fixture Sans" && existsSync(f.src) && f.src.startsWith(lib)), "the page's own font is copied and carried by the board");
-  check(elsewhere === 0, "the page couldn't reach anything else on this Mac");
+  const upload = pics.find((n) => n.name?.includes("Stored upload"));
+  check(Boolean(upload?.src?.startsWith(lib)) && upload!.src!.endsWith(".png") && existsSync(upload!.src!) && !r.warnings.some((w) => /couldn't be copied/.test(w)), `a signed link to an upload on another port of this Mac (no extension, octet-stream) is copied, and known for a PNG (${upload?.src})`);
   // Drawn back out, it looks like the page.
   const drawn = await drawLayers(b, [r.artboard], { scale: 1 });
   const p = await newPage();
@@ -1506,6 +1551,73 @@ await fake.close();
     const even = holder && ((holder.style.marginLeft === "auto" && holder.style.marginRight === "auto") || (parseFloat(holder.style.marginLeft ?? "0") > 0 && holder.style.marginLeft === holder.style.marginRight));
     check(even, `a centred box in a pinned section stays centred (margins ${holder?.style.marginLeft} ${holder?.style.marginRight})`);
     check(Boolean(words("Footer links")) && Boolean(words("The last section")), "a footer revealed from under the last section comes in whole, after it (and its scroll room doesn't)");
+  }
+  // Heights of their own and placeholders, as the page draws them; a sign-in; a dialog opened late.
+  {
+    const dr = await importWebsite(null, { url: `${siteUrl}dash`, width: 1200, fullPage: false }, "studio");
+    const db = store.getBoard(dr.board);
+    const dn = Object.values(db.nodes);
+    const layer = (t: string) => dn.find((n) => n.type === "text" && plainOf(n.text) === t);
+    const holder = (t: string) => db.nodes[layer(t)?.parent ?? ""];
+    const tab = holder("Overview");
+    check(tab?.style.minHeight === "39px" && /inset/.test(tab.style.boxShadow ?? ""), `a tab stretched to fill its 40px bar keeps its height, so its underline sits at the bar's foot (${tab?.style.minHeight})`);
+    const btn = layer("New project");
+    check(btn?.style.paddingTop === "8.5px" && btn.style.paddingBottom === "8.5px" && !btn.style.minHeight, `a 32px button round one line of words keeps its height as padding, its words centred (${btn?.style.paddingTop} ${btn?.style.paddingBottom})`);
+    check(Boolean(layer("Day")?.style.paddingTop) && layer("Day")!.style.paddingTop === layer("Week")!.style.paddingTop, `a segmented control's buttons keep their height (${layer("Day")?.style.paddingTop})`);
+    const search = holder("Files starting with…"), faded = holder("Faded hint");
+    check(search?.style.color === "#6e7681" && search.style.fontStyle === "italic" && !search.style.webkitTextFillColor, `a placeholder comes in in its own colour and type, not the field's (${search?.style.color} ${search?.style.fontStyle} ${search?.style.webkitTextFillColor})`);
+    check(faded?.style.color === "rgba(255, 255, 255, 0.4)", `a placeholder's opacity comes in with its colour (${faded?.style.color})`);
+    const drawn2 = await drawLayers(db, [dr.artboard], { scale: 1 });
+    const p2 = await newPage();
+    await p2.setViewport({ width: 1200, height: 900 });
+    await p2.goto(`${siteUrl}dash`, { waitUntil: "networkidle0" });
+    const real2 = Buffer.from(await p2.screenshot({ type: "png" }));
+    const diff2 = await p2.evaluate(async (a: string, c: string) => {
+      const load = (src: string) => new Promise<HTMLImageElement>((ok) => { const i = new Image(); i.onload = () => ok(i); i.src = src; });
+      const [x, y] = await Promise.all([load(a), load(c)]);
+      const w = Math.min(x.width, y.width), h = Math.min(x.height, y.height);
+      const px = (img: HTMLImageElement) => { const cv = document.createElement("canvas"); cv.width = w; cv.height = h; const g = cv.getContext("2d")!; g.drawImage(img, 0, 0); return g.getImageData(0, 0, w, h).data; };
+      const pa = px(x), pb = px(y);
+      let sum = 0;
+      for (let i = 0; i < pa.length; i += 4) sum += (Math.abs(pa[i] - pb[i]) + Math.abs(pa[i + 1] - pb[i + 1]) + Math.abs(pa[i + 2] - pb[i + 2])) / 3;
+      return sum / (w * h);
+    }, `data:image/png;base64,${real2.toString("base64")}`, `data:image/png;base64,${drawn2.images[dr.artboard].toString("base64")}`);
+    await p2.close();
+    check(diff2 < 1.5, `drawn back out, the dashboard matches the page (mean difference ${diff2.toFixed(2)} of 255)`);
+
+    let shut = "";
+    try {
+      await importWebsite(null, { url: `${siteUrl}private` }, "studio");
+    } catch (e) {
+      shut = (e as Error).message;
+    }
+    check(/401/.test(shut) && /sign-in/.test(shut), `a page behind a sign-in says so (${shut})`);
+    const ir = await importWebsite(null, { url: `${siteUrl}private`, cookies: "session=s3cret; theme=dark", fullPage: false }, "studio");
+    const ib = store.getBoard(ir.board);
+    const ipic = Object.values(ib.nodes).find((n) => n.type === "image");
+    check(Object.values(ib.nodes).some((n) => plainOf(n.text) === "Your projects") && Boolean(ipic?.src?.startsWith(lib)), "with its session cookie it comes in, its pictures copied with the cookie too");
+    check(!JSON.stringify(ib).includes("s3cret"), "the cookie isn't kept on the board");
+    const hr = await importWebsite(null, { url: `${siteUrl}private`, headers: { "X-Token": "t0ken" }, fullPage: false }, "studio");
+    check(Object.values(store.getBoard(hr.board).nodes).some((n) => plainOf(n.text) === "Your projects"), "or with a header for its own origin");
+
+    const lr = await importWebsite(null, { url: `${siteUrl}late`, waitFor: ".dialog.in", fullPage: false }, "studio");
+    const dialog = Object.values(store.getBoard(lr.board).nodes).find((n) => plainOf(n.text) === "Rename the project");
+    check(Boolean(dialog) && Number((dialog!.parent ? store.getBoard(lr.board).nodes[dialog!.parent].style.opacity : undefined) ?? dialog!.style.opacity ?? 1) > 0.95, "waitFor reads a dialog a script opens late, once it's shown and finished fading in");
+    const boards = store.listBoards().length;
+    let never = "";
+    try {
+      await importWebsite(null, { url: `${siteUrl}late`, waitFor: "#never-there" }, "studio");
+    } catch (e) {
+      never = (e as Error).message;
+    }
+    check(/never showed/.test(never) && store.listBoards().length === boards, `waiting for something that never shows brings nothing in, and says so (${never})`);
+    let garbled = "";
+    try {
+      await importWebsite(null, { url: `${siteUrl}late`, waitFor: "div[[" }, "studio");
+    } catch (e) {
+      garbled = (e as Error).message;
+    }
+    check(/isn't a CSS selector/.test(garbled), `a waitFor that isn't a selector says so (${garbled.slice(0, 80)})`);
   }
   // Agents bring sites in too, onto a new board named after it.
   const viaAgent = await call("board_import_website", { url: siteUrl, width: 390, fullPage: false });

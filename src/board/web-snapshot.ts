@@ -375,6 +375,10 @@ export const SNAPSHOT = String.raw`(function (opts) {
     if (cs.getPropertyValue("outline-style") === "none") { delete out["outline-width"]; delete out["outline-color"]; delete out["outline-style"]; delete out["outline-offset"]; }
     if (cs.getPropertyValue("text-decoration-line") === "none") { delete out["text-decoration-color"]; delete out["text-decoration-style"]; delete out["text-decoration-thickness"]; delete out["text-underline-offset"]; }
     if (cs.getPropertyValue("-webkit-line-clamp") === "none") delete out["-webkit-box-orient"];
+    // Words filled in their own colour (as they are, unless a page fills them otherwise) need no fill
+    // of their own: a fill written out would outlast the colour (a placeholder's, or one changed later).
+    if (out["-webkit-text-fill-color"] !== undefined && cs.getPropertyValue("-webkit-text-fill-color") === cs.getPropertyValue("color") && (!parentCs || parentCs.getPropertyValue("-webkit-text-fill-color") === parentCs.getPropertyValue("color"))) delete out["-webkit-text-fill-color"];
+    if (px(cs.getPropertyValue("-webkit-text-stroke-width")) === 0) delete out["-webkit-text-stroke-color"];
     var pos = cs.getPropertyValue("position");
     if (pos === "static") { delete out.top; delete out.right; delete out.bottom; delete out.left; delete out["z-index"]; }
     if (pos === "sticky") { out.position = "relative"; delete out.top; delete out.right; delete out.bottom; delete out.left; }
@@ -384,6 +388,83 @@ export const SNAPSHOT = String.raw`(function (opts) {
     }
     if (out["font-family"]) noteFamily(out["font-family"]);
     return out;
+  }
+
+  /** A colour at a share of its strength (a placeholder's opacity, folded into its words' colour). */
+  function fade(c, a) {
+    var m = /^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/.exec(c);
+    if (!m) return "color-mix(in srgb, " + c + " " + r1(a * 100) + "%, transparent)";
+    return "rgba(" + m[1] + ", " + m[2] + ", " + m[3] + ", " + r1((m[4] === undefined ? 1 : parseFloat(m[4])) * a) + ")";
+  }
+  /** An empty field shows its placeholder: in the placeholder's colour, fill, opacity and type, not the field's. */
+  function hintLook(style, hcs, cs) {
+    var op = hcs.opacity === "" ? 1 : px(hcs.opacity);
+    style.color = op < 1 ? fade(hcs.color, op) : hcs.color;
+    var fill = hcs.getPropertyValue("-webkit-text-fill-color");
+    if (fill && fill !== hcs.color) style["-webkit-text-fill-color"] = op < 1 ? fade(fill, op) : fill;
+    else delete style["-webkit-text-fill-color"];
+    ["font-family", "font-size", "font-weight", "font-style", "letter-spacing", "text-transform"].forEach(function (k) {
+      var v = hcs.getPropertyValue(k);
+      if (v && v !== cs.getPropertyValue(k)) style[k] = v;
+    });
+  }
+
+  /** A line of words as tall as its line height, round where its letters are drawn. */
+  function lineBox(r, lh) {
+    var mid = (r.top + r.bottom) / 2, half = Math.max(r.height, lh) / 2;
+    return [mid - half, mid + half];
+  }
+  var remeasured = 0;
+  /**
+   * How much taller a box is than its content needs (null when it isn't), and how much of that room
+   * is above the content. First a cheap look at where its words and children sit; then, for a box
+   * with room, exactly: the box measured with no height of its own (not stretched by its row, not
+   * grown in its column) and put back as it was.
+   */
+  function roomOf(el, cs, rect, parentCs) {
+    var tf = cs.getPropertyValue("transform");
+    if (tf !== "none") { var mt = new DOMMatrixReadOnly(tf); if (mt.a !== 1 || mt.b !== 0 || mt.c !== 0 || mt.d !== 1) return null; }
+    var boxTop = rect.top + px(cs.borderTopWidth) + px(cs.paddingTop), boxBottom = rect.bottom - px(cs.borderBottomWidth) - px(cs.paddingBottom);
+    var top = Infinity, bottom = -Infinity, lh = cs.lineHeight === "normal" ? 0 : px(cs.lineHeight);
+    for (var c = el.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) {
+        if (!c.textContent.trim()) continue;
+        var tr = document.createRange();
+        tr.selectNodeContents(c);
+        var rs = tr.getClientRects();
+        for (var i = 0; i < rs.length; i++) { if (!rs[i].height) continue; var lb = lineBox(rs[i], lh); top = Math.min(top, lb[0]); bottom = Math.max(bottom, lb[1]); }
+      } else if (c.nodeType === 1) {
+        var ccs = getComputedStyle(c);
+        if (ccs.position === "absolute" || ccs.position === "fixed" || ccs.display === "none") continue;
+        var cr = c.getBoundingClientRect(), t = cr.top - Math.max(0, px(ccs.marginTop)), b = cr.bottom + Math.max(0, px(ccs.marginBottom));
+        if (ccs.display === "inline") { var lb2 = lineBox(cr, ccs.lineHeight === "normal" ? 0 : px(ccs.lineHeight)); t = Math.min(t, lb2[0]); b = Math.max(b, lb2[1]); }
+        top = Math.min(top, t); bottom = Math.max(bottom, b);
+      }
+    }
+    // Nothing in its flow (only boxes laid over it): its height is all its own.
+    if (top === Infinity) return { room: boxBottom - boxTop, above: 0 };
+    if (boxBottom - boxTop - (bottom - top) <= 2) return null;
+    if (remeasured++ > 1500) return { room: boxBottom - boxTop - (bottom - top), above: Math.max(0, top - boxTop) };
+    var old = el.getAttribute("style"), s = el.style;
+    var put = function () { if (old === null) el.removeAttribute("style"); else el.setAttribute("style", old); };
+    var all = document.createRange();
+    all.selectNodeContents(el);
+    var r1b = el.getBoundingClientRect(), w1 = all.getBoundingClientRect();
+    var pd = parentCs ? parentCs.getPropertyValue("display") : "";
+    s.setProperty("transition", "none", "important");
+    s.setProperty("height", "auto", "important");
+    s.setProperty("min-height", "0px", "important");
+    if (/flex/.test(pd) && /column/.test(parentCs.getPropertyValue("flex-direction"))) { s.setProperty("flex-grow", "0", "important"); s.setProperty("flex-basis", "auto", "important"); }
+    else if (/flex/.test(pd)) s.setProperty("align-self", "flex-start", "important");
+    else if (/grid/.test(pd)) s.setProperty("align-self", "start", "important");
+    var r2b = el.getBoundingClientRect(), w2 = all.getBoundingClientRect();
+    // Back as it was, without a transition starting on the way.
+    put();
+    s.setProperty("transition", "none", "important");
+    void el.offsetHeight;
+    put();
+    var shown = w1.width > 0 || w1.height > 0;
+    return { room: r1b.height - r2b.height, above: shown ? Math.max(0, (w1.top - r1b.top) - (w2.top - r2b.top)) : 0 };
   }
 
   /** Width and height: pixels where the box has its own size; nothing where it fills its holder or fits its content. */
@@ -415,17 +496,18 @@ export const SNAPSHOT = String.raw`(function (opts) {
     if (replaced || out || !kids) style.height = up(ch) + "px";
     else if (clips && !inFlex) style.height = up(ch) + "px";
     else {
-      // Room the content doesn't explain (a hero at least as tall as the window): kept as a minimum.
-      var bottom = rect.top;
-      for (var i = 0; i < el.children.length; i++) {
-        var c = el.children[i], ccs = getComputedStyle(c);
-        if (ccs.position === "absolute" || ccs.position === "fixed" || ccs.display === "none") continue;
-        var cr = c.getBoundingClientRect();
-        bottom = Math.max(bottom, cr.bottom + px(ccs.marginBottom));
+      // Room the content doesn't explain (a 32px button round one line of words, a tab bar whose tabs
+      // stretch to fill it, a hero at least as tall as the window). A flex or grid box keeps it as a
+      // minimum and places its content itself; anything else (a button centres its words, a table
+      // cell its content) keeps it as padding where the content sits, above and below it.
+      var room = roomOf(el, cs, rect, parentCs);
+      if (room && room.room > 1.5) {
+        if (/flex|grid/.test(disp) || room.above < 1) style["min-height"] = up(ch) + "px";
+        else {
+          style["padding-top"] = r1(px(cs.paddingTop) + room.above) + "px";
+          style["padding-bottom"] = r1(px(cs.paddingBottom) + Math.max(0, room.room - room.above)) + "px";
+        }
       }
-      if (el.children.length === 0) bottom = rect.bottom;
-      var need = bottom - rect.top + px(cs.paddingBottom) + px(cs.borderBottomWidth);
-      if (h - need > 2) style["min-height"] = up(ch) + "px";
     }
     // Centred with auto margins: kept centred, not at today's pixels. Told by where it sits (an
     // equal gap each side of its holder), as the browser can report auto margins as 0.
@@ -579,7 +661,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
     if (cs.getPropertyValue("visibility") === "hidden" && el.children.length === 0) return null;
     count++;
     var name = nameOf(el);
-    var node;
+    var node, hintCs = null;
 
     if (tagName === "IMG") {
       var src = el.currentSrc || el.src || el.getAttribute("data-src") || "";
@@ -604,8 +686,8 @@ export const SNAPSHOT = String.raw`(function (opts) {
       shots.push(shots.length);
     } else if (tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT") {
       var words = tagName === "SELECT" ? (el.options[el.selectedIndex] || {}).text || "" : el.value || el.placeholder || "";
-      var hint = !(tagName === "SELECT" || el.value);
-      node = { tag: "div", children: [], words: words, placeholder: hint ? getComputedStyle(el, "::placeholder").color : null };
+      if (tagName !== "SELECT" && !el.value && el.placeholder) hintCs = getComputedStyle(el, "::placeholder");
+      node = { tag: "div", children: [], words: words };
     } else {
       node = { tag: tagName === "A" && el.getAttribute("href") ? "a" : inlineLevel(disp) ? "span" : "div", children: [] };
       if (node.tag === "a") node.attrs = { href: abs(el.getAttribute("href")) };
@@ -634,7 +716,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
     if (name) node.name = name;
     if (node.words !== undefined) {
       node.children = [node.words];
-      if (node.placeholder) style.color = node.placeholder;
+      if (hintCs) hintLook(style, hintCs, cs);
       if (!style["white-space"]) style["white-space"] = "nowrap";
       if (!style.overflow && !style["overflow-x"]) style["overflow-x"] = "hidden";
       if (tagName === "INPUT") {
@@ -689,6 +771,9 @@ export const SNAPSHOT = String.raw`(function (opts) {
   rootStyle["background-color"] = bg;
   if (bcs.backgroundImage !== "none") rootStyle["background-image"] = bcs.backgroundImage;
   for (var i = 0; i < INHERITED.length; i++) if (!rootStyle[INHERITED[i]]) rootStyle[INHERITED[i]] = bcs.getPropertyValue(INHERITED[i]);
+  // Its words' fill and outline follow their colour (see styleOf), unless the page set them.
+  if (rootStyle["-webkit-text-fill-color"] === bcs.color) delete rootStyle["-webkit-text-fill-color"];
+  if (px(bcs.getPropertyValue("-webkit-text-stroke-width")) === 0) delete rootStyle["-webkit-text-stroke-color"];
   noteFamily(bcs.fontFamily);
   var root = { tag: "div", name: document.title || location.hostname, style: rootStyle, children: [] };
   for (var c2 = body.firstChild; c2; c2 = c2.nextSibling) {

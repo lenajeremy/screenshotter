@@ -1719,20 +1719,40 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Bring a website onto a board",
       description:
-        "Open a website and put it on a board as an artboard of ordinary layers: its layout (flex, grid, positions), words, pictures, vectors and fonts, as the browser draws it at `width` (its breakpoints follow). The pictures and fonts are copied onto the Mac, so it keeps working offline. Then change it with board_edit, board_write_html and the rest like any artboard. Leave out `board` to make a new board named after the site. Takes 5–40 seconds.",
+        "Open a website and put it on a board as an artboard of ordinary layers: its layout (flex, grid, positions), words, pictures, vectors and fonts, as the browser draws it at `width` (its breakpoints follow). The pictures and fonts are copied onto the Mac, so it keeps working offline. Then change it with board_edit, board_write_html and the rest like any artboard. Leave out `board` to make a new board named after the site. A page behind a sign-in takes `cookies` or `headers`; a state opened by script takes `waitFor` (a selector) or `wait`. A site on this Mac (localhost) can load from this Mac's other ports (an API, a storage stand-in); a site on the web can't reach this Mac at all. Takes 5–40 seconds.",
       inputSchema: {
         url: z.string().describe("The page's address, e.g. example.com or https://example.com/pricing."),
         board: BoardRef.optional().describe("The board to put it on; left out, a new board named after the site."),
         page: z.string().optional().describe("The page of the board to put it on (its id); default the first."),
         width: z.number().int().min(320).max(2560).optional().describe("The window width to read it at: 1440 desktop (default), 834 tablet, 390 phone."),
         fullPage: z.boolean().optional().describe("The whole page (default), or false for just the first screen."),
+        cookies: z
+          .union([
+            z.string(),
+            z.array(
+              z.object({
+                name: z.string(),
+                value: z.string(),
+                domain: z.string().optional(),
+                path: z.string().optional(),
+                secure: z.boolean().optional(),
+                httpOnly: z.boolean().optional(),
+                sameSite: z.enum(["Strict", "Lax", "None"]).optional(),
+              }),
+            ),
+          ])
+          .optional()
+          .describe('For a page behind a sign-in: its session cookies, as a Cookie header ("session=…; csrf=…") on the page\'s host, or one by one with a domain. They\'re used for this import only, never kept.'),
+        headers: z.record(z.string(), z.string()).optional().describe('Headers sent with every request to the page\'s own origin (e.g. {"Authorization": "Bearer …"}), never to other sites. Used for this import only.'),
+        waitFor: z.string().optional().describe("A CSS selector to wait for (shown on screen) before the page is read, for a state the page opens by script: a dialog, a side panel. Waits up to 30 s, and brings nothing in if it never shows."),
+        wait: z.number().int().min(0).max(30000).optional().describe("Milliseconds to wait once the page has settled (network quiet, fonts in), before it's read."),
       },
     },
     (a) =>
       guard(async () => {
         const b = a.board ? findBoard(a.board) : null;
         const me = await whoAmI();
-        const r = await importWebsite(b?.id ?? null, { url: a.url, width: a.width, fullPage: a.fullPage, page: a.page }, "agent");
+        const r = await importWebsite(b?.id ?? null, { url: a.url, width: a.width, fullPage: a.fullPage, page: a.page, cookies: a.cookies, headers: a.headers, waitFor: a.waitFor, wait: a.wait }, "agent");
         changeBoard(r.board, workingOps(getBoard(r.board), [r.artboard], me, "import"), "agent");
         return [text({ ...r, note: `It's on the board as the artboard ${r.artboard}. board_read it (tree) to find the layers, board_screenshot it to see it.` })];
       }),
