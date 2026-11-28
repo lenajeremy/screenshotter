@@ -17,6 +17,7 @@ import { APP_NAME } from "./auth.js";
 import type { Config } from "./config.js";
 import { AccessError, accessForBoard } from "./entitlements.js";
 import { letter, mailer } from "./mail.js";
+import { measure, traced } from "./telemetry.js";
 import { newId } from "./shared/core.js";
 import { HttpError, sessionOf, type Session } from "./boards.js";
 
@@ -239,7 +240,8 @@ export function commentRoutes(auth: Auth, pool: pg.Pool, config: Config, liveRef
   const digestMs = Math.max(20, Number(process.env.COMMENT_DIGEST_MS ?? 45_000));
   const digests = new Map<string, DigestBucket>();
 
-  const flushBucket = async (key: string) => {
+  const flushBucket = (key: string) => traced("comment digest", {}, () => sendDigest(key));
+  const sendDigest = async (key: string) => {
     const bucket = digests.get(key);
     if (!bucket) return;
     digests.delete(key);
@@ -272,6 +274,7 @@ export function commentRoutes(auth: Auth, pool: pg.Pool, config: Config, liveRef
       if (count > 5) previewLines.push(`…and ${count - 5} more.`);
       const url = `${config.baseUrl}/b/${encodeURIComponent(bucket.boardId)}`;
       await sendMail({
+        kind: "digest",
         to: email,
         subject,
         ...letter({
@@ -405,6 +408,7 @@ export function commentRoutes(auth: Auth, pool: pg.Pool, config: Config, liveRef
     const rev = await bumpCommentRev(pool, access.board.id);
     const thread = (await loadThread(pool, access.board.id, threadId))!;
     liveRef.now?.broadcastComments(access.board.id, { t: "comments", action: "created", rev, thread });
+    measure.comments.add(1, { kind: "thread", who: data.agent ? "agent" : "person" });
     if (!data.agent) {
       void queueDigest({
         boardId: access.board.id,
@@ -465,6 +469,7 @@ export function commentRoutes(auth: Auth, pool: pg.Pool, config: Config, liveRef
     const thread = (await loadThread(pool, access.board.id, tid))!;
     const message = thread.messages.find((m) => m.id === msgId) ?? thread.messages.at(-1)!;
     liveRef.now?.broadcastComments(access.board.id, { t: "comments", action: "replied", rev, thread, message });
+    measure.comments.add(1, { kind: "reply", who: data.agent ? "agent" : "person" });
     if (!data.agent) {
       void queueDigest({
         boardId: access.board.id,

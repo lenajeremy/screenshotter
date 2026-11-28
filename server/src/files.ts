@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import { AwsClient } from "aws4fetch";
 import type pg from "pg";
+import { fileKind, measure } from "./telemetry.js";
 
 export interface BucketConfig {
   bucket: string;
@@ -73,6 +74,11 @@ export class Bucket {
   }
 }
 
+function stored(where: "bucket" | "postgres", mime: string, size: number) {
+  measure.filesStored.add(1, { where, kind: fileKind(mime) });
+  measure.filesStoredSize.add(size, { where, kind: fileKind(mime) });
+}
+
 /** Any number fits; it only has to be the same in every copy of the server. */
 const MOVE_LOCK = 774_211;
 
@@ -85,7 +91,8 @@ export class Files {
   /** Keep a file (content-addressed: a file already kept in this scope isn't sent again). */
   async keep(scope: string, hash: string, mime: string, bytes: Buffer): Promise<void> {
     if (!this.bucket) {
-      await this.pool.query(`insert into assets (team_id, hash, mime, size, bytes) values ($1, $2, $3, $4, $5) on conflict do nothing`, [scope, hash, mime, bytes.length, bytes]);
+      const r = await this.pool.query(`insert into assets (team_id, hash, mime, size, bytes) values ($1, $2, $3, $4, $5) on conflict do nothing`, [scope, hash, mime, bytes.length, bytes]);
+      if (r.rowCount) stored("postgres", mime, bytes.length);
       return;
     }
     const have = await this.pool.query(`select 1 from assets where team_id = $1 and hash = $2`, [scope, hash]);
@@ -93,6 +100,7 @@ export class Files {
     // The file first, then its row, so a row never names a file the bucket hasn't got.
     await this.bucket.put(assetKey(scope, hash), bytes, mime);
     await this.pool.query(`insert into assets (team_id, hash, mime, size, bytes) values ($1, $2, $3, $4, null) on conflict do nothing`, [scope, hash, mime, bytes.length]);
+    stored("bucket", mime, bytes.length);
   }
 
   /** A file as the response to a request for it, or null when there's no such file. */
@@ -101,9 +109,16 @@ export class Files {
     const row = r.rows[0];
     if (!row) return null;
     const headers = new Headers({ "Content-Type": row.mime, "Cache-Control": "private, max-age=31536000, immutable" });
-    if (row.bytes) return new Response(new Uint8Array(row.bytes), { headers });
+    if (row.bytes) {
+      measure.filesServed.add(1, { from: "postgres", status: 200 });
+      return new Response(new Uint8Array(row.bytes), { headers });
+    }
     if (!this.bucket) throw new Error(`${assetKey(scope, hash)} is in the bucket, and this server has none (STORAGE_BUCKET isn't set).`);
-    const res = await this.bucket.get(assetKey(scope, hash), range);
+    const res = await this.bucket.get(assetKey(scope, hash), range).catch((e) => {
+      measure.filesServed.add(1, { from: "bucket", status: 502 });
+      throw e;
+    });
+    measure.filesServed.add(1, { from: "bucket", status: res?.status ?? 404 });
     if (!res) return null;
     for (const h of ["content-length", "content-range", "accept-ranges", "etag"]) {
       const v = res.headers.get(h);

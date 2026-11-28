@@ -14,6 +14,7 @@ import type { Auth } from "./auth.js";
 import { HttpError, sessionOf, type Session } from "./boards.js";
 import type { Config } from "./config.js";
 import { effectivePlan, hasPaidAccess } from "./entitlements.js";
+import { measure, timed } from "./telemetry.js";
 
 export type ImageProvider = "openai" | "gemini";
 export type ImageQuality = "fast" | "balanced" | "best";
@@ -360,18 +361,28 @@ export function imageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
       reference = { bytes, mimeType: req.reference.mimeType };
     }
 
-    const out =
-      req.provider === "openai"
-        ? await callOpenAI(
-            config.images,
-            { prompt: req.prompt, model: chosenModel, aspect: req.aspect, quality: req.quality, background: req.background, reference },
-            c.req.raw.signal,
-          )
-        : await callGemini(
-            config.images,
-            { prompt: req.prompt, model: chosenModel, aspect: req.aspect, quality: req.quality, reference },
-            c.req.raw.signal,
-          );
+    const asked = { provider: req.provider, model: chosenModel, edit: Boolean(reference) };
+    const out = await timed(
+      measure.imageDuration,
+      asked,
+      () =>
+        req.provider === "openai"
+          ? callOpenAI(
+              config.images,
+              { prompt: req.prompt, model: chosenModel, aspect: req.aspect, quality: req.quality, background: req.background, reference },
+              c.req.raw.signal,
+            )
+          : callGemini(
+              config.images,
+              { prompt: req.prompt, model: chosenModel, aspect: req.aspect, quality: req.quality, reference },
+              c.req.raw.signal,
+            ),
+      () => ({ result: "ok" }),
+    ).catch((e) => {
+      measure.images.add(1, { ...asked, result: c.req.raw.signal.aborted ? "cancelled" : "failed" });
+      throw e;
+    });
+    measure.images.add(1, { ...asked, model: out.model, result: "ok" });
 
     // Log generation asynchronously without failing the response if DB is momentarily busy.
     void pool

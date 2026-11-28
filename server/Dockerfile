@@ -16,4 +16,5 @@ COPY --from=build /app/dist ./dist
 ENV PORT=8080
 EXPOSE 8080
 USER node
-CMD ["node", "dist/main.js"]
+# otel.ts starts OpenTelemetry first, when Pier gives the deployment OTEL_EXPORTER_OTLP_ENDPOINT.
+CMD ["node", "--import", "./dist/otel.js", "dist/main.js"]

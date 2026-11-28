@@ -19,6 +19,8 @@ import { HttpError, sessionOf, type Session } from "./boards.js";
 import { AccessError, accessForBoard } from "./entitlements.js";
 import { applyOps, type Board, type Op } from "./shared/core.js";
 import { normalizeStamp, rebaseAndApplyOps, type PropertyClockMap } from "./shared/crdt.js";
+import { context, ROOT_CONTEXT, type Span } from "@opentelemetry/api";
+import { measure, traced, untraced, watchLive } from "./telemetry.js";
 
 /** Server → client. */
 export type Down =
@@ -112,12 +114,14 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     for (const c of room.clients) if (c !== from && c.ws.readyState === WebSocket.OPEN) c.ws.send(data);
   };
 
-  async function load(id: string): Promise<Room> {
+  const load = (id: string) => traced("live board open", { "board.id": id }, (span) => loadRoom(id, span));
+  async function loadRoom(id: string, span: Span): Promise<Room> {
     const r = await pool.query(`select team_id, owner_id, rev, doc from boards where id = $1`, [id]);
     if (!r.rows[0]) throw new HttpError(404, "There's no such board.");
     let doc: Board = r.rows[0].doc;
     let rev: number = r.rows[0].rev;
     const later = await pool.query(`select rev, ops from board_changes where board_id = $1 and rev > $2 order by rev`, [id, rev]);
+    span.setAttribute("board.changes_replayed", later.rows.length);
     for (const row of later.rows) {
       try {
         doc = applyOps(doc, row.ops).board;
@@ -175,14 +179,17 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         const snapDoc = room.doc;
         const snapRev = room.rev;
         try {
-          await pool.query(`update boards set doc = $2, rev = $3, name = $4, updated_at = now() where id = $1 and rev < $3`, [
-            room.id,
-            JSON.stringify(snapDoc),
-            snapRev,
-            snapDoc.name,
-          ]);
+          const json = JSON.stringify(snapDoc);
+          const bytes = Buffer.byteLength(json);
+          const start = performance.now();
+          await traced("live board save", { "board.id": room.id, "board.rev": snapRev, "board.bytes": bytes }, () =>
+            pool.query(`update boards set doc = $2, rev = $3, name = $4, updated_at = now() where id = $1 and rev < $3`, [room.id, json, snapRev, snapDoc.name]),
+          );
+          measure.snapshotDuration.record((performance.now() - start) / 1000);
+          measure.snapshotSize.record(bytes);
           room.savedRev = Math.max(room.savedRev, snapRev);
         } catch (e) {
+          measure.snapshotFailures.add(1);
           console.error("[live] snapshot", e);
           break;
         }
@@ -203,7 +210,8 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   };
 
   /** Another copy of the server took this board's next revision: this room is out of date. */
-  function broken(room: Room, why: string) {
+  function broken(room: Room, why: string, kind: "conflict" | "failed") {
+    measure.liveResyncs.add(1, { reason: kind });
     room.broken = true;
     rooms.delete(room.id);
     settledRooms.delete(room.id);
@@ -230,6 +238,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   function change(room: Room, c: Client, m: Extract<Up, { t: "ops" }>) {
     const id = String(m.id ?? "").slice(0, 100);
     if (!c.canEdit) {
+      measure.liveRejects.add(1, { reason: "view_only" });
       return send(c, { t: "reject", id, rev: room.rev, reason: "You have view-only access to this board." });
     }
     if (id) {
@@ -239,6 +248,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       }
     }
     if (!Array.isArray(m.ops) || !m.ops.length || m.ops.length > MAX_OPS) {
+      measure.liveRejects.add(1, { reason: "invalid" });
       return send(c, { t: "reject", id, rev: room.rev, reason: "A change needs between 1 and 5000 operations." });
     }
     const concurrent = typeof m.baseRev === "number" && Number.isInteger(m.baseRev) && m.baseRev < room.rev;
@@ -252,6 +262,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         concurrent,
       });
     } catch (e) {
+      measure.liveRejects.add(1, { reason: "invalid" });
       return send(c, { t: "reject", id, rev: room.rev, reason: (e as Error).message });
     }
     if (!result.applied.length) {
@@ -263,6 +274,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     const rev = room.rev;
     room.doc = { ...result.board, rev, updatedAt: new Date().toISOString() };
     const agent = (m.agent ?? c.peer.agent)?.slice(0, 80) || undefined;
+    measure.liveChanges.add(1, { who: agent ? "agent" : "person" });
     const ackOps = concurrent || result.rebased ? result.applied : undefined;
     rememberBatch(room, id, { rev, ...(result.rebased ? { rebased: true } : {}), ...(ackOps ? { ops: ackOps } : {}) });
     // Relay validated delta immediately to connected peers (sub-ms server hop; DB insert persists asynchronously).
@@ -272,33 +284,38 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       .then(async () => {
         if (room.broken) return;
         try {
-          await pool.query(`insert into board_changes (board_id, rev, ops, by_user, by_agent) values ($1, $2, $3, $4, $5)`, [
-            room.id,
-            rev,
-            JSON.stringify(result.applied),
-            c.peer.user.id,
-            agent ?? null,
-          ]);
+          await traced("live board change", { "board.id": room.id, "board.rev": rev, "change.operations": result.applied.length, "change.who": agent ? "agent" : "person" }, () =>
+            pool.query(`insert into board_changes (board_id, rev, ops, by_user, by_agent) values ($1, $2, $3, $4, $5)`, [
+              room.id,
+              rev,
+              JSON.stringify(result.applied),
+              c.peer.user.id,
+              agent ?? null,
+            ]),
+          );
         } catch (e) {
-          if ((e as { code?: string }).code === "23505") return broken(room, "This board changed on another server: open it again.");
+          if ((e as { code?: string }).code === "23505") return broken(room, "This board changed on another server: open it again.", "conflict");
           throw e;
         }
         send(c, { t: "ack", id, rev, ...(result.rebased ? { rebased: true } : {}), ...(ackOps ? { ops: ackOps } : {}) });
       })
       .catch((e) => {
         console.error("[live] change", e);
-        broken(room, "The server couldn't keep a change: open the board again.");
+        broken(room, "The server couldn't keep a change: open the board again.", "failed");
       });
   }
 
   async function join(ws: WebSocket, user: Session["user"], boardId: string, canEdit: boolean, since: number | null, agent: string | undefined) {
     let room: Room;
+    const who = agent ? "agent" : "person";
     try {
       room = await open(boardId);
-    } catch {
+    } catch (e) {
+      measure.liveJoins.add(1, { result: e instanceof HttpError && e.status === 404 ? "missing" : "failed", who });
       ws.close(1011, "Couldn't open the board");
       return;
     }
+    measure.liveJoins.add(1, { result: "ok", who });
     if (room.closeTimer) (clearTimeout(room.closeTimer), (room.closeTimer = undefined));
     const peer: Peer = { id: randomBytes(6).toString("hex"), user, color: colorOf(user.id), canEdit, ...(agent ? { agent } : {}) };
     const c: Client = { ws, peer, canEdit, alive: true };
@@ -309,7 +326,9 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       if (since === room.rev) {
         changes = [];
       } else {
-        const r = await pool.query(`select rev, ops, by_user as by, by_agent as agent from board_changes where board_id = $1 and rev > $2 order by rev`, [room.id, since]);
+        const r = await traced("live board catch-up", { "board.id": room.id, "board.since": since, "board.rev": room.rev }, () =>
+          pool.query(`select rev, ops, by_user as by, by_agent as agent from board_changes where board_id = $1 and rev > $2 order by rev`, [room.id, since]),
+        );
         if (r.rows.length === room.rev - since) changes = r.rows.map((x) => ({ rev: x.rev, ops: x.ops, by: x.by, ...(x.agent ? { agent: x.agent } : {}) }));
       }
     }
@@ -345,10 +364,19 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     });
   }
 
-  server.on("upgrade", async (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
+  server.on("upgrade", (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
     const url = new URL(req.url ?? "/", "http://server");
     if (url.pathname !== "/live") return void socket.destroy();
+    // Who it is and what they may do, as a span of the trace Pier's router started for the upgrade.
+    void traced("live join", { "board.id": url.searchParams.get("board") ?? "" }, (span) => upgrade(req, socket, head, url, span), req.headers);
+  });
+
+  async function upgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer, url: URL, span: Span) {
+    const who = url.searchParams.get("agent") ? "agent" : "person";
+    span.setAttribute("live.who", who);
     const refuse = (status: number, text: string) => {
+      span.setAttribute("live.refused", status);
+      measure.liveJoins.add(1, { result: status === 401 ? "unauthorized" : status === 403 ? "forbidden" : status === 404 ? "missing" : "failed", who });
       socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       socket.destroy();
     };
@@ -374,16 +402,18 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       canEdit = access.canEdit;
       const since = url.searchParams.has("since") ? Number(url.searchParams.get("since")) : null;
       const agent = url.searchParams.get("agent")?.slice(0, 80) || undefined;
-      const who = user;
-      wss.handleUpgrade(req, socket, head, (ws) => void join(ws, who, boardId, canEdit, Number.isInteger(since) ? since : null, agent));
+      const signedIn = user;
+      span.setAttribute("live.can_edit", canEdit);
+      // The connection lives on after the span; what happens on it is traced on its own.
+      wss.handleUpgrade(req, socket, head, (ws) => context.with(ROOT_CONTEXT, () => void join(ws, signedIn, boardId, canEdit, Number.isInteger(since) ? since : null, agent)));
     } catch (e) {
       const status = e instanceof HttpError || e instanceof AccessError ? e.status : 500;
       refuse(status, status === 404 ? "Not Found" : status === 403 ? "Forbidden" : "Error");
     }
-  });
+  }
 
   // Connections that stopped answering are closed; people who lost board access are disconnected.
-  const beat = setInterval(async () => {
+  const beat = setInterval(() => untraced(async () => {
     for (const p of rooms.values()) {
       const room = await p.catch(() => null);
       if (!room) continue;
@@ -404,7 +434,14 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     }
     const now = Date.now();
     for (const [k, t] of tickets) if (t.until < now) tickets.delete(k);
-  }, 30_000);
+  }), 30_000);
+
+  watchLive(() => {
+    let people = 0;
+    let agents = 0;
+    for (const room of settledRooms.values()) for (const c of room.clients) c.peer.agent ? agents++ : people++;
+    return { boards: settledRooms.size, people, agents };
+  });
 
   return {
     /** A one-use ticket to open a board live from a browser (valid 30 seconds). */

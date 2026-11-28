@@ -99,6 +99,8 @@ create table if not exists board_changes (
   at timestamptz not null default now(),
   primary key (board_id, rev)
 );
+-- Who changed a board lately (the editors metric, telemetry.ts).
+create index if not exists board_changes_at on board_changes (at);
 
 -- Pictures, videos and fonts boards use, content-addressed by SHA-1 per scope (team_id or 'u:<owner_id>').
 -- The index of them all; their bytes are here, or in the project's bucket when bytes is null.

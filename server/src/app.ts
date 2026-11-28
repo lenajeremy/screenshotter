@@ -16,21 +16,23 @@ import { Bucket, Files } from "./files.js";
 import { imageRoutes } from "./images.js";
 import { attachLive } from "./live.js";
 import { pageRoutes } from "./pages.js";
+import { nameRoute, untraced, watchTotals } from "./telemetry.js";
 
 export async function startServer(config: Config) {
   const pool = makePool(config.databaseUrl);
   const auth = makeAuth(config, pool);
-  await migrate(auth, pool);
+  // Starting up isn't traced: dozens of one-query traces on every deploy say nothing.
+  await untraced(() => migrate(auth, pool));
   // Plans: everything unlocked while testing, or as each plan says (see Config.plans).
   configurePlans(config.plans);
-  await markPreviewTeams(pool);
+  await untraced(() => markPreviewTeams(pool));
   console.log(`[plans] ${config.plans.mode === "preview" ? "preview: every account has Pro, every team has Team" : `enforced${config.plans.graceUntil ? `; teams from the preview keep Team until ${config.plans.graceUntil.toISOString().slice(0, 10)}` : ""}`}`);
 
   // Board files: in the project's bucket when there is one, else in Postgres (see files.ts).
   const files = new Files(pool, config.bucket ? new Bucket(config.bucket) : undefined);
   console.log(config.bucket ? `[files] kept in the bucket ${config.bucket.bucket}` : "[files] kept in Postgres (no STORAGE_BUCKET)");
   const stopMoving = new AbortController();
-  const moving = files.moveIntoBucket(stopMoving.signal).then((r) => {
+  const moving = untraced(() => files.moveIntoBucket(stopMoving.signal)).then((r) => {
     if (r.skipped) return r;
     if (r.moved || r.waiting || r.error) {
       console.log(`[files] moved ${r.moved} into the bucket (${(r.bytes / 1048576).toFixed(1)} MB)${r.waiting ? `; ${r.waiting} still in Postgres` : ""}${r.error ? `; stopped: ${r.error}` : ""}`);
@@ -39,6 +41,14 @@ export async function startServer(config: Config) {
   });
 
   const app = new Hono();
+  // Each request's trace and metrics are named for its route (telemetry.ts).
+  app.use("*", async (c, next) => {
+    try {
+      await next();
+    } finally {
+      nameRoute(c);
+    }
+  });
   const live: { now?: ReturnType<typeof attachLive> } = {};
   app.get("/health", (c) => c.json({ ok: true }));
   app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
@@ -62,6 +72,7 @@ export async function startServer(config: Config) {
   const server = serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }) as http.Server;
   await new Promise<void>((ok) => (server.listening ? ok() : server.once("listening", () => ok())));
   live.now = attachLive(server, auth, pool);
+  const stopTotals = watchTotals(pool);
   const port = (server.address() as { port: number }).port;
 
   return {
@@ -74,6 +85,7 @@ export async function startServer(config: Config) {
     /** Keep every open board, close every connection, and stop. */
     async close() {
       stopMoving.abort();
+      stopTotals();
       await moving;
       await comments.close();
       await live.now?.close();

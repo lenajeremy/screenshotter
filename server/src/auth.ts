@@ -10,6 +10,7 @@ import type { Pool } from "pg";
 import type { Config } from "./config.js";
 import { letter, mailer } from "./mail.js";
 import { notePreviewTeam } from "./entitlements.js";
+import { measure } from "./telemetry.js";
 
 export const APP_NAME = process.env.APP_NAME || "Glassine";
 /** The Mac app's client id in the device sign-in. */
@@ -28,6 +29,11 @@ export function makeAuth(config: Config, pool: Pool) {
     socialProviders: config.google ? { google: { clientId: config.google.clientId, clientSecret: config.google.clientSecret, prompt: "select_account" } } : {},
     session: { expiresIn: 60 * 60 * 24 * 60, updateAge: 60 * 60 * 24 },
     rateLimit: { enabled: config.production },
+    // Counted for Pier's metrics: new accounts, and new sessions (each sign-in makes one).
+    databaseHooks: {
+      user: { create: { after: async () => void measure.signups.add(1) } },
+      session: { create: { after: async () => void measure.signins.add(1) } },
+    },
     advanced: { useSecureCookies: config.baseUrl.startsWith("https://") },
     plugins: [
       emailOTP({
@@ -37,6 +43,7 @@ export function makeAuth(config: Config, pool: Pool) {
         async sendVerificationOTP({ email, otp }) {
           const spaced = `${otp.slice(0, 3)} ${otp.slice(3)}`;
           await send({
+            kind: "code",
             to: email,
             subject: `${spaced} is your ${APP_NAME} code`,
             ...letter({ heading: `Your ${APP_NAME} sign-in code`, lines: ["Type this code where you asked for it. It works for 10 minutes.", "If you didn't ask for it, you can ignore this email."], code: spaced }),
@@ -58,6 +65,7 @@ export function makeAuth(config: Config, pool: Pool) {
           const url = `${config.baseUrl}/invite/${encodeURIComponent(data.id)}`;
           const who = data.inviter.user.name || data.inviter.user.email;
           await send({
+            kind: "invite",
             to: data.email,
             subject: `${who} invited you to ${data.organization.name} on ${APP_NAME}`,
             ...letter({ heading: `Join ${data.organization.name} on ${APP_NAME}`, lines: [`${who} invited you to design with the ${data.organization.name} team.`, "The invitation works for 7 days."], button: { label: "Join the team", url } }),

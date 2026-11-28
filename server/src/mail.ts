@@ -3,8 +3,11 @@
  * development, tests) each message is kept in `outbox` and printed, so the code can be read there.
  */
 import type { Config } from "./config.js";
+import { measure } from "./telemetry.js";
 
 export interface Mail {
+  /** What it is, for the mail metric: code, invite, digest. */
+  kind?: string;
   to: string;
   subject: string;
   text: string;
@@ -16,7 +19,9 @@ export const outbox: Mail[] = [];
 
 export function mailer(config: Config) {
   return async function send(m: Mail): Promise<void> {
+    const kind = m.kind ?? "other";
     if (!config.mail) {
+      measure.mail.add(1, { kind, result: "outbox" });
       outbox.push(m);
       if (outbox.length > 200) outbox.shift();
       if (!process.env.QUIET_MAIL) console.log(`[mail] to ${m.to}: ${m.subject}\n${m.text}`);
@@ -27,7 +32,11 @@ export function mailer(config: Config) {
       headers: { Authorization: `Bearer ${config.mail.resendKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ from: config.mail.from, to: [m.to], subject: m.subject, text: m.text, html: m.html }),
       signal: AbortSignal.timeout(15_000),
+    }).catch((e) => {
+      measure.mail.add(1, { kind, result: "failed" });
+      throw e;
     });
+    measure.mail.add(1, { kind, result: r.ok ? "sent" : "failed" });
     if (!r.ok) throw new Error(`Couldn't send the email (Resend answered ${r.status}).`);
   };
 }

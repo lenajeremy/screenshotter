@@ -1,6 +1,7 @@
 import { startServer } from "./app.js";
 import { APP_NAME } from "./auth.js";
 import { readConfig } from "./config.js";
+import { stopTelemetry } from "./telemetry.js";
 
 const config = readConfig();
 const s = await startServer(config);
@@ -11,5 +12,6 @@ for (const sig of ["SIGTERM", "SIGINT"] as const)
     if (stopping) return;
     stopping = true;
     await s.close().catch((e) => console.error(e));
+    await stopTelemetry();
     process.exit(0);
   });
