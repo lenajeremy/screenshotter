@@ -607,6 +607,37 @@ check(
   "LOD upload surfaces in /api/boards/:id/lods and populates Web Dashboard card thumbUrl",
 );
 
+// Saving a whole document: the list's counts follow it (a trigger keeps them beside the document),
+// what the save leaves out (tokens) is kept, and restoring a version brings its pages back.
+const privId = privBoard.json.id;
+const emptyVersion = await call(`/api/boards/${privId}/versions`, { token: carol, body: { label: "Empty" } });
+const frame = (id: string) => ({ id, type: "frame", name: id, parent: null, children: [], style: { width: "100px", height: "100px" } });
+const threeArtboards = {
+  pages: [
+    { id: "p1", name: "Page 1", children: ["x1", "x2"] },
+    { id: "p2", name: "Page 2", children: ["x3"] },
+  ],
+  nodes: { x1: frame("x1"), x2: frame("x2"), x3: frame("x3") },
+};
+const firstSave = await call(`/api/boards/${privId}/doc`, { method: "PUT", token: carol, body: { board: { ...threeArtboards, tokens: [{ name: "--ink", value: "#111111" }] } } });
+const secondSave = await call(`/api/boards/${privId}/doc`, { method: "PUT", token: carol, body: { board: threeArtboards } });
+const savedDoc = (await call(`/api/boards/${privId}`, { token: carol })).json;
+const savedRow = (await call("/api/boards", { token: carol })).json.personal?.find((b: any) => b.id === privId);
+check(
+  emptyVersion.status === 201 && firstSave.status === 200 && secondSave.status === 200 && secondSave.json.rev === firstSave.json.rev + 1 &&
+    savedDoc.rev === secondSave.json.rev && Object.keys(savedDoc.doc.nodes).length === 3 && savedDoc.doc.tokens?.[0]?.name === "--ink" &&
+    savedRow?.pageCount === 2 && savedRow?.artboardCount === 3 && savedRow?.firstArtboardId === "x1",
+  `saving a whole board keeps its tokens and the list's counts follow it (${JSON.stringify({ rev: savedDoc.rev, pages: savedRow?.pageCount, artboards: savedRow?.artboardCount, first: savedRow?.firstArtboardId })})`,
+);
+const restored = await call(`/api/boards/${privId}/versions/${emptyVersion.json.entry.id}/restore`, { token: carol, body: {} });
+const restoredRow = (await call("/api/boards", { token: carol })).json.personal?.find((b: any) => b.id === privId);
+const backups = (await call(`/api/boards/${privId}/versions`, { token: carol })).json.versions ?? [];
+check(
+  restored.status === 200 && restored.json.rev === secondSave.json.rev + 1 && restoredRow?.artboardCount === 0 && restoredRow?.firstArtboardId === null &&
+    backups.some((v: any) => v.kind === "restore" && v.rev === secondSave.json.rev),
+  `restoring a version brings its pages back, keeps a backup of what was there, and the list's counts follow (${JSON.stringify({ status: restored.status, rev: restored.json?.rev, artboards: restoredRow?.artboardCount, kinds: backups.map((v: any) => v.kind) })})`,
+);
+
 // Viewer metadata exposes ownerName, publishedVersionCount, lods, and viewer identity.
 const viewerMeta = await call(`/api/boards/${pBoardId}`, { token: dave });
 const anonMeta = await call(`/api/boards/${pBoardId}`);

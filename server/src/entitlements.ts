@@ -57,7 +57,6 @@ export interface BoardRow {
   name: string;
   rev: number;
   comment_rev: number;
-  doc: Board;
   link_enabled: boolean;
   allow_comments: boolean;
   allow_inspect: boolean;
@@ -213,12 +212,23 @@ export async function claimPendingCollaboratorInvites(pool: pg.Pool, userId: str
   }
 }
 
+/**
+ * A board's row without its document: who owns it, its revision and share settings. This is what
+ * every access check reads, so it leaves out the document, which can be megabytes (one is 8 MB):
+ * reading it here made each request load, send and parse the whole board.
+ */
 export async function loadBoardRow(pool: pg.Pool, id: string): Promise<BoardRow | null> {
   const r = await pool.query(
-    `select id, team_id, owner_id, name, rev, comment_rev, doc, link_enabled, allow_comments, allow_inspect, allow_export, created_by, updated_at
+    `select id, team_id, owner_id, name, rev, comment_rev, link_enabled, allow_comments, allow_inspect, allow_export, created_by, updated_at
      from boards where id = $1`,
     [id],
   );
+  return r.rows[0] ?? null;
+}
+
+/** A board's document as Postgres has it, with the revision and name saved with it. */
+export async function loadBoardDoc(pool: pg.Pool, id: string): Promise<{ doc: Board; rev: number; name: string } | null> {
+  const r = await pool.query(`select doc, rev, name from boards where id = $1`, [id]);
   return r.rows[0] ?? null;
 }
 

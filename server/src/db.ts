@@ -65,6 +65,26 @@ update boards set owner_id = created_by where owner_id is null and created_by is
 create index if not exists boards_team on boards (team_id, updated_at desc);
 create index if not exists boards_owner on boards (owner_id, updated_at desc);
 
+-- What the board list shows about each board (pages, artboards, its first artboard), kept beside the
+-- document so listing boards never unpacks documents (one is 8 MB). The trigger fills them in only
+-- when a document is written; renames, share settings and comment counts don't touch them.
+alter table boards add column if not exists page_count integer not null default 0;
+alter table boards add column if not exists artboard_count integer not null default 0;
+alter table boards add column if not exists first_artboard_id text;
+create or replace function boards_keep_meta() returns trigger language plpgsql as $$
+declare
+  pages jsonb := case when jsonb_typeof(new.doc->'pages') = 'array' then new.doc->'pages' else '[]'::jsonb end;
+begin
+  new.page_count := jsonb_array_length(pages);
+  new.first_artboard_id := pages->0->'children'->>0;
+  new.artboard_count := coalesce((select sum(case when jsonb_typeof(p->'children') = 'array' then jsonb_array_length(p->'children') else 0 end)
+                                  from jsonb_array_elements(pages) p), 0)::int;
+  return new;
+end $$;
+create or replace trigger boards_keep_meta before insert or update of doc on boards for each row execute function boards_keep_meta();
+-- Boards from before the columns: once, by touching the document column, which runs the trigger.
+update boards set doc = doc where page_count = 0 and first_artboard_id is null and jsonb_typeof(doc->'pages') = 'array' and jsonb_array_length(doc->'pages') > 0;
+
 -- Per-board collaborators on personal boards (Pro-to-Pro co-editing without double-billing).
 create table if not exists board_collaborators (
   board_id text not null references boards(id) on delete cascade,

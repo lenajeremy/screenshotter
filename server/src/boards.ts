@@ -25,6 +25,7 @@ import {
   teamPlanDetails,
   userPlanDetails,
   hasPaidAccess,
+  loadBoardDoc,
   loadBoardRow,
   shareSettingsOf,
   type BoardRow,
@@ -115,10 +116,43 @@ export interface LiveBoardLookup {
 
 export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: LiveBoardLookup) {
   const app = new Hono<{ Variables: { session: Session | null } }>();
-  const latestOf = (b: BoardRow) => {
+  /** The board's latest document: the live room's when it's open and ahead, else Postgres's. */
+  const latestOf = async (b: BoardRow) => {
     const snap = live?.now?.currentBoard(b.id);
     if (snap && snap.rev >= b.rev) return { doc: snap.doc, rev: snap.rev, name: snap.name || b.name };
-    return { doc: b.doc, rev: b.rev, name: b.name };
+    const saved = await loadBoardDoc(pool, b.id);
+    if (!saved) throw new HttpError(404, "There's no such board.");
+    return saved;
+  };
+  const latestRev = (b: BoardRow) => Math.max(b.rev, live?.now?.currentBoard(b.id)?.rev ?? 0);
+
+  /**
+   * The files a board's document mentions (hex hashes in its asset links), kept per board and
+   * revision: a viewer's page asks for each of its pictures, and reading the whole document for
+   * every one of them was the cost.
+   */
+  const mentions = new Map<string, { rev: number; hashes: Set<string> }>();
+  const mentionsOf = async (b: BoardRow): Promise<Set<string>> => {
+    const snap = live?.now?.currentBoard(b.id);
+    const inRoom = snap && snap.rev >= b.rev;
+    const had = mentions.get(b.id);
+    if (had && had.rev === (inRoom ? snap.rev : b.rev)) return had.hashes;
+    let rev = b.rev;
+    let text = "";
+    if (inRoom) {
+      rev = snap.rev;
+      text = JSON.stringify(snap.doc);
+    } else {
+      // As text: Postgres writes it out and Node never parses it.
+      const r = await pool.query<{ rev: number; doc: string }>(`select rev, doc::text as doc from boards where id = $1`, [b.id]);
+      rev = r.rows[0]?.rev ?? rev;
+      text = r.rows[0]?.doc ?? "";
+    }
+    const hashes = new Set(text.match(/[a-f0-9]{16,}/g) ?? []);
+    mentions.delete(b.id);
+    mentions.set(b.id, { rev, hashes });
+    if (mentions.size > 64) mentions.delete(mentions.keys().next().value!);
+    return hashes;
   };
 
   app.use("*", async (c, next) => {
@@ -212,9 +246,8 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
   app.get("/boards", async (c) => {
     const u = requireUser(c);
     await claimPendingCollaboratorInvites(pool, u.id, u.email);
-    const metaSql = `jsonb_array_length(coalesce(b.doc->'pages', '[]'::jsonb)) as "pageCount",
-      b.doc->'pages'->0->'children'->>0 as "firstArtboardId",
-      coalesce((select sum(jsonb_array_length(coalesce(p->'children', '[]'::jsonb)))::int from jsonb_array_elements(coalesce(b.doc->'pages', '[]'::jsonb)) p), 0) as "artboardCount"`;
+    // Kept beside each document by a trigger (db.ts), so listing never unpacks the documents.
+    const metaSql = `b.page_count as "pageCount", b.first_artboard_id as "firstArtboardId", b.artboard_count as "artboardCount"`;
     const [personalRes, sharedRes, teamRes] = await Promise.all([
       pool.query(
         `select b.id, b.name, b.rev, b.comment_rev as "commentRev", b.link_enabled as "linkEnabled", b.allow_comments as "allowComments",
@@ -332,18 +365,20 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     if (!Array.isArray(given.pages) || typeof given.nodes !== "object" || !given.nodes) {
       throw new HttpError(400, "That isn't a board.");
     }
-    const nextRev = access.board.rev + 1;
+    const saved = await loadBoardDoc(pool, access.board.id);
+    if (!saved) throw new HttpError(404, "There's no such board.");
+    const nextRev = saved.rev + 1;
     const nextName = parsed.data.name || given.name || access.board.name;
     const nextDoc: Board = {
-      ...access.board.doc,
+      ...saved.doc,
       ...given,
       id: access.board.id,
       name: nextName,
       pages: given.pages,
       nodes: given.nodes,
-      tokens: given.tokens ?? access.board.doc.tokens ?? [],
-      fonts: given.fonts ?? access.board.doc.fonts ?? [],
-      shaders: given.shaders ?? access.board.doc.shaders ?? [],
+      tokens: given.tokens ?? saved.doc.tokens ?? [],
+      fonts: given.fonts ?? saved.doc.fonts ?? [],
+      shaders: given.shaders ?? saved.doc.shaders ?? [],
       rev: nextRev,
       updatedAt: new Date().toISOString(),
     };
@@ -404,7 +439,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
       pool.query(`select artboard_id as "artboardId", tier, rev from board_lods where board_id = $1`, [b.id]),
       pool.query(`select count(*)::int as n from board_versions where board_id = $1 and published = true`, [b.id]),
     ]);
-    const cur = latestOf(b);
+    const cur = await latestOf(b);
     return c.json({
       id: b.id,
       teamId: b.team_id,
@@ -630,7 +665,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     if (!/^[a-f0-9]{16,64}$/i.test(hash)) throw new HttpError(400, "Invalid asset hash.");
     // Prevent non-editors from probing hashes from unrelated boards under the same owner/team scope.
     if (!access.canEdit) {
-      const referenced = JSON.stringify(latestOf(access.board).doc).includes(hash);
+      const referenced = (await mentionsOf(access.board)).has(hash);
       if (!referenced) {
         let inPublished = false;
         if (access.canSeePublishedVersions) {
@@ -732,7 +767,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
       : `select id, rev, kind, label, note, by_name as "by", by_agent as "agent", published, created_at as "createdAt"
          from board_versions where board_id = $1 and published = true order by created_at desc limit 120`;
     const r = await pool.query(sql, [access.board.id]);
-    return c.json({ versions: r.rows, currentRev: latestOf(access.board).rev });
+    return c.json({ versions: r.rows, currentRev: latestRev(access.board) });
   });
 
   app.post("/boards/:id/versions", async (c) => {
@@ -755,7 +790,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const vid = newId(12);
     const kind = body.data.kind ?? "manual";
     const published = Boolean(body.data.published && access.ownerHasPro);
-    const cur = latestOf(access.board);
+    const cur = await latestOf(access.board);
     const r = await pool.query(
       `insert into board_versions (id, board_id, rev, kind, label, note, by_user, by_name, by_agent, published, doc)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -828,13 +863,15 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const vr = await pool.query(`select id, label, rev, doc from board_versions where board_id = $1 and id = $2`, [board.id, c.req.param("vid")]);
     if (!vr.rows[0]) throw new HttpError(404, "That version doesn't exist.");
     const snap = vr.rows[0].doc as Board;
+    const saved = await loadBoardDoc(pool, board.id);
+    if (!saved) throw new HttpError(404, "There's no such board.");
     const backupId = newId(12);
     await pool.query(
       `insert into board_versions (id, board_id, rev, kind, label, by_user, by_name, doc) values ($1, $2, $3, 'restore', $4, $5, $6, $7)`,
-      [backupId, board.id, board.rev, `Before restoring ${vr.rows[0].label || `v${vr.rows[0].rev}`}`, u.id, u.name || u.email, JSON.stringify(board.doc)],
+      [backupId, board.id, saved.rev, `Before restoring ${vr.rows[0].label || `v${vr.rows[0].rev}`}`, u.id, u.name || u.email, JSON.stringify(saved.doc)],
     );
-    const nextRev = board.rev + 1;
-    const nextDoc: Board = { ...board.doc, pages: snap.pages, nodes: snap.nodes, tokens: snap.tokens ?? [], fonts: snap.fonts, shaders: snap.shaders, rev: nextRev, updatedAt: new Date().toISOString() };
+    const nextRev = saved.rev + 1;
+    const nextDoc: Board = { ...saved.doc, pages: snap.pages, nodes: snap.nodes, tokens: snap.tokens ?? [], fonts: snap.fonts, shaders: snap.shaders, rev: nextRev, updatedAt: new Date().toISOString() };
     await pool.query(`update boards set rev = $2, doc = $3, updated_at = now() where id = $1`, [board.id, nextRev, JSON.stringify(nextDoc)]);
     return c.json({ board: nextDoc, rev: nextRev });
   });
