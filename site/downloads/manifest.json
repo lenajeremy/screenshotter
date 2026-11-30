@@ -1,7 +1,7 @@
 {
   "app": "Glassine",
   "version": "0.15.1",
-  "updatedAt": "2026-11-26T20:46:20.445Z",
+  "updatedAt": "2026-11-30T22:36:55.166Z",
   "builds": {
     "arm64": {
       "file": "Glassine.dmg",
@@ -22,6 +22,17 @@
       "sha256": "cfba86f613a26e5c17e718dd5aedd4bf322daedc01f3bb5b7272a008d7463733",
       "minMacOS": "13.0",
       "signed": "signed"
+    },
+    "win-x64": {
+      "file": "Glassine-Setup.exe",
+      "arch": "x64",
+      "label": "Windows",
+      "version": "0.15.1",
+      "bytes": 114993163,
+      "sizeMB": 109.7,
+      "sha256": "7ba334b3557dde1ce015e5b9b6178a1e568dfd280b700958009a08e00cbb4bdd",
+      "minWindows": "10",
+      "signed": "unsigned"
     }
   }
 }
