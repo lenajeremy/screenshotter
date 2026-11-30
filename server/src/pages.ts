@@ -14,6 +14,7 @@ import type { Auth } from "./auth.js";
 import { APP_NAME } from "./auth.js";
 import type { Config } from "./config.js";
 import { accessForBoard } from "./entitlements.js";
+import { measure, prefetched, visitorOf } from "./telemetry.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(here, "web");
@@ -135,8 +136,16 @@ export function pageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
   app.get("/b/:id", async (c) => {
     const id = c.req.param("id");
     const u = await signedIn(c.req.raw.headers);
+    // Each opening of a board's page, the way in and whether it opened (the viewer's own calls
+    // after it aren't counted).
+    const opened = (result: "ok" | "unavailable", via = "none") => {
+      if (c.req.method === "GET" && !prefetched(c.req.raw.headers)) {
+        measure.boardOpens.add(1, { result, via, signed_in: Boolean(u), visitor: visitorOf(c.req.raw.headers) });
+      }
+    };
     try {
       const access = await accessForBoard(pool, u?.id ?? null, id);
+      opened("ok", access.via);
       return c.html(
         appShell(access.board.name || "Board", "app", "viewer.js", {
           appName: APP_NAME,
@@ -147,6 +156,7 @@ export function pageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
       );
     } catch (e: any) {
       const status = typeof e?.status === "number" ? e.status : 404;
+      opened("unavailable");
       if (!u) {
         return c.html(
           page(

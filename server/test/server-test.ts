@@ -595,6 +595,31 @@ const outside = await Promise.all(["/../package.json", "/%2e%2e/package.json", "
 const apiMiss = await call("/api/nothing-here");
 check(outside.every((st) => st === 404) && apiMiss.status === 404, `nothing outside the website is served, and the API's own misses stay misses (${outside.join(" ")})`);
 
+// Requests are named for the route that answered (traces and metrics), not for the website's "*",
+// which matches every address too; the website's own are named for what they were.
+{
+  const { Hono } = await import("hono");
+  const { routeOf } = await import("../src/telemetry.js");
+  const { siteRoutes } = await import("../src/site.js");
+  const named: string[] = [];
+  const mini = new Hono();
+  mini.use("*", async (c, next) => {
+    try {
+      await next();
+    } finally {
+      named.push(routeOf(c));
+    }
+  });
+  mini.use("/api/*", async (c, next) => (c.req.header("authorization") ? next() : c.json({ error: "Sign in first." }, 401)));
+  mini.get("/api/things/:id", (c) => c.json({ ok: true }));
+  mini.route("/", siteRoutes(readConfig(env)));
+  for (const [p, h] of [["/api/things/1", { authorization: "Bearer x" }], ["/api/things/1", {}], ["/", {}], ["/downloads", {}], ["/home.css", {}], ["/wp-login.php", {}], ["/downloads/Glassine.dmg", {}]] as const) {
+    await mini.request(p, { headers: h });
+  }
+  const want = ["/api/things/:id", "/api/things/:id", "(website page)", "(website page)", "(website file)", "(website file)", "(website download)"];
+  check(named.join("|") === want.join("|"), `requests are named for the route that answered, the website's by kind (${named.join(", ")})`);
+}
+
 const anonBoards = await fetch(`${base}/boards`, { redirect: "manual" });
 const signedHome = await call("/boards", { token: carol });
 check(

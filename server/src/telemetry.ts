@@ -44,7 +44,26 @@ export const measure = {
   signups: meter.createCounter("glassine.auth.signups", { description: "New accounts" }),
   signins: meter.createCounter("glassine.auth.signins", { description: "New sessions: sign-ins on the web, the Mac app and with Google" }),
   comments: meter.createCounter("glassine.comments.posted", { description: "Comments posted, by kind (thread, reply) and who (person, agent)" }),
+  siteViews: meter.createCounter("glassine.site.views", { description: "Website pages opened, by page (home, downloads) and visitor (person, bot)" }),
+  downloads: meter.createCounter("glassine.downloads", { description: "Installer downloads started, by Mac (apple_silicon, intel, other) and visitor (person, bot)" }),
+  boardOpens: meter.createCounter("glassine.web.board.opens", {
+    description: "Board links opened in a browser, by result (ok, unavailable: private, turned off or gone), how the person gets in (owner, team, invited, link), signed in or not, and visitor (person, bot)",
+  }),
 };
+
+// Link previews (Slack, iMessage, X, WhatsApp...), search engines, monitors and scripts.
+const BOT = /bot|crawl|spider|slurp|facebookexternalhit|whatsapp|embedly|preview|curl|wget|python|httpx|go-http|okhttp|java\/|node-fetch|undici|axios|headless|lighthouse|pingdom|uptime|monitor|scan/i;
+
+/** Whether a page was asked for by a person's browser or by a bot (a link preview, a crawler, a script). */
+export function visitorOf(h: Headers): "person" | "bot" {
+  const ua = h.get("user-agent") ?? "";
+  return !ua || BOT.test(ua) ? "bot" : "person";
+}
+
+/** A page the browser only fetched ahead in case it's opened (Chrome's prefetch): not a visit. */
+export function prefetched(h: Headers): boolean {
+  return /prefetch/i.test(h.get("sec-purpose") ?? h.get("purpose") ?? "");
+}
 
 /** What a file is, for the files metrics: its MIME type's first half. */
 export function fileKind(mime: string): string {
@@ -159,6 +178,17 @@ export function watchProcess() {
   });
 }
 
+const named = new WeakMap<Request, string>();
+
+/**
+ * Give a request's route a name of its own, for a route whose pattern says nothing: the website's
+ * catch-all answers pages, pictures and unknown addresses alike, so it names each "(website page)",
+ * "(website file)" and so on, and dashboards can keep them apart from the app's routes.
+ */
+export function nameRouteAs(c: Context, name: string) {
+  named.set(c.req.raw, name);
+}
+
 /**
  * Name the request's trace and metrics after the route that answered it ("GET /api/boards/:id"
  * rather than each board's address). Hono's routes are known only here; the HTTP instrumentation
@@ -166,11 +196,18 @@ export function watchProcess() {
  */
 export function nameRoute(c: Context) {
   const meta = getRPCMetadata(context.active());
-  if (meta?.type !== RPCType.HTTP) return;
+  if (meta?.type === RPCType.HTTP) meta.route = routeOf(c);
+}
+
+/** The name nameRoute gives a request, once it's answered. */
+export function routeOf(c: Context): string {
+  // The handler that answered is the last one Hono ran (routeIndex). Every route that matches the
+  // address is in matchedRoutes, the website's "*" included, so the last of those isn't it. If a
+  // middleware answered (a sign-in refused), the route the request was on its way to.
   const route = matchedRoutes(c)
-    .filter((r) => r.method !== "ALL")
-    .at(-1)?.path;
-  meta.route = route ?? "(no route)";
+    .slice(c.req.routeIndex)
+    .find((r) => r.method !== "ALL")?.path;
+  return named.get(c.req.raw) ?? route ?? "(no route)";
 }
 
 

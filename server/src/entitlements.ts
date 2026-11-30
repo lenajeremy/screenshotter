@@ -75,6 +75,8 @@ export interface BoardShareSettings {
 export interface BoardAccess {
   board: BoardRow;
   role: "owner" | "admin" | "member" | "editor" | "viewer";
+  /** How the person gets in: they own it, they're in its team, they were invited to it, or its link is on. */
+  via: "owner" | "team" | "invited" | "link";
   ownerHasPro: boolean;
   canEdit: boolean;
   canAdmin: boolean;
@@ -261,6 +263,7 @@ export async function accessForBoard(pool: pg.Pool, userId: string | null, board
         return {
           board,
           role,
+          via: "team",
           ownerHasPro,
           canEdit: ownerHasPro,
           canAdmin: role === "owner" || role === "admin",
@@ -281,6 +284,7 @@ export async function accessForBoard(pool: pg.Pool, userId: string | null, board
     return {
       board,
       role: "viewer",
+      via: "link",
       ownerHasPro,
       canEdit: false,
       canAdmin: false,
@@ -304,6 +308,7 @@ export async function accessForBoard(pool: pg.Pool, userId: string | null, board
     return {
       board,
       role: "owner",
+      via: "owner",
       ownerHasPro,
       canEdit: true,
       canAdmin: true,
@@ -328,6 +333,7 @@ export async function accessForBoard(pool: pg.Pool, userId: string | null, board
       return {
         board,
         role: canCoEdit ? "editor" : "viewer",
+        via: "invited",
         ownerHasPro,
         canEdit: canCoEdit,
         canAdmin: false,
@@ -349,6 +355,7 @@ export async function accessForBoard(pool: pg.Pool, userId: string | null, board
   return {
     board,
     role: "viewer",
+    via: "link",
     ownerHasPro,
     canEdit: false,
     canAdmin: false,

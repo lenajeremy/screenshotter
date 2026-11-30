@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import type { Config } from "./config.js";
+import { measure, nameRouteAs, prefetched, visitorOf } from "./telemetry.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** server/site, beside src/ when run from source and beside dist/ when built. */
@@ -54,12 +55,22 @@ export function siteRoutes(config: Config) {
   const app = new Hono();
   let manifest: { at: number; body: string } | null = null;
 
-  // The installers: sent from glassine-landing, where each release puts them.
-  app.get("/downloads/:file{.+\\.dmg}", (c) => c.redirect(`${config.downloadsOrigin}/downloads/${encodeURIComponent(c.req.param("file"))}`, 302));
+  // The installers: sent from glassine-landing, where each release puts them. Counted here, since
+  // this is the only place a download passes through.
+  app.get("/downloads/:file{.+\\.dmg}", (c) => {
+    const file = c.req.param("file");
+    nameRouteAs(c, "(website download)");
+    if (c.req.method === "GET") {
+      const mac = !/^glassine/i.test(file) ? "other" : /intel|x64|x86/i.test(file) ? "intel" : "apple_silicon";
+      measure.downloads.add(1, { mac, visitor: visitorOf(c.req.raw.headers) });
+    }
+    return c.redirect(`${config.downloadsOrigin}/downloads/${encodeURIComponent(file)}`, 302);
+  });
 
   // The list of builds (version, sizes, checksums) the Downloads page shows: read from beside the
   // installers, kept for a minute.
   app.get("/downloads/manifest.json", async (c) => {
+    nameRouteAs(c, "(website downloads list)");
     if (!manifest || Date.now() - manifest.at > 60_000) {
       try {
         const r = await fetch(`${config.downloadsOrigin}/downloads/manifest.json`, { signal: AbortSignal.timeout(5000) });
@@ -74,14 +85,27 @@ export function siteRoutes(config: Config) {
   });
 
   // A folder without its slash: add it, so the page's relative links resolve inside it.
-  app.get("/downloads", (c) => c.redirect("/downloads/", 301));
+  app.get("/downloads", (c) => {
+    nameRouteAs(c, "(website page)");
+    return c.redirect("/downloads/", 301);
+  });
 
+  // Everything else. Its requests are named for what they were, so the app's own routes stand apart
+  // in the dashboards: pages (counted as views), and files (pictures, styles, scripts, and addresses
+  // that aren't anything, mostly scanners).
   app.get("*", async (c) => {
     const hit = await siteFile(c.req.path);
+    const isPage = Boolean(hit?.type.startsWith("text/html"));
+    nameRouteAs(c, isPage ? "(website page)" : "(website file)");
     if (!hit) return c.notFound();
+    if (isPage && c.req.method === "GET" && !prefetched(c.req.raw.headers)) {
+      const rel = path.relative(SITE_DIR, hit.file).split(path.sep).join("/");
+      const page = rel === "index.html" ? "home" : rel.replace(/(\/index)?\.html$/, "");
+      measure.siteViews.add(1, { page, visitor: visitorOf(c.req.raw.headers) });
+    }
     const body = await readFile(hit.file);
     // Pages are checked each time; pictures, styles and scripts keep for an hour.
-    const cache = hit.type.startsWith("text/html") ? "no-cache" : "public, max-age=3600";
+    const cache = isPage ? "no-cache" : "public, max-age=3600";
     return c.body(body, 200, { "Content-Type": hit.type, "Cache-Control": cache });
   });
 
