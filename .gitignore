@@ -13,3 +13,4 @@ site/demo/shots/
 .vercel
 .env
 .neon
+perf/

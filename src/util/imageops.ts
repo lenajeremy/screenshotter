@@ -4,9 +4,11 @@
  * Preview does); elsewhere by the engine's headless browser, which decodes PNG, JPEG, WebP, GIF,
  * BMP, AVIF and ICO (not HEIC or TIFF) and encodes PNG and JPEG.
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { run } from "./exec.js";
+import { cacheDir } from "./files.js";
 import { IS_MAC } from "./platform.js";
 
 export interface ConvertOptions {
@@ -59,59 +61,83 @@ const MIME: Record<string, string> = {
 };
 
 /**
- * Decode, scale and encode in the headless browser. The bytes go in as base64 (a page at
- * about:blank can't read files), become a Blob, and createImageBitmap scales them with its
- * high-quality filter; an OffscreenCanvas encodes the result.
+ * Decode, scale and encode in the headless browser. The page is a file: page (the browser runs with
+ * --allow-file-access-from-files), so it reads the picture itself, straight from the disk; only
+ * when it can't are the bytes handed over (as base64, turned back into bytes by the browser's own
+ * data: URL reader). createImageBitmap decodes and scales off the page's thread with its
+ * high-quality filter; an OffscreenCanvas encodes the result, which comes back as base64 from
+ * FileReader. Nothing here walks the bytes in JavaScript.
  */
 async function inBrowser(file: string, o: Partial<ConvertOptions> & { measureOnly?: boolean }): Promise<{ data: string; width: number; height: number }> {
   const ext = path.extname(file).toLowerCase();
   const type = MIME[ext];
   if (!type) throw new Error(`${path.basename(file)}: ${ext || "this"} pictures can't be read on this computer. Use PNG, JPEG, WebP or GIF.`);
-  const bytes = readFileSync(file).toString("base64");
   const page = await imagePage();
-  const r = await page.evaluate(
-    async (b64: string, mime: string, fmt: string, quality: number, maxEdge: number, measureOnly: boolean) => {
-      const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      const blob = new Blob([raw], { type: mime });
-      let full: ImageBitmap;
-      try {
-        full = await createImageBitmap(blob);
-      } catch {
-        return { error: "The browser couldn't read this picture." };
-      }
-      const w0 = full.width;
-      const h0 = full.height;
-      if (measureOnly) {
-        full.close();
-        return { data: "", width: w0, height: h0 };
-      }
-      const k = maxEdge > 0 && Math.max(w0, h0) > maxEdge ? maxEdge / Math.max(w0, h0) : 1;
-      const w = Math.max(1, Math.round(w0 * k));
-      const h = Math.max(1, Math.round(h0 * k));
-      const bmp = k === 1 ? full : await createImageBitmap(blob, { resizeWidth: w, resizeHeight: h, resizeQuality: "high" });
-      if (bmp !== full) full.close();
-      const canvas = new OffscreenCanvas(w, h);
-      const ctx = canvas.getContext("2d")!;
-      // JPEG has no transparency: what's see-through lands on white, not black.
-      if (fmt === "jpeg") {
-        ctx.fillStyle = "#fff";
-        ctx.fillRect(0, 0, w, h);
-      }
-      ctx.drawImage(bmp, 0, 0);
-      bmp.close();
-      const outBlob = await canvas.convertToBlob({ type: `image/${fmt}`, quality: fmt === "jpeg" ? quality / 100 : undefined });
-      const out = new Uint8Array(await outBlob.arrayBuffer());
-      let s = "";
-      for (let i = 0; i < out.length; i += 0x8000) s += String.fromCharCode(...out.subarray(i, i + 0x8000));
-      return { data: btoa(s), width: w, height: h };
-    },
-    bytes,
-    type,
-    o.format ?? "png",
-    o.quality ?? 85,
-    o.maxEdge ?? 0,
-    Boolean(o.measureOnly),
-  );
+  const work = (source: { url?: string; b64?: string }) =>
+    page.evaluate(
+      async (src: { url?: string; b64?: string }, mime: string, fmt: string, quality: number, maxEdge: number, measureOnly: boolean) => {
+        let blob: Blob;
+        try {
+          blob = src.url
+            ? await new Promise<Blob>((ok, fail) => {
+                const x = new XMLHttpRequest();
+                x.open("GET", src.url!);
+                x.responseType = "blob";
+                x.onload = () => (x.response?.size ? ok(x.response) : fail(new Error("empty")));
+                x.onerror = () => fail(new Error("unreadable"));
+                x.send();
+              })
+            : await (await fetch(`data:${mime};base64,${src.b64}`)).blob();
+        } catch {
+          return { unread: true };
+        }
+        let full: ImageBitmap;
+        try {
+          full = await createImageBitmap(blob);
+        } catch {
+          return { error: "The browser couldn't read this picture." };
+        }
+        const w0 = full.width;
+        const h0 = full.height;
+        if (measureOnly) {
+          full.close();
+          return { data: "", width: w0, height: h0 };
+        }
+        const k = maxEdge > 0 && Math.max(w0, h0) > maxEdge ? maxEdge / Math.max(w0, h0) : 1;
+        const w = Math.max(1, Math.round(w0 * k));
+        const h = Math.max(1, Math.round(h0 * k));
+        let bmp = full;
+        if (k !== 1) {
+          full.close();
+          bmp = await createImageBitmap(blob, { resizeWidth: w, resizeHeight: h, resizeQuality: "high" });
+        }
+        const canvas = new OffscreenCanvas(w, h);
+        const ctx = canvas.getContext("2d")!;
+        // JPEG has no transparency: what's see-through lands on white, not black.
+        if (fmt === "jpeg") {
+          ctx.fillStyle = "#fff";
+          ctx.fillRect(0, 0, w, h);
+        }
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+        const out = await canvas.convertToBlob({ type: `image/${fmt}`, quality: fmt === "jpeg" ? quality / 100 : undefined });
+        const url = await new Promise<string>((ok) => {
+          const r = new FileReader();
+          r.onload = () => ok(String(r.result));
+          r.readAsDataURL(out);
+        });
+        return { data: url.slice(url.indexOf(",") + 1), width: w, height: h };
+      },
+      source,
+      type,
+      o.format ?? "png",
+      o.quality ?? 85,
+      o.maxEdge ?? 0,
+      Boolean(o.measureOnly),
+    );
+  let r = await work({ url: pathToFileURL(file).href });
+  if ("unread" in r) r = await work({ b64: readFileSync(file).toString("base64") });
+  if ("unread" in r) throw new Error(`${path.basename(file)}: the browser couldn't read the file.`);
   if ("error" in r) throw new Error(`${path.basename(file)}: ${r.error}`);
   return r as { data: string; width: number; height: number };
 }
@@ -135,8 +161,12 @@ async function imagePage(): Promise<Page> {
   const current = await pagePromise?.catch(() => undefined);
   if (current && !current.isClosed()) return current;
   const { newPage } = await import("../render/browser.js");
-  const opening = newPage().then((p) => {
+  const opening = newPage().then(async (p) => {
     p.once("close", () => pagePromise === opening && (pagePromise = undefined));
+    // A page of its own on disk: a file: page may read other files (the browser allows it).
+    const blank = path.join(cacheDir("imageops"), "page.html");
+    if (!existsSync(blank)) writeFileSync(blank, "<!doctype html><title>pictures</title>");
+    await p.goto(pathToFileURL(blank).href).catch(() => undefined);
     return p;
   });
   pagePromise = opening;

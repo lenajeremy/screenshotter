@@ -1,0 +1,70 @@
+# How Glassine performs on Windows, every benchmark the Mac has, on a Windows runner (run by hand:
+# Actions › Windows performance › Run workflow). The runner has no graphics card, so the canvas is
+# drawn in software there: frame rates read lower than on a real PC, and are for comparing runs.
+#
+#   canvas-bench (Chromium, and the desktop app itself): frames per second panning, zooming,
+#     clicking, dragging, resizing and hovering on heavy boards
+#   virt-check: a 35,000-layer page opens fast, stays light and pans at 60 fps
+#   mip-check, canvas-edge-test: pictures' smaller copies, and the canvas's edge cases
+#   desktop-perf: start-up, opening a heavy board, thumbnails, exports, memory (the built app)
+
+name: Windows performance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  perf:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      SCREENSHOTTER_APP_NAME: Glassine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: A bigger screen
+        shell: pwsh
+        continue-on-error: true
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - run: npm ci --no-audit --no-fund
+      - run: node node_modules/electron/install.js
+      - run: npx playwright install chromium
+      - run: node scripts/build-windows.mjs --stage
+
+      - name: Desktop app (start-up, boards, pictures, exports, memory)
+        if: always()
+        run: npx tsx scripts/desktop-perf.ts --app --out perf/desktop-windows.json
+
+      - name: Canvas, in Chromium and in the desktop app
+        if: always()
+        run: npx tsx scripts/canvas-bench.ts chromium electron --label windows
+
+      - name: Canvas, stress (three times the layers)
+        if: always()
+        run: npx tsx scripts/canvas-bench.ts chromium --stress --label windows-stress
+
+      - name: Virtualized pages
+        if: always()
+        run: npx tsx scripts/virt-check.ts
+
+      - name: Pictures' smaller copies
+        if: always()
+        run: npx tsx scripts/mip-check.ts
+
+      - name: Canvas edge cases
+        if: always()
+        run: npx tsx scripts/canvas-edge-test.ts
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glassine-windows-perf
+          path: |
+            perf/
+            docs/perf/canvas-windows*.json

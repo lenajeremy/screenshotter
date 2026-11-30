@@ -114,6 +114,8 @@ try {
       return { s, unknown };
     });
     const theme = await app.evaluate(({ nativeTheme }) => nativeTheme.themeSource);
+    // Back to following the system, as the page does, so the window's colours match it again.
+    await page.evaluate(async () => (await import("/ui/store.js" as string)).native.call("setTheme", { theme: "system" }));
     if (r.s.outputFolder !== LIB) return `library ${r.s.outputFolder} (wanted the check's own)`;
     if (!r.s.version || !String(r.s.node).startsWith("v") || typeof r.s.hasCloudToken !== "boolean") return `settings ${JSON.stringify(r.s)}`;
     if (theme !== "dark") return `theme ${theme}`;
