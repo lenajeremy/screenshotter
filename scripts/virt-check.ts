@@ -91,7 +91,13 @@ const port = await new Promise<number>((ok) => {
     s.close(() => ok(p));
   });
 });
-const engine = spawn(process.execPath, [path.join(root, "dist", "index.js"), "studio", "--port", String(port), "--no-open"], { env: { ...process.env, ...env }, stdio: "ignore" });
+const engine = spawn(process.execPath, [path.join(root, "dist", "index.js"), "studio", "--port", String(port), "--no-open"], { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"] });
+// What the engine says (a snapshot it couldn't make says why), shown when a check fails.
+let engineSaid = "";
+engine.stderr!.on("data", (d) => (engineSaid = (engineSaid + d).slice(-20_000)));
+// The page's requests for snapshots, and how they were answered.
+const lodAsked = new Map<string, number>();
+const noteLod = (what: string) => lodAsked.set(what, (lodAsked.get(what) ?? 0) + 1);
 const base = `http://127.0.0.1:${port}/`;
 for (let i = 0; i < 80; i++) {
   try {
@@ -130,6 +136,8 @@ try {
   const ctx1 = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme: "dark" });
   await ctx1.addInitScript("window.__name = (f) => f");
   const page = await ctx1.newPage();
+  page.on("response", (r) => /\/api\/board\/lod/.test(r.url()) && noteLod(`${r.url().replace(/^.*\/api\/board\/(lod[^?]*).*$/, "$1")} ${r.status()}`));
+  page.on("requestfailed", (r) => /\/api\/board\/lod/.test(r.url()) && noteLod(`${r.url().replace(/^.*\/api\/board\/(lod[^?]*).*$/, "$1")} failed: ${r.failure()?.errorText}`));
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(base, { waitUntil: "networkidle" });
@@ -310,5 +318,9 @@ try {
   rmSync(tmp, { recursive: true, force: true });
 }
 
+if (failed) {
+  console.log(`\nSnapshot requests from the first page: ${[...lodAsked].map(([k, n]) => `${k} ×${n}`).join(", ") || "none"}`);
+  console.log(`The engine said:\n${engineSaid.split("\n").filter((l) => !/SCREENSHOTTER_STUDIO_PORT|Studio running/.test(l)).slice(-40).join("\n") || "(nothing)"}`);
+}
 console.log(failed ? `\n${failed} failed` : "\nAll passed");
 process.exit(failed ? 1 : 0);
