@@ -1,7 +1,7 @@
 /**
  * Studio-side WebSocket hub for local MCP agent processes (/agent-bridge).
  *
- * Replaces Agentman: each local coding agent (Claude Code, Codex, Antigravity, opencode) spawns
+ * Each local coding agent (Claude Code, Codex, Antigravity, opencode) spawns
  * one MCP stdio process, which maintains ONE idempotent, process-bound WebSocket connection back
  * here. When the agent process dies, its stdio pipe closes, the MCP process exits, and the
  * WebSocket closes automatically — immediately removing the agent from Studio's live list.
@@ -78,10 +78,21 @@ export const AGENT_CODENAMES = [
 
 const GENERIC_HARNESS_NAMES = new Set(["agent", "an agent", "claude", "claude code", "claude-code", "codex", "opencode", "antigravity", "agy", "cursor", "windsurf", "zed", "vs code", "vscode", "gemini"]);
 
+export type BridgeWakeMode = "task" | "channel" | "codex" | "opencode" | "wait";
+
 export interface BridgeCapabilities {
   channelPush: boolean;
   waitTool: boolean;
+  /** How a comment reaches the agent right now (bridge-client.ts `wakeMode`). */
+  wakeMode: BridgeWakeMode;
 }
+
+const WAKE_MODES: BridgeWakeMode[] = ["task", "channel", "codex", "opencode", "wait"];
+const capabilitiesOf = (c: any): BridgeCapabilities => ({
+  channelPush: Boolean(c?.channelPush),
+  waitTool: c?.waitTool !== false,
+  wakeMode: WAKE_MODES.includes(c?.wakeMode) ? c.wakeMode : c?.channelPush ? "channel" : "wait",
+});
 
 export interface ConnectedBridgeAgent {
   connectionId: string;
@@ -116,7 +127,7 @@ export interface BridgeDeliveryPayload {
 
 export interface BridgeDeliveryResult {
   status: "delivered" | "queued" | "failed";
-  via?: "channel" | "wait" | "queue";
+  via?: "channel" | "wait" | "task" | "codex" | "opencode" | "queue";
   error?: string;
 }
 
@@ -305,10 +316,7 @@ function handleSocket(ws: WebSocket) {
           conn.info.name = pickUniqueAgentName(requestedName, incomingNamedBy, connectionId);
           conn.info.namedBy = incomingNamedBy;
         }
-        conn.info.capabilities = {
-          channelPush: Boolean(msg.capabilities?.channelPush),
-          waitTool: msg.capabilities?.waitTool !== false,
-        };
+        conn.info.capabilities = capabilitiesOf(msg.capabilities);
         conn.info.lastSeenAt = nowIso;
         conn.alive = true;
       } else {
@@ -329,10 +337,7 @@ function handleSocket(ws: WebSocket) {
             client: String(msg.client ?? "").slice(0, 120),
             cwd: String(msg.cwd ?? "").slice(0, 500),
             boards: [...boards],
-            capabilities: {
-              channelPush: Boolean(msg.capabilities?.channelPush),
-              waitTool: msg.capabilities?.waitTool !== false,
-            },
+            capabilities: capabilitiesOf(msg.capabilities),
             state: "idle",
             connectedAt: nowIso,
             lastSeenAt: nowIso,
@@ -387,7 +392,7 @@ function handleSocket(ws: WebSocket) {
         const status = msg.status === "delivered" || msg.status === "queued" ? msg.status : "failed";
         waiter.resolve({
           status,
-          ...(msg.via === "channel" || msg.via === "wait" || msg.via === "queue" ? { via: msg.via } : {}),
+          ...(["channel", "wait", "task", "codex", "opencode", "queue"].includes(msg.via) ? { via: msg.via } : {}),
           ...(typeof msg.error === "string" ? { error: msg.error } : {}),
         });
       }

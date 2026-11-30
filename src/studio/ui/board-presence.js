@@ -1,7 +1,7 @@
 // Agents on the board, live: each agent at work has a cursor in its own colour, with its name and
 // what it's doing, that glides to what it just touched (each layer flashing in its colour as the
 // cursor reaches it), the artboard it's on marked in that colour, and an avatar over the canvas.
-// An agent stays while Agentman says it's still at work (thinking, rendering, running a command
+// An agent stays while its state says it's still at work (thinking, rendering, running a command
 // between board moves), not only for a while after its last move. Click an avatar to follow that
 // agent: the view goes to each change as it lands. Zooming keeps it (and the view keeps your zoom);
 // moving the view away from where the agent is working, Esc, or Stop ends it.
@@ -13,9 +13,9 @@ import { html } from "./controls.js";
 import { faceOf } from "./avatars.js";
 import { AgentLogo, logoFor } from "./agent-logos.js";
 
-/** After its last move, an agent Agentman can't vouch for stays this long (it may be thinking). */
+/** After its last move, an agent with no state to go by stays this long (it may be thinking). */
 const GRACE_MS = 3 * 60_000;
-/** An agent Agentman says is idle (its turn over) leaves this long after its last move. */
+/** An agent whose state says it's idle (its turn over) leaves this long after its last move. */
 const IDLE_MS = 45_000;
 /** Within this long of its last move an agent reads as "at work"; after it, "thinking". */
 const LIVE_MS = 12_000;
@@ -54,7 +54,7 @@ function since(p) {
   }
   return Date.now() - firstSeen.get(k);
 }
-/** How long an agent may stay on the board, by what Agentman says it's doing. */
+/** How long an agent may stay on the board, by what its state says it's doing. */
 function stayMs(p) {
   if (p.state === "ended") return 0;
   if (p.state === "busy" || p.state === "waiting_input") return Infinity;

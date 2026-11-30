@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 const K = Number(process.env.K ?? 6), N = Number(process.env.N ?? 15);
 const lib = fs.mkdtempSync(path.join((await import("node:os")).tmpdir(), "screenshotter-agents-"));
-const env = { ...process.env, SCREENSHOTTER_OUTPUT_DIR: lib, SCREENSHOTTER_STUDIO_FILE: path.join(lib, "studio.json"), SCREENSHOTTER_SEEN_FILE: path.join(lib, "seen.json"), SCREENSHOTTER_STYLE_FILE: path.join(lib, "style.json"), SCREENSHOTTER_AGENTMAN_SOCKET: path.join(lib, "no-agentman.sock"), SCREENSHOTTER_NO_KEYCHAIN: "1" } as Record<string, string>;
+const env = { ...process.env, SCREENSHOTTER_OUTPUT_DIR: lib, SCREENSHOTTER_STUDIO_FILE: path.join(lib, "studio.json"), SCREENSHOTTER_SEEN_FILE: path.join(lib, "seen.json"), SCREENSHOTTER_STYLE_FILE: path.join(lib, "style.json"), SCREENSHOTTER_NO_KEYCHAIN: "1" } as Record<string, string>;
 const connect = async (i: number) => { const c = new Client({ name: `agent-${i}`, version: "1" }); await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(path.dirname(new URL(import.meta.url).pathname), "..", "dist", "index.js")], env, stderr: "ignore" })); return c; };
 const json = (r: any) => JSON.parse(r.content.find((x: any) => x.type === "text").text);
 const agents = await Promise.all(Array.from({ length: K }, (_, i) => connect(i)));

@@ -37,6 +37,23 @@ writeFileSync(
 );
 chmodSync(fakeClaude, 0o755);
 const CHANNEL = ["--dangerously-load-development-channels", "server:screenshotter"];
+// Stand-ins for the codex and opencode commands: they keep what they're asked and answer as the real ones do.
+const harnessCalls = path.join(tmp, "harness-calls.jsonl");
+const fakeHarness = (name: string, answer: string) => {
+  const f = path.join(bin, `fake-${name}`);
+  writeFileSync(f, `#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(harnessCalls)}, JSON.stringify({ cmd: ${JSON.stringify(name)}, args: process.argv.slice(2) }) + "\\n");\nprocess.stdout.write(${JSON.stringify(answer)});\n`);
+  chmodSync(f, 0o755);
+  return f;
+};
+process.env.GLASSINE_CODEX_BIN = fakeHarness("codex", "Queued message m1 for thread thread-123.\n");
+process.env.GLASSINE_OPENCODE_BIN = fakeHarness("opencode", '{"data":{"id":"msg_1","type":"synthetic","payload":{"text":"…"}}}');
+const callsOf = (cmd: string) => {
+  try {
+    return readFileSync(harnessCalls, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((c) => c.cmd === cmd);
+  } catch {
+    return [];
+  }
+};
 
 const { startStudio } = await import("../src/studio/server.js");
 const { channelFlagOn } = await import("../src/agent/bridge-client.js");
@@ -131,7 +148,11 @@ class McpHarness {
     });
   }
 
+  /** Sent with every request on protocol revision 2026-07-28 (Claude Code's envelope). */
+  meta: Record<string, unknown> | null = null;
+
   request(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    if (this.meta) params = { ...params, _meta: { ...this.meta, ...((params._meta as object) ?? {}) } };
     const id = this.seq++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -168,8 +189,18 @@ class McpHarness {
     return res;
   }
 
-  async callTool(name: string, args: Record<string, unknown> = {}) {
-    const res = await this.request("tools/call", { name, arguments: args });
+  /** Revision 2026-07-28, as Claude Code opens it: no initialize; who it is and what it can do on every request. */
+  async initModern(name: string, version = "2.1.332", tasks = true) {
+    this.meta = {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": { name, version },
+      "io.modelcontextprotocol/clientCapabilities": { ...(tasks ? { extensions: { "io.modelcontextprotocol/tasks": {} } } : {}) },
+    };
+    return this.request("server/discover", {});
+  }
+
+  async callTool(name: string, args: Record<string, unknown> = {}, meta?: Record<string, unknown>) {
+    const res = await this.request("tools/call", { name, arguments: args, ...(meta ? { _meta: meta } : {}) });
     const txt = res?.content?.[0]?.text ?? "";
     try {
       return JSON.parse(txt);
@@ -389,6 +420,90 @@ check(
   "The queued comment comes with the agent's next tool call (board_read here), once",
 );
 plain.kill();
+
+// 7. Claude Code on protocol revision 2026-07-28 with the tasks extension: board_listen comes back
+// as a task at once, and a comment completes it (Claude starts on it even when idle).
+const modern = new McpHarness({}, []);
+const discovered = await modern.initModern("claude-code");
+check(discovered?.serverInfo?.name === "screenshotter" || Boolean(discovered?.capabilities), "A Claude Code client on revision 2026-07-28 is served (server/discover)");
+const mConn = await modern.callTool("board_connect", { board: board.id });
+const mStart = await modern.request("tools/call", { name: "board_listen", arguments: { board: board.id } });
+check(mStart?.resultType === "task" && mStart.status === "working" && typeof mStart.taskId === "string" && mStart.pollIntervalMs >= 250, `board_listen answers with a running task (${mStart?.resultType} ${mStart?.status})`);
+const mWorking = await modern.request("tasks/get", { taskId: mStart.taskId });
+check(mWorking?.resultType === "complete" && mWorking.status === "working" && !mWorking.result, "tasks/get says it's still listening");
+const viaTask = await waitFor(async () => (await api("/api/agents-connected")).json.agents?.some((a: any) => a.connectionId === mConn.connectionId && a.state === "listening"));
+check(viaTask, "Studio shows the agent as listening");
+const humanPost4 = await api("/api/board/comment", { do: "new", id: board.id, anchor: { layer: "hero1" }, text: "Add a subtle shadow to the hero card.", to: [mConn.connectionId] });
+const taskDone = await waitFor(async () => (await modern.request("tasks/get", { taskId: mStart.taskId }))?.status === "completed");
+const mDone = await modern.request("tasks/get", { taskId: mStart.taskId });
+const mText = (mDone?.result?.content ?? []).map((c: any) => c.text).join("\n");
+const receipt4 = await waitFor(async () => {
+  const c = (await api(`/api/board/comments?id=${board.id}`)).json;
+  return c.threads?.find((x: any) => x.id === humanPost4.json.thread?.id)?.messages?.[0]?.delivery?.[mConn.connectionId]?.via === "task";
+});
+check(
+  taskDone && mText.includes("Add a subtle shadow to the hero card.") && mText.includes("board_comment") && mText.includes("call board_listen again") && receipt4,
+  "A comment completes the listening task with the comment and how to reply, and Studio records it as delivered (via: task)",
+);
+// A comment that arrives between listens waits, and the next board_listen returns it at once.
+const humanPost5 = await api("/api/board/comment", { do: "new", id: board.id, anchor: { layer: "hero1" }, text: "Round the corners to 24px.", to: [mConn.connectionId] });
+await waitFor(async () => {
+  const c = (await api(`/api/board/comments?id=${board.id}`)).json;
+  return c.threads?.find((x: any) => x.id === humanPost5.json.thread?.id)?.messages?.[0]?.delivery?.[mConn.connectionId]?.status === "queued";
+});
+const mAgain = await modern.request("tools/call", { name: "board_listen", arguments: { board: board.id } });
+const mAgainGot = await modern.request("tasks/get", { taskId: mAgain.taskId });
+check(mAgain?.resultType === "task" && mAgainGot?.status === "completed" && JSON.stringify(mAgainGot.result).includes("Round the corners to 24px."), "A comment sent between listens comes with the next board_listen");
+const mCancel = await modern.request("tools/call", { name: "board_listen", arguments: {} });
+const cancelled = await modern.request("tasks/cancel", { taskId: mCancel.taskId });
+const unknown = await modern.request("tasks/get", { taskId: "no-such-task" }).then(() => null, (e: Error) => e.message);
+check(cancelled?.status === "cancelled" && Boolean(unknown), `A listening task can be cancelled, and an unknown task is an error (${unknown})`);
+modern.kill();
+
+// 8. Codex and opencode: Glassine wakes the session their tool calls named, with the harness's own command.
+const codexQ = new McpHarness({}, []);
+await codexQ.init("codex-mcp-client", "0.172.0");
+const qConn = await codexQ.callTool("board_connect", { board: board.id }, { threadId: "thread-123", sessionId: "thread-123" });
+const qListen = await codexQ.callTool("board_listen", { board: board.id });
+const humanPost6 = await api("/api/board/comment", { do: "new", id: board.id, anchor: { layer: "hero1" }, text: "Make the CTA lime.", to: [qConn.connectionId] });
+const queuedToCodex = await waitFor(async () => callsOf("codex").some((c) => c.args.join(" ").includes("Make the CTA lime.")));
+const codexCall = callsOf("codex").at(-1)?.args ?? [];
+const receipt6 = await waitFor(async () => {
+  const c = (await api(`/api/board/comments?id=${board.id}`)).json;
+  return c.threads?.find((x: any) => x.id === humanPost6.json.thread?.id)?.messages?.[0]?.delivery?.[qConn.connectionId]?.via === "codex";
+});
+check(
+  queuedToCodex && codexCall[0] === "queue" && codexCall[codexCall.indexOf("--thread") + 1] === "thread-123" && receipt6 && String(qListen).includes("Codex's queue"),
+  "Codex: the comment goes to its session with `codex queue --thread <its thread>`, recorded as delivered (via: codex)",
+);
+codexQ.kill();
+
+const oc = new McpHarness({}, []);
+await oc.init("opencode", "2.2.0");
+const ocConn = await oc.callTool("board_connect", { board: board.id }, { "ai.opencode/sessionID": "ses_abc123" });
+const humanPost7 = await api("/api/board/comment", { do: "new", id: board.id, anchor: { layer: "hero1" }, text: "Tighten the card padding.", to: [ocConn.connectionId] });
+const toOpencode = await waitFor(async () => callsOf("opencode").some((c) => c.args.join(" ").includes("Tighten the card padding.")));
+const ocCall = callsOf("opencode").at(-1)?.args ?? [];
+const receipt7 = await waitFor(async () => {
+  const c = (await api(`/api/board/comments?id=${board.id}`)).json;
+  return c.threads?.find((x: any) => x.id === humanPost7.json.thread?.id)?.messages?.[0]?.delivery?.[ocConn.connectionId]?.via === "opencode";
+});
+check(
+  toOpencode && ocCall.slice(0, 3).join(" ") === "api session.synthetic --param" && ocCall[3] === "sessionID=ses_abc123" && JSON.parse(ocCall[5]).text.includes("Tighten the card padding.") && receipt7,
+  "opencode: the comment goes to its session with `opencode api session.synthetic`, recorded as delivered (via: opencode)",
+);
+oc.kill();
+
+// 9. An agent that can't listen in the background (Antigravity) is told so, and isn't nudged.
+const agy = new McpHarness({}, []);
+await agy.init("antigravity-client", "v1.0.0");
+const agyListen = await agy.callTool("board_listen", {});
+const agyRead = await agy.request("tools/call", { name: "board_read", arguments: { board: board.id, what: "overview" } });
+check(
+  String(agyListen).includes("can't run board_listen in the background") && !(agyRead?.content ?? []).some((c: any) => String(c.text).includes("call board_listen once now")),
+  "An agent without background tasks is told how comments reach it, without the board_listen nudge",
+);
+agy.kill();
 
 studio.close();
 rmSync(tmp, { recursive: true, force: true });

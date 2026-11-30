@@ -11,8 +11,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 // Tests never ask the Keychain (macOS would ask the person to allow it).
 process.env.SCREENSHOTTER_NO_KEYCHAIN = "1";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { fakeAgentman } from "./fake-agentman.js";
-import { sendableText, sessionInFolder } from "../src/board/agentman.js";
 import { OpError, addHtmlOps, applyOps, componentOps, defaultRecipients, detachOps, emptyBoard, expandOps, flattenSvgOps, htmlToNodes, instanceTree, mapPath, nodeHtml, parseHtml, parsePath, parseStyle, resetOps, splitSvgOps, styleText, treeText, vectorFit, vectorTransform, type Board, type Op } from "../src/board/core.js";
 
 let failures = 0;
@@ -279,15 +277,6 @@ const CARD = `<div style="display:flex;flex-direction:column;gap:12px;padding:24
   const two = applyOps(b, [{ op: "agent", agent: { key: "codex:2", kind: "codex", name: "Other" }, artboards: ["c"], at: "2026-11-11T12:00:00.000Z" }]).board;
   check(defaultRecipients(two, "a").join() === "claude:1" && defaultRecipients(two, "z").length === 0 && defaultRecipients(b, "z").join() === "claude:1", "a comment goes to who worked on its artboard, else the board's only agent");
   check(defaultRecipients(two, "a", [{ by: "codex:2" }]).join() === "codex:2", "a reply goes to who's already in the thread");
-}
-{
-  const sessions = [
-    { id: "claude:x", kind: "claude", name: "X", cwd: "/work/app" },
-    { id: "claude:y", kind: "claude", name: "Y", cwd: "/work/app" },
-    { id: "codex:z", kind: "codex", name: "Z", cwd: "/work/app" },
-  ];
-  check(sessionInFolder(sessions, "codex", "/work/app").session?.id === "codex:z" && sessionInFolder(sessions, "claude", "/work/app").count === 2 && !sessionInFolder(sessions, "claude", "/work/app").session, "an agent found by its folder: only when it's the one agent of its kind there");
-  check(sendableText("a\r\nb\u0007c‮") === "a\nbc", "a message to Agentman carries no terminal control characters");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -729,16 +718,11 @@ void main() { gl_FragColor = vec4(uTint, 1.0); }" data-params='{"tint":"var(--br
 // The tools, through MCP
 
 const out = mkdtempSync(path.join(tmpdir(), "board-test-"));
-// A stand-in for Agentman, so nothing here reaches the person's real agents. The MCP server finds
-// its agent as it would under Claude Code: a record of the session kept under this process's id.
-const socket = path.join(out, "am.sock");
-process.env.SCREENSHOTTER_AGENTMAN_SOCKET = socket;
+// The MCP server names itself from Claude Code's record of the session it runs in: one is made
+// here, under this process's id, so it does what it would under Claude Code. AGENT is its key on
+// the boards it changes ("bridge:<its pid>"), read once it has changed one (the comments below).
 process.env.SCREENSHOTTER_OUTPUT_DIR = out;
-const AGENT = "claude:test-session-1";
-const fake = await fakeAgentman(socket, [
-  { id: AGENT, kind: "claude", name: "Design agent", cwd: process.cwd(), state: "idle", inject: "tmux" },
-  { id: "claude:someone-else", kind: "claude", name: "Another agent", cwd: "/elsewhere", state: "idle", inject: "hook" },
-]);
+let AGENT = "";
 const claudeDir = path.join(out, "claude");
 mkdirSync(path.join(claudeDir, "sessions"), { recursive: true });
 writeFileSync(path.join(claudeDir, "sessions", `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: "test-session-1", cwd: process.cwd(), name: "design-agent", kind: "interactive" }));
@@ -747,7 +731,7 @@ await client.connect(
   new StdioClientTransport({
     command: "node",
     args: ["dist/index.js"],
-    env: { ...(process.env as Record<string, string>), SCREENSHOTTER_OUTPUT_DIR: out, SCREENSHOTTER_STUDIO_FILE: path.join(out, "studio.json"), SCREENSHOTTER_AGENTMAN_SOCKET: socket, CLAUDE_CONFIG_DIR: claudeDir },
+    env: { ...(process.env as Record<string, string>), SCREENSHOTTER_OUTPUT_DIR: out, SCREENSHOTTER_STUDIO_FILE: path.join(out, "studio.json"), CLAUDE_CONFIG_DIR: claudeDir },
   }),
 );
 
@@ -995,7 +979,7 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
 }
 
 // ---------------------------------------------------------------------------------------------
-// Comments: who worked on a board, and comments that reach them through (a stand-in for) Agentman
+// Comments: who worked on a board, the comments the person sends them, and what they're told
 
 {
   const store = await import("../src/board/store.js");
@@ -1059,30 +1043,47 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   check(rects.join() === "#ff0000,#00ff00" && !Object.values(two.nodes).some((n) => /<style/.test(n.defs ?? "")) && !/<style/.test(svgText) && /style="fill:#0000ff"/.test(svgText), "an SVG's <style> rules are written onto its parts, not left to style the whole page");
   const talk = await import("../src/board/comments.js");
   const b0 = store.getBoard(board);
+  // The MCP server above is a connection of its own ("bridge:<pid>"), named after the Claude Code
+  // session it runs in (the record made above).
+  AGENT = Object.keys(b0.agents ?? {}).find((k) => k.startsWith("bridge:")) ?? "";
   const agent = b0.agents?.[AGENT];
-  check(agent?.session === AGENT && agent.how === "process" && agent.name === "Design agent" && agent.artboards.includes(art), "an agent's changes record it on the board: its Agentman session (from its own process), the name Agentman shows and its artboards");
+  const NAME = agent?.name ?? "";
+  check(Boolean(AGENT) && Boolean(NAME) && agent!.artboards.includes(art), `an agent's changes record it on the board: its connection, its name and its artboards (${AGENT} "${NAME}")`);
   check(b0.rev === store.getBoard(board).rev, "recording it doesn't count as a change to the design");
   const titleId = b0.nodes[art].children![0];
+  const appName = process.env.SCREENSHOTTER_PRODUCT_NAME || process.env.SCREENSHOTTER_APP_NAME || "Glassine";
+  const threadOf = (id: string) => talk.getComments(board).threads.find((t) => t.id === id)!;
+
+  // Comments go only to agents connected to Glassine right now: a Studio for this part, which the
+  // MCP server above connects to as it would to the app.
+  process.env.SCREENSHOTTER_NO_ACCOUNT = "1";
+  process.env.SCREENSHOTTER_STUDIO_FILE = path.join(out, "studio.json");
+  const { startStudio } = await import("../src/studio/server.js");
+  const { closeAgentBridge, getBridgeAgent } = await import("../src/agent/bridge.js");
+  const studio = await startStudio(0, false);
+  await call("board_connect", { board });
+  for (let i = 0; i < 50 && !getBridgeAgent(AGENT); i++) await new Promise((r) => setTimeout(r, 100));
+  check(Boolean(getBridgeAgent(AGENT)), "the agent connects to Glassine");
 
   // The person comments on a layer, as the Studio does: it's saved, then sent.
-  const first = talk.startThread(board, { layer: titleId, at: { x: 0.9, y: 0.1 } }, { text: "Make the title bigger\nand bolder.", by: "person" });
+  const first = talk.startThread(board, { layer: titleId, at: { x: 0.9, y: 0.1 } }, { text: "Make the title bigger\nand bolder.", by: "person", to: [AGENT] });
   const cid = first.thread.id;
-  check(first.message.to?.join() === AGENT && first.message.delivery?.[AGENT].status === "sending", "a comment goes to the agent that worked on its artboard, marked as being sent");
+  check(first.message.to?.join() === AGENT && first.message.delivery?.[AGENT].status === "sending", "a comment goes to the agent the person picks, marked as being sent");
+  const sent = talk.messageFor(store.getBoard(board), threadOf(cid), first.message, AGENT);
+  check(sent.startsWith(`(From ${appName})`) && sent.includes(`"${b0.name}" (id ${board})`) && sent.includes(`comment ${cid}`), "what the agent gets says where it's from, with the board and the comment");
+  check(sent.includes(`#${titleId}`) && sent.includes(`#${art}`) && sent.includes("> Make the title bigger\n> and bolder.") && /board_comment \{ board: "[a-z0-9]+", comment: "[a-z0-9]+", reply/.test(sent), "with the layer it's on (names and ids), the words, and how to answer");
+  // This agent can't be woken (no listening task, no channel, not Codex or opencode): it waits for its next step.
   await talk.deliver(board, cid, first.message.id);
-  const sent = fake.sent[fake.sent.length - 1];
-  check(sent?.sessionId === AGENT && sent.text.startsWith("(From Screenshotter)") && sent.text.includes(`"${b0.name}" (id ${board})`) && sent.text.includes(`comment ${cid}`), "it reaches the agent through Agentman, from Screenshotter, with the board and the comment");
-  check(sent.text.includes(`#${titleId}`) && sent.text.includes(`#${art}`) && sent.text.includes("> Make the title bigger\n> and bolder.") && /board_comment \{ board: "[a-z0-9]+", comment: "[a-z0-9]+", reply/.test(sent.text), "with the layer it's on (names and ids), the words, and how to answer");
-  check(!/resolve: true/.test(sent.text) && /The user resolves the comment/.test(sent.text), "and that the user, not the agent, resolves it");
-  check(fake.badFrames.length === 0 && fake.requests.some((r) => r.type === "list_sessions"), "every request is one v2 envelope a line, addressed to the daemon (the stand-in's other events are skipped)");
-  check(talk.getComments(board).threads[0].messages[0].delivery?.[AGENT].status === "delivered", "the comment says it was delivered");
+  check(threadOf(cid).messages[0].delivery?.[AGENT]?.status === "queued", "a comment to an agent that can't be woken waits for its next Glassine step (queued)");
 
   // The agent answers through the MCP.
   const mine = await call("board_comments", {});
-  const listed = mine.json?.[0]?.threads?.[0];
+  const listed = (Array.isArray(mine.json) ? mine.json : mine.json?.boards)?.[0]?.threads?.[0];
   check(listed?.comment === cid && listed.waitingOnYou === true && listed.anchor.layer === titleId && listed.messages[0].from === "user", "board_comments lists it for the agent, waiting on it");
+  check(mine.json?.delivered?.[0]?.prompt?.includes("Make the title bigger"), "and hands over what was waiting for it");
   await call("board_comment", { board, comment: cid, reply: "Done: 40px, weight 700.", resolve: true });
-  const t1 = talk.getComments(board).threads.find((t) => t.id === cid)!;
-  check(t1.messages[1]?.by === AGENT && t1.messages[1].name === "Design agent" && t1.messages[1].text === "Done: 40px, weight 700." && !t1.resolved, "board_comment replies in the thread; an agent can't resolve it");
+  const t1 = threadOf(cid);
+  check(t1.messages[1]?.by === AGENT && t1.messages[1].name === store.getBoard(board).agents?.[AGENT]?.name && t1.messages[1].text === "Done: 40px, weight 700." && !t1.resolved, "board_comment replies in the thread under the agent's name; an agent can't resolve it");
   await call("board_comment", { board, comment: cid }, true);
   talk.setResolved(board, cid, true, "person");
   check((await call("board_comments", {})).text.includes("No open comments"), "a resolved comment no longer waits on anyone");
@@ -1090,24 +1091,20 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   const own = await call("board_comment", { board, on: art, reply: "Should the list scroll under the header?" });
   check(Boolean(own.json?.comment) && talk.getComments(board).threads.some((t) => t.id === own.json.comment && t.anchor.layer === art && t.messages[0].by === AGENT), "an agent can start a thread on a layer");
 
-  // The person tags an agent that hasn't worked here, from Agentman's list: it joins the board.
+  // Only agents connected to Glassine right now can be tagged or brought in.
   const now0 = await talk.agentsNow(board);
-  check(now0.agentman && now0.states[AGENT] === "idle" && now0.others.some((o) => o.key === "claude:someone-else" && o.name === "Another agent" && o.folder === "elsewhere"), "the Studio sees what the board's agents are doing, and Agentman's other agents to tag");
-  await talk.bringIn(board, ["claude:someone-else", "claude:not-running"]);
-  const joined = store.getBoard(board).agents ?? {};
-  check(joined["claude:someone-else"]?.session === "claude:someone-else" && joined["claude:someone-else"].name === "Another agent" && !joined["claude:not-running"], "a tagged agent from Agentman joins the board (one Agentman doesn't run doesn't)");
-  check(!(await talk.agentsNow(board)).others.some((o) => o.key === "claude:someone-else"), "and is no longer listed as another agent");
+  await talk.bringIn(board, ["bridge:not-running"]);
+  check(now0.others.some((o) => o.key === AGENT) && !(store.getBoard(board).agents ?? {})["bridge:not-running"], "the connected agent can be tagged; one that isn't connected can't be brought in");
 
-  // The person replies; the agent is waiting on a question in Agentman, so it can't take it yet.
-  fake.sessions[0].question = { id: "q1" };
-  const second = talk.reply(board, cid, { text: "Bigger still", by: "person" });
-  check(!second.thread.resolved && second.message.to?.join() === AGENT, "a reply opens a resolved comment again and goes to who was in the thread");
+  // The person replies to the resolved comment.
+  const second = talk.reply(board, cid, { text: "Bigger still", by: "person", to: [AGENT] });
+  check(!second.thread.resolved && second.message.to?.join() === AGENT, "a reply opens a resolved comment again and goes to the agent the person picks");
 
   // Two agents tagged: one answering doesn't end the wait on the other.
-  const both = talk.startThread(board, { layer: titleId }, { text: "Both of you, look at this", by: "person", to: [AGENT, "claude:someone-else"] });
-  talk.reply(board, both.thread.id, { text: "Looked.", by: "claude:someone-else", name: "Another agent" });
-  const tb = talk.getComments(board).threads.find((t) => t.id === both.thread.id)!;
-  check(talk.threadForAgent(store.getBoard(board), tb, new Set([AGENT])).waitingOnYou === true && talk.threadForAgent(store.getBoard(board), tb, new Set(["claude:someone-else"])).waitingOnYou === false, "with two agents tagged, one answering doesn't end the wait on the other");
+  const both = talk.startThread(board, { layer: titleId }, { text: "Both of you, look at this", by: "person", to: [AGENT, "bridge:someone-else"] });
+  talk.reply(board, both.thread.id, { text: "Looked.", by: "bridge:someone-else", name: "Another agent" });
+  const tb = threadOf(both.thread.id);
+  check(talk.threadForAgent(store.getBoard(board), tb, new Set([AGENT])).waitingOnYou === true && talk.threadForAgent(store.getBoard(board), tb, new Set(["bridge:someone-else"])).waitingOnYou === false, "with two agents tagged, one answering doesn't end the wait on the other");
 
   // The Studio works out how a component change reaches its copies before it sends it; a copy an agent
   // placed meanwhile still gets the change, and copies keep their own.
@@ -1131,30 +1128,16 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
     check(now.nodes[late].style.background === "#ffd93d" && now.nodes[late].style.borderRadius === "999px" && saved.repaired === true && saved.stale, "a copy an agent placed while the Studio's change to its component was on its way still gets the change");
     check(now.nodes[firstCopy].style.background === "#000000" && now.nodes[firstCopy].style.borderRadius === "999px", "and a copy's own changes are kept");
   }
-  await talk.deliver(board, cid, second.message.id);
-  const refused = talk.getComments(board).threads.find((t) => t.id === cid)!.messages[2].delivery?.[AGENT];
-  check(refused?.status === "failed" && /question/.test(refused.error ?? ""), "when Agentman can't hand it over, the comment says why");
-  fake.sessions[0].question = undefined;
-  talk.markSending(board, cid, second.message.id, [AGENT]);
-  await talk.deliver(board, cid, second.message.id, [AGENT]);
-  check(talk.getComments(board).threads.find((t) => t.id === cid)!.messages[2].delivery?.[AGENT].status === "delivered" && fake.sent[fake.sent.length - 1].text.includes("The thread before this:\n- The user: Make the title bigger and bolder.\n- You: Done: 40px"), "trying again delivers it, with the thread so far");
+  // A reply carries the thread so far.
+  const sentAgain = talk.messageFor(store.getBoard(board), threadOf(cid), threadOf(cid).messages[2], AGENT);
+  check(sentAgain.includes(`replied on comment ${cid}`) && sentAgain.includes("The thread before this:\n- The user: Make the title bigger and bolder.\n- You: Done: 40px, weight 700.") && sentAgain.includes("> Bigger still"), "a reply comes with the thread before it");
 
-  // A region, and an agent Agentman doesn't know.
+  // A region, and an agent that isn't connected.
   const region = talk.startThread(board, { artboard: art, rect: { x: 10, y: 20, width: 300, height: 120 }, layers: [titleId, "not-a-layer"] }, { text: "Too much space here", by: "person", to: [] });
-  check(!region.message.to && region.thread.anchor.layers?.join() === titleId && talk.describeAnchor(store.getBoard(board), region.thread.anchor).includes("x 10, y 20, 300×120"), "a region keeps its rect in the artboard's terms and the layers inside it; with no one to tell, it's a note");
-  store.changeBoard(board, [{ op: "agent", agent: { key: "local:codex:/nowhere", kind: "codex", name: "Codex in nowhere", cwd: "/nowhere" }, artboards: [art], at: new Date().toISOString() }], "agent");
-  const lost = talk.reply(board, region.thread.id, { text: "Codex, take this one", by: "person", to: ["local:codex:/nowhere"] });
-  await talk.deliver(board, region.thread.id, lost.message.id);
-  const why = talk.getComments(board).threads.find((t) => t.id === region.thread.id)!.messages[1].delivery?.["local:codex:/nowhere"];
-  check(why?.status === "failed" && /doesn't list an agent in nowhere/.test(why.error ?? ""), "an agent with no session Agentman knows: the comment is kept and says so");
-
-  // Agentman isn't running.
-  process.env.SCREENSHOTTER_AGENTMAN_SOCKET = path.join(out, "no-agentman.sock");
-  const offline = talk.reply(board, cid, { text: "Hello?", by: "person" });
-  await talk.deliver(board, cid, offline.message.id);
-  const down = talk.getComments(board).threads.find((t) => t.id === cid)!.messages.find((m) => m.id === offline.message.id)!;
-  check(down.text === "Hello?" && down.delivery?.[AGENT].status === "failed" && down.delivery[AGENT].error === "Agentman isn't running", "with Agentman not running, the comment is still saved, and says so");
-  process.env.SCREENSHOTTER_AGENTMAN_SOCKET = socket;
+  check(!region.message.to && region.thread.anchor.layers?.join() === titleId && talk.describeAnchor(store.getBoard(board), region.thread.anchor).includes("x 10, y 20, 300×120"), "a region keeps its rect in the artboard's terms and the layers inside it; with no one tagged, it goes to no one");
+  store.changeBoard(board, [{ op: "agent", agent: { key: "bridge:gone", kind: "codex", name: "Codex in nowhere", cwd: "/nowhere" }, artboards: [art], at: new Date().toISOString() }], "agent");
+  const lost = talk.reply(board, region.thread.id, { text: "Codex, take this one", by: "person", to: ["bridge:gone"] });
+  check(!lost.message.to && !lost.message.delivery && threadOf(region.thread.id).messages[1].text === "Codex, take this one", "a comment for an agent that isn't connected is kept on the board, sent to no one");
 
   // Comments aren't the design: changing (and undoing) the board leaves them be.
   const before = talk.getComments(board).rev;
@@ -1164,47 +1147,40 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   check(talk.getComments(board).rev === before && talk.getComments(board).threads.length === threadCount, "changing and undoing the design leaves the comments as they were");
   talk.remove(board, region.thread.id);
   check(talk.getComments(board).threads.length === threadCount - 1, "deleting a comment deletes its thread");
-  check(fake.sent.every((s) => s.sessionId === AGENT), "nothing went to an agent no one named");
 
   // Sending several at once: comments wait on the board (pending) until the person sends them, then
   // each agent gets one message with all of its, not one per comment while it works on the last.
   {
     const msgOf = (id: string) => talk.getComments(board).threads.flatMap((t) => t.messages).find((m) => m.id === id)!;
-    const sentBefore = fake.sent.length;
     const p1 = talk.startThread(board, { layer: titleId }, { text: "Tighten the title", by: "person", to: [], pending: true });
     const p2 = talk.startThread(board, { artboard: art, rect: { x: 0, y: 0, width: 100, height: 50 } }, { text: "Less space up here", by: "person", pending: true });
     const p3 = talk.reply(board, cid, { text: "And make it navy", by: "person", pending: true });
-    check(p1.message.pending === true && !p1.message.delivery && !p2.message.to && p3.message.pending === true && fake.sent.length === sentBefore, "a pending comment is kept on the board and sent to no one yet");
+    check(p1.message.pending === true && !p1.message.delivery && !p2.message.to && p3.message.pending === true && !p3.message.delivery, "a pending comment is kept on the board and sent to no one yet");
     check(talk.pendingOf(talk.getComments(board)).map((x) => x.message.id).join() === [p1.message.id, p2.message.id, p3.message.id].join(), "the pending comments are listed in the order they were written");
     const seen = await call("board_comments", { all: true });
     check(!seen.text.includes("Tighten the title") && !seen.text.includes("And make it navy") && seen.text.includes("Make the title bigger"), "agents don't see what the person hasn't sent");
     // The agent answers the thread while the reply waits; the person changes a pending comment.
-    talk.reply(board, cid, { text: "Bolder now.", by: AGENT, name: "Design agent" });
+    talk.reply(board, cid, { text: "Bolder now.", by: AGENT, name: NAME });
     talk.editPending(board, p1.thread.id, p1.message.id, "Tighten the title's letter spacing");
-    let sentAlready = "";
-    try {
-      talk.editPending(board, cid, first.message.id, "Changed");
-    } catch (e) {
-      sentAlready = (e as Error).message;
-    }
-    check(msgOf(p1.message.id).text === "Tighten the title's letter spacing" && /has been sent/.test(sentAlready), "a pending comment can be changed; a sent one can't");
+    check(msgOf(p1.message.id).text === "Tighten the title's letter spacing" && msgOf(p1.message.id).pending === true, "a pending comment can be changed before it's sent");
     const r = talk.sendPending(board, [AGENT]);
-    await talk.deliverBatch(board, r.batch);
-    const out1 = fake.sent.slice(sentBefore);
-    check(r.count === 3 && out1.length === 1 && out1[0].sessionId === AGENT, "sending them is one message to the agent, with all three");
-    const said = out1[0]?.text ?? "";
+    const inBatch = talk.getComments(board).threads.flatMap((thread) => thread.messages.filter((m) => m.batch === r.batch).map((message) => ({ thread, message })));
+    const said = talk.batchMessageFor(store.getBoard(board), inBatch, AGENT);
+    check(r.count === 3 && inBatch.length === 3, "sending them puts all three in one send");
     check(
-      said.startsWith("(From Screenshotter)") && said.includes("sent you 3 comments at once") && said.includes(`\n1. Comment ${p1.thread.id}, on the text`) && said.includes(`\n3. A reply on comment ${cid}`) && said.includes("> Tighten the title's letter spacing") && said.includes("- You: Bolder now.") && said.includes("x 0, y 0, 100×50"),
-      "it's a numbered list: each comment with where it is, and a reply with the thread before it",
+      said.startsWith(`(From ${appName}) Comments sent to you on board "${b0.name}" (id ${board})`) && said.includes("3 threads to handle") && said.includes(`. Comment ${p1.thread.id}, on the text`) && said.includes(`. Comment ${p2.thread.id}, on a region`) && said.includes(`. Reply on comment ${cid}`) && said.includes("Tighten the title's letter spacing") && said.includes("The thread before it:\n   - The user: Make the title bigger") && said.includes("And make it navy"),
+      "it's one numbered list: each comment with where it is, and a reply with the thread before it",
     );
     check(/board_comment \{ board: "[a-z0-9]+", replies: \[\{ comment: "[a-z0-9]+", reply: "…" \}/.test(said), "and it says how to answer them all in one call");
-    const thread = talk.getComments(board).threads.find((t) => t.id === cid)!;
+    await talk.deliverBatch(board, r.batch);
+    const thread = threadOf(cid);
     const last = thread.messages[thread.messages.length - 1];
-    check(last.id === p3.message.id && !last.pending && last.batch === r.batch && last.to?.join() === AGENT && last.delivery?.[AGENT].status === "delivered", "a reply that waited goes out after what was said meanwhile, marked delivered");
-    check(talk.pendingOf(talk.getComments(board)).length === 0 && msgOf(p2.message.id).delivery?.[AGENT].status === "delivered", "nothing is left waiting, and each comment says it was delivered");
+    check(last.id === p3.message.id && !last.pending && last.batch === r.batch && last.to?.join() === AGENT && last.delivery?.[AGENT].status === "queued", "a reply that waited goes out after what was said meanwhile");
+    check(talk.pendingOf(talk.getComments(board)).length === 0 && msgOf(p2.message.id).delivery?.[AGENT].status === "queued", "nothing is left waiting on the board, and each comment says how its send went");
+    check(talk.markBatchSending(board, r.batch, [AGENT]).length === 0, "trying the send again doesn't send what already reached the agent");
     const answered = await call("board_comment", { board, replies: [{ comment: p1.thread.id, reply: "Tightened to -0.02em." }, { comment: p2.thread.id, reply: "Halved the padding." }, { comment: "nope", reply: "?" }] });
-    const t1 = talk.getComments(board).threads.find((t) => t.id === p1.thread.id)!;
-    check(answered.json?.answered?.length === 2 && answered.json.failed?.[0]?.comment === "nope" && t1.messages[1]?.by === AGENT && t1.messages[1].text === "Tightened to -0.02em.", "board_comment's replies answers several comments in one call, and says which it couldn't");
+    const tp1 = threadOf(p1.thread.id);
+    check(answered.json?.answered?.length === 2 && answered.json.failed?.[0]?.comment === "nope" && tp1.messages[1]?.by === AGENT && tp1.messages[1].text === "Tightened to -0.02em.", "board_comment's replies answers several comments in one call");
 
     // A comment that tags an agent goes to it; the rest go to who the person picked.
     let nothing = "";
@@ -1220,28 +1196,12 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
     } catch (e) {
       noOne = (e as Error).message;
     }
-    check(/nothing waiting/.test(nothing) && /Pick the agents/.test(noOne) && msgOf(lonely.message.id).pending === true, "with nothing waiting, or no one to send to, nothing is sent and the comments stay");
+    check(/nothing waiting/.test(nothing) && /Pick/.test(noOne) && msgOf(lonely.message.id).pending === true, "with nothing waiting, or no one to send to, nothing is sent and the comments stay");
     talk.remove(board, lonely.thread.id);
-
-    // Agentman isn't running: the whole send says so, and trying again sends it as one message.
-    process.env.SCREENSHOTTER_AGENTMAN_SOCKET = path.join(out, "no-agentman.sock");
-    const q1 = talk.reply(board, p1.thread.id, { text: "Also lighter", by: "person", pending: true });
-    const q2 = talk.reply(board, p2.thread.id, { text: "Even less", by: "person", pending: true });
-    const r2 = talk.sendPending(board, [AGENT]);
-    await talk.deliverBatch(board, r2.batch);
-    const bothFailed = [q1, q2].every((q) => msgOf(q.message.id).delivery?.[AGENT].status === "failed");
-    process.env.SCREENSHOTTER_AGENTMAN_SOCKET = socket;
-    const n0 = fake.sent.length;
-    const again = talk.markBatchSending(board, r2.batch, [AGENT]);
-    await talk.deliverBatch(board, r2.batch, { agents: [AGENT], messages: again });
-    const retried = fake.sent.slice(n0);
-    check(
-      bothFailed && again.length === 2 && retried.length === 1 && retried[0].text.includes("> Also lighter") && retried[0].text.includes("> Even less") && [q1, q2].every((q) => msgOf(q.message.id).delivery?.[AGENT].status === "delivered"),
-      "a send that didn't reach the agent goes again as one message, and both comments say delivered",
-    );
   }
+  closeAgentBridge();
+  studio.close();
 }
-await fake.close();
 
 // ---------------------------------------------------------------------------------------------
 // Fixes from the 0.14 review: copies of components in the wrong place, components that go with

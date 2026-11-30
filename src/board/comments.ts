@@ -5,10 +5,11 @@
  * (comments/<id>.json) so MCP tools (`board_comments`) always see the latest human & agent
  * conversation instantly.
  *
- * Sending comments to an agent is strictly local to THIS user's own agents (no Agentman daemon):
+ * Sending comments to an agent is strictly local to THIS user's own agents:
  *   1. Live external agent processes connected over Glassine's singleton WS bridge: woken by
- *      `board_wait_comments` or a Claude Code channel (only when the session was started with
- *      one); else queued until the agent's next Glassine tool call (bridge-client.ts).
+ *      `board_wait_comments`, Claude Code's background `board_listen` task, a Claude Code channel
+ *      (only when the session was started with one), or Codex's and opencode's own commands; else
+ *      queued until the agent's next Glassine tool call (bridge-client.ts).
  *   2. Locally installed coding CLIs (Claude Code, Codex, Antigravity, opencode) dispatched
  *      directly via Glassine's built-in runner (`src/agent/chat.ts`).
  */
@@ -37,7 +38,7 @@ export type DeliveryStatus = "sending" | "delivered" | "queued" | "failed";
 
 export interface Delivery {
   status: DeliveryStatus;
-  via?: "channel" | "wait" | "queue" | "cli";
+  via?: "channel" | "wait" | "task" | "codex" | "opencode" | "queue" | "cli";
   error?: string;
   at: string;
   /** The local bridge connectionId or chat threadId it went to. */
@@ -372,7 +373,7 @@ export function reply(boardId: string, threadId: string, p: Post) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Own actively connected local agents (Zero Agentman): Singleton WS Bridge ONLY
+// Own actively connected local agents: the singleton WS bridge only
 
 export interface LocalAgentOption {
   key: string;
@@ -383,7 +384,7 @@ export interface LocalAgentOption {
   folder: string;
   source: "bridge";
   state: string;
-  wakeMode: "channel" | "wait";
+  wakeMode: "task" | "channel" | "codex" | "opencode" | "wait";
   attachedToBoard: boolean;
 }
 
@@ -417,7 +418,6 @@ export async function agentsNow(boardId: string): Promise<{
   states: Record<string, string>;
   others: LocalAgentOption[];
   bridge: LocalAgentOption[];
-  agentman: boolean;
 }> {
   const liveBridge = connectedBridgeAgents(boardId);
 
@@ -430,14 +430,14 @@ export async function agentsNow(boardId: string): Promise<{
     folder: a.cwd ? path.basename(a.cwd) : "",
     source: "bridge",
     state: a.state === "listening" ? "listening" : a.state === "working" ? "busy" : "connected",
-    wakeMode: a.capabilities.channelPush ? "channel" : "wait",
+    wakeMode: a.capabilities.wakeMode,
     attachedToBoard: a.boards.includes(boardId),
   }));
 
   const states: Record<string, string> = {};
   for (const b of bridgeOptions) states[b.key] = b.state;
 
-  return { states, others: bridgeOptions, bridge: bridgeOptions, agentman: false };
+  return { states, others: bridgeOptions, bridge: bridgeOptions };
 }
 
 export function setResolved(boardId: string, threadId: string, resolved: boolean, by: string, byName?: string) {

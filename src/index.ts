@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { closeBridgeClient, configureBridgeClient, ensureBridgeConnected } from "./agent/bridge-client.js";
+import { serveOverStdio } from "./agent/mcp-wire.js";
 import { closeBrowser } from "./render/browser.js";
 import { createServer } from "./server.js";
 
@@ -39,16 +39,14 @@ async function main() {
   if (process.platform !== "darwin") {
     console.error("Screenshotter is made for macOS; boards may still work here.");
   }
-  const server = createServer();
-  // Register live agent presence + auto-connect the singleton process-bound WS bridge to Studio.
+  // Once the agent says who it is (initialize, or the first request on 2026-07-28): live agent
+  // presence, and the singleton process-bound WS bridge to Studio.
   const { noteConnected, noteGone } = await import("./board/agents-live.js");
-  server.server.oninitialized = () => {
-    const info = server.server.getClientVersion();
+  serveOverStdio(createServer, (info) => {
     noteConnected(info);
-    configureBridgeClient({ server, clientName: info?.name, clientVersion: info?.version });
+    configureBridgeClient({ clientName: info.name, clientVersion: info.version });
     void ensureBridgeConnected();
-  };
-  await server.connect(new StdioServerTransport());
+  });
 
   const shutdown = async () => {
     closeBridgeClient();

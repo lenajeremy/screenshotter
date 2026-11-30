@@ -121,6 +121,18 @@ A board is a design canvas made of real HTML and CSS, in the spirit of [Paper](h
 - Only the person resolves a comment: they asked, so they say when it's done (the user's call, 12 November).
 - Blue is for selection only, as in the rest of the Studio; everything else on boards is neutral. On 11 November the user compared lime for selection and chose blue (lime is hard to see on light designs and already marks agent work).
 
+## Comments to agents, without Agentman (30 November 2026)
+
+Since Phase 1 a comment reaches an agent over the bridge (each agent's MCP process keeps one WebSocket to the Studio; `src/agent/bridge.ts`, `bridge-client.ts`), never through Agentman; the Agentman code and its tests are gone. The entries above that describe Agentman are history. How a comment reaches an agent, in order (`bridge-client.ts` `handleDelivery`):
+
+1. The agent is waiting in `board_wait_comments`: the call returns with it.
+2. **Claude Code:** `board_listen` runs as an MCP task in the background (`src/agent/mcp-wire.ts`, on MCP protocol revision 2026-07-28, so the server is on `@modelcontextprotocol/server` 2.x started with `serveStdio`). A comment completes the task and Claude starts on it, even when it was idle. The SDK has no tasks support: the task answer, `tasks/get` and `tasks/cancel` are answered by hand in the shapes code.claude.com/docs/en/mcp documents. Agents that can use it are nudged once to call it.
+3. **Claude Code started with a channel** (`--dangerously-load-development-channels server:<name>`, on the older handshake): `notifications/claude/channel`, only when that flag is on the command line above the MCP process (Claude Code drops it silently otherwise).
+4. **Codex / opencode:** the harness's own command, for the session their tool calls name (`_meta.threadId`, `_meta["ai.opencode/sessionID"]`): `codex queue --thread <id> --message …` and `opencode api session.synthetic --param sessionID=<id>`. Both start a turn when the agent is idle.
+5. Otherwise (Antigravity, other clients) it's queued and comes with the agent's next Glassine tool result, whatever the tool; Studio shows it as queued.
+
+Tested with real sessions on 30 November (Claude Code 2.1.332, Codex 0.172.0, opencode 2.2.0) and in `test:bridge` (every route, with stand-in `codex` and `opencode` commands via `GLASSINE_CODEX_BIN` / `GLASSINE_OPENCODE_BIN`), `test:board` and `test:ui`.
+
 ## Next, in rough order
 
 1. **Released app.** The board tools reach agents once a release ships them: the installed app's MCP is the released one.

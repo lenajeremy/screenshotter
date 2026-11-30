@@ -129,7 +129,6 @@ function mcpServer(identity: { key: string; name: string; kind: string }) {
   }
   for (const k of [
     "SCREENSHOTTER_STUDIO_FILE",
-    "SCREENSHOTTER_AGENTMAN_SOCKET",
     "SCREENSHOTTER_CHROME_PATH",
     "SCREENSHOTTER_CACHE_DIR",
     "SCREENSHOTTER_APP_NAME",

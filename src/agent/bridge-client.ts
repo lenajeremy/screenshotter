@@ -5,25 +5,32 @@
  * coding agent's lifetime). Guarantees at most ONE WebSocket connection back to Glassine Studio
  * (`ws://127.0.0.1:<port>/agent-bridge`), keyed by `bridge:<process.pid>`.
  *
- * Wake-up strategies when Glassine pushes a comment over the WebSocket, in order:
- *   1. If the agent is actively waiting inside `board_wait_comments`, resolve it immediately.
- *   2. If this Claude Code session was started with this server as a channel
- *      (`claude --dangerously-load-development-channels server:<name>`), emit
- *      `notifications/claude/channel` over stdio to wake it. Claude Code drops channel messages
- *      from servers it wasn't started with, without a word, so this is only tried when the flag
- *      is on the agent's command line (`channelFlagOn`).
- *   3. Otherwise, hold the payload in an in-process queue: the agent's next Glassine tool call of
- *      any kind returns it (mcp.ts `guard`), and Studio shows it as queued.
+ * How a comment from Glassine reaches the agent, in order (each only when the one before can't):
+ *   1. The agent is waiting inside `board_wait_comments`: that call returns with it.
+ *   2. Claude Code has `board_listen` running as an MCP task (mcp-wire.ts): the task completes with
+ *      the comment, and Claude starts on it, idle or not.
+ *   3. This Claude Code session was started with this server as a channel
+ *      (`claude --dangerously-load-development-channels server:<name>`): a
+ *      `notifications/claude/channel`. Only when the flag is on its command line (`channelFlagOn`):
+ *      Claude Code drops channel messages from servers it wasn't started with, without a word.
+ *   4. Codex or opencode: the harness's own command puts it in the agent's chat and starts a turn
+ *      when idle (`codex queue`, `opencode api session.synthetic`), for the session its tool calls
+ *      named (mcp-wire.ts).
+ *   5. Otherwise it waits in an in-process queue: the agent's next Glassine tool call of any kind
+ *      returns it (mcp.ts `guard`), and Studio shows it as queued.
  */
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import WebSocket from "ws";
 import { studioEndpoint } from "../util/studio.js";
 import { processTable } from "../util/processes.js";
+import { IS_WIN } from "../util/platform.js";
+import { findBin, launchFor } from "./agents.js";
 import { AGENT_CODENAMES, type BridgeAgentKind, type BridgeDeliveryPayload, type BridgeNamedBy } from "./bridge.js";
 
 const runExec = promisify(execFile);
@@ -97,7 +104,7 @@ function readClaudeSessionName(file: string): string | null {
   }
 }
 
-/** Discover the host agent's real session name (Claude Code /rename, tmux session) without Agentman. */
+/** Discover the host agent's real session name (Claude Code /rename, tmux session). */
 async function discoverHostSession(): Promise<void> {
   if (explicitName) return;
   const envName = sanitizeName(process.env.GLASSINE_AGENT_NAME);
@@ -141,7 +148,8 @@ async function discoverHostSession(): Promise<void> {
   if (!sessionName && process.env.TMUX && process.env.TMUX_PANE) {
     try {
       const { stdout } = await runExec("tmux", ["display-message", "-p", "-t", process.env.TMUX_PANE, "#S"], { timeout: 1200 });
-      const raw = stdout.trim().replace(/^agentman-[a-z-]+-/, "");
+      // A pane named "<launcher>-<kind>-<id>" by a session launcher: the id part is the name.
+      const raw = stdout.trim().replace(/^[a-z]+-(?:claude|codex|opencode|antigravity|agy)-/, "");
       const clean = sanitizeName(raw);
       if (isUsableSessionName(clean)) sessionName = clean;
     } catch {}
@@ -196,7 +204,17 @@ export function bridgeConnectionId(): string {
   return connectionId;
 }
 
-export function bridgeIdentity(): { key: string; name: string; kind: BridgeAgentKind; client: string; cwd: string; wakeMode: "channel" | "wait" } {
+export type WakeMode = "task" | "channel" | "codex" | "opencode" | "wait";
+
+/** How a comment would reach this agent right now (see the order at the top). */
+export function wakeMode(): WakeMode {
+  if (listenTasks.size && [...listenTasks.values()].some((t) => t.status === "working")) return "task";
+  if (supportsChannelPush) return "channel";
+  if (hostSession) return hostSession.kind;
+  return "wait";
+}
+
+export function bridgeIdentity(): { key: string; name: string; kind: BridgeAgentKind; client: string; cwd: string; wakeMode: WakeMode } {
   syncClientVersionFromServer();
   refreshClaudeSessionName();
   return {
@@ -205,7 +223,7 @@ export function bridgeIdentity(): { key: string; name: string; kind: BridgeAgent
     kind: agentKind,
     client: clientName,
     cwd: process.cwd(),
-    wakeMode: supportsChannelPush ? "channel" : "wait",
+    wakeMode: wakeMode(),
   };
 }
 
@@ -375,6 +393,7 @@ function sendHello() {
     capabilities: {
       channelPush: supportsChannelPush,
       waitTool: true,
+      wakeMode: wakeMode(),
     },
   });
 }
@@ -402,7 +421,15 @@ async function handleDelivery(payload: BridgeDeliveryPayload) {
     return;
   }
 
-  // Strategy 2: Native MCP push-wake via Claude Code Channels (`notifications/claude/channel`),
+  // Strategy 2: Claude Code's background `board_listen` task completes with it.
+  const task = [...listenTasks.values()].find((t) => t.status === "working" && (!t.boardId || t.boardId === payload.boardId));
+  if (task) {
+    completeListenTask(task, [item]);
+    sendJson({ t: "ack", deliveryId: payload.deliveryId, status: "delivered", via: "task" });
+    return;
+  }
+
+  // Strategy 3: Native MCP push-wake via Claude Code Channels (`notifications/claude/channel`),
   // only when this session was started with us as a channel (else Claude Code drops it silently).
   if (channelCheck) await channelCheck;
   if (supportsChannelPush && mcpServer) {
@@ -429,10 +456,138 @@ async function handleDelivery(payload: BridgeDeliveryPayload) {
     }
   }
 
-  // Strategy 3: Queue for the agent's next Glassine tool call (mcp.ts returns it with any result).
+  // Strategy 4: Codex or opencode, through the harness's own command.
+  const woke = await wakeHostSession(payload.prompt);
+  if (woke) {
+    sendJson({ t: "ack", deliveryId: payload.deliveryId, status: "delivered", via: woke });
+    return;
+  }
+
+  // Strategy 5: Queue for the agent's next Glassine tool call (mcp.ts returns it with any result).
   pendingQueue.push(item);
   if (pendingQueue.length > 50) pendingQueue.shift();
   sendJson({ t: "ack", deliveryId: payload.deliveryId, status: "queued", via: "queue" });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claude Code: `board_listen` as a background MCP task (mcp-wire.ts answers the protocol).
+
+export interface ListenTask {
+  id: string;
+  boardId?: string;
+  status: "working" | "completed" | "cancelled";
+  createdAt: string;
+  updatedAt: string;
+  result?: { content: Array<{ type: "text"; text: string }> };
+}
+
+const listenTasks = new Map<string, ListenTask>();
+let tasksSupported = false;
+
+/** The agent's requests carry the MCP tasks extension: `board_listen` can run in the background. */
+export function noteTasksSupported() {
+  tasksSupported = true;
+}
+export function clientSupportsTasks(): boolean {
+  return tasksSupported;
+}
+export function isListening(): boolean {
+  return [...listenTasks.values()].some((t) => t.status === "working");
+}
+
+/** A new listening task; comments already waiting complete it at once. */
+export function startListenTask(boardId?: string): ListenTask {
+  const at = new Date().toISOString();
+  const task: ListenTask = { id: `glassine-listen-${randomUUID()}`, ...(boardId ? { boardId } : {}), status: "working", createdAt: at, updatedAt: at };
+  // One listener at a time: an older one still running is done (it would never hear anything).
+  for (const t of listenTasks.values()) if (t.status === "working") Object.assign(t, { status: "cancelled", updatedAt: at });
+  listenTasks.set(task.id, task);
+  prune();
+  void ensureBridgeConnected(boardId);
+  const waiting = drainQueuedBridgeComments(boardId);
+  if (waiting.length) completeListenTask(task, waiting);
+  else sendJson({ t: "state", state: "listening" });
+  sendHello();
+  return task;
+}
+
+export function listenTask(id: string): ListenTask | undefined {
+  return listenTasks.get(id);
+}
+
+export function cancelListenTask(id: string): ListenTask | undefined {
+  const t = listenTasks.get(id);
+  if (t?.status === "working") {
+    Object.assign(t, { status: "cancelled", updatedAt: new Date().toISOString() });
+    if (!isListening()) sendJson({ t: "state", state: "idle" });
+  }
+  return t;
+}
+
+function completeListenTask(task: ListenTask, items: QueuedBridgeDelivery[]) {
+  const again = `When you've handled ${items.length === 1 ? "it" : "them"} and replied, call board_listen again so the next comment reaches you.`;
+  task.status = "completed";
+  task.updatedAt = new Date().toISOString();
+  task.result = { content: [{ type: "text", text: `${items.map((i) => i.prompt).join("\n\n---\n\n")}\n\n${again}` }] };
+  if (!isListening()) sendJson({ t: "state", state: "idle" });
+  sendHello();
+}
+
+/** Finished tasks stay answerable for an hour (Claude Code may ask again after reconnecting). */
+function prune() {
+  const old = Date.now() - 60 * 60_000;
+  for (const [id, t] of listenTasks) if (t.status !== "working" && Date.parse(t.updatedAt) < old) listenTasks.delete(id);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Codex and opencode: the session this agent's tool calls named, woken with the harness's command.
+
+let hostSession: { kind: "codex" | "opencode"; id: string } | null = null;
+
+export function noteHostSession(kind: "codex" | "opencode", id: string) {
+  if (!/^[\w.:-]{1,200}$/.test(id) || (hostSession?.kind === kind && hostSession.id === id)) return;
+  const first = !hostSession;
+  hostSession = { kind, id };
+  if (first && ws && ws.readyState === WebSocket.OPEN) sendHello();
+}
+
+/**
+ * Where a harness's command is: the test override, else PATH and the usual install places (on
+ * Windows, where npm installs a .cmd launcher, the places findBin knows).
+ */
+function harnessCommand(name: "codex" | "opencode"): string[] {
+  const override = process.env[name === "codex" ? "GLASSINE_CODEX_BIN" : "GLASSINE_OPENCODE_BIN"];
+  if (override) return [override];
+  if (IS_WIN) {
+    const found = findBin(name);
+    return found ? [found] : [];
+  }
+  return [name, `/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, path.join(os.homedir(), ".local", "bin", name)];
+}
+
+/** Put the comment in the agent's chat with its harness's own command; the harness says how it went. */
+async function wakeHostSession(prompt: string): Promise<"codex" | "opencode" | null> {
+  const host = hostSession;
+  if (!host) return null;
+  const args =
+    host.kind === "codex"
+      ? ["queue", "--thread", host.id, "--message", prompt]
+      : ["api", "session.synthetic", "--param", `sessionID=${host.id}`, "-d", JSON.stringify({ text: prompt })];
+  for (const cmd of harnessCommand(host.kind)) {
+    try {
+      // A Windows .cmd launcher is read and its program run directly: cmd.exe can't pass the
+      // comment's line breaks, and would read & | ^ % in it as its own.
+      const launch = launchFor(cmd, args);
+      const { stdout } = await runExec(launch.command, launch.args, { timeout: 20_000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, ...launch.env }, windowsHide: true });
+      // Codex: "Queued message … for thread …". opencode: the message it admitted, as JSON.
+      const ok = host.kind === "codex" ? /queued message/i.test(stdout) : /"type"\s*:\s*"synthetic"/.test(stdout);
+      return ok ? host.kind : null;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      return null;
+    }
+  }
+  return null;
 }
 
 /**

@@ -45,7 +45,6 @@ const ENV: Record<string, string> = {
   SCREENSHOTTER_SEEN_FILE: path.join(tmp, "seen.json"),
   SCREENSHOTTER_STYLE_FILE: path.join(tmp, "style.json"),
   SCREENSHOTTER_CACHE_DIR: path.join(tmp, "cache"),
-  SCREENSHOTTER_AGENTMAN_SOCKET: path.join(tmp, "none.sock"),
   // The Mac's keys are in the Keychain, which a check never touches; Windows seals them in the app's
   // own folder, which here is a throwaway one, so they're checked for real.
   ...(WIN ? {} : { SCREENSHOTTER_NO_KEYCHAIN: "1" }),

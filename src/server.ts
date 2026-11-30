@@ -1,4 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/server";
 import { configureBridgeClient } from "./agent/bridge-client.js";
 import { BOARD_INSTRUCTIONS, registerBoardTools } from "./board/mcp.js";
 import { COLOURED_ART, artNames, stickerNames } from "./render/images.js";
@@ -7,7 +7,10 @@ import { studioFolder } from "./util/studio.js";
 
 const VERSION = "0.16.0";
 
-/** The MCP server: designing on boards with agents, live in the app. */
+/**
+ * The MCP server: designing on boards with agents, live in the app. Made by serveStdio for each
+ * connection (mcp-wire.ts); the last one made is the one serving.
+ */
 export function createServer(): McpServer {
   const server = new McpServer(
     { name: "screenshotter", version: VERSION },
@@ -15,7 +18,9 @@ export function createServer(): McpServer {
       capabilities: {
         tools: {},
         experimental: {
-          // Enables instant server-push wake in Claude Code (v2.1.80+) over the singleton WS bridge.
+          // Claude Code channels: only on the 2025 handshake, and only for a session started with
+          // this server as a channel (bridge-client.ts). On 2026-07-28 Claude Code gets comments
+          // through board_listen running as a background task instead (mcp-wire.ts).
           "claude/channel": {},
         },
       },

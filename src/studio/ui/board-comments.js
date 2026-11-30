@@ -1,8 +1,8 @@
-// Comments on a board: pins on the canvas, a thread by its pin, and the Comments tab. What the
-// person writes waits on the board (pending) until they send it all from the bar at the bottom:
-// then each agent gets one message with every comment for it, through Agentman (the Studio server
-// sends it), rather than one at a time while it works on the last. Their answers come back with
-// the board's polling, as their changes to the design do.
+// Comments on a board: pins on the canvas, a thread by its pin, and the Comments tab. A comment
+// posts at once; an agent it tags (one connected to Glassine now) gets it over the bridge, which
+// wakes it the way its harness allows (bridge-client.ts). Comments left pending are sent together
+// from the bar at the bottom, one message per agent. Answers come back with the board's polling,
+// as the agents' changes to the design do.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { defaultRecipients, plainText, rootOf, subtree } from "./board-core.js";
 import { B, bset, commentListeners, currentPage, loadComments, node } from "./board-state.js";
@@ -161,7 +161,7 @@ commentListeners.add((before, after, meta = {}) => {
 // ---------------------------------------------------------------------------------------------
 // Board people (@human mentions) and YOUR OWN actively connected local agents (WS bridge ONLY)
 
-const live = { states: {}, others: [], bridge: [], people: [], agentman: false, at: 0, board: null };
+const live = { states: {}, others: [], bridge: [], people: [], at: 0, board: null };
 async function loadLive() {
   if (!B.id) return;
   try {
@@ -525,7 +525,7 @@ const stop = (e) => e.stopPropagation();
 export function CommentLayer() {
   const b = B;
   const page = currentPage();
-  // While a thread waits on an agent (or the person is picking one), ask Agentman what it's doing.
+  // While a thread waits on an agent (or the person is picking one), ask which agents are connected and what they're doing.
   useEffect(() => {
     loadLive();
     const t = setInterval(() => {
@@ -623,7 +623,7 @@ function PendingPop({ list, close }) {
   </div>`;
 }
 
-/** Who gets the comments that don't tag anyone: the board's agents, and Agentman's others. */
+/** Who gets the comments that don't tag anyone: the board's agents, and the other connected ones. */
 function ToPop({ list, plan }) {
   const active = ownActiveAgents();
   // Snapshot initial selection & agent order ONCE on open so toggling recipients never jumps rows
@@ -817,19 +817,20 @@ function DeliveryLine({ t, m, k }) {
   const d = m.delivery?.[k] ?? { status: "sending", at: m.createdAt };
   const who = agentName(k);
   const again = html` · <button class="bd-link" onClick=${() => retry(t, m, k)}>Try again</button>`;
+  const app = S.opts?.appName ?? "Glassine";
   if (d.status === "delivered") {
-    const via = d.via === "channel" ? "live channel" : d.via === "wait" ? "live bridge" : d.via === "cli" ? "local CLI" : "bridge";
-    return html`<p class="bd-sent" title=${`Delivered to your local ${who} over ${via}`}>Sent to ${who}</p>`;
+    const via = { channel: `its ${app} channel`, wait: "board_wait_comments", task: "board_listen", codex: "Codex's queue", opencode: "opencode", cli: "local CLI" }[d.via] ?? "the bridge";
+    return html`<p class="bd-sent" title=${`Delivered to your local ${who} through ${via}`}>Sent to ${who}</p>`;
   }
-  if (d.status === "queued") return html`<p class="bd-sent" title=${`${who} gets this the next time it uses ${APP_NAME}. To have comments arrive right away, start Claude Code with Glassine as a channel.`}>Queued for ${who}: it gets this on its next ${APP_NAME} step</p>`;
+  if (d.status === "queued") return html`<p class="bd-sent" title=${`${who} gets this the next time it uses ${app}. Claude Code gets comments right away once it has called board_listen; Codex and opencode get them by themselves.`}>Queued for ${who}: it gets this on its next ${app} step</p>`;
   if (d.status === "sending" && !stale(d)) return html`<p class="bd-sent">Sending to ${who}…</p>`;
   const why = d.status === "sending" ? "it didn't finish sending" : d.error || "something went wrong";
   return html`<p class="bd-sent failed"><i></i>Couldn't reach ${who}: ${why}${again}</p>`;
 }
 
 /**
- * The box to write in. A comment is just a comment; an agent tagged with @ gets it (through
- * Agentman) and answers. Nothing goes to anyone who isn't tagged.
+ * The box to write in. A comment is just a comment; an agent tagged with @ gets it (over the
+ * bridge) and answers. Nothing goes to anyone who isn't tagged.
  */
 function Composer({ t, anchor }) {
   const [text, setText] = useState("");

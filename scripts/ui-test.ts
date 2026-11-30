@@ -11,7 +11,8 @@
  *
  * Needs Playwright's browser once: npx playwright install chromium
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium, webkit, type Browser, type Page } from "playwright";
@@ -29,15 +30,6 @@ process.env.SCREENSHOTTER_STUDIO_FILE = path.join(tmp, "studio.json");
 process.env.SCREENSHOTTER_SEEN_FILE = path.join(tmp, "seen.json");
 process.env.SCREENSHOTTER_STYLE_FILE = path.join(tmp, "style.json");
 process.env.SCREENSHOTTER_OUTPUT_DIR = LIB;
-// Comments go to agents through Agentman: here, a stand-in, never the person's real one.
-const AM_SOCKET = path.join(tmp, "am.sock");
-process.env.SCREENSHOTTER_AGENTMAN_SOCKET = AM_SOCKET;
-const AGENT = "claude:ui-test-agent";
-const { fakeAgentman } = await import("./fake-agentman.js");
-const agentman = await fakeAgentman(AM_SOCKET, [
-  { id: AGENT, kind: "claude", name: "Design agent", cwd: tmp, state: "idle", inject: "tmux" },
-  { id: "codex:helper", kind: "codex", name: "Helper", cwd: "/tmp/helper-app", state: "idle", inject: "tmux" },
-]);
 
 const { startStudio } = await import("../src/studio/server.js");
 const { encodePng } = await import("../src/util/png.js");
@@ -79,6 +71,61 @@ async function fixtures() {
 
 const server = await startStudio(0, false);
 const BASE = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/`;
+
+// Agents: Glassine's own MCP server, run as an agent runs it and connected to this Studio over the
+// bridge, the only way comments reach agents. "Design agent" is a Claude Code that can't be woken
+// (comments wait for its next Glassine step); "Helper" is a Codex, woken with `codex queue` (a
+// stand-in that keeps what it's asked).
+const codexCalls = path.join(tmp, "codex-calls.jsonl");
+const fakeCodex = path.join(tmp, "fake-codex");
+writeFileSync(fakeCodex, `#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(codexCalls)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nprocess.stdout.write("Queued message m1 for thread ui-thread.\\n");\n`);
+chmodSync(fakeCodex, 0o755);
+const codexAsked = () => (existsSync(codexCalls) ? readFileSync(codexCalls, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as string[]) : []);
+mkdirSync(path.join(tmp, "claude-home"), { recursive: true });
+
+function testAgent(name: string, client: string, meta: Record<string, unknown> = {}) {
+  const proc = spawn(process.execPath, [path.resolve("dist/index.js")], {
+    env: { ...process.env, SCREENSHOTTER_OUTPUT_DIR: LIB, CLAUDE_CONFIG_DIR: path.join(tmp, "claude-home"), GLASSINE_CODEX_BIN: fakeCodex },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  let seq = 1;
+  let buf = "";
+  const waiting = new Map<number, (r: any) => void>();
+  proc.stdout.setEncoding("utf8");
+  proc.stdout.on("data", (chunk: string) => {
+    buf += chunk;
+    for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      try {
+        const m = JSON.parse(line);
+        if (typeof m.id === "number") waiting.get(m.id)?.(m.result ?? { error: m.error });
+      } catch {}
+    }
+  });
+  const request = (method: string, params: Record<string, unknown> = {}) =>
+    new Promise<any>((resolve) => {
+      const id = seq++;
+      waiting.set(id, resolve);
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  /** A tool's words, all of them (a tool's own answer, then anything Glassine handed over with it). */
+  const call = async (tool: string, args: Record<string, unknown> = {}) => {
+    const r = await request("tools/call", { name: tool, arguments: args, _meta: meta });
+    return (r?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+  };
+  const ready = (async () => {
+    await request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: client, version: "1.0.0" } });
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    const c = JSON.parse(await call("board_connect", { name }));
+    return c.connectionId as string;
+  })();
+  return { name, ready, call, kill: () => proc.kill() };
+}
+const designAgent = testAgent("Design agent", "claude-code");
+const helper = testAgent("Helper", "codex-mcp-client", { threadId: "ui-thread" });
+const AGENT = await designAgent.ready;
+const HELPER = await helper.ready;
 
 type Check = (page: Page) => Promise<string>;
 const S = <T, A>(page: Page, fn: (arg: A) => T | Promise<T>, arg?: A) => page.evaluate(fn as never, arg) as Promise<T>;
@@ -1515,45 +1562,34 @@ const CHECKS: Record<string, Check> = {
   },
   async "on a board, a comment pins to a layer, reaches its agent, shows the reply and resolves"(page) {
     const t = await openTestBoard(page);
-    const phone = t.byName("Phone");
     const row = t.byName("Row Two");
-    // An agent worked on the artboard: the Studio learns it with its next poll.
-    boards.changeBoard(t.id, [{ op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [phone], at: new Date().toISOString() }], "agent");
-    await page.waitForTimeout(1200);
     await page.keyboard.press("c");
     const r = await boxOf(page, row);
     await page.mouse.click(r.x + r.width - 18, r.y + 8);
     await page.waitForSelector(".bd-thread textarea");
     if (await S(page, () => Boolean(document.querySelector(".bd-thread .bd-to")))) return "the comment box has a To row";
-    const sentBefore = agentman.sent.length;
-    // Only a tagged agent gets it: @ and its name.
+    // Only a tagged agent gets it: @ and its name (the connected agents are listed).
     await page.keyboard.type("@Des");
     await page.waitForSelector(".bd-picker button", { timeout: 6000 });
     await page.keyboard.press("Enter");
     await page.keyboard.type("make this row taller");
+    // Posting it sends it to the agent it tags.
     await page.keyboard.press("Enter");
-    // It waits on the board until it's sent from the bar.
-    await page.waitForSelector(".bd-sendbar .bd-sendbar-send", { timeout: 5000 });
-    if (agentman.sent.length !== sentBefore) return "the comment went to the agent before Send";
-    await page.click(".bd-sendbar .bd-sendbar-send");
-    await page.waitForFunction(() => !document.querySelector(".bd-sendbar") && !document.querySelector(".bd-pin.pending"), null, { timeout: 8000 }).catch(() => undefined);
+    for (let i = 0; i < 40 && !talk.getComments(t.id).threads[0]?.messages[0]?.delivery?.[AGENT]; i++) await page.waitForTimeout(150);
     const thread = talk.getComments(t.id).threads[0];
-    await page.click(`.bd-pin[data-thread="${thread?.id}"]`).catch(() => undefined);
-    await page.waitForFunction(() => document.querySelector(".bd-thread .bd-sent")?.textContent?.startsWith("Sent to Design agent"), null, { timeout: 8000 }).catch(() => undefined);
     if (!thread || thread.anchor.layer !== row) return `the comment is on ${thread?.anchor.layer ? boards.getBoard(t.id).nodes[thread.anchor.layer]?.name : "nothing"}, not Row Two`;
-    const sent = agentman.sent.find((s) => s.text.includes(thread.id));
-    if (!sent || sent.sessionId !== AGENT || !sent.text.includes(`#${row}`) || !sent.text.includes("> @Design agent make this row taller")) return "Agentman wasn't handed the comment, with its layer, for the agent";
-    const shown = await S(page, () => document.querySelector(".bd-thread .bd-sent")?.textContent ?? "");
-    if (!shown.startsWith("Sent to Design agent")) return `the thread says "${shown}", not that it was sent`;
-    // While Agentman says the agent is busy, the thread shows it at work.
-    agentman.sessions[0].state = "busy";
-    const working = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-working-on")?.textContent?.includes("Design agent is working on it") && document.querySelector(".bd-thread .bd-dots"), null, { timeout: 9000 }).then(() => true, () => false);
+    // Posting opened the thread. This agent can't be woken: it says the comment waits for its next step, and that it's at work on it.
+    const shown = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-sent")?.textContent ?? "", null, { timeout: 8000 }).then((h) => h.jsonValue(), () => "");
+    if (!String(shown).startsWith("Queued for Design agent")) return `the thread says "${shown}", not that it's queued for the agent`;
+    const working = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-working-on")?.textContent?.includes("Design agent is working on it"), null, { timeout: 5000 }).then(() => true, () => false);
     if (!working) return "the thread didn't show the agent at work";
-    // The agent answers (as board_comment does); the open thread shows it within a poll or two.
-    talk.reply(t.id, thread.id, { text: "Done: 72px tall now.", by: AGENT, name: "Design agent" });
+    // The agent's next Glassine step brings it the comment, with its layer and how to answer.
+    const got = await designAgent.call("board_list");
+    if (!got.includes(`#${row}`) || !got.includes("@Design agent make this row taller") || !got.includes(`comment: "${thread.id}"`)) return "the agent's next step didn't bring it the comment, with its layer and how to answer";
+    // The agent answers with board_comment; the open thread shows it within a poll or two.
+    const answer = await designAgent.call("board_comment", { board: t.id, comment: thread.id, reply: "Done: 72px tall now." });
     const replied = await page.waitForFunction(() => [...document.querySelectorAll(".bd-thread .bd-msg .txt")].some((x) => x.textContent === "Done: 72px tall now."), null, { timeout: 5000 }).then(() => true, () => false);
-    if (!replied) return "the agent's reply didn't show in the thread";
-    agentman.sessions[0].state = "idle";
+    if (!replied) return `the agent's reply didn't show in the thread (board_comment said ${JSON.stringify(answer.replace(/\s+/g, " ").slice(0, 120))})`;
     if (await S(page, () => Boolean(document.querySelector(".bd-thread .bd-working-on")))) return "the agent still shows at work after it answered";
     // Comments aren't the design: undo leaves them alone.
     await page.keyboard.press("Escape");
@@ -1926,65 +1962,7 @@ const CHECKS: Record<string, Check> = {
     await S(page, async () => (await import("/ui/store.js" as string)).setTheme("system"));
     return problems.length ? `${problems.length} problems:\n    ${problems.join("\n    ")}` : "ok";
   },
-  async "on a board, comments wait until Send, then reach the agent as one list"(page) {
-    const t = await openTestBoard(page);
-    boards.changeBoard(t.id, [{ op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [t.byName("Phone")], at: new Date().toISOString() }], "agent");
-    await page.waitForTimeout(1200);
-    const before = agentman.sent.length;
-    await page.keyboard.press("c");
-    for (const [name, words] of [["Row One", "Row one is too tight"], ["Row Two", "Row two should be bold"]]) {
-      const r = await boxOf(page, t.byName(name));
-      await page.mouse.click(r.x + r.width - 18, r.y + 8);
-      await page.waitForSelector(".bd-thread textarea");
-      await page.keyboard.type(words);
-      await page.keyboard.press("Enter");
-      // The card closes, so the next click comments somewhere else.
-      await page.waitForFunction(() => !document.querySelector(".bd-thread"), null, { timeout: 4000 }).catch(() => undefined);
-    }
-    await page.waitForTimeout(300);
-    const bar = await S(page, () => ({ count: document.querySelector(".bd-sendbar-count")?.textContent ?? "", to: document.querySelector(".bd-sendbar-to .nm")?.textContent ?? "", pins: document.querySelectorAll(".bd-pin.pending").length }));
-    if (bar.count !== "2comments to send" || bar.to !== "Design agent" || bar.pins !== 2) return `the bar says ${JSON.stringify(bar)}`;
-    if (agentman.sent.length !== before) return "a comment went to the agent before Send";
-    // Look them over: the list, then one changed where it is.
-    await page.click(".bd-sendbar-count");
-    await page.waitForTimeout(250);
-    await picture(page, "comments-pending-list");
-    const rows = await S(page, () => [...document.querySelectorAll(".bd-sendbar-row .txt")].map((x) => x.textContent).join("|"));
-    if (rows !== "Row one is too tight|Row two should be bold") return `the list shows "${rows}"`;
-    await page.click(".bd-sendbar-row .go");
-    await page.waitForSelector(".bd-thread .bd-pending-tag");
-    await page.waitForTimeout(250);
-    await picture(page, "comments-pending-thread");
-    await page.click(".bd-thread .bd-msg.pending .bd-link");
-    await page.keyboard.press("Meta+a");
-    await page.keyboard.type("Row one needs 12px more padding");
-    await page.keyboard.press("Enter");
-    await page.waitForTimeout(500);
-    const edited = talk.getComments(t.id).threads.flatMap((x) => x.messages).some((m) => m.pending && m.text === "Row one needs 12px more padding");
-    if (!edited) return "changing a comment that hasn't been sent didn't save";
-    await page.keyboard.press("Escape");
-    await page.click(".bd-sendbar-to");
-    await page.waitForTimeout(250);
-    await picture(page, "comments-send-to");
-    await page.click(".bd-sendbar-to");
-    await page.click(".bd-sendbar-send");
-    await page.waitForFunction(() => !document.querySelector(".bd-sendbar"), null, { timeout: 8000 }).catch(() => undefined);
-    await page.waitForTimeout(800);
-    const out = agentman.sent.slice(before);
-    if (out.length !== 1 || out[0].sessionId !== AGENT) return `Send handed Agentman ${out.length} messages`;
-    if (!/sent you 2 comments at once/.test(out[0].text) || !out[0].text.includes("> Row one needs 12px more padding") || !out[0].text.includes("> Row two should be bold") || !/\n2\. Comment /.test(out[0].text)) return "the message isn't the list of both comments";
-    const delivered = talk.getComments(t.id).threads.every((x) => x.messages.every((m) => !m.pending && m.delivery?.[AGENT]?.status === "delivered"));
-    if (!delivered) return "the comments don't say they were delivered";
-    // A reply waits in its thread too, with the thread left open.
-    const first = talk.getComments(t.id).threads[0];
-    await S(page, async (id: string) => (await import("/ui/board-comments.js" as string)).openThread(id), first.id);
-    await page.waitForSelector(".bd-thread textarea");
-    await page.keyboard.type("Also round the corners");
-    await page.keyboard.press("Enter");
-    const waiting = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-msg.pending .txt")?.textContent === "Also round the corners" && document.querySelector(".bd-pin i.pending") && document.querySelector(".bd-sendbar-count")?.textContent === "1comment to send", null, { timeout: 5000 }).then(() => true, () => false);
-    return waiting && agentman.sent.length === before + 1 ? "ok" : "a reply didn't wait in its open thread to be sent";
-  },
-  async "on a board, @ tags an agent in the words, even one from Agentman that hasn't worked here"(page) {
+  async "on a board, @ tags an agent in the words, even a connected one that hasn't worked here"(page) {
     const t = await openTestBoard(page);
     await page.keyboard.press("c");
     const r = await boxOf(page, t.byName("Row One"));
@@ -1997,7 +1975,7 @@ const CHECKS: Record<string, Check> = {
     await page.keyboard.type("Hel");
     await page.waitForTimeout(100);
     const listed = await S(page, () => [...document.querySelectorAll(".bd-picker button .nm")].map((x) => x.textContent).join());
-    if (listed !== "Helper") return `typing @Hel lists "${listed}", not Agentman's Helper`;
+    if (listed !== "Helper") return `typing @Hel lists "${listed}", not the connected Helper`;
     await page.keyboard.press("Enter");
     await page.keyboard.type("can you tidy this row?");
     // The tag is green while it's being written, not only once it's sent.
@@ -2009,24 +1987,25 @@ const CHECKS: Record<string, Check> = {
     const typed = await S(page, () => (document.querySelector(".bd-thread textarea") as HTMLTextAreaElement).value);
     const button = await S(page, () => document.querySelector(".bd-compose .bd-send")?.getAttribute("aria-label") ?? "");
     const to = await S(page, () => document.querySelector(".bd-compose-row .to")?.textContent ?? "");
-    if (typed !== "Hey @Helper can you tidy this row?" || button !== "Add comment" || to !== "To Helper") return `the words are "${typed}", the button says "${button}", "${to}"`;
-    // ⌘⏎ adds it and sends at once.
-    await page.keyboard.press("Meta+Enter");
-    const tidy = () => talk.getComments(t.id).threads.find((x) => x.messages.some((m) => m.text.includes("tidy this row") && m.delivery?.["codex:helper"]?.status === "delivered"));
+    if (typed !== "Hey @Helper can you tidy this row?" || button !== "Post comment" || to !== "To Helper") return `the words are "${typed}", the button says "${button}", "${to}"`;
+    // Posting it sends it to Helper at once.
+    await page.keyboard.press("Enter");
+    const tidy = () => talk.getComments(t.id).threads.find((x) => x.messages.some((m) => m.text.includes("tidy this row") && m.delivery?.[HELPER]?.status === "delivered"));
     for (let i = 0; i < 40 && !tidy(); i++) await page.waitForTimeout(200);
     const tagged = tidy();
     await S(page, async (id: string) => (await import("/ui/board-comments.js" as string)).openThread(id), tagged?.id ?? "");
     await page.waitForFunction(() => document.querySelector(".bd-thread .bd-sent")?.textContent?.startsWith("Sent to Helper"), null, { timeout: 8000 }).catch(() => undefined);
-    const sent = agentman.sent.find((x) => x.sessionId === "codex:helper");
-    const onBoard = boards.getBoard(t.id).agents?.["codex:helper"]?.name;
+    // Helper is a Codex: Glassine put it in its chat with `codex queue`, for its thread.
+    const asked = codexAsked().find((a) => a.join(" ").includes("tidy this row"));
+    const onBoard = boards.getBoard(t.id).agents?.[HELPER]?.name;
     const mark = await S(page, () => {
       const m = document.querySelector(".bd-thread .bd-msg .bd-mention");
       return m ? `${m.textContent} ${getComputedStyle(m).color}` : "";
     });
-    if (!sent?.text.includes("Hey @Helper can you tidy this row?") || onBoard !== "Helper" || mark !== "@Helper rgb(74, 222, 128)") return `sent: ${Boolean(sent)}, on the board as: ${onBoard}, marked: "${mark}"`;
+    if (!asked?.includes("ui-thread") || !asked.join(" ").includes("Hey @Helper can you tidy this row?") || onBoard !== "Helper" || mark !== "@Helper rgb(74, 222, 128)") return `codex queue: ${JSON.stringify(asked)?.slice(0, 80)}, on the board as: ${onBoard}, marked: "${mark}"`;
     // An agent's answer in Markdown reads as it was meant: a list, bold, code, a link, nothing that runs.
     const th = talk.getComments(t.id).threads.find((x) => x.messages.some((m) => m.text.includes("tidy this row")))!;
-    talk.reply(t.id, th.id, { by: "codex:helper", name: "Helper", text: "Tidied:\n\n1. **Spacing** to `16px`\n2. A [guide](https://example.com) and <img src=x onerror=alert(1)>" });
+    talk.reply(t.id, th.id, { by: HELPER, name: "Helper", text: "Tidied:\n\n1. **Spacing** to `16px`\n2. A [guide](https://example.com) and <img src=x onerror=alert(1)>" });
     const md = await page.waitForFunction(() => {
       const last = [...document.querySelectorAll(".bd-thread .bd-md")].pop();
       return last && last.querySelectorAll("ol li").length === 2 ? { b: last.querySelector("b")?.textContent, code: last.querySelector("code")?.textContent, a: last.querySelector("a")?.getAttribute("target"), img: Boolean(last.querySelector("img")) } : null;
@@ -2059,19 +2038,16 @@ const CHECKS: Record<string, Check> = {
   },
   async "on a board, one agent answering doesn't hide another still at work"(page) {
     const t = await openTestBoard(page);
-    const at = new Date().toISOString();
-    boards.changeBoard(t.id, [
-      { op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [t.byName("Phone")], at },
-      { op: "agent", agent: { key: "codex:helper", session: "codex:helper", how: "tmux", kind: "codex", name: "Helper", cwd: "/tmp/helper-app" }, artboards: [], at },
-    ], "agent");
-    const th = talk.startThread(t.id, { layer: t.byName("Row One") }, { text: "@Design agent @Helper both of you", by: "person", to: [AGENT, "codex:helper"] });
+    const th = talk.startThread(t.id, { layer: t.byName("Row One") }, { text: "@Design agent @Helper both of you", by: "person", to: [AGENT, HELPER] });
     await talk.deliver(t.id, th.thread.id, th.message.id);
-    talk.reply(t.id, th.thread.id, { text: "Done my part.", by: AGENT, name: "Design agent" });
-    agentman.sessions[1].state = "busy";
-    await page.waitForTimeout(1200);
+    await designAgent.call("board_comment", { board: t.id, comment: th.thread.id, reply: "Done my part." });
+    // The window picks up the new thread with its next look at the comments, then it can be opened.
+    for (let i = 0; i < 40; i++) {
+      if (await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).B.comments.threads.find((x: any) => x.id === id)?.messages.length === 2, th.thread.id)) break;
+      await page.waitForTimeout(200);
+    }
     await S(page, async (id: string) => (await import("/ui/board-comments.js" as string)).openThread(id), th.thread.id);
     const shown = await page.waitForFunction(() => [...document.querySelectorAll(".bd-thread .bd-working-on")].map((x) => x.textContent).join("|"), null, { timeout: 9000 }).then((h) => h.jsonValue(), () => "");
-    agentman.sessions[1].state = "idle";
     return /Helper is working on it/.test(String(shown)) && !/Design agent is working/.test(String(shown)) ? "ok" : `the thread shows "${shown}"`;
   },
   async "on a board, a token is renamed from the token list, everywhere it's used, and undone in one step"(page) {
@@ -5053,8 +5029,9 @@ try {
     await browser.close();
   }
 } finally {
+  designAgent.kill();
+  helper.kill();
   server.close();
-  await agentman.close();
   await closeBrowser();
   rmSync(tmp, { recursive: true, force: true });
 }
