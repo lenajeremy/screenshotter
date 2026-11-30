@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import puppeteer, { type Browser, type Page } from "puppeteer-core";
+import puppeteer, { type Browser, type CreatePageOptions, type Page } from "puppeteer-core";
 
 const MAC = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -122,11 +122,23 @@ export function withBrowserLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * Wait until what a board page draws by script (shaders, effects) is on screen, before a picture of
+ * it is taken. A page gets animation frames only while it's the one in front, and the shared browser
+ * opens other pages (pictures being resized, another render) at any moment, so the page is brought
+ * to the front first, and the wait never runs past `ms`: a frame that never comes delays one picture,
+ * never the queue behind it.
+ */
+export async function scriptedDrawingReady(page: Page, ms = 8000): Promise<void> {
+  await page.bringToFront().catch(() => undefined);
+  await page.evaluate(`Promise.race([(async () => { if (window.BoardShaders) await BoardShaders.ready(); if (window.BoardEffects) await BoardEffects.ready(); })(), new Promise((r) => setTimeout(r, ${ms}))])`);
+}
+
+/**
  * Open a page ready for `page.evaluate` with local functions. Bundlers like esbuild (used by
  * tsx in development) wrap functions in a `__name` helper that doesn't exist in the page.
  */
-export async function newPage(): Promise<Page> {
-  const page = await (await getBrowser()).newPage();
+export async function newPage(options?: CreatePageOptions): Promise<Page> {
+  const page = await (await getBrowser()).newPage(options);
   openPages++;
   page.once("close", () => {
     openPages = Math.max(0, openPages - 1);

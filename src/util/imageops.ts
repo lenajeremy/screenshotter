@@ -161,7 +161,9 @@ async function imagePage(): Promise<Page> {
   const current = await pagePromise?.catch(() => undefined);
   if (current && !current.isClosed()) return current;
   const { newPage } = await import("../render/browser.js");
-  const opening = newPage().then(async (p) => {
+  // In the background: it needs no frames, and must never take the front from a page being
+  // pictured (a page behind another gets no animation frames, and would wait for them).
+  const opening = newPage({ background: true }).then(async (p) => {
     p.once("close", () => pagePromise === opening && (pagePromise = undefined));
     // A page of its own on disk: a file: page may read other files (the browser allows it).
     const blank = path.join(cacheDir("imageops"), "page.html");

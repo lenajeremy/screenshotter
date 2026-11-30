@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ensureBoardTeamAssets } from "../cloud/client.js";
-import { newPage, withBrowserLock } from "../render/browser.js";
+import { newPage, scriptedDrawingReady, withBrowserLock } from "../render/browser.js";
 import { scaledImage } from "../studio/assets.js";
 import { cacheDir } from "../util/files.js";
 import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, mapCssUrls, nodeHtml, subtree, tokenCss, type Board } from "./core.js";
@@ -335,7 +335,7 @@ async function renderBatch(batch: PendingJob[]) {
           ),
         );
       });
-      await page.evaluate("(async () => { if (window.BoardShaders) await BoardShaders.ready(); if (window.BoardEffects) await BoardEffects.ready(); })()");
+      await scriptedDrawingReady(page);
 
       // Pack scaled slots into a compact 2D grid (always well under Chromium's 16,384px GPU texture
       // limit). Scale artboards by their shorter edge up to `edge`, capping long edge per tier so
@@ -402,6 +402,8 @@ async function renderBatch(batch: PendingJob[]) {
           new Promise<void>((r) => {
             void document.body.offsetHeight;
             requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+            // In front (above) it gets its frames; if another page took the front meanwhile, it goes on anyway.
+            setTimeout(r, 1500);
           }),
       );
       const fitsWindow = await page.evaluate(

@@ -10,7 +10,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { newPage, withBrowserLock } from "../render/browser.js";
+import { newPage, scriptedDrawingReady, withBrowserLock } from "../render/browser.js";
 import { ensureBoardTeamAssets } from "../cloud/client.js";
 import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, nodeHtml, pxValue, rootOf, styleText, tokenCss, type Board } from "./core.js";
 import { loadMaskFonts, subtree } from "./core.js";
@@ -177,7 +177,7 @@ export async function drawArtboard(board: Board, rootId: string, ids: string[], 
                 ),
               );
             })
-            .then(() => page.evaluate("(async () => { if (window.BoardShaders) await BoardShaders.ready(); if (window.BoardEffects) await BoardEffects.ready(); })()"));
+            .then(() => scriptedDrawingReady(page));
         await settle();
         const measure = () =>
           page.evaluate(() => {
