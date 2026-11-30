@@ -12,7 +12,7 @@
  *   5. Non-channel MCP child (Codex) receives comments instantly via `board_wait_comments`.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -22,8 +22,24 @@ const studioFile = path.join(tmp, "studio.json");
 process.env.SCREENSHOTTER_OUTPUT_DIR = tmp;
 process.env.SCREENSHOTTER_STUDIO_FILE = studioFile;
 process.env.SCREENSHOTTER_NO_ACCOUNT = "1";
+// Agents name themselves from Claude Code's session records: an empty set, so the session this runs
+// in (if any) doesn't lend them its name.
+process.env.CLAUDE_CONFIG_DIR = path.join(tmp, "claude-home");
+
+// A stand-in for the `claude` command: the MCP server looks at the Claude Code process above it to
+// see whether it was started with Glassine as a channel. It runs the server as its child.
+const bin = path.join(tmp, "bin");
+mkdirSync(bin);
+const fakeClaude = path.join(bin, "claude");
+writeFileSync(
+  fakeClaude,
+  `#!${process.execPath}\nconst { spawn } = require("node:child_process");\nconst c = spawn(process.execPath, [${JSON.stringify(path.resolve("dist/index.js"))}], { stdio: "inherit" });\nc.on("exit", (code) => process.exit(code ?? 1));\nprocess.on("SIGTERM", () => c.kill("SIGTERM"));\n`,
+);
+chmodSync(fakeClaude, 0o755);
+const CHANNEL = ["--dangerously-load-development-channels", "server:screenshotter"];
 
 const { startStudio } = await import("../src/studio/server.js");
+const { channelFlagOn } = await import("../src/agent/bridge-client.js");
 const { createBoard, changeBoard } = await import("../src/board/store.js");
 
 let failed = 0;
@@ -74,8 +90,9 @@ class McpHarness {
   notifications: Array<{ method: string; params?: any }> = [];
   private notifWaiters: Array<{ test: (n: any) => boolean; resolve: (n: any) => void }> = [];
 
-  constructor(envExtra: Record<string, string> = {}) {
-    this.proc = spawn(process.execPath, [path.resolve("dist/index.js")], {
+  /** `claude`: started under the stand-in `claude` command with these flags (else straight from Node). */
+  constructor(envExtra: Record<string, string> = {}, claude?: string[]) {
+    this.proc = spawn(claude ? fakeClaude : process.execPath, claude ?? [path.resolve("dist/index.js")], {
       env: {
         ...process.env,
         SCREENSHOTTER_OUTPUT_DIR: tmp,
@@ -176,13 +193,26 @@ async function waitFor(fn: () => Promise<boolean>, ms = 4000): Promise<boolean> 
 }
 
 // 1. Two Claude Code MCP processes simultaneously: distinct unique names, experimental claude/channel, idempotency, push-wake.
-const claude = new McpHarness();
+// 0. Reading the flag off Claude Code's command line.
+const ours = new Set(["screenshotter", "glassine"]);
+check(
+  channelFlagOn("/Users/a/.local/bin/claude --dangerously-load-development-channels server:screenshotter --resume abc", ours) &&
+    channelFlagOn("node /usr/local/bin/claude --dangerously-load-development-channels=server:glassine", ours) &&
+    channelFlagOn("claude --channels plugin:telegram@official --dangerously-load-development-channels server:other server:screenshotter", ours) &&
+    !channelFlagOn("claude --resume abc", ours) &&
+    !channelFlagOn("claude --channels plugin:telegram@official", ours) &&
+    !channelFlagOn("claude --dangerously-load-development-channels server:webhook", ours) &&
+    !channelFlagOn("claude --resume server:screenshotter", ours),
+  "Channel push is on only when Claude Code was started with this server as a channel",
+);
+
+const claude = new McpHarness({}, CHANNEL);
 const initRes = await claude.init("claude-code", "2.1.80");
 check(Boolean(initRes?.capabilities?.experimental?.["claude/channel"]), "MCP server advertises experimental claude/channel push-wake capability");
 
 const autoConnected = await waitFor(async () => {
   const r = await api("/api/agents-connected");
-  return r.json.agents?.some((a: any) => a.bridge && a.connectionId === `bridge:${claude.proc.pid}`);
+  return r.json.agents?.some((a: any) => a.bridge);
 });
 check(autoConnected, "Claude Code MCP process auto-connects its singleton WS bridge on initialize");
 
@@ -197,7 +227,7 @@ check(
 );
 
 // Second simultaneous Claude Code process gets its own distinct codename ("Cedar"), never colliding with the first!
-const claude2 = new McpHarness();
+const claude2 = new McpHarness({}, CHANNEL);
 await claude2.init("claude-code", "2.1.80");
 const cSecond = await claude2.callTool("board_connect", { board: board.id });
 const twoConnected = (await api("/api/agents-connected")).json.agents.filter((a: any) => a.bridge);
@@ -327,6 +357,38 @@ check(
 codex.kill();
 const codexGone = await waitFor(async () => (await api("/api/agents-connected")).json.agents.filter((a: any) => a.bridge).length === 0);
 check(codexGone, "Killing Codex immediately removes its WS connection too");
+
+// 6. Claude Code started without the channel: Claude Code would drop a channel message without a
+// word, so it isn't sent. The comment is queued, shown as queued, and comes with the agent's next
+// Glassine tool call, whatever it is.
+const plain = new McpHarness({}, []);
+await plain.init("claude-code", "2.1.80");
+const plainConn = await plain.callTool("board_connect", { board: board.id });
+check(plainConn.wakeMode === "wait", `Claude Code started without the channel isn't treated as one (wakeMode ${plainConn.wakeMode})`);
+const humanPost3 = await api("/api/board/comment", {
+  do: "new",
+  id: board.id,
+  anchor: { layer: "hero1" },
+  text: "Tighten the hero's line height.",
+  to: [plainConn.connectionId],
+});
+const queuedReceipt = await waitFor(async () => {
+  const c = (await api(`/api/board/comments?id=${board.id}`)).json;
+  const t = c.threads?.find((x: any) => x.id === humanPost3.json.thread?.id);
+  return t?.messages?.[0]?.delivery?.[plainConn.connectionId]?.status === "queued";
+});
+check(
+  humanPost3.status === 200 && queuedReceipt && !plain.notifications.some((n) => n.method === "notifications/claude/channel"),
+  "Without the channel, the comment is recorded as queued and no channel message is sent",
+);
+const nextStep = await plain.request("tools/call", { name: "board_read", arguments: { board: board.id, what: "overview" } });
+const said = (nextStep?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+const again = await plain.request("tools/call", { name: "board_read", arguments: { board: board.id, what: "overview" } });
+check(
+  said.includes("Tighten the hero's line height.") && said.includes("board_comment") && !(again?.content ?? []).some((c: any) => String(c.text).includes("Tighten the hero")),
+  "The queued comment comes with the agent's next tool call (board_read here), once",
+);
+plain.kill();
 
 studio.close();
 rmSync(tmp, { recursive: true, force: true });
