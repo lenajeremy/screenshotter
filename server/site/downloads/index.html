@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Download Glassine for Mac — Apple Silicon &amp; Intel</title>
-<meta name="description" content="Download Glassine for macOS (Apple Silicon M1–M4 and Intel Macs), or open your boards directly in any browser.">
-<meta property="og:title" content="Download Glassine for Mac">
-<meta property="og:description" content="Native Mac builds for Apple Silicon and Intel Macs, plus browser review on Windows, Linux, and mobile.">
+<title>Download Glassine for Mac and Windows</title>
+<meta name="description" content="Download Glassine for macOS (Apple Silicon and Intel) and Windows 10 and 11, or open your boards directly in any browser.">
+<meta property="og:title" content="Download Glassine for Mac and Windows">
+<meta property="og:description" content="Native builds for Apple Silicon and Intel Macs and for Windows, plus browser review on Linux and mobile.">
 <meta property="og:image" content="../assets/glassine/hero-1440.webp">
 <meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
@@ -40,12 +40,12 @@
 
 <main>
   <section class="dl-hero">
-    <div class="dl-eyebrow"><span class="dot"></span><span id="dl-ver">v0.15.1 · macOS 13 or later</span></div>
+    <div class="dl-eyebrow"><span class="dot"></span><span id="dl-ver">v0.15.1 · macOS 13 and Windows 10 or later</span></div>
     <h1>Download Glassine</h1>
-    <p class="lede">Choose the native build for your Mac — Apple Silicon or Intel — or open shared boards directly in any browser with zero install.</p>
+    <p class="lede">Choose the build for your computer — a Mac with Apple Silicon or Intel, or a Windows PC — or open shared boards directly in any browser with zero install.</p>
   </section>
 
-  <section class="dl-cards" aria-label="macOS builds">
+  <section class="dl-cards three" aria-label="Builds for Mac and Windows">
     <article class="dl-card recommended" id="card-arm64">
       <div class="dl-card-head">
         <span class="dl-chip">M1 · M2 · M3 · M4</span>
@@ -85,20 +85,41 @@
         <code id="sha-x64">Loading checksum…</code>
       </details>
     </article>
+
+    <article class="dl-card" id="card-win">
+      <div class="dl-card-head">
+        <span class="dl-chip">x64 · Windows 10 and 11</span>
+        <span class="dl-badge">Recommended for this PC</span>
+      </div>
+      <h2>Windows</h2>
+      <p class="dl-desc">The same canvas, agents and live boards, for Intel and AMD PCs. Installs for you alone and updates itself.</p>
+      <div class="dl-meta">
+        <span>Windows 10 1809+</span>
+        <span id="meta-win-size">64-bit · installer</span>
+      </div>
+      <div class="dl-actions">
+        <a class="btn ghost" id="btn-win" href="Glassine-Setup.exe" download>Download for Windows</a>
+        <a class="dl-more" href="windows/">More</a>
+      </div>
+      <details class="dl-sha">
+        <summary>SHA-256 checksum</summary>
+        <code id="sha-win">Loading checksum…</code>
+      </details>
+    </article>
   </section>
 
   <p class="dl-note">Not sure which Mac you have? Open <strong>Apple menu → About This Mac</strong>. If it says <strong>Chip: Apple M1–M4</strong>, choose Apple Silicon. If it says <strong>Processor: Intel</strong>, choose Intel Mac.</p>
 
   <section class="dl-web" aria-label="Web and mobile viewer">
     <div class="dl-web-copy">
-      <h3>On Windows, Linux, iPhone, or iPad?</h3>
+      <h3>On Linux, iPhone, or iPad?</h3>
       <p>Every Glassine board syncs online automatically. Sign in from any browser to view boards, follow live cursors, inspect HTML &amp; CSS, and leave comments.</p>
     </div>
     <a class="btn ghost" href="/boards">Open Web App <span aria-hidden="true" style="margin-left:6px">→</span></a>
   </section>
 
   <section class="dl-help" aria-label="Getting started">
-    <div class="dl-step">
+    <div class="dl-step" id="step-install">
       <span class="dl-step-num">01</span>
       <h3>Install the disk image</h3>
       <p>Open the downloaded <code>.dmg</code> and drag <strong>Glassine</strong> into your Applications folder, then launch it from Spotlight or Applications.</p>
@@ -119,10 +140,10 @@
 <footer class="foot">
   <div class="foot-brand">
     <a class="brand" href="../"><img src="../assets/icon.svg" alt="" width="20" height="20">Glassine</a>
-    <span>macOS 13 or later · Apple Silicon &amp; Intel</span>
+    <span>macOS 13 or later · Windows 10 and 11</span>
   </div>
   <nav aria-label="Product"><b>Product</b><a href="../#design">Design</a><a href="../#agents">Agents</a><a href="../#share">Teams</a><a href="../#pricing">Pricing</a></nav>
-  <nav aria-label="Downloads"><b>Downloads</b><a href="Glassine.dmg" download>Mac (Apple Silicon)</a><a href="Glassine-Intel.dmg" download>Mac (Intel)</a><a href="/boards">Web App</a></nav>
+  <nav aria-label="Downloads"><b>Downloads</b><a href="Glassine.dmg" download>Mac (Apple Silicon)</a><a href="Glassine-Intel.dmg" download>Mac (Intel)</a><a href="windows/">Windows</a><a href="/boards">Web App</a></nav>
   <nav aria-label="More"><b>More</b><a href="/privacy">Privacy</a></nav>
 </footer>
 
@@ -145,6 +166,7 @@
     return false;
   }
 
+  const isWindows = /Windows NT/i.test(navigator.userAgent || "");
   const isIntel = detectIntelMac();
   const armCard = document.getElementById("card-arm64");
   const x64Card = document.getElementById("card-x64");
@@ -158,6 +180,19 @@
     x64Btn.className = "btn primary";
     navDl.href = "Glassine-Intel.dmg";
   }
+  // On a Windows PC, the Windows build is the one to take.
+  const winCard = document.getElementById("card-win");
+  const winBtn = document.getElementById("btn-win");
+  if (isWindows) {
+    armCard.classList.remove("recommended");
+    winCard.classList.add("recommended");
+    armBtn.className = "btn ghost";
+    winBtn.className = "btn primary";
+    navDl.href = "Glassine-Setup.exe";
+    const step = document.getElementById("step-install");
+    step.querySelector("h3").textContent = "Run the installer";
+    step.querySelector("p").innerHTML = "Open <code>Glassine-Setup.exe</code>. It installs for you alone, with no administrator prompt, and updates itself from then on.";
+  }
 
   // Hydrate real build metadata (version, sizes, SHA-256) from manifest.json.
   fetch("manifest.json", { cache: "no-cache" })
@@ -165,13 +200,19 @@
     .then((m) => {
       if (!m) return;
       if (m.version) {
-        document.getElementById("dl-ver").textContent = `v${m.version} · macOS 13 or later · Apple Silicon & Intel`;
+        document.getElementById("dl-ver").textContent = `v${m.version} · macOS 13 and Windows 10 or later`;
       }
       const arm = m.builds?.arm64;
       if (arm) {
         document.getElementById("meta-arm64-size").textContent = `${arm.sizeMB} MB · ${arm.signed || "Signed"} DMG`;
         document.getElementById("sha-arm64").textContent = arm.sha256;
         armBtn.href = arm.file;
+      }
+      const win = m.builds?.["win-x64"];
+      if (win) {
+        document.getElementById("meta-win-size").textContent = `${win.sizeMB} MB · ${win.signed === "signed" ? "signed installer" : "installer"}`;
+        document.getElementById("sha-win").textContent = win.sha256;
+        winBtn.href = win.file;
       }
       const x64 = m.builds?.x64;
       if (x64) {

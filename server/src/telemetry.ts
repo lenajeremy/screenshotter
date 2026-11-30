@@ -45,7 +45,7 @@ export const measure = {
   signins: meter.createCounter("glassine.auth.signins", { description: "New sessions: sign-ins on the web, the Mac app and with Google" }),
   comments: meter.createCounter("glassine.comments.posted", { description: "Comments posted, by kind (thread, reply) and who (person, agent)" }),
   siteViews: meter.createCounter("glassine.site.views", { description: "Website pages opened, by page (home, downloads) and visitor (person, bot)" }),
-  downloads: meter.createCounter("glassine.downloads", { description: "Installer downloads started, by Mac (apple_silicon, intel, other) and visitor (person, bot)" }),
+  downloads: meter.createCounter("glassine.downloads", { description: "Installer downloads started, by build (mac: apple_silicon, intel, windows, other) and visitor (person, bot)" }),
   boardOpens: meter.createCounter("glassine.web.board.opens", {
     description: "Board links opened in a browser, by result (ok, unavailable: private, turned off or gone), how the person gets in (owner, team, invited, link), signed in or not, and visitor (person, bot)",
   }),

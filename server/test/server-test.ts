@@ -586,10 +586,19 @@ check(
   "the landing page's pictures, styles and Downloads page are served beside it",
 );
 const dmg = await fetch(`${base}/downloads/Glassine.dmg`, { redirect: "manual" });
+const exe = await fetch(`${base}/downloads/Glassine-Setup.exe`, { redirect: "manual" });
 const dlList = await call("/downloads/manifest.json");
 check(
-  dmg.status === 302 && dmg.headers.get("location") === `${mockBase}/downloads/Glassine.dmg` && dlList.status === 200 && dlList.json?.version === "9.9.9",
-  "installers come from the downloads host, and its list of builds is passed through",
+  dmg.status === 302 && dmg.headers.get("location") === `${mockBase}/downloads/Glassine.dmg` &&
+    exe.status === 302 && exe.headers.get("location") === `${mockBase}/downloads/Glassine-Setup.exe` &&
+    dlList.status === 200 && dlList.json?.version === "9.9.9",
+  "installers (Mac and Windows) come from the downloads host, and its list of builds is passed through",
+);
+const winPage = await fetch(`${base}/downloads/windows/`);
+const winBare = await fetch(`${base}/downloads/windows`, { redirect: "manual" });
+check(
+  winPage.status === 200 && (await winPage.text()).includes("Glassine for Windows") && winBare.status === 301 && winBare.headers.get("location") === "/downloads/windows/",
+  "the Windows downloads page is served, with or without its slash",
 );
 const outside = await Promise.all(["/../package.json", "/%2e%2e/package.json", "/..%2fpackage.json", "/src/site.ts", "/site/index.html", "/nothing-here.html"].map((p) => fetch(base + p).then((r) => r.status)));
 const apiMiss = await call("/api/nothing-here");

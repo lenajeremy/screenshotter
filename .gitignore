@@ -8,6 +8,7 @@ app/.swiftpm/
 build/
 site/downloads/*.dmg
 site/downloads/*.zip
+site/downloads/*.exe
 site/downloads/sources/
 site/demo/shots/
 .vercel

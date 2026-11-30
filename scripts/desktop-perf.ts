@@ -211,6 +211,7 @@ try {
   await app.close();
 } finally {
   if (OUT) {
+    mkdirSync(path.dirname(path.resolve(OUT)), { recursive: true });
     writeFileSync(OUT, JSON.stringify({ at: new Date().toISOString(), ...results }, null, 2) + "\n");
     console.log(`\nsaved ${OUT}`);
   }

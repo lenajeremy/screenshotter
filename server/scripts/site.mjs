@@ -15,8 +15,8 @@ const from = path.resolve(here, "../../site");
 const to = path.resolve(here, "../site");
 const check = process.argv.includes("--check");
 
-const FILES = new Set(["index.html", "home.css", "home.js", "downloads.html", "downloads.css", "downloads/index.html", "favicon.ico", "favicon.svg", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "site.webmanifest", "assets/icon.svg"]);
-const keep = (rel, isDir) => (isDir ? rel === "downloads" || rel === "assets" || rel === "assets/glassine" : FILES.has(rel) || (rel.startsWith("assets/glassine/") && !rel.endsWith(".DS_Store")));
+const FILES = new Set(["index.html", "home.css", "home.js", "downloads.html", "downloads.css", "downloads/index.html", "downloads/windows/index.html", "favicon.ico", "favicon.svg", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "site.webmanifest", "assets/icon.svg"]);
+const keep = (rel, isDir) => (isDir ? rel === "downloads" || rel === "downloads/windows" || rel === "assets" || rel === "assets/glassine" : FILES.has(rel) || (rel.startsWith("assets/glassine/") && !rel.endsWith(".DS_Store")));
 
 const list = (dir, base = dir, out = new Map()) => {
   for (const name of readdirSync(dir)) {

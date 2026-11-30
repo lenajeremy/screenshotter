@@ -57,11 +57,13 @@ export function siteRoutes(config: Config) {
 
   // The installers: sent from glassine-landing, where each release puts them. Counted here, since
   // this is the only place a download passes through.
-  app.get("/downloads/:file{.+\\.dmg}", (c) => {
+  // The Mac's disk images and Windows' installer. (The counter's "mac" names the build: apple_silicon,
+  // intel, windows or other, kept under that name so the dashboards' earlier counts still add up.)
+  app.get("/downloads/:file{.+\\.(dmg|exe)}", (c) => {
     const file = c.req.param("file");
     nameRouteAs(c, "(website download)");
     if (c.req.method === "GET") {
-      const mac = !/^glassine/i.test(file) ? "other" : /intel|x64|x86/i.test(file) ? "intel" : "apple_silicon";
+      const mac = !/^glassine/i.test(file) ? "other" : /\.exe$/i.test(file) ? "windows" : /intel|x64|x86/i.test(file) ? "intel" : "apple_silicon";
       measure.downloads.add(1, { mac, visitor: visitorOf(c.req.raw.headers) });
     }
     return c.redirect(`${config.downloadsOrigin}/downloads/${encodeURIComponent(file)}`, 302);
@@ -88,6 +90,10 @@ export function siteRoutes(config: Config) {
   app.get("/downloads", (c) => {
     nameRouteAs(c, "(website page)");
     return c.redirect("/downloads/", 301);
+  });
+  app.get("/downloads/windows", (c) => {
+    nameRouteAs(c, "(website page)");
+    return c.redirect("/downloads/windows/", 301);
   });
 
   // Everything else. Its requests are named for what they were, so the app's own routes stand apart

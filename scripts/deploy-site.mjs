@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * Deploy the signed Apple Silicon & Intel DMGs (and their manifest) to Pier's `glassine-landing`
+ * Deploy the signed Apple Silicon & Intel DMGs, the Windows installer (scripts/release-windows.mjs puts
+ * it in site/downloads) and their manifest to Pier's `glassine-landing`
  * project (`glassine-landing.thesunset.live`). The website itself is served by the Glassine server
  * at glassine.thesunset.live (server/scripts/site.mjs copies it there), so every page here becomes a
  * redirect to the same page on that address; the installers stay here, where its Downloads links
@@ -43,7 +44,7 @@ try {
 
   // Every page: a redirect to the same page on the site's own address (old pages: its home).
   const SITE = "https://glassine.thesunset.live";
-  const MOVED = new Set(["index.html", "downloads/index.html"]);
+  const MOVED = new Set(["index.html", "downloads/index.html", "downloads/windows/index.html"]);
   const pages = (dir) => readdirSync(dir).flatMap((n) => {
     const full = path.join(dir, n);
     return statSync(full).isDirectory() ? pages(full) : n.endsWith(".html") ? [full] : [];

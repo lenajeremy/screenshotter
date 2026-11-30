@@ -53,6 +53,10 @@ jobs:
         if: always()
         run: npx tsx scripts/canvas-bench.ts chromium --stress --label windows-stress
 
+      - name: Zoomed-out pictures of artboards, made directly
+        if: always()
+        run: npx tsx scripts/lod-probe.ts
+
       - name: Virtualized pages
         if: always()
         run: npx tsx scripts/virt-check.ts

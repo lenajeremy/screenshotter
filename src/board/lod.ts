@@ -52,6 +52,14 @@ interface DiskMeta {
   sh: number;
 }
 
+/** A snapshot that couldn't be made, said once a minute at most in the engine's log (the board shows its live layers instead). */
+let lastFailNote = 0;
+function lodFailed(what: string, e: unknown) {
+  if (Date.now() - lastFailNote < 60_000) return;
+  lastFailNote = Date.now();
+  console.error(`[lod] couldn't draw the zoomed-out picture of a ${what}: ${(e as Error)?.stack ?? e}`);
+}
+
 function lodPaths(hash: string) {
   const dir = cacheDir("lod");
   return {
@@ -422,7 +430,8 @@ async function renderBatch(batch: PendingJob[]) {
           renameSync(tmpMeta, meta);
           done.add(item.hash);
           for (const j of byHash.get(item.hash) ?? []) j.resolve(webp);
-        } catch {
+        } catch (e) {
+          lodFailed(`artboard ${item.hash}`, e);
           for (const j of byHash.get(item.hash) ?? []) j.resolve(null);
           done.add(item.hash);
         }
@@ -433,7 +442,8 @@ async function renderBatch(batch: PendingJob[]) {
         await page.close().catch(() => undefined);
       }
     });
-  } catch {
+  } catch (e) {
+    lodFailed(`batch of ${valid.length}`, e);
     failAll();
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);

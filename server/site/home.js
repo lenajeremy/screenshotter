@@ -132,3 +132,12 @@
 
   (document.fonts?.ready ?? Promise.resolve()).then(start);
 })();
+
+// On a Windows PC the download buttons are for Windows, and go to its page.
+(() => {
+  if (!/Windows NT/i.test(navigator.userAgent || "")) return;
+  for (const a of document.querySelectorAll('a[href="downloads/"]')) {
+    if (a.textContent.trim() === "Download for Mac") a.textContent = "Download for Windows";
+    a.setAttribute("href", "downloads/windows/");
+  }
+})();
