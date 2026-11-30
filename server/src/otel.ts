@@ -46,8 +46,9 @@ if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT && process.env.OTEL_SDK_DISABLED !==
   sdk.start();
   await waitForAllMessagesAcknowledged();
 
-  const { jsonConsole, keepTelemetry, watchProcess } = await import("./telemetry.js");
+  const { jsonConsole, keepTelemetry, watchProcess, zeroCounters } = await import("./telemetry.js");
   keepTelemetry(sdk);
   watchProcess();
+  zeroCounters();
   jsonConsole();
 }

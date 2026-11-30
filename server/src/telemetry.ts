@@ -65,6 +65,33 @@ export function prefetched(h: Headers): boolean {
   return /prefetch/i.test(h.get("sec-purpose") ?? h.get("purpose") ?? "");
 }
 
+/**
+ * Start the counters that count rare things at 0. Prometheus sees how much a counter grew between
+ * two readings, so a counter whose first reading is already 1 (made by the first download after a
+ * deploy) never shows that 1: each deploy would lose the first sign-up, download or visit. Only the
+ * kinds the dashboards show, so they read 0 rather than "No data".
+ */
+export function zeroCounters() {
+  measure.signups.add(0);
+  measure.signins.add(0);
+  for (const kind of ["thread", "reply"]) for (const who of ["person", "agent"]) measure.comments.add(0, { kind, who });
+  for (const page of ["home", "downloads"]) measure.siteViews.add(0, { page, visitor: "person" });
+  measure.siteViews.add(0, { page: "home", visitor: "bot" });
+  for (const mac of ["apple_silicon", "intel"]) measure.downloads.add(0, { mac, visitor: "person" });
+  const opens: [string, string, boolean, string][] = [
+    ["ok", "owner", true, "person"],
+    ["ok", "team", true, "person"],
+    ["ok", "invited", true, "person"],
+    ["ok", "link", true, "person"],
+    ["ok", "link", false, "person"],
+    ["unavailable", "none", true, "person"],
+    ["unavailable", "none", false, "person"],
+    ["ok", "link", false, "bot"],
+    ["unavailable", "none", false, "bot"],
+  ];
+  for (const [result, via, signed_in, visitor] of opens) measure.boardOpens.add(0, { result, via, signed_in, visitor });
+}
+
 /** What a file is, for the files metrics: its MIME type's first half. */
 export function fileKind(mime: string): string {
   const top = mime.split("/")[0];
