@@ -1,6 +1,6 @@
 /**
  * Browser pages for Glassine (`glassine.thesunset.live`):
- *   - `/`          Web Dashboard when signed in (or crisp sign-in landing when signed out)
+ *   - `/boards`    Web Dashboard, signed in (`/` and the rest of the website are site.ts)
  *   - `/b/:id`     Web Board Viewer (desktop + mobile, anonymous view-only or signed-in full access)
  *   - `/web/*`     Static browser assets (web.css, render.js, dashboard.js, viewer.js)
  *   - `/signin`, `/device`, `/invite/:id`, `/privacy`
@@ -94,17 +94,9 @@ export function pageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
     }
   });
 
-  // Web Dashboard (`/`) when signed in; calm Glassine sign-in gate when signed out.
-  app.get("/", async (c) => {
-    const u = await signedIn(c.req.raw.headers);
-    if (!u) {
-      return c.html(
-        page(
-          APP_NAME,
-          `<h1>Design live with your team and agents</h1><p>Sign in to open your boards, leave comments, inspect HTML &amp; CSS, or launch ${esc(APP_NAME)} on your Mac.</p><a class="button" href="/signin">Sign in</a>`,
-        ),
-      );
-    }
+  // Web Dashboard (`/boards`): your boards, signed in. `/` is the website (site.ts).
+  app.get("/boards", async (c) => {
+    if (!(await signedIn(c.req.raw.headers))) return c.redirect(back("/boards"));
     return c.html(appShell("Recents", "app", "dashboard.js", { appName: APP_NAME, baseUrl: config.baseUrl }));
   });
 
@@ -136,7 +128,7 @@ export function pageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
       return c.html(
         page(
           "Board not found",
-          `<h1>Couldn't open this board</h1><p>${esc(e?.message || "This link may have been turned off or removed.")}</p><a class="button quiet" href="/">Back to your boards</a>`,
+          `<h1>Couldn't open this board</h1><p>${esc(e?.message || "This link may have been turned off or removed.")}</p><a class="button quiet" href="/boards">Back to your boards</a>`,
         ),
         status as 403 | 404,
       );
@@ -161,7 +153,8 @@ export function pageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
 
   // Sign in: an email, then the code sent to it; or Google.
   app.get("/signin", async (c) => {
-    const next = (c.req.query("next") ?? "/").startsWith("/") ? (c.req.query("next") ?? "/") : "/";
+    const asked = c.req.query("next") ?? "/boards";
+    const next = asked.startsWith("/") && !asked.startsWith("//") ? asked : "/boards";
     if (await signedIn(c.req.raw.headers)) return c.redirect(next);
     const google = config.google ? `<button class="quiet" id="google" type="button"><svg width="16" height="16" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>Continue with Google</button><div class="or">or</div>` : "";
     return c.html(

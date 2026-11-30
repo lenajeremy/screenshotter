@@ -16,6 +16,7 @@ import { Bucket, Files } from "./files.js";
 import { imageRoutes } from "./images.js";
 import { attachLive } from "./live.js";
 import { pageRoutes } from "./pages.js";
+import { siteRoutes } from "./site.js";
 import { nameRoute, untraced, watchTotals } from "./telemetry.js";
 
 export async function startServer(config: Config) {
@@ -68,6 +69,8 @@ export async function startServer(config: Config) {
   app.route("/api/boards", comments.app);
   app.route("/api", boardRoutes(auth, pool, files, live));
   app.route("/", pageRoutes(auth, pool, config));
+  // The website (landing page, Downloads): whatever the routes above don't answer.
+  app.route("/", siteRoutes(config));
 
   const server = serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }) as http.Server;
   await new Promise<void>((ok) => (server.listening ? ok() : server.once("listening", () => ok())));

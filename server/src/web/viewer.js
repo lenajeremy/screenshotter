@@ -659,7 +659,7 @@ function renderLeftPanel() {
   host.appendChild(
     h("div", { class: "vw-left-head" },
       h("div", { class: "vw-left-top" },
-        state.meta?.viewer && h("a", { class: "gl-icon-btn", href: "/", title: "Back to boards" }, ico(ICONS.back, 14)),
+        state.meta?.viewer && h("a", { class: "gl-icon-btn", href: "/boards", title: "Back to boards" }, ico(ICONS.back, 14)),
         h("span", { class: "vw-title", title: state.meta.name }, state.meta.name),
         h("button", { class: "gl-icon-btn", title: "Hide sidebar", onClick: () => { state.leftOpen = false; renderLeftPanel(); renderReopenLeft(); } }, ico(ICONS.sidebar, 14)),
       ),
@@ -976,7 +976,7 @@ function renderMobileHeader() {
   host.textContent = "";
   const page = currentPage();
   const activeVer = state.versionId ? state.versions.find((v) => v.id === state.versionId) : null;
-  host.appendChild(state.meta.viewer ? h("a", { class: "gl-icon-btn", href: "/" }, ico(ICONS.back, 16)) : h("span", { style: { width: "4px" } }));
+  host.appendChild(state.meta.viewer ? h("a", { class: "gl-icon-btn", href: "/boards" }, ico(ICONS.back, 16)) : h("span", { style: { width: "4px" } }));
   host.appendChild(
     h("div", { class: "vw-mob-title" },
       h("b", {}, state.meta.name),

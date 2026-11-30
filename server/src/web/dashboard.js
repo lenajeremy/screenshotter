@@ -222,7 +222,7 @@ function render() {
     h("header", { class: "dash-head" },
       h("h1", {}, heading),
       h("div", { class: "dash-head-acts" },
-        h("a", { class: "gl-btn", href: "https://glassine-landing.thesunset.live", target: "_blank", rel: "noopener" }, "Get Mac app"),
+        h("a", { class: "gl-btn", href: "/downloads/" }, "Get Mac app"),
         h("a", { class: "gl-btn primary", href: "glassine://open" }, "Open in Glassine", ico(ICONS.out, 11)),
       ),
     ),

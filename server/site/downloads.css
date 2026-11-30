@@ -1,0 +1,228 @@
+/* Dedicated Downloads page: shares tokens, typography, and adaptive light/dark theme with home.css. */
+
+.dl-hero {
+  width: var(--page);
+  margin: clamp(56px, 7vw, 96px) auto 0;
+}
+.dl-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-3);
+  margin-bottom: 18px;
+}
+.dl-eyebrow .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--lime-text);
+}
+.dl-hero h1 {
+  max-width: 14em;
+  font-size: clamp(38px, 4.6vw, 60px);
+  line-height: 1.04;
+  letter-spacing: -0.042em;
+}
+.dl-hero .lede {
+  margin-top: 18px;
+  max-width: 36em;
+}
+
+.dl-cards {
+  width: var(--page);
+  margin: clamp(36px, 4.5vw, 56px) auto 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  overflow: hidden;
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: 0 0 0 1px rgb(var(--tint) / 0.08);
+}
+.dl-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: clamp(28px, 3.2vw, 40px);
+  position: relative;
+}
+.dl-card + .dl-card {
+  box-shadow: inset 1px 0 0 rgb(var(--tint) / 0.08);
+}
+.dl-card-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.dl-chip {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-3);
+}
+.dl-badge {
+  display: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--lime-text);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgb(215 255 63 / 0.12);
+}
+.dl-card.recommended .dl-badge {
+  display: inline-flex;
+}
+.dl-card h2 {
+  font-size: clamp(24px, 2.2vw, 30px);
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  max-width: none;
+}
+.dl-desc {
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--ink-3);
+  max-width: 34ch;
+}
+.dl-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 13px;
+  color: var(--ink-4);
+  margin-top: 4px;
+}
+.dl-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 16px;
+  width: 100%;
+}
+.dl-actions .btn {
+  height: 42px;
+  padding: 0 18px;
+  border-radius: 9px;
+  font-size: 14.5px;
+}
+.dl-sha {
+  margin-top: 14px;
+  width: 100%;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink-4);
+}
+.dl-sha summary {
+  cursor: pointer;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  user-select: none;
+}
+.dl-sha summary::-webkit-details-marker { display: none; }
+.dl-sha summary:hover { color: var(--ink-2); }
+.dl-sha code {
+  display: block;
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgb(var(--tint) / 0.04);
+  border: 1px solid var(--line);
+  font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--ink-2);
+  word-break: break-all;
+}
+
+.dl-web {
+  width: var(--page);
+  margin: 20px auto 0;
+  padding: clamp(22px, 2.5vw, 30px) clamp(28px, 3.2vw, 40px);
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: 0 0 0 1px rgb(var(--tint) / 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+.dl-web-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.dl-web-copy h3 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.dl-web-copy p {
+  font-size: 14.5px;
+  color: var(--ink-3);
+  max-width: 54ch;
+}
+
+.dl-help {
+  width: var(--page);
+  margin: clamp(56px, 6vw, 88px) auto 0;
+  padding-top: 40px;
+  padding-bottom: clamp(72px, 9vw, 120px);
+  box-shadow: inset 0 1px 0 var(--line);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 32px;
+}
+.dl-step {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dl-step-num {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-4);
+  font-variant-numeric: tabular-nums;
+}
+.dl-step h3 {
+  font-size: 16px;
+  font-weight: 600;
+}
+.dl-step p {
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--ink-3);
+}
+.dl-note {
+  width: var(--page);
+  margin: 16px auto 0;
+  font-size: 13px;
+  color: var(--ink-4);
+}
+.dl-note strong {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.nav-acts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (max-width: 860px) {
+  .dl-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dl-card + .dl-card {
+    box-shadow: inset 0 1px 0 rgb(var(--tint) / 0.08);
+  }
+  .dl-help {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+  }
+}

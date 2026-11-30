@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Glassine: the design canvas for teams and their agents</title>
+<meta name="description" content="Draw screens, ask your coding agents for more, make the pictures you need and review it all on one canvas. A Mac app for your team and its agents.">
+<meta property="og:title" content="Glassine: the design canvas for teams and their agents">
+<meta property="og:description" content="Draw screens, ask your coding agents for more, make the pictures you need and review it all on one canvas. On your Mac, with your team.">
+<meta property="og:image" content="https://glassine.thesunset.live/assets/glassine/hero-1440.webp">
+<link rel="canonical" href="https://glassine.thesunset.live/">
+<meta name="theme-color" content="#08090a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
+<link rel="icon" href="favicon.ico" sizes="48x48">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&display=swap">
+<link rel="preload" as="image" href="assets/glassine/hero-1440.webp" imagesrcset="assets/glassine/hero-1440.webp 1440w, assets/glassine/hero-2880.webp 2880w" media="(prefers-color-scheme: dark)" imagesizes="(min-width: 1440px) 1320px, calc(100vw - 32px)">
+<link rel="preload" as="image" href="assets/glassine/hero-light-1440.webp" imagesrcset="assets/glassine/hero-light-1440.webp 1440w, assets/glassine/hero-light-2880.webp 2880w" media="(prefers-color-scheme: light)" imagesizes="(min-width: 1440px) 1320px, calc(100vw - 32px)">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lenis@1.3.27/dist/lenis.css">
+<link rel="stylesheet" href="home.css">
+<script>
+  // What animates in stays hidden until the script takes over; after three seconds the page shows
+  // regardless. Nothing is hidden for reduced motion.
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    document.documentElement.classList.add("motion");
+    setTimeout(() => window.__motion || document.documentElement.classList.remove("motion"), 3000);
+  }
+</script>
+</head>
+<body>
+
+<header class="nav">
+  <div class="nav-in">
+    <a class="brand" href="#top" aria-label="Glassine, home"><img src="assets/icon.svg" alt="" width="22" height="22">Glassine</a>
+    <nav class="links" aria-label="Sections">
+      <a href="#design">Product</a>
+      <a href="#agents">Agents</a>
+      <a href="#images">Images</a>
+      <a href="#pricing">Pricing</a>
+    </nav>
+    <div class="nav-acts">
+      <a class="btn ghost sm" href="/signin?next=%2Fboards" data-account>Log in</a>
+      <a class="btn light sm" href="downloads/">Download</a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+
+  <section class="hero">
+    <h1>The design canvas for teams and their agents</h1>
+    <div class="hero-row">
+      <p class="lede">Draw screens, ask your coding agents for more, make the pictures you need and review it all on one canvas. On your Mac, with your team.</p>
+      <div class="get">
+        <div class="ctas">
+          <a class="btn primary" href="downloads/">Download for Mac</a>
+          <a class="more" href="#design">See how it works <span aria-hidden="true">→</span></a>
+        </div>
+        <p class="req">Free · macOS 13 or later · Apple silicon &amp; Intel</p>
+      </div>
+    </div>
+  </section>
+
+  <figure class="window">
+    <picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/hero-light-1440.webp 1440w, assets/glassine/hero-light-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)"><img src="assets/glassine/hero-1440.webp" srcset="assets/glassine/hero-1440.webp 1440w, assets/glassine/hero-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)" width="1440" height="900" alt="The editor with the Patchwork landing page open. Claude Code has just made the headline calmer, and its chat lists the three changes it made, with Undo."></picture>
+  </figure>
+
+  <section class="works" aria-label="Agents it works with">
+    <p>Works with the coding agents your team already uses</p>
+    <ul>
+      <li><img src="assets/glassine/claude.svg" alt="" width="20" height="20">Claude Code</li>
+      <li><img class="mono" src="assets/glassine/openai.svg" alt="" width="20" height="20">Codex</li>
+      <li><img class="mono" src="assets/glassine/opencode.svg" alt="" width="20" height="20">opencode</li>
+      <li><img class="mono" src="assets/glassine/antigravity.svg" alt="" width="20" height="20">Antigravity</li>
+      <li class="any">and any MCP agent</li>
+    </ul>
+  </section>
+
+  <section class="statement">
+    <p class="big">A new kind of design tool. <span>People and coding agents work on the same canvas: you draw, they design, and everyone reviews the work where it lives.</span></p>
+
+    <div class="pillars">
+      <article class="pillar">
+        <div class="art" aria-hidden="true">
+          <div class="scene">
+            <div class="iso" style="left: 42%">
+              <div class="plane base"><img src="assets/glassine/fern-print.webp" alt=""></div>
+              <div class="plane mid"><img class="phone" src="assets/glassine/fern-phone.webp" alt=""></div>
+              <div class="plane top sel"><b>Plant care for the light you have.</b><i class="pill solid"></i><i class="pill line"></i></div>
+            </div>
+            <span class="tag" style="left: 306px; top: 44px">Hero copy</span>
+            <span class="tag" style="left: 326px; top: 132px">Phone: Identify</span>
+            <span class="tag" style="left: 300px; top: 222px">Hero print</span>
+          </div>
+        </div>
+        <h3>A real canvas</h3>
+        <p>Frames, layers, auto layout and components, as you know them. Every layer has a name.</p>
+      </article>
+
+      <article class="pillar">
+        <div class="art" aria-hidden="true">
+          <div class="scene">
+            <div class="iso">
+              <div class="plane base"><img src="assets/glassine/keel-page.webp" alt=""></div>
+              <div class="plane target"></div>
+            </div>
+            <span class="cursor claude" style="left: 148px; top: 62px"><svg viewBox="0 0 18 20"><path d="M1.5 1.5l13.6 7.1-6 1.4-2.9 5.8z"/></svg><b>Claude Code <i>changing Headline</i></b></span>
+            <span class="drop claude" style="left: 156px; top: 84px; height: 62px"></span>
+            <span class="cursor maya" style="left: 252px; top: 150px"><svg viewBox="0 0 18 20"><path d="M1.5 1.5l13.6 7.1-6 1.4-2.9 5.8z"/></svg><b>Maya</b></span>
+            <span class="drop maya" style="left: 258px; top: 172px; height: 34px"></span>
+          </div>
+        </div>
+        <h3>Agents as teammates</h3>
+        <p>Claude Code and Codex design on the board with you, cursor and all.</p>
+      </article>
+
+      <article class="pillar">
+        <div class="art" aria-hidden="true">
+          <div class="scene">
+            <div class="iso">
+              <div class="plane base"><img src="assets/glassine/spindle-page.webp" alt=""></div>
+            </div>
+            <span class="drop lime" style="left: 240px; top: 96px; height: 70px"></span>
+            <span class="pin" style="left: 232px; top: 168px">1</span>
+            <div class="thread" style="left: 136px; top: 22px">
+              <div><span class="face">🦊</span><p><b>You</b> Make the bobbin smaller.</p></div>
+              <div class="reply"><span class="face agent"><img src="assets/glassine/claude.svg" alt=""></span><p><b>Claude Code</b> Done. It’s 70% now.</p></div>
+            </div>
+          </div>
+        </div>
+        <h3>Review in place</h3>
+        <p>Comment on any layer. The agent that made it answers and fixes it.</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="chapter" id="design">
+    <div class="ch-head">
+      <div><h2>Draw it the way you already know how</h2></div>
+      <p>Frames, auto layout, grids, components and tokens on an endless canvas. Every layer is named and editable; nothing on the board is a flat picture.</p>
+    </div>
+    <figure class="shot">
+      <picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/design-light-1440.webp 1440w, assets/glassine/design-light-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)"><img src="assets/glassine/design-1440.webp" srcset="assets/glassine/design-1440.webp 1440w, assets/glassine/design-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)" width="1440" height="900" loading="lazy" alt="The Fern landing page's hero selected on the canvas, with its layers listed on the left and its size and auto layout in the Design panel."></picture>
+    </figure>
+    <div class="features">
+      <article>
+        <div class="pic"><picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/smart-light-430.webp 430w, assets/glassine/smart-light-860.webp 860w" sizes="(min-width: 1000px) 430px, calc(100vw - 32px)"><img src="assets/glassine/smart-430.webp" srcset="assets/glassine/smart-430.webp 430w, assets/glassine/smart-860.webp 860w" sizes="(min-width: 1000px) 430px, calc(100vw - 32px)" width="430" height="300" loading="lazy" alt="Five fern prints selected in a row, with the space between them shown."></picture></div>
+        <h3>Smart selection</h3>
+        <p>Select a row of layers and set the space between them in one drag.</p>
+      </article>
+      <article>
+        <div class="pic"><picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/vector-light-430.webp 430w, assets/glassine/vector-light-860.webp 860w" sizes="(min-width: 1000px) 430px, calc(100vw - 32px)"><img src="assets/glassine/vector-430.webp" srcset="assets/glassine/vector-430.webp 430w, assets/glassine/vector-860.webp 860w" sizes="(min-width: 1000px) 430px, calc(100vw - 32px)" width="430" height="300" loading="lazy" alt="An Apple logo being edited as a path, with its points and handles showing."></picture></div>
+        <h3>Pen and paths</h3>
+        <p>Draw with the pen or pencil, then edit any path point by point.</p>
+      </article>
+      <article>
+        <div class="pic"><picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/panel-light-430.webp 430w, assets/glassine/panel-light-860.webp 860w" sizes="(min-width: 1000px) 430px, calc(100vw - 32px)"><img src="assets/glassine/panel-430.webp" srcset="assets/glassine/panel-430.webp 430w, assets/glassine/panel-860.webp 860w" sizes="(min-width: 1000px) 430px, calc(100vw - 32px)" width="430" height="300" loading="lazy" alt="The Design panel's layout and auto layout settings for the selected hero."></picture></div>
+        <h3>Everything CSS can do</h3>
+        <p>Auto layout, grids, 3D transforms, masks and clip paths, in the Design panel.</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="chapter" id="agents">
+    <div class="ch-head">
+      <div><h2>Ask an agent for a screen</h2></div>
+      <p>Your coding agent designs on the same board while you watch. Follow its cursor as it works, and undo any step it took.</p>
+    </div>
+    <figure class="shot">
+      <picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/agents-light-1440.webp 1440w, assets/glassine/agents-light-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)"><img src="assets/glassine/agents-1440.webp" srcset="assets/glassine/agents-1440.webp 1440w, assets/glassine/agents-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)" width="1440" height="900" loading="lazy" alt="Following Codex on the Keel board: the view frames the layers it is changing, outlined in its colour, with its cursor on the headline."></picture>
+    </figure>
+  </section>
+
+  <section class="chapter" id="images">
+    <div class="ch-head">
+      <div><h2>Make the picture you need, in place</h2></div>
+      <p>Describe it, or start from a picture of your own, and GPT Image or Nano Banana makes it right on the board. Keep the one you like: it lands as a layer.</p>
+    </div>
+    <figure class="shot">
+      <picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/images-light-1440.webp 1440w, assets/glassine/images-light-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)"><img src="assets/glassine/images-1440.webp" srcset="assets/glassine/images-1440.webp 1440w, assets/glassine/images-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)" width="1440" height="900" loading="lazy" alt="Generate image over the board: a cyanotype print of a Boston fern made with GPT Image, its prompt below and an Add to board button."></picture>
+    </figure>
+  </section>
+
+  <section class="chapter" id="review">
+    <div class="ch-head">
+      <div><h2>Comment where the work is</h2></div>
+      <p>Pin notes to layers and send them together. The agent that made each layer answers in the thread and makes the change.</p>
+    </div>
+    <figure class="shot">
+      <picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/review-light-1440.webp 1440w, assets/glassine/review-light-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)"><img src="assets/glassine/review-1440.webp" srcset="assets/glassine/review-1440.webp 1440w, assets/glassine/review-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)" width="1440" height="900" loading="lazy" alt="A comment on the Fern headline asking for it to fit on one line, and Claude Code's reply in the same thread saying it's done."></picture>
+    </figure>
+  </section>
+
+  <section class="chapter" id="history">
+    <div class="ch-head">
+      <div><h2>Every version, kept</h2></div>
+      <p>Glassine saves as you go. Name the versions that matter, look back at any of them and restore one. Agents save one before they change anything.</p>
+    </div>
+    <figure class="shot">
+      <picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/history-light-1440.webp 1440w, assets/glassine/history-light-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)"><img src="assets/glassine/history-1440.webp" srcset="assets/glassine/history-1440.webp 1440w, assets/glassine/history-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)" width="1440" height="900" loading="lazy" alt="Version history beside the Fern board: the current version, and the versions saved automatically before an agent's changes."></picture>
+    </figure>
+  </section>
+
+  <section class="chapter" id="share">
+    <div class="ch-head">
+      <div><h2>Send a link. They open it in a browser.</h2></div>
+      <p>Anyone with the link sees the board in a browser: the layers, their CSS and the comments, if you allow it. Your team edits it with you, live, cursors and all.</p>
+    </div>
+    <figure class="shot">
+      <img src="assets/glassine/viewer-1440.webp" srcset="assets/glassine/viewer-1440.webp 1440w, assets/glassine/viewer-2880.webp 2880w" sizes="(min-width: 1440px) 1320px, calc(100vw - 32px)" width="1440" height="900" loading="lazy" alt="A shared board open in a browser: the Northwind hero selected, its layers on the left and its CSS in the Inspect panel.">
+    </figure>
+  </section>
+
+  <section class="chapter" id="ship">
+    <div class="ch-head">
+      <div><h2>Start from what you have. Finish in your code.</h2></div>
+      <p>Bring in a live website or a Figma file as layers you can change. When it’s right, copy any layer straight into your project.</p>
+    </div>
+    <div class="pair">
+      <figure class="shot crop">
+        <picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/import-light-1440.webp 1440w, assets/glassine/import-light-2880.webp 2880w" sizes="(min-width: 1440px) 1564px, 120vw"><img class="import" src="assets/glassine/import-1440.webp" srcset="assets/glassine/import-1440.webp 1440w, assets/glassine/import-2880.webp 2880w" sizes="(min-width: 1440px) 1564px, 120vw" width="1440" height="900" loading="lazy" alt="Import a website, with linear.app typed in and the page width set to Desktop."></picture>
+      </figure>
+      <figure class="shot crop">
+        <picture><source media="(prefers-color-scheme: light)" srcset="assets/glassine/code-light-1440.webp 1440w, assets/glassine/code-light-2880.webp 2880w" sizes="(min-width: 1440px) 1189px, 90vw"><img class="handoff" src="assets/glassine/code-1440.webp" srcset="assets/glassine/code-1440.webp 1440w, assets/glassine/code-2880.webp 2880w" sizes="(min-width: 1440px) 1189px, 90vw" width="1440" height="900" loading="lazy" alt="The Code tab showing the selected Install on GitHub button as HTML, ready to copy into a project."></picture>
+      </figure>
+    </div>
+  </section>
+
+  <section class="pricing" id="pricing">
+    <div class="ch-head">
+      <div><h2>Start free.<br><span>Pay when you share.</span></h2></div>
+      <p>Your agents run on your Mac with their own accounts, so you never pay for them twice, and we never see your keys.</p>
+    </div>
+    <div class="plans three">
+      <article class="plan">
+        <h3>Free</h3>
+        <p class="price">$0 <span>forever, for one person</span></p>
+        <ul>
+          <li>Unlimited boards on your Mac</li>
+          <li>Claude Code, Codex, opencode and Antigravity</li>
+          <li>Import websites and Figma files</li>
+          <li>Share view-only links</li>
+          <li>Export, or copy layers into your project</li>
+        </ul>
+        <a class="btn ghost" href="downloads/">Download for Mac</a>
+      </article>
+      <article class="plan pro-plan">
+        <h3>Pro</h3>
+        <p class="price">$15 <span>a month, billed yearly · $18 monthly</span></p>
+        <ul>
+          <li>Comments, inspect and exports on your links</li>
+          <li>Unlimited version history</li>
+          <li>AI images with GPT Image and Nano Banana</li>
+          <li>Live cursors and synced boards in any browser</li>
+          <li>Edit boards with other Pro users</li>
+        </ul>
+        <a class="btn primary" href="downloads/">Go Pro</a>
+      </article>
+      <article class="plan">
+        <h3>Team</h3>
+        <p class="price">$20 <span>a person a month, billed yearly · $24 monthly</span></p>
+        <ul>
+          <li>Everything in Pro, for every seat</li>
+          <li>Shared team workspaces, roles and admin</li>
+          <li>Live multiplayer editing</li>
+          <li>Synced team and client comments</li>
+        </ul>
+        <a class="btn ghost" href="downloads/">Start a team</a>
+      </article>
+    </div>
+  </section>
+
+  <section class="end">
+    <h2>Design with your team<br><span>and your agents. Today.</span></h2>
+    <div class="ctas">
+      <a class="btn primary" href="downloads/">Download for Mac</a>
+      <a class="more" href="#pricing">See pricing <span aria-hidden="true">→</span></a>
+    </div>
+    <p class="req">Free · macOS 13 or later · Apple silicon &amp; Intel</p>
+  </section>
+
+</main>
+
+<footer class="foot">
+  <div class="foot-brand">
+    <a class="brand" href="#top"><img src="assets/icon.svg" alt="" width="20" height="20">Glassine</a>
+    <span>macOS 13 or later · Apple silicon &amp; Intel</span>
+  </div>
+  <nav aria-label="Product"><b>Product</b><a href="#agents">Agents</a><a href="#share">Teams</a><a href="#pricing">Pricing</a></nav>
+  <nav aria-label="Resources"><b>Resources</b><a href="#agents">Set up your agent</a><a href="#ship">Import from Figma</a><a href="downloads/">Download</a></nav>
+  <nav aria-label="Account"><b>Account</b><a href="/signin?next=%2Fboards" data-account>Log in</a><a href="/privacy">Privacy</a></nav>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.1/dist/gsap.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.1/dist/ScrollTrigger.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.1/dist/SplitText.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/lenis@1.3.27/dist/lenis.min.js" defer></script>
+<script src="home.js" defer></script>
+</body>
+</html>

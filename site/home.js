@@ -12,6 +12,18 @@
   fit();
   addEventListener("resize", fit, { passive: true });
 
+  // Signed in on this site already: "Log in" becomes the way back to your boards.
+  fetch("/api/auth/get-session", { credentials: "same-origin" })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((s) => {
+      if (!s?.user) return;
+      for (const a of $$("[data-account]")) {
+        a.textContent = "Your boards";
+        a.href = "/boards";
+      }
+    })
+    .catch(() => {});
+
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const { gsap, ScrollTrigger, SplitText, Lenis } = window;
   if (reduced || !gsap || !ScrollTrigger || !SplitText) {
@@ -111,6 +123,7 @@
       gsap.from(shot, { autoAlpha: 0, y: 60, duration: 1.4, ease: "expo.out", delay: shot.closest(".pair") ? (i % 2) * 0.12 : 0, scrollTrigger: { trigger: shot, start: "top 88%" } });
       if (!shot.classList.contains("crop")) gsap.fromTo(img, { scale: 1.08 }, { scale: 1, ease: "none", scrollTrigger: { trigger: shot, start: "top bottom", end: "center 40%", scrub: true } });
     });
+    gsap.from(".features article", { autoAlpha: 0, y: 40, duration: 1.1, stagger: 0.1, ease: "expo.out", scrollTrigger: { trigger: ".features", start: "top 88%" } });
     gsap.from(".plans", { autoAlpha: 0, y: 50, duration: 1.2, ease: "expo.out", scrollTrigger: { trigger: ".plans", start: "top 85%" } });
     gsap.timeline({ scrollTrigger: { trigger: ".end", start: "top 75%" } }).add(rise($(".end h2")), 0).from(".end .ctas > *", { autoAlpha: 0, y: 14, duration: 0.8, stagger: 0.08 }, 0.35);
 

@@ -69,6 +69,12 @@ const mockUpstream = http.createServer(async (req, res) => {
   for await (const c of req) chunks.push(c as Buffer);
   const raw = Buffer.concat(chunks).toString("utf8");
   upstreamCalls.push({ url: req.url ?? "", method: req.method ?? "", headers: req.headers, body: raw });
+  // Stands in for glassine-landing too, where the installers and their list are.
+  if (req.url === "/downloads/manifest.json") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ app: "Glassine", version: "9.9.9", builds: {} }));
+    return;
+  }
   if (req.url === "/v1/images/generations" || req.url === "/v1/images/edits") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ data: [{ b64_json: PNG_OPENAI.toString("base64") }] }));
@@ -116,6 +122,7 @@ const env: Record<string, string> = {
   OPENAI_BASE_URL: mockBase,
   GEMINI_API_KEY: "AIza-test-gemini",
   GEMINI_BASE_URL: mockBase,
+  DOWNLOADS_ORIGIN: mockBase,
 };
 let server = await startServer(readConfig(env));
 const base = `http://localhost:${port}`;
@@ -559,12 +566,47 @@ check(
   `@human mention persists userId and sends targeted mention email (${daveMentionMail[0]?.subject})`,
 );
 
-// Phase 2: Web Dashboard (`/`), Web Board Viewer (`/b/:id`), static web bundle, preview & LOD metadata.
-const anonHome = await call("/");
-check(anonHome.status === 200 && typeof anonHome.json === "string" && anonHome.json.includes("/signin"), "Signed-out GET / renders calm sign-in gate");
+// The website at `/`, the Web Dashboard at `/boards`, Web Board Viewer (`/b/:id`), static web bundle, preview & LOD metadata.
+const home = await fetch(`${base}/`);
+const homeHtml = await home.text();
+const signedInHome = await call("/", { token: carol });
+check(
+  home.status === 200 && String(home.headers.get("content-type")).startsWith("text/html") && homeHtml.includes("The design canvas for teams and their agents") && signedInHome.status === 200 && String(signedInHome.json).includes("The design canvas"),
+  "GET / is the landing page, signed in or not",
+);
+const heroPic = await fetch(`${base}/assets/glassine/hero-1440.webp`);
+const homeCss = await fetch(`${base}/home.css`);
+const dlPage = await fetch(`${base}/downloads/`);
+const dlBare = await fetch(`${base}/downloads`, { redirect: "manual" });
+check(
+  heroPic.status === 200 && heroPic.headers.get("content-type") === "image/webp" && (await heroPic.arrayBuffer()).byteLength > 1000 &&
+    String(homeCss.headers.get("content-type")).startsWith("text/css") &&
+    dlPage.status === 200 && (await dlPage.text()).includes("Download Glassine") &&
+    dlBare.status === 301 && dlBare.headers.get("location") === "/downloads/",
+  "the landing page's pictures, styles and Downloads page are served beside it",
+);
+const dmg = await fetch(`${base}/downloads/Glassine.dmg`, { redirect: "manual" });
+const dlList = await call("/downloads/manifest.json");
+check(
+  dmg.status === 302 && dmg.headers.get("location") === `${mockBase}/downloads/Glassine.dmg` && dlList.status === 200 && dlList.json?.version === "9.9.9",
+  "installers come from the downloads host, and its list of builds is passed through",
+);
+const outside = await Promise.all(["/../package.json", "/%2e%2e/package.json", "/..%2fpackage.json", "/src/site.ts", "/site/index.html", "/nothing-here.html"].map((p) => fetch(base + p).then((r) => r.status)));
+const apiMiss = await call("/api/nothing-here");
+check(outside.every((st) => st === 404) && apiMiss.status === 404, `nothing outside the website is served, and the API's own misses stay misses (${outside.join(" ")})`);
 
-const signedHome = await call("/", { token: carol });
-check(signedHome.status === 200 && typeof signedHome.json === "string" && signedHome.json.includes("/web/dashboard.js"), "Signed-in GET / renders Web Dashboard shell");
+const anonBoards = await fetch(`${base}/boards`, { redirect: "manual" });
+const signedHome = await call("/boards", { token: carol });
+check(
+  anonBoards.status === 302 && anonBoards.headers.get("location") === "/signin?next=%2Fboards" && signedHome.status === 200 && typeof signedHome.json === "string" && signedHome.json.includes("/web/dashboard.js"),
+  "the Web Dashboard is at /boards: signed out, it asks to sign in first",
+);
+const signinDone = await fetch(`${base}/signin`, { redirect: "manual", headers: { Authorization: `Bearer ${carol}` } });
+const signinAway = await fetch(`${base}/signin?next=//evil.example`, { redirect: "manual", headers: { Authorization: `Bearer ${carol}` } });
+check(
+  signinDone.status === 302 && signinDone.headers.get("location") === "/boards" && signinAway.headers.get("location") === "/boards",
+  "signing in goes to your boards, never to another site",
+);
 
 const webCss = await call("/web/web.css");
 const webViewer = await call("/web/viewer.js");
