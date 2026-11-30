@@ -50,6 +50,10 @@ jobs:
 
       - run: npm ci --no-audit --no-fund
 
+      # npm ci leaves Electron's own download to a script it doesn't always run.
+      - name: Electron
+        run: node node_modules/electron/install.js
+
       - name: Build the app
         run: node scripts/build-windows.mjs --stage
 

@@ -51,13 +51,13 @@ const sha256 = (file) => createHash("sha256").update(readFileSync(file)).digest(
 const size = (p) => (statSync(p).isDirectory() ? readdirSync(p).reduce((n, f) => n + size(path.join(p, f)), 0) : statSync(p).size);
 const mb = (n) => `${(n / 1024 / 1024).toFixed(1)} MB`;
 
-/** Electron's Windows build: node_modules' own on a Windows PC of the same kind, else downloaded once and checked. */
+/**
+ * Electron's Windows build: node_modules' own on a Windows PC of the same kind (when npm ran its
+ * download), else downloaded once and checked.
+ */
 function electronDist() {
-  if (process.platform === "win32" && process.arch === ARCH) {
-    const local = path.join(root, "node_modules", "electron", "dist");
-    if (!existsSync(path.join(local, "electron.exe"))) throw new Error(`Electron isn't installed (${local}): npm install first.`);
-    return local;
-  }
+  const local = path.join(root, "node_modules", "electron", "dist");
+  if (process.platform === "win32" && process.arch === ARCH && existsSync(path.join(local, "electron.exe"))) return local;
   const zipName = `electron-v${ELECTRON_VER}-win32-${ARCH}.zip`;
   const dir = path.join(root, "build", "electron-cache", `v${ELECTRON_VER}-win32-${ARCH}`);
   if (existsSync(path.join(dir, "electron.exe"))) return dir;
