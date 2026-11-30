@@ -62,6 +62,12 @@ jobs:
         env:
           DESKTOP_SHOT: ${{ runner.temp }}\window-built.png
 
+      - name: Pictures of the window, for the Downloads page
+        continue-on-error: true
+        run: |
+          npx tsx scripts/window-shot.ts --app "--out=${{ runner.temp }}\window-dark.png"
+          npx tsx scripts/window-shot.ts --app --light "--out=${{ runner.temp }}\window-light.png"
+
       - name: Sign the app
         if: env.SIGNING == 'true'
         uses: azure/artifact-signing-action@v2

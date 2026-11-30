@@ -219,7 +219,7 @@ function installer() {
   if (!existsSync(path.join(STAGE, EXE))) throw new Error(`No staged app at ${path.relative(root, STAGE)}: run with --stage first.`);
   step(`Making the installer with NSIS (${path.relative(root, SETUP)})`);
   const [major, minor, patch] = pkg.version.split(/[.-]/).map((n) => parseInt(n, 10) || 0);
-  const defines = { NAME, PRODUCT, VERSION: pkg.version, VERSION4: `${major}.${minor}.${patch}.0`, APP_ID, EXE, ARCH, STAGE, ICON, OUT: SETUP };
+  const defines = { NAME, PRODUCT, VERSION: pkg.version, VERSION4: `${major}.${minor}.${patch}.0`, APP_ID, EXE, ARCH, STAGE, SEP: path.sep, ICON, OUT: SETUP };
   rmSync(SETUP, { force: true });
   run(makensis(), ["-V2", "-INPUTCHARSET", "UTF8", ...Object.entries(defines).map(([k, v]) => `-D${k}=${v}`), path.join(root, "scripts", "windows", "installer.nsi")]);
   console.log(`\n✓ Built ${path.relative(root, SETUP)} (${mb(statSync(SETUP).size)}), sha256 ${sha256(SETUP)}`);

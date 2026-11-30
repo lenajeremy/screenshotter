@@ -1,5 +1,6 @@
 ; The Windows installer, built by scripts/build-windows.mjs, which defines NAME, PRODUCT, VERSION,
-; VERSION4 (a.b.c.0), APP_ID, EXE, ARCH, STAGE (the app, staged), ICON and OUT.
+; VERSION4 (a.b.c.0), APP_ID, EXE, ARCH, STAGE (the app, staged), SEP (the system's path separator:
+; makensis on Windows takes only \ in a file pattern, on a Mac only /), ICON and OUT.
 ;
 ; For one person, in %LOCALAPPDATA%\Programs\<name>: no administrator rights, no UAC prompt. Run
 ; again it updates in place; /S does that silently (the app's updater), and /relaunch then opens the
@@ -97,7 +98,7 @@ Section "Install"
   RMDir /r "$INSTDIR\resources"
   RMDir /r "$INSTDIR\locales"
   SetOutPath "$INSTDIR"
-  File /r "${STAGE}/*.*"
+  File /r "${STAGE}${SEP}*.*"
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
   WriteRegStr HKCU "Software\${NAME}" "InstallDir" "$INSTDIR"
 
