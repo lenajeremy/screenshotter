@@ -248,6 +248,8 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     await claimPendingCollaboratorInvites(pool, u.id, u.email);
     // Kept beside each document by a trigger (db.ts), so listing never unpacks the documents.
     const metaSql = `b.page_count as "pageCount", b.first_artboard_id as "firstArtboardId", b.artboard_count as "artboardCount"`;
+    // ?previews=0 (the Mac app's list): no drawn previews, so no board documents are read.
+    const previews = c.req.query("previews") !== "0";
     const [personalRes, sharedRes, teamRes] = await Promise.all([
       pool.query(
         `select b.id, b.name, b.rev, b.comment_rev as "commentRev", b.link_enabled as "linkEnabled", b.allow_comments as "allowComments",
@@ -291,7 +293,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const needPreviewIds = [
       ...new Set(
         allRows
-          .filter((r) => r.firstArtboardId && !lodMap.has(`${r.id}:${r.firstArtboardId}`))
+          .filter((r) => previews && r.firstArtboardId && !lodMap.has(`${r.id}:${r.firstArtboardId}`))
           .map((r) => r.id),
       ),
     ].slice(0, 24);
@@ -389,6 +391,24 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
       JSON.stringify(nextDoc),
     ]);
     return c.json({ id: access.board.id, name: nextName, rev: nextRev });
+  });
+
+  // Delete a team: only its owner. Its boards go with it (and their comments, versions and changes),
+  // its members and invitations, its plan, and the files its boards used. It can't be undone.
+  app.delete("/teams/:team", async (c) => {
+    const u = requireUser(c);
+    const team = c.req.param("team");
+    const role = await member(u.id, team);
+    if (role !== "owner") throw new HttpError(403, "Only the team's owner can delete it.");
+    const boards = await pool.query<{ id: string }>(`select id from boards where team_id = $1`, [team]);
+    // The sign-in library deletes the team (and checks the owner may), and the database the rest.
+    await auth.api.deleteOrganization({ body: { organizationId: team }, headers: c.req.raw.headers });
+    const filesGone = await files.forget(team).catch((e) => {
+      console.error("[teams] couldn't remove a deleted team's files:", (e as Error).message);
+      return 0;
+    });
+    console.log(`[teams] ${u.id} deleted team ${team}: ${boards.rows.length} boards, ${filesGone} files`);
+    return c.json({ ok: true, boards: boards.rows.map((r) => r.id), files: filesGone });
   });
 
   app.get("/teams/:team/boards", async (c) => {

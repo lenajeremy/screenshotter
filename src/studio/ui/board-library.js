@@ -47,7 +47,8 @@ export function BoardsGrid({ q, sort = "edited" }) {
 }
 
 function BoardCard({ b, renaming, onRename }) {
-  const artboards = b.pages.reduce((n, p) => n + p.artboards.length, 0);
+  // A board that's online but not on this Mac yet (b.away) has its count from the server; opening it brings it here.
+  const artboards = b.artboardCount ?? b.pages.reduce((n, p) => n + p.artboards.length, 0);
   // The scratchpad is always there (a page per try): it can be emptied page by page, not deleted.
   const scratch = b.id === "scratchpad";
   const [loaded, setLoaded] = useState(false);
@@ -62,6 +63,11 @@ function BoardCard({ b, renaming, onRename }) {
         { label: "Show in Finder", icon: "folder", run: () => api("/api/reveal", { path: b.file }).catch((err) => fail(err, "Couldn't show it")) },
         "-",
         { label: "Delete", icon: "trash", danger: true, run: () => removeBoard(b) },
+      ]);
+    if (b.away)
+      return openMenu(r.left, r.bottom + 4, [
+        { label: "Open", icon: "right", run: () => openBoard(b.id) },
+        ...(b.shared ? [] : ["-", { label: "Delete", icon: "trash", danger: true, run: () => removeBoard(b) }]),
       ]);
     openMenu(r.left, r.bottom + 4, [
       { label: "Open", icon: "right", run: () => openBoard(b.id) },
@@ -83,6 +89,7 @@ function BoardCard({ b, renaming, onRename }) {
         }} />` : html`<span class="bd-thumb-empty"><${Icon} n=${b.damaged ? "alert" : scratch ? "pen" : "frame"} s=${22} />${scratch && html`<small>Try things out here, a page each</small>`}</span>`}
       ${scratch && html`<span class="sp-badge scratch">Scratchpad</span>`}
       ${b.damaged && html`<span class="sp-badge damaged">Can't be read</span>`}
+      ${b.away && html`<span class="sp-badge online" title="Online, not on this Mac yet: opening it brings it here">Online</span>`}
       ${b.working.length > 0 && html`<span class="sp-badge"><i></i>Agent at work</span>`}
     </div>
     <div class="sp-info">
@@ -97,7 +104,7 @@ function BoardCard({ b, renaming, onRename }) {
               }}
               onBlur=${(e) => renameBoard(b, e.target.value.trim()).then(() => onRename(null))} />`
           : html`<b title=${b.name}>${b.name}</b>`}
-        <span class="sp-meta">${scratch ? html`<span>${b.pages.length} page${b.pages.length === 1 ? "" : "s"}</span>` : html`<span>${artboards} artboard${artboards === 1 ? "" : "s"}</span>`}<span>Edited ${when(b.updatedAt)}</span></span>
+        <span class="sp-meta">${scratch ? html`<span>${b.pages.length} page${b.pages.length === 1 ? "" : "s"}</span>` : html`<span>${b.shared && b.ownerName ? `Shared by ${b.ownerName}` : `${artboards} artboard${artboards === 1 ? "" : "s"}`}</span>`}<span>Edited ${when(b.updatedAt)}</span></span>
       </div>
       <button class="sp-more" title="More" onClick=${more}><${Icon} n="dots" s=${16} /></button>
     </div>
@@ -115,7 +122,15 @@ async function renameBoard(b, name) {
 }
 
 async function removeBoard(b) {
-  const ok = await confirmDialog({ title: `Delete “${b.name}”?`, text: "The board and every artboard on it are removed. Images exported from it stay in the output folder.", confirm: "Delete", danger: true });
+  const online = b.synced || b.away;
+  const ok = await confirmDialog({
+    title: `Delete “${b.name}”?`,
+    text: online
+      ? "The board and every artboard on it are removed, online too: anyone it's shared with loses it. Images exported from it stay in the output folder."
+      : "The board and every artboard on it are removed. Images exported from it stay in the output folder.",
+    confirm: "Delete",
+    danger: true,
+  });
   if (!ok) return;
   try {
     await api("/api/board/delete", { id: b.id });

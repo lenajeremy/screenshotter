@@ -339,6 +339,24 @@ try {
   const again = await aliceStudio.req("/api/cloud/boards/online", { id: agentBoard.id });
   const scratch = await aliceStudio.req("/api/cloud/boards/online", { id: "scratchpad" });
   check(again.json.online && scratch.status === 200 && scratch.json.online === false, "opening it again changes nothing; the scratchpad stays on the Mac");
+
+  // Boards made online elsewhere (the web, another Mac) show on Home and open; deleting an online board deletes it online.
+  const madeOnline = await cloudCall("/api/boards", { body: { name: "Made on the web" }, token: aAuth.browserTok });
+  const neverOpened = await cloudCall("/api/boards", { body: { name: "Never opened here" }, token: aAuth.browserTok });
+  const homeList = (await aliceStudio.req("/api/boards")).json as any[];
+  const listed = homeList.find((b) => b.id === madeOnline.json.id);
+  check(listed?.away === true && listed.name === "Made on the web" && homeList.some((b) => b.id === neverOpened.json.id), "boards made online elsewhere are listed on Home");
+  const openedOnline = await aliceStudio.req(`/api/board?id=${madeOnline.json.id}`);
+  const homeAfter = (await aliceStudio.req("/api/boards")).json as any[];
+  check(openedOnline.status === 200 && openedOnline.json._team?.scope === "personal" && homeAfter.find((b) => b.id === madeOnline.json.id)?.away === undefined, "opening one brings it to the Mac, synced");
+  await aliceStudio.req("/api/board/delete", { id: madeOnline.json.id });
+  await aliceStudio.req("/api/board/delete", { id: neverOpened.json.id });
+  const goneA = (await cloudCall(`/api/boards/${madeOnline.json.id}`, { token: aAuth.browserTok })).status;
+  const goneB = (await cloudCall(`/api/boards/${neverOpened.json.id}`, { token: aAuth.browserTok })).status;
+  const homeGone = ((await aliceStudio.req("/api/boards")).json as any[]).filter((b) => b.id === madeOnline.json.id || b.id === neverOpened.json.id);
+  check(goneA === 404 && goneB === 404 && homeGone.length === 0, `deleting an online board on the Mac deletes it online too, opened or not (${goneA} ${goneB})`);
+  const bobDeletes = await bobStudio.req("/api/board/delete", { id: agentBoard.id });
+  check(bobDeletes.status >= 400 && (await cloudCall(`/api/boards/${agentBoard.id}`, { token: aAuth.browserTok })).status === 200, "someone else's online board can't be deleted from another Mac");
   if (prevOut === undefined) delete process.env.SCREENSHOTTER_OUTPUT_DIR;
   else process.env.SCREENSHOTTER_OUTPUT_DIR = prevOut;
 
@@ -410,6 +428,18 @@ try {
   const uiOnline = await waitFor(async () => ((await cloudCall(`/api/boards/${uiBoard.id}`, { token: aAuth.browserTok })).status === 200 ? true : null)).catch(() => false);
   const pill = await pageC.waitForSelector(".bd-team-pill", { timeout: 10_000 }).then((e) => e.textContent()).catch(() => null);
   check(uiOnline && Boolean(pill), `clicking it on Home puts it online, and the open board turns live (${pill?.trim()})`);
+
+  // The team's owner deletes the team: its boards go, online and on both Macs.
+  const bobMember = (await bobStudio.req("/api/cloud/account")).json.teams?.some((t: any) => t.id === teamId);
+  const bobCantDelete = await bobStudio.req("/api/cloud/teams/delete", { teamId });
+  const teamDeleted = await aliceStudio.req("/api/cloud/teams/delete", { teamId });
+  const teamBoardOnline = (await cloudCall(`/api/boards/${teamBoardId}`, { token: aAuth.browserTok })).status;
+  const aliceStill = (await aliceStudio.req(`/api/board?id=${teamBoardId}`)).status;
+  const bobTeamsAfter = (await bobStudio.req("/api/cloud/account")).json.teams?.map((t: any) => t.id) ?? [];
+  check(
+    bobMember && bobCantDelete.status >= 400 && teamDeleted.status === 200 && teamDeleted.json.boards >= 1 && teamBoardOnline === 404 && aliceStill >= 400 && !bobTeamsAfter.includes(teamId),
+    `only the owner deletes a team; its boards go online and from her Mac, and Bob is no longer in it (${bobCantDelete.status} ${teamDeleted.status} ${teamBoardOnline} ${aliceStill})`,
+  );
 } finally {
   await browser?.close().catch(() => undefined);
   aliceStudio?.stop();

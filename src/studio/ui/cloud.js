@@ -6,7 +6,7 @@ import { Icon } from "./icons.js";
 import { Avatar, TeamMark } from "./avatars.js";
 import { openMenu } from "./menu.js";
 import { S, api, confirmDialog, fail, fileUrl, native, set, toast, useStore, when } from "./store.js";
-import { closeBoard, openTeamBoard, openTeamBoardResult } from "./board-state.js";
+import { B, closeBoard, openTeamBoard, openTeamBoardResult } from "./board-state.js";
 import { refreshBoards } from "./board-library.js";
 
 export function openExternal(url) {
@@ -247,6 +247,36 @@ export function TeamMembersModal({ Sheet }) {
     }
   };
 
+  // Only the owner can delete a team. It takes the team's boards with it, for everyone, for good.
+  const [deleting, setDeleting] = useState(false);
+  const removeTeam = async () => {
+    const name = team?.name || details?.name || "this team";
+    const boards = await api(`/api/cloud/teams/boards?team=${encodeURIComponent(teamId)}`)
+      .then((r) => r.boards?.length ?? 0)
+      .catch(() => null);
+    const what = boards === null ? "Its boards" : boards === 0 ? "It has no boards; its" : `Its ${boards} board${boards === 1 ? "" : "s"}`;
+    const ok = await confirmDialog({
+      title: `Delete “${name}”?`,
+      text: `${what}${boards === 0 ? " members lose access to it" : ", with their comments and version history, are deleted for everyone in the team, and its members lose access"}. This can't be undone.`,
+      confirm: "Delete team",
+      danger: true,
+    });
+    if (!ok) return;
+    setDeleting(true);
+    try {
+      if (B.id && B.live?.teamId === teamId) closeBoard();
+      await api("/api/cloud/teams/delete", { teamId });
+      set({ modal: null });
+      toast({ kind: "ok", title: "Team deleted", text: name });
+      await refreshAccount();
+      refreshBoards();
+    } catch (err) {
+      fail(err, "Couldn't delete the team");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return html`<${Sheet} title=${team?.name || details?.name || "Team"} width=${460}>
     ${canInvite &&
     html`<form class="card" onSubmit=${invite}>
@@ -280,6 +310,14 @@ export function TeamMembersModal({ Sheet }) {
           ${canInvite && html`<button class="btn ghost sm" onClick=${() => cancelInv(inv.id)}>Cancel</button>`}
         </div>`,
       )}</div>
+    </div>`}
+    ${team?.role === "owner" &&
+    html`<div class="card">
+      <h4>Delete team</h4>
+      <div class="hstack" style=${{ gap: "12px", alignItems: "center" }}>
+        <div class="note grow">Deletes the team and its boards for everyone in it. It can't be undone.</div>
+        <button class="btn danger sm" disabled=${deleting} onClick=${removeTeam}>${deleting ? "Deleting…" : "Delete team"}</button>
+      </div>
     </div>`}
   <//>`;
 }

@@ -59,6 +59,14 @@ export class Bucket {
     }
   }
 
+  /** Remove a file. One that's already gone is fine. */
+  async delete(key: string): Promise<void> {
+    // The (empty) body's SHA-256 is signed, as on a PUT, rather than left unsigned.
+    const res = await this.aws.fetch(this.url(key), { method: "DELETE", headers: { "X-Amz-Content-Sha256": createHash("sha256").update("").digest("hex") } });
+    const text = await res.text().catch(() => "");
+    if (!res.ok && res.status !== 404) throw new Error(`The bucket couldn't remove ${key} (${res.status}${text ? `: ${text.slice(0, 200)}` : ""}).`);
+  }
+
   /** A file's response (200, or 206 / 416 for a range), or null when the bucket has no such file. */
   async get(key: string, range?: string): Promise<Response | null> {
     const res = await this.aws.fetch(this.url(key), { headers: range ? { Range: range } : {} });
@@ -101,6 +109,21 @@ export class Files {
     await this.bucket.put(assetKey(scope, hash), bytes, mime);
     await this.pool.query(`insert into assets (team_id, hash, mime, size, bytes) values ($1, $2, $3, $4, null) on conflict do nothing`, [scope, hash, mime, bytes.length]);
     stored("bucket", mime, bytes.length);
+  }
+
+  /**
+   * Forget every file kept in a scope (a team that was deleted): their rows, then their bytes in the
+   * bucket. Returns how many there were. A file the bucket won't remove is logged and left there,
+   * with no row naming it.
+   */
+  async forget(scope: string): Promise<number> {
+    const r = await this.pool.query<{ hash: string }>(`delete from assets where team_id = $1 returning hash`, [scope]);
+    if (this.bucket) {
+      for (const { hash } of r.rows) {
+        await this.bucket.delete(assetKey(scope, hash)).catch((e) => console.error("[files]", (e as Error).message));
+      }
+    }
+    return r.rowCount ?? 0;
   }
 
   /** A file as the response to a request for it, or null when there's no such file. */

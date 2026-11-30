@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { mapCssUrls, mapSvgImages, svgImageAttrs, type Board, type BoardNode, type Op } from "../board/core.js";
-import { boardThumb, clearSyncMeta, deleteBoard, getBoard, linkOnlineBoard, setSyncMeta, writeSyncedBoard } from "../board/store.js";
+import { boardThumb, clearSyncMeta, deleteBoard, getBoard, getSyncMeta, linkOnlineBoard, listBoards, setSyncMeta, writeSyncedBoard } from "../board/store.js";
 import { cacheDir, ensureDir, outputRoot, resolveUserPath } from "../util/files.js";
 
 export const DEFAULT_SERVER_URL = "https://glassine.thesunset.live";
@@ -593,8 +593,9 @@ function withLocalThumb<T extends { id: string }>(b: T): T & { thumb?: string; t
   };
 }
 
-export async function listCloudBoards(): Promise<{ personal: CloudBoardSummary[]; sharedWithMe: CloudBoardSummary[]; teamBoards: CloudBoardSummary[] }> {
-  const res = await cloudFetch<{ personal: CloudBoardSummary[]; sharedWithMe: CloudBoardSummary[]; teamBoards: CloudBoardSummary[] }>("/api/boards");
+/** Every board you have online. `previews: false` skips the server drawing previews (it reads board documents for them). */
+export async function listCloudBoards(opts: { previews?: boolean } = {}): Promise<{ personal: CloudBoardSummary[]; sharedWithMe: CloudBoardSummary[]; teamBoards: CloudBoardSummary[] }> {
+  const res = await cloudFetch<{ personal: CloudBoardSummary[]; sharedWithMe: CloudBoardSummary[]; teamBoards: CloudBoardSummary[] }>(`/api/boards${opts.previews === false ? "?previews=0" : ""}`);
   return {
     personal: (res.personal ?? []).map(withLocalThumb),
     sharedWithMe: (res.sharedWithMe ?? []).map(withLocalThumb),
@@ -758,6 +759,25 @@ export async function deleteCloudComment(boardId: string, threadId: string, mess
 export async function renameTeamBoard(boardId: string, name: string): Promise<{ id: string; name: string }> {
   return cloudFetch(`/api/boards/${encodeURIComponent(boardId)}`, { method: "PATCH", body: { name } });
 }
+
+/**
+ * Delete a team (its owner only). Its boards go with it, online and their copies on this Mac, with
+ * their comments, versions and files. Returns the boards that went.
+ */
+export async function deleteTeam(teamId: string): Promise<{ boards: string[] }> {
+  const res = await cloudFetch<{ boards: string[] }>(`/api/teams/${encodeURIComponent(teamId)}`, { method: "DELETE" });
+  for (const b of listBoards()) {
+    if (getSyncMeta(b.id)?.teamId !== teamId) continue;
+    clearSyncMeta(b.id);
+    try {
+      deleteBoard(b.id);
+    } catch {}
+  }
+  return { boards: res.boards ?? [] };
+}
+
+/** Delete an online board (personal or team) for everyone, and its copy on this Mac. */
+export const deleteOnlineBoard = (boardId: string) => deleteTeamBoard(boardId);
 
 export async function deleteTeamBoard(boardId: string): Promise<void> {
   await cloudFetch(`/api/boards/${encodeURIComponent(boardId)}`, { method: "DELETE" });

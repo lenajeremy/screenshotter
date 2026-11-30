@@ -715,6 +715,11 @@ const fakeBucket = http.createServer(async (req, res) => {
     res.writeHead(403);
     return res.end("AccessDenied");
   }
+  if (req.method === "DELETE") {
+    bucketFiles.delete(key);
+    res.writeHead(204);
+    return res.end();
+  }
   if (req.method === "PUT") {
     bucketPuts++;
     bucketFiles.set(key, { bytes: body, type: String(req.headers["content-type"]) });
@@ -779,6 +784,28 @@ const addedDown = await fetch(base + added.json.url, { headers: { Authorization:
 check(added.status === 201 && addedAgain.status === 201 && bucketPuts === putsBefore + 1 && addedRow.rows[0]?.in_bucket === true && addedRow.rows[0]?.size === newPicture.length && Buffer.from(await addedDown.arrayBuffer()).equals(newPicture), "a new file goes into the bucket (sent once, however often it's added), with its row as the index");
 bucketFiles.delete(`/glassine-files/teams/${teamId}/${added.json.hash}`);
 check((await fetch(base + added.json.url, { headers: { Authorization: `Bearer ${alice}` } })).status === 404 && unsigned === 0, "a file missing from the bucket is a 404, and every request to the bucket was signed");
+
+// Deleting a team: only its owner can, and its boards, members and files go with it.
+const doomed = await call("/api/auth/organization/create", { body: { name: "Doomed", slug: "doomed" }, token: alice });
+const doomedId = doomed.json.id;
+await setTeamPlan(server.pool, doomedId, { seats: 5 });
+const doomedInvite = await call("/api/auth/organization/invite-member", { body: { email: "bob@example.com", role: "admin", organizationId: doomedId }, token: alice });
+await call("/api/auth/organization/accept-invitation", { body: { invitationId: doomedInvite.json.id }, token: bob });
+const doomedBoard = await call(`/api/teams/${doomedId}/boards`, { body: { name: "Going away" }, token: alice });
+const doomedFile = await call(`/api/teams/${doomedId}/assets`, { raw: Buffer.concat([png, Buffer.from("doomed")]), type: "image/png", token: alice });
+const doomedKeys = () => [...bucketFiles.keys()].filter((k) => k.includes(`/teams/${doomedId}/`)).length;
+const keysBefore = doomedKeys();
+const byAdmin = await call(`/api/teams/${doomedId}`, { method: "DELETE", token: bob });
+const stillThere = (await call(`/api/boards/${doomedBoard.json.id}`, { token: alice })).status;
+check(doomedBoard.status === 201 && doomedFile.status < 300 && keysBefore === 1 && byAdmin.status === 403 && stillThere === 200, `an admin can't delete the team, only its owner (${byAdmin.status}: ${byAdmin.json?.error ?? ""})`);
+const byOwner = await call(`/api/teams/${doomedId}`, { method: "DELETE", token: alice });
+const boardAfter = (await call(`/api/boards/${doomedBoard.json.id}`, { token: alice })).status;
+const bobTeams = (await call("/api/me", { token: bob })).json.teams?.map((t: any) => t.id) ?? [];
+const rowsAfter = Number((await server.pool.query(`select count(*) from assets where team_id = $1`, [doomedId])).rows[0].count);
+check(
+  byOwner.status === 200 && byOwner.json.boards?.includes(doomedBoard.json.id) && boardAfter === 404 && !bobTeams.includes(doomedId) && rowsAfter === 0 && doomedKeys() === 0 && bobTeams.includes(teamId),
+  `the owner deletes the team: its board, its members and its files (rows and bucket) are gone, other teams stay (${byOwner.status}, board ${boardAfter}, files ${rowsAfter}/${doomedKeys()})`,
+);
 
 // The preview: every account has Pro and every team has Team; a team started now is the preview's.
 await server.close();

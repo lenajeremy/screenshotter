@@ -22,6 +22,8 @@ import {
   createTeamBoard,
   deleteCloudComment,
   deleteCloudVersion,
+  deleteOnlineBoard,
+  deleteTeam,
   deleteTeamBoard,
   deviceSignInStatus,
   downloadBoardAsset,
@@ -170,6 +172,52 @@ class HttpError extends Error {
   ) {
     super(message);
   }
+}
+
+const boardExists = (id: string) => validBoardId(id) && existsSync(boardFile(id));
+
+/**
+ * Your online boards (your own and those shared with you; a team's are on its page), as Home lists
+ * them, for the ones not on this Mac yet. Read from the server at most every 30 seconds, in the
+ * background once there's a list; Home asks every few seconds. Boards whose id this Mac can't keep
+ * are left out.
+ */
+const onlineCache: { at: number; boards: Array<Record<string, unknown>>; loaded?: boolean; loading?: Promise<void> } = { at: 0, boards: [] };
+async function onlineBoards(): Promise<Array<Record<string, unknown>>> {
+  if (!authToken() || process.env.SCREENSHOTTER_NO_ACCOUNT === "1") return [];
+  if (Date.now() - onlineCache.at > 30_000 && !onlineCache.loading) {
+    onlineCache.loading = listCloudBoards({ previews: false })
+      .then((r) => {
+        const shape = (b: (typeof r.personal)[number], shared: boolean) => ({
+          id: b.id,
+          name: b.name,
+          rev: b.rev,
+          createdAt: (b as { updatedAt?: string }).updatedAt,
+          updatedAt: (b as { updatedAt?: string }).updatedAt,
+          pages: [],
+          layers: 0,
+          working: [],
+          artboardCount: Number((b as { artboardCount?: number }).artboardCount ?? 0),
+          online: true,
+          away: true,
+          ...(shared ? { shared: true, ownerName: b.ownerName ?? b.ownerEmail ?? null, role: b.role } : {}),
+        });
+        onlineCache.boards = [...r.personal.map((b) => shape(b, false)), ...r.sharedWithMe.map((b) => shape(b, true))].filter((b) => validBoardId(b.id));
+        onlineCache.at = Date.now();
+        onlineCache.loaded = true;
+      })
+      .catch((e) => {
+        // Offline or signed out: what was known stays, and it's asked again later.
+        onlineCache.at = Date.now();
+        if (!(e instanceof CloudError)) console.error("[cloud] couldn't list online boards:", (e as Error).message);
+      })
+      .finally(() => {
+        onlineCache.loading = undefined;
+      });
+  }
+  // The first time, wait a moment for the list; after that, never.
+  if (!onlineCache.loaded && onlineCache.loading) await Promise.race([onlineCache.loading, new Promise((r) => setTimeout(r, 2000))]);
+  return onlineCache.boards;
 }
 
 async function body(req: http.IncomingMessage, limit = 60 * 1024 * 1024): Promise<Buffer> {
@@ -548,10 +596,19 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     const list = listBoards();
     // Boards an agent changed since their thumbnail was drawn get a new one.
     for (const b of list) if (!b.damaged && (!b.thumb || Date.parse(b.updatedAt) > (b.thumbAt ?? 0))) scheduleBoardThumb(b.id, 400);
-    return send(200, list);
+    // Your online boards that aren't on this Mac yet (made on the web or another Mac, or shared with
+    // you): listed too, and opening one brings it here.
+    const here = new Set(list.map((b) => b.id));
+    const away = (await onlineBoards()).filter((b) => !here.has(String(b.id)));
+    return send(200, [...list, ...away]);
   }
   if (req.method === "GET" && url.pathname === "/api/board") {
     const id = url.searchParams.get("id");
+    // An online board that isn't on this Mac yet: fetched now, then kept in sync like the rest.
+    if (id && !boardExists(id) && authToken() && process.env.SCREENSHOTTER_NO_ACCOUNT !== "1") {
+      await openCloudBoard(id);
+      onlineCache.boards = onlineCache.boards.filter((b) => b.id !== id);
+    }
     const board = getBoard(id);
     const sync = id ? getSyncMeta(id) : null;
     return send(200, sync ? { ...board, _team: { teamId: sync.teamId, teamName: sync.teamName, scope: sync.scope ?? (sync.teamId ? "team" : "personal") } } : board);
@@ -995,6 +1052,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       await cancelTeamInvitation(a.invitationId);
       return send(200, { ok: true });
     }
+    case "/api/cloud/teams/delete": {
+      const a = z.object({ teamId: z.string().min(1) }).parse(await json(req));
+      const gone = await deleteTeam(a.teamId);
+      for (const id of gone.boards) closeLiveRoom(id);
+      return send(200, { ok: true, boards: gone.boards.length });
+    }
     case "/api/cloud/teams/boards/new": {
       const a = z.object({ teamId: z.string().min(1), teamName: z.string().optional(), name: z.string().trim().min(1).max(200).optional() }).parse(await json(req));
       const made = await createTeamBoard(a.teamId, a.name ?? "Untitled board");
@@ -1197,9 +1260,26 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/board/comment":
       return send(200, await commentRoute(await json(req)));
-    case "/api/board/delete":
-      deleteBoard((await json<{ id: string }>(req)).id);
+    case "/api/board/delete": {
+      const id = (await json<{ id: string }>(req)).id;
+      // An online board (or one only online): deleted online too, else it would come back. Only its
+      // owner can; the server says so to anyone else.
+      const meta = getSyncMeta(id);
+      const here = boardExists(id);
+      if ((meta || !here) && authToken()) {
+        try {
+          await deleteOnlineBoard(id);
+        } catch (e) {
+          // Gone online already (or never yours to see): what's left is the copy here, if there is one.
+          if (!(e instanceof CloudError && e.status === 404)) throw e;
+          if (!here) throw new HttpError(404, "There's no such board.");
+          deleteBoard(id);
+        }
+        closeLiveRoom(id);
+        onlineCache.boards = onlineCache.boards.filter((b) => b.id !== id);
+      } else deleteBoard(id);
       return send(200, { ok: true });
+    }
     case "/api/board/duplicate": {
       const copy = duplicateBoard((await json<{ id: string }>(req)).id);
       scheduleBoardThumb(copy.id, 200);
