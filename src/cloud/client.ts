@@ -11,6 +11,7 @@ import path from "node:path";
 import { mapCssUrls, mapSvgImages, svgImageAttrs, type Board, type BoardNode, type Op } from "../board/core.js";
 import { boardThumb, clearSyncMeta, deleteBoard, getBoard, getSyncMeta, linkOnlineBoard, listBoards, setSyncMeta, writeSyncedBoard } from "../board/store.js";
 import { cacheDir, ensureDir, outputRoot, resolveUserPath } from "../util/files.js";
+import { LOCAL_REF, fromFileRef } from "../util/platform.js";
 
 export const DEFAULT_SERVER_URL = "https://glassine.thesunset.live";
 const MAC_CLIENT_ID = "glassine-mac";
@@ -828,13 +829,13 @@ const MIME_EXT: Record<string, string> = {
 };
 
 const uploadedCache = new Map<string, string>();
-const isLocalRef = (src: string) => /^(\/|~|file:)/i.test(src) && !src.startsWith("/api/assets/") && !/^\/api\/boards\/[^/]+\/assets\//i.test(src);
+const isLocalRef = (src: string) => LOCAL_REF.test(src) && !src.startsWith("/api/assets/") && !/^\/api\/boards\/[^/]+\/assets\//i.test(src);
 
 export type AssetUploadTarget = string | { teamId: string | null; boardId: string };
 
 export async function uploadBoardAsset(boardId: string, src: string): Promise<string> {
   if (!isLocalRef(src)) return src;
-  const file = resolveUserPath(src.replace(/^file:\/\//i, ""));
+  const file = resolveUserPath(fromFileRef(src));
   if (!existsSync(file)) return src;
   const st = statSync(file);
   if (!st.isFile() || st.size === 0 || st.size > 25 * 1024 * 1024) return src;
@@ -865,7 +866,7 @@ export async function uploadBoardAsset(boardId: string, src: string): Promise<st
 
 export async function uploadTeamAsset(teamId: string, src: string): Promise<string> {
   if (!isLocalRef(src)) return src;
-  const file = resolveUserPath(src.replace(/^file:\/\//i, ""));
+  const file = resolveUserPath(fromFileRef(src));
   if (!existsSync(file)) return src;
   const st = statSync(file);
   if (!st.isFile() || st.size === 0 || st.size > 25 * 1024 * 1024) return src;

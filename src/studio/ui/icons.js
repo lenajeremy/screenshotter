@@ -100,6 +100,7 @@ const P = {
   badge: '<circle cx="12" cy="12" r="8.5"/><path d="M10.5 9.5L12.5 8v8"/>',
   circled: '<path d="M16.5 5.2C14.8 4.4 13 4 11 4.2 6.3 4.7 3 8 3.4 12.2 3.8 16.6 8 19.8 13 19.5c4.6-.3 8-3.6 7.6-7.7-.2-2.6-1.8-4.8-4.3-6.1"/>',
   grid: '<rect x="4" y="4" width="7" height="7" rx="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.8"/><rect x="13" y="13" width="7" height="7" rx="1.8"/>',
+  menu: '<path d="M4.5 7h15M4.5 12h15M4.5 17h15"/>',
   list: '<path d="M9.5 6.5H20M9.5 12H20M9.5 17.5H20"/><path d="M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01" stroke-width="2.4"/>',
   sort: '<path d="M7.5 4.5v15"/><path d="M4 16l3.5 3.5L11 16"/><path d="M14 7h6.5M14 12h4.5M14 17h2.5"/>',
   tablet: '<rect x="4.5" y="3" width="15" height="18" rx="2.5"/><path d="M11 18h2"/>',

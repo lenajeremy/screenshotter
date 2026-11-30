@@ -4,11 +4,12 @@
  * MCP server (this engine) as its tools. What each prints is read into one shape: the session to
  * resume next time, words as they're written, and the tools it used.
  */
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { libraryFolder } from "../util/files.js";
+import { IS_WIN } from "../util/platform.js";
 
 export type AgentId = "claude" | "codex" | "opencode" | "agy";
 
@@ -20,9 +21,28 @@ export const AGENTS: Record<AgentId, { label: string; bin: string }> = {
 };
 export const AGENT_IDS = Object.keys(AGENTS) as AgentId[];
 
+/** Windows: a program's file, most direct first (npm installs a .cmd beside a shell script of the same name). */
+const WIN_EXTS = [".exe", ".cmd", ".bat", ".com"];
+
 /** Where a program is: on the PATH, or where its installer usually puts it. */
 export function findBin(bin: string): string | undefined {
   const home = os.homedir();
+  if (IS_WIN) {
+    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+    const local = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    const dirs = [
+      ...(process.env.PATH ?? "").split(";"),
+      path.join(home, ".local", "bin"),
+      path.join(appData, "npm"),
+      path.join(home, ".bun", "bin"),
+      path.join(home, ".opencode", "bin"),
+      path.join(home, "scoop", "shims"),
+      path.join(home, ".claude", "local"),
+      path.join(local, "Programs", "Antigravity", "bin"),
+    ].filter(Boolean);
+    for (const d of dirs) for (const ext of WIN_EXTS) if (existsSync(path.join(d, bin + ext))) return path.join(d, bin + ext);
+    return undefined;
+  }
   const dirs = [
     ...(process.env.PATH ?? "").split(":"),
     path.join(home, ".local/bin"),
@@ -41,12 +61,55 @@ export function findBin(bin: string): string | undefined {
   return undefined;
 }
 
-/** The agents on this Mac, in the order they're offered. */
+/** The agents on this computer, in the order they're offered. */
 export function installedAgents(): { id: AgentId; label: string; path: string }[] {
   return AGENT_IDS.flatMap((id) => {
     const p = findBin(AGENTS[id].bin);
     return p ? [{ id, label: AGENTS[id].label, path: p }] : [];
   });
+}
+
+/**
+ * How to start a program with these arguments. On Windows a .cmd or .bat (npm's shims, Antigravity's
+ * launcher) can only run through cmd.exe, which can't pass an argument with a line break in it (and
+ * every prompt has them) and reads & | ^ % in the person's words as its own. So the batch file is
+ * read instead, and the program it starts is run directly: npm's `node …\cli.js`, or the app and
+ * script a VS Code-style launcher names, with the variables it sets.
+ */
+export function launchFor(bin: string, args: string[]): { command: string; args: string[]; env: Record<string, string> } {
+  if (!IS_WIN || !/\.(cmd|bat)$/i.test(bin)) return { command: bin, args, env: {} };
+  const shim = readBatchLauncher(bin, readFileSync(bin, "utf8"));
+  if (!shim) throw new Error(`${path.basename(bin)} is a batch file that can't be run directly. Reinstall the agent (npm install -g, or its own installer) and try again.`);
+  return { ...shim, args: [...shim.args, ...args] };
+}
+
+/** What a Windows batch launcher runs with its arguments (`… %*`), or undefined if it can't be told. */
+export function readBatchLauncher(file: string, text: string): { command: string; args: string[]; env: Record<string, string> } | undefined {
+  const dir = path.win32.dirname(file);
+  const expand = (s: string) => path.win32.normalize(s.replace(/%~dp0\\?|%dp0%\\?/gi, `${dir}\\`));
+  const lines = text.split(/\r?\n/).map((l) => l.trim().replace(/^@/, ""));
+  const runLine = [...lines].reverse().find((l) => /%\*/.test(l) && !/^(rem|::)/i.test(l));
+  if (!runLine) return undefined;
+  const tokens = [...runLine.slice(0, runLine.indexOf("%*")).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const env: Record<string, string> = {};
+  for (const l of lines) {
+    const m = /^set\s+"?([A-Za-z][\w]*)=([^"%]*)"?\s*$/i.exec(l);
+    if (m && m[2]) env[m[1]] = m[2];
+  }
+  // npm's and pnpm's shims start Node ("%_prog%", node.exe beside it, or a bare `node`) with a script.
+  const scriptAt = tokens.findIndex((t) => /\.[cm]?js$/i.test(t));
+  const prog = tokens[0];
+  const runsNode = scriptAt >= 0 && (scriptAt === 0 || /^%_prog%$|node(\.exe)?$/i.test(prog));
+  if (runsNode) {
+    const beside = path.win32.join(dir, "node.exe");
+    const node = existsSync(beside) ? beside : findBin("node");
+    const script = expand(tokens[scriptAt]);
+    // No Node on this PC: the app's own (Electron run as Node) runs the script.
+    if (!node) return { command: process.execPath, args: [script, ...tokens.slice(scriptAt + 1).map(expand)], env: { ELECTRON_RUN_AS_NODE: "1" } };
+    return { command: node, args: [script, ...tokens.slice(scriptAt + 1).map(expand)], env: {} };
+  }
+  if (!prog || /%/.test(prog.replace(/%~dp0|%dp0%/gi, ""))) return undefined;
+  return { command: expand(prog), args: tokens.slice(1).map(expand), env };
 }
 
 /** This engine as an MCP server: the same Node (or packaged Electron-as-Node), the built entry beside this file. */

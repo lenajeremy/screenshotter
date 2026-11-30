@@ -4,14 +4,15 @@
  * steps it took. Each message runs one turn of the agent (a process of its own), resumed from the
  * agent's own session so it remembers the conversation.
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { libraryFolder } from "../util/files.js";
 import { getBoard } from "../board/store.js";
 import { saveVersion } from "../board/versions.js";
-import { AGENTS, type AgentId, commandFor, findBin, readLine, toolLabel } from "./agents.js";
+import { AGENTS, type AgentId, commandFor, findBin, launchFor, readLine, toolLabel } from "./agents.js";
+import { IS_WIN, THIS_COMPUTER } from "../util/platform.js";
 
 export type Part = { kind: "text"; id: string; text: string } | { kind: "tool"; id: string; label: string; name: string };
 export interface UserMessage {
@@ -169,7 +170,7 @@ export interface SendOptions {
 export function send(o: SendOptions): Thread {
   if (!AGENTS[o.agent]) throw new Error(`There's no agent "${o.agent}".`);
   const bin = findBin(AGENTS[o.agent].bin);
-  if (!bin) throw new Error(`${AGENTS[o.agent].label} isn't installed on this Mac.`);
+  if (!bin) throw new Error(`${AGENTS[o.agent].label} isn't installed on ${THIS_COMPUTER}.`);
   const text = o.text.trim();
   if (!text) throw new Error("Say what you'd like changed.");
   let t: Thread;
@@ -214,7 +215,20 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
   // Never let a parent Claude Code terminal env block nested headless runs.
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_ENTRYPOINT;
-  const child = spawn(o.bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  // A Windows .cmd launcher is read and its program run directly (see launchFor).
+  let launch: ReturnType<typeof launchFor>;
+  try {
+    launch = launchFor(o.bin, args);
+  } catch (e) {
+    reply.status = "error";
+    reply.error = (e as Error).message;
+    reply.endedAt = now();
+    t.rev++;
+    save(t);
+    live.delete(t.id);
+    return;
+  }
+  const child = spawn(launch.command, launch.args, { cwd, env: { ...env, ...launch.env }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   const l = live.get(t.id)!;
   l.child = child;
   const state: Record<string, unknown> = {};
@@ -305,7 +319,7 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
 /** A failed run, said plainly (signing in is the usual one). */
 function explain(agent: AgentId, err: string): string {
   const name = AGENTS[agent].label;
-  if (/not logged in|log ?in|unauthori[sz]ed|401|authenticat|credential|sign in/i.test(err)) return `${name} isn't signed in. Open it in Terminal once to sign in, then try again.`;
+  if (/not logged in|log ?in|unauthori[sz]ed|401|authenticat|credential|sign in/i.test(err)) return `${name} isn't signed in. Open it in ${IS_WIN ? "a terminal" : "Terminal"} once to sign in, then try again.`;
   if (/rate limit|usage limit|quota|429/i.test(err)) return `${name} says you've reached your usage limit for now. Try again later, or switch to another agent.`;
   const last = err.trim().split("\n").filter(Boolean).slice(-2).join(" ").slice(0, 300);
   return `${name} stopped${last ? `: ${last}` : "."}`;
@@ -316,6 +330,9 @@ export function stop(id: string) {
   const l = live.get(id);
   if (!l?.child) return;
   l.stopped = true;
+  // Windows has no signals to pass on: the agent and everything it started (codex.js starts
+  // codex.exe, which starts the MCP server) go together.
+  if (IS_WIN && l.child.pid) return void execFile("taskkill", ["/pid", String(l.child.pid), "/T", "/F"], { windowsHide: true }, () => undefined);
   l.child.kill("SIGTERM");
   setTimeout(() => l.child && !l.child.killed && l.child.kill("SIGKILL"), 3000).unref?.();
 }

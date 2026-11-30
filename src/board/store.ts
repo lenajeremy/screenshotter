@@ -7,6 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, promises as fsp, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { ensureDir, resolveUserPath } from "../util/files.js";
+import { LOCAL_REF, fromFileRef, portablePath as portable } from "../util/platform.js";
 import { libraryFolder } from "../util/files.js";
 import { applyOps, emptyBoard, expandOps, mapCssUrls, mapSvgImages, newId, pxValue, reconcileOps, sizeWord, svgImageAttrs, upgradeBoard, type Board, type BoardNode, type Op } from "./core.js";
 import { attachAnchors, rebaseAndApplyOps, type HlcStamp } from "./crdt.js";
@@ -945,7 +946,7 @@ export function adoptImages(nodes: Record<string, BoardNode>, warnings: string[]
   for (const n of Object.values(nodes)) adoptCssPictures(n.style, warnings, lib);
   // A vector's pictures (<image href="/path">) too: the Studio serves only the library's files.
   const svgPicture = (src: string) => {
-    if (!/^(\/|~|file:)/i.test(src)) return src;
+    if (!LOCAL_REF.test(src)) return src;
     const adopted = adoptImage(src, lib);
     if (adopted.warning) warnings.push(`There's no picture at ${src}: the vector's <image> shows nothing.`);
     return adopted.src;
@@ -959,7 +960,7 @@ export function adoptImages(nodes: Record<string, BoardNode>, warnings: string[]
 }
 
 /** A local file in CSS (url(/path), url(~/path), url(file://…)): a picture to copy into the library. */
-const LOCAL_URL = /url\(\s*['"]?(\/|~|file:)/i;
+const LOCAL_URL = /url\(\s*['"]?(\/|~|file:|[a-z]:[\\/]|\\\\)/i;
 
 /**
  * Pictures that CSS points at (a background-image, say) copied into the library like image layers'
@@ -969,7 +970,7 @@ export function adoptCssPictures(style: Record<string, string | null | undefined
   for (const [k, v] of Object.entries(style)) {
     if (typeof v !== "string" || !LOCAL_URL.test(v)) continue;
     style[k] = mapCssUrls(v, (src) => {
-      if (!/^(\/|~|file:)/i.test(src)) return src;
+      if (!LOCAL_REF.test(src)) return src;
       const adopted = adoptImage(src, lib);
       if (adopted.warning) warnings.push(adopted.warning);
       return adopted.src;
@@ -979,9 +980,9 @@ export function adoptCssPictures(style: Record<string, string | null | undefined
 
 export function adoptImage(src: string, lib = path.resolve(libraryFolder())): { src: string; warning?: string } {
   if (/^(https?:|data:|blob:)/i.test(src)) return { src };
-  const file = resolveUserPath(src.replace(/^file:\/\//, ""));
+  const file = resolveUserPath(fromFileRef(src));
   if (!existsSync(file)) return { src, warning: `There's no picture at ${src}: its image layer is empty.` };
-  if (file.startsWith(lib + path.sep)) return { src: file };
+  if (file.startsWith(lib + path.sep)) return { src: portable(file) };
   const ext = path.extname(file).toLowerCase() || ".png";
   // A big file (a video) is known by where it is, its size and when it changed, not read whole to be hashed.
   const st = statSync(file);
@@ -991,5 +992,5 @@ export function adoptImage(src: string, lib = path.resolve(libraryFolder())): { 
     .slice(0, 16);
   const out = path.join(assetDir(), `${hash}${ext}`);
   if (!existsSync(out)) copyFileSync(file, out);
-  return { src: out };
+  return { src: portable(out) };
 }

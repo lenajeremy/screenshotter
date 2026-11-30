@@ -1,5 +1,6 @@
 // App state, the engine API, toasts and saved preferences. The boards keep their own state (board-state.js).
 import { useLayoutEffect, useReducer } from "preact/hooks";
+import "./platform.js";
 
 // ---------------------------------------------------------------------------------------------
 // Engine API

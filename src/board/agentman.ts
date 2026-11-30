@@ -13,6 +13,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { processTable } from "../util/processes.js";
 
 const run = promisify(execFile);
 
@@ -135,12 +136,7 @@ export interface AgentIdentity {
 async function ancestors(): Promise<Array<{ pid: number; comm: string }>> {
   const out: Array<{ pid: number; comm: string }> = [];
   try {
-    const { stdout } = await run("ps", ["-axo", "pid=,ppid=,comm="], { timeout: 3000, maxBuffer: 8 * 1024 * 1024 });
-    const table = new Map<number, { ppid: number; comm: string }>();
-    for (const line of stdout.split("\n")) {
-      const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-      if (m) table.set(Number(m[1]), { ppid: Number(m[2]), comm: m[3].trim() });
-    }
+    const table = await processTable(3000);
     let pid = process.ppid;
     for (let i = 0; i < 40 && pid > 1; i++) {
       const p = table.get(pid);
@@ -166,12 +162,13 @@ function claudeSessionOf(pid: number): { sessionId: string; name?: string; cwd?:
 }
 
 const KINDS: Array<[RegExp, string]> = [
-  [/(^|\/)claude(\.exe)?$/i, "claude"],
-  [/(^|\/)codex(\.[cm]?js)?$/i, "codex"],
-  [/(^|\/)cursor-agent$/i, "cursor-cli"],
-  [/(^|\/)opencode$/i, "opencode"],
-  [/(^|\/)kiro(-cli)?$/i, "kiro"],
-  [/(^|\/)(agy|antigravity)$/i, "antigravity"],
+  // A program's name as ps (macOS) or Windows (with .exe) gives it.
+  [/(^|[\\/])claude(\.exe)?$/i, "claude"],
+  [/(^|[\\/])codex(\.exe|\.[cm]?js)?$/i, "codex"],
+  [/(^|[\\/])cursor-agent(\.exe)?$/i, "cursor-cli"],
+  [/(^|[\\/])opencode(\.exe)?$/i, "opencode"],
+  [/(^|[\\/])kiro(-cli)?(\.exe)?$/i, "kiro"],
+  [/(^|[\\/])(agy|antigravity)(\.exe)?$/i, "antigravity"],
 ];
 
 const KIND_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", "cursor-cli": "Cursor", opencode: "OpenCode", kiro: "Kiro", antigravity: "Antigravity", muse: "Muse", agent: "Agent" };

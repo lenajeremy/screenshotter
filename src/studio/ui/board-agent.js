@@ -8,6 +8,7 @@ import { AgentLogo } from "./agent-logos.js";
 import { B, bset, currentPage, node, openBoard, useBoard } from "./board-state.js";
 import { api, fail, notifyDesktop, toast, when } from "./store.js";
 import { layerIcon } from "./board.js";
+import { THIS_COMPUTER } from "./platform.js";
 
 // ---------------------------------------------------------------------------------------------
 // State: the agents on this Mac, the board's chats, the chat open, kept outside the panel so a
@@ -579,7 +580,7 @@ function Composer() {
 
 function NoAgents() {
   return html`<div class="ag ag-none">
-    <b>No agents on this Mac yet</b>
+    <b>No agents on ${THIS_COMPUTER} yet</b>
     <p>The Agent tab works with Claude Code, Codex, opencode or Antigravity, on your own subscription. Install one, sign in once in Terminal, then come back.</p>
     <div class="ag-links">
       ${[

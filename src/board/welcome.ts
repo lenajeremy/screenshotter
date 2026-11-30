@@ -14,6 +14,7 @@ import { shapeInBox } from "../render/shapes.js";
 import { addHtmlOps, componentOps, htmlToNodes, instanceTree, newId, type Board, type BoardNode, type Op } from "./core.js";
 import { defaultEffect } from "./effects.js";
 import { adoptImages, changeBoard, createBoard } from "./store.js";
+import { IS_MAC } from "../util/platform.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** The Studio's UI folder (its screenshots and icon), in a build (dist/studio/ui) or in the source. */
@@ -115,7 +116,7 @@ function cards(app: string): string[] {
     card(
       1,
       ask,
-      `${app} works with the coding agents on your Mac: Claude Code, Codex, opencode and Antigravity, each with its own account.`,
+      `${app} works with the coding agents on your ${IS_MAC ? "Mac" : "computer"}: Claude Code, Codex, opencode and Antigravity, each with its own account.`,
       point("Open the chat with the spark button under the canvas, and pick an agent.") +
         `<div data-name="Try this prompt" style="display:flex;flex-direction:column;gap:6px;padding:14px 16px;border-radius:12px;background:${WELL}"><span data-name="Label" style="font-size:12px;color:${MUTE}">Try this prompt</span><p data-name="Prompt" style="margin:0;font-family:${MONO};font-size:13px;line-height:20px;color:${INK}">A sign-up screen for an iPhone app called Fern, for people who keep houseplants. Calm and warm, with one clear button.</p></div>`,
     ),
@@ -123,7 +124,7 @@ function cards(app: string): string[] {
       2,
       draw,
       "Frames, auto layout, grids, components and tokens. Every layer has a name, and nothing on a board is a flat picture.",
-      `<div data-name="Keys" style="display:flex;flex-wrap:wrap;gap:8px">${keyChip("F", "Frame")}${keyChip("R", "Rectangle")}${keyChip("T", "Text")}${keyChip("⇧A", "Auto layout")}${keyChip("C", "Comment")}${keyChip("⌘D", "Duplicate")}${keyChip("Space", "Pan")}${keyChip("⇧1", "Fit")}</div>`,
+      `<div data-name="Keys" style="display:flex;flex-wrap:wrap;gap:8px">${keyChip("F", "Frame")}${keyChip("R", "Rectangle")}${keyChip("T", "Text")}${keyChip("⇧A", "Auto layout")}${keyChip("C", "Comment")}${keyChip(IS_MAC ? "⌘D" : "Ctrl+D", "Duplicate")}${keyChip("Space", "Pan")}${keyChip("⇧1", "Fit")}</div>`,
     ),
     card(
       3,
@@ -131,7 +132,7 @@ function cards(app: string): string[] {
       "Pin a comment to any layer and send it to the agent that made it. It answers in the thread and makes the change.",
       point("Press C and click a layer to comment.") + point("Agents leave sticky notes, like the one on this card, to say what they're doing. Move them, change them, or delete them."),
     ),
-    card(4, bring, "Bring in a live website or a Figma file, as layers you can change.", point("File › Import Website… (⇧⌘I), or paste a link onto the canvas.") + point("File › Import from Figma… (⇧⌘F): a .fig file, or a frame's link.")),
+    card(4, bring, "Bring in a live website or a Figma file, as layers you can change.", point(`File › Import Website… (${IS_MAC ? "⇧⌘I" : "Ctrl+Shift+I"}), or paste a link onto the canvas.`) + point(`File › Import from Figma… (${IS_MAC ? "⇧⌘F" : "Ctrl+Shift+F"}): a .fig file, or a frame's link.`)),
     card(5, together, "Put a board in a team and everyone edits it at once. You see each other's cursors, and each other's agents.", point("Start a team from Home, and invite people by email.") + point("Share, on any board, moves it into a team.")),
     card(6, code, "When a design is right, take it into your project.", point("Select a layer and open Code to copy its HTML and CSS.") + point("Or ask your agent to build it: it reads this board with the same tools it designs with.")),
     card(

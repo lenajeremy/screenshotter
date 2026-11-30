@@ -7,9 +7,10 @@ import { z } from "zod";
 import { getBrowser } from "../render/browser.js";
 import { COLOURED_ART, artNames, stickerNames, svgSize } from "../render/images.js";
 import { setImageQuality } from "../render/photos.js";
-import { run } from "../util/exec.js";
+import { convertImage } from "../util/imageops.js";
 import { cacheDir, ensureDir, outputRoot, slug, timestamp } from "../util/files.js";
 import { noteStudioFolder } from "../util/studio.js";
+import { fromFileRef, openExternal, portablePath, revealFile } from "../util/platform.js";
 import { boardFile, boardWalFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, flushBoardSnapshots, getBoard, getSyncMeta, isSyncedBoard, listBoards, summarizeBoard, validBoardId, workingNow } from "../board/store.js";
 import {
   CloudError,
@@ -579,7 +580,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       try {
         file = await thumbnail(p, Number(url.searchParams.get("w") ?? 360) || 360);
       } catch {
-        // Unreadable by sips: fall back to the original.
+        // Unreadable here: fall back to the original.
       }
     }
     res.writeHead(200, { "Content-Type": MIME[path.extname(file).toLowerCase()] ?? "image/jpeg", "Cache-Control": "max-age=86400" });
@@ -679,7 +680,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       res.end(body);
     };
     if (!b.nodes[id]) return page(404, `<!doctype html><html><head><meta charset="utf-8"><title>Preview</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;font:14px system-ui;color:#666;background:#e9e9ec">That frame isn't on the board any more.</body></html>`);
-    const src = (s: string) => (/^(https?:|data:|blob:|\/api\/assets\/|\/api\/boards\/[^/]+\/assets\/)/i.test(s) ? s : `/file?path=${encodeURIComponent(s.replace(/^file:\/\//, ""))}`);
+    const src = (s: string) => (/^(https?:|data:|blob:|\/api\/assets\/|\/api\/boards\/[^/]+\/assets\/)/i.test(s) ? s : `/file?path=${encodeURIComponent(fromFileRef(s))}`);
     await maskFontsFor(b);
     return page(200, previewDocument(b, id, { width: Number(url.searchParams.get("w")) || undefined, src }));
   }
@@ -824,7 +825,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       try {
         file = await scaledImage(p, w);
       } catch {
-        // Fall back to the original if sips can't read it.
+        // Fall back to the original if it can't be read here.
       }
     }
     const stat = statSync(file);
@@ -1180,7 +1181,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         } else if (/\.(gif|heic|tiff?|bmp)$/i.test(ext)) {
           const tmp = path.join(cacheDir("tmp"), `ref-${timestamp()}.png`);
           try {
-            await run("sips", ["-s", "format", "png", localPath, "--out", tmp]);
+            await convertImage(localPath, tmp, { format: "png" });
             reference = { mimeType: "image/png", data: readFileSync(tmp).toString("base64") };
           } finally {
             rmSync(tmp, { force: true });
@@ -1314,7 +1315,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     case "/api/reveal": {
       const { path: p } = await json<{ path: string }>(req);
       if (!allowedFile(p) && !copiedOut.has(p)) throw new HttpError(404, "Not found");
-      await run("open", ["-R", p]);
+      await revealFile(p);
       return send(200, { ok: true });
     }
     default:
@@ -1342,10 +1343,10 @@ async function upload(req: http.IncomingMessage, url: URL) {
   }
   if (video) {
     const { still, info } = await readVideo(file);
-    return { path: file, poster: still, width: info?.width, height: info?.height, length: info?.length };
+    return { path: portablePath(file), poster: still && portablePath(still), width: info?.width, height: info?.height, length: info?.length };
   }
-  if (ext === ".svg") return { path: file, ...(svgSize(readFileSync(file, "utf8")) ?? {}) };
-  return { path: file, ...(await imageSize(file).catch(() => ({}))) };
+  if (ext === ".svg") return { path: portablePath(file), ...(svgSize(readFileSync(file, "utf8")) ?? {}) };
+  return { path: portablePath(file), ...(await imageSize(file).catch(() => ({}))) };
 }
 
 export async function startStudio(port = Number(process.env.SCREENSHOTTER_STUDIO_PORT ?? 4545), open = true): Promise<http.Server> {
@@ -1408,6 +1409,6 @@ export async function startStudio(port = Number(process.env.SCREENSHOTTER_STUDIO
   setImageQuality((loadState() as { ui?: { imageQuality?: unknown } })?.ui?.imageQuality);
   console.error(`Screenshotter Studio running at ${url} (output: ${outputRoot()})`);
   console.error(`SCREENSHOTTER_STUDIO_PORT=${port}`);
-  if (open) await run("open", [url]).catch(() => undefined);
+  if (open) await openExternal(url).catch(() => undefined);
   return server;
 }

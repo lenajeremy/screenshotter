@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
+import path from "node:path";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
 
-const CANDIDATES = [
+const MAC = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
   "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
@@ -11,17 +12,31 @@ const CANDIDATES = [
   "/Applications/Arc.app/Contents/MacOS/Arc",
 ];
 
+/** Windows: each browser where its installer puts it, for everyone or just this person. Edge comes with Windows. */
+function windowsCandidates(): string[] {
+  const roots = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA].filter(Boolean) as string[];
+  const apps = ["Google\\Chrome\\Application\\chrome.exe", "Chromium\\Application\\chrome.exe", "BraveSoftware\\Brave-Browser\\Application\\brave.exe", "Microsoft\\Edge\\Application\\msedge.exe"];
+  return apps.flatMap((app) => roots.map((root) => path.win32.join(root, app)));
+}
+
+const LINUX = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium", "/usr/bin/microsoft-edge", "/usr/bin/brave-browser"];
+
+function candidates(): string[] {
+  if (process.platform === "win32") return windowsCandidates();
+  if (process.platform === "darwin") return [...MAC, ...MAC.map((p) => p.replace("/Applications/", `${homedir()}/Applications/`))];
+  return LINUX;
+}
+
 export function findChrome(): string {
   const configured = process.env.SCREENSHOTTER_CHROME_PATH ?? process.env.CHROME_PATH;
   if (configured) {
     if (!existsSync(configured)) throw new Error(`SCREENSHOTTER_CHROME_PATH points to a missing file: ${configured}`);
     return configured;
   }
-  const userApps = CANDIDATES.map((p) => p.replace("/Applications/", `${homedir()}/Applications/`));
-  const found = [...CANDIDATES, ...userApps].find((p) => existsSync(p));
+  const found = candidates().find((p) => existsSync(p));
   if (!found) {
     throw new Error(
-      "No Chromium-based browser found for rendering mockups. Install Google Chrome, or set " +
+      `No Chromium-based browser found for rendering. Install Google Chrome${process.platform === "win32" ? " or Microsoft Edge" : ""}, or set ` +
         "SCREENSHOTTER_CHROME_PATH to a Chrome/Chromium executable " +
         "(e.g. `npx @puppeteer/browsers install chrome-headless-shell@stable`).",
     );

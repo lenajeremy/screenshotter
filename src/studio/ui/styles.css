@@ -3028,6 +3028,12 @@ button[data-clicked]:focus-visible, [role="tab"][data-clicked]:focus-visible { o
 
 /* In full screen there are no traffic lights, so the top bar starts at the window's edge, in line with the panel under it. */
 .native.fullscreen .topbar { --traffic: 8px; }
+/* Windows: no traffic lights at the start of the bar (its menu button is there instead), and Windows'
+   own minimise, maximise and close buttons drawn over its far end, which the bar leaves free. The
+   window tells the page where they are (env(titlebar-area-*)); 138px is their usual width. */
+.native.win .topbar { --traffic: 6px; padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)) + 8px); }
+.native.win.fullscreen .topbar { padding-right: 12px; }
+.tab-menu { margin-right: 2px; }
 
 /* An agent at work. On the dock it's a thin arc in the accent turning round the chat's button, the
    mark still in the middle (it was a dot under the mark, which pushed the mark off centre). On the

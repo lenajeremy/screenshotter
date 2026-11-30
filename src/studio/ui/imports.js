@@ -7,6 +7,7 @@ import { html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { AgentLogo } from "./agent-logos.js";
 import { S, api, dismiss, fail, native, set, touch, toast, useStore } from "./store.js";
+import { IS_MAC, THIS_COMPUTER } from "./platform.js";
 
 /** Run an import with its progress (`onStep` gets { fraction, step }), then open what it made. */
 export async function runImport(kind, body, onStep = () => undefined) {
@@ -208,7 +209,7 @@ export function ImportFigma() {
               html`<div class="fg-token">
                 <label class="lbl" for="fg-token">Personal access token</label>
                 <input id="fg-token" class="input mono" type="password" placeholder="figd_…" spellcheck=${false} autocomplete="off" value=${token} onInput=${(e) => setToken(e.target.value)} onKeyDown=${onKey} />
-                <p class="note faint">In Figma: Settings › Security › Personal access tokens › Generate, with read access to files. It stays on this Mac${native ? ", in your Keychain" : ""}.</p>
+                <p class="note faint">In Figma: Settings › Security › Personal access tokens › Generate, with read access to files. It stays on ${THIS_COMPUTER}${native ? (IS_MAC ? ", in your Keychain" : ", encrypted for your account") : ""}.</p>
               </div>`}
               <p class="note faint">Figma lets free accounts read only a few files a month by link: a .fig file or a paste has no limit.</p>
             </div>`

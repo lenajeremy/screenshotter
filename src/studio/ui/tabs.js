@@ -2,7 +2,8 @@
 import { useEffect, useRef } from "preact/hooks";
 import { html } from "./controls.js";
 import { Icon } from "./icons.js";
-import { S, useStore } from "./store.js";
+import { S, native, useStore } from "./store.js";
+import { IS_MAC } from "./platform.js";
 import { closeBoard, dropTab, newBoard, switchBoard } from "./board-state.js";
 
 /** Go to a board from wherever you are. */
@@ -25,7 +26,13 @@ export function TabBar({ name, right }) {
   useEffect(() => {
     strip.current?.querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [s.boardId, tabs.length]);
+  // Windows has no menu bar: the app's menus open from a button at the start of the bar, as Figma's do.
+  const menu = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    native.call("appMenu", { x: r.left, y: r.bottom + 4 }).catch(() => undefined);
+  };
   return html`<header class="topbar tabbar" data-drag>
+    ${native && !IS_MAC && html`<button class="icon-btn tab-menu" data-nodrag title="Menu" aria-label="Menu" onClick=${menu}><${Icon} n="menu" s=${16} /></button>`}
     <button class="icon-btn tab-home bd-back ${s.boardId ? "" : "on"}" data-nodrag title="All boards (⇧⌘O)" aria-pressed=${!s.boardId} onClick=${() => S.boardId && closeBoard()}><${Icon} n="home" s=${16} /></button>
     <div class="tabs" data-nodrag>
       <div class="tabs-strip" role="tablist" ref=${strip}>

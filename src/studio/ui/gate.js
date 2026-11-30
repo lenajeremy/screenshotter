@@ -10,6 +10,7 @@ import { loadAgents, pickAgent, pickedAgent } from "./board-agent.js";
 import { openExternal, refreshAccount } from "./cloud.js";
 import { CursorArrow, peerColourOf } from "./board-presence.js";
 import { S, api, native, set, touch, useStore } from "./store.js";
+import { THIS_COMPUTER, YOUR_COMPUTER } from "./platform.js";
 
 /**
  * First-run marks are kept with the app's saved state, not only in the window's storage: the app's
@@ -297,9 +298,9 @@ function Agents({ onBack, onNext }) {
   const n = agents?.length ?? 0;
   return html`<div class="gate-in">
     <h1>${none ? "Bring an agent" : "Pick your agent"}</h1>
-    <p class="gate-lede">${none ? "Glassine designs with the coding agents on your Mac. Install one and it shows up here." : `We found ${n === 1 ? "one" : n} on your Mac. Choose the one new chats start with; you can switch any time.`}</p>
+    <p class="gate-lede">${none ? `Glassine designs with the coding agents on ${YOUR_COMPUTER}. Install one and it shows up here.` : `We found ${n === 1 ? "one" : n} on ${YOUR_COMPUTER}. Choose the one new chats start with; you can switch any time.`}</p>
     <div class="gate-list" role="radiogroup" aria-label="Agent">
-      ${agents === null && html`<div class="gate-item"><span class="spinner"></span><b class="grow">Looking on this Mac…</b></div>`}
+      ${agents === null && html`<div class="gate-item"><span class="spinner"></span><b class="grow">Looking on ${THIS_COMPUTER}…</b></div>`}
       ${(agents ?? []).map((a) => html`<button class="gate-item as-row gate-agent ${pick === a.id ? "on" : ""}" role="radio" aria-checked=${pick === a.id} key=${a.id} onClick=${() => choose(a.id)}>
         <${AgentLogo} id=${a.id} s=${18} />
         <b class="grow ellipsis">${a.label}</b>

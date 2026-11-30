@@ -23,6 +23,7 @@ import { gridShortcut, intoGridStyle, setLayout, wrapInGrid } from "./board-grid
 import { VectorDock, canBooleanSelection, convertFrameToPath, enterVectorEdit, isVectorEditable, runBooleanSelection, vecDeleteSelection, vecOnKey } from "./board-vector.js";
 import { VersionHistoryPanel, VersionPreviewBanner, exitVersionPreview, openVersionHistory, toggleVersionHistory } from "./board-versions.js";
 import { S, api, fail, native, set, toast, useStore } from "./store.js";
+import { FILE_MANAGER, IS_WIN } from "./platform.js";
 
 const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
 
@@ -575,7 +576,7 @@ function ExportPopover({ anchor, onClose }) {
     try {
       const r = await api("/api/board/export", { id: B.id, nodes: ids, scale, format });
       onClose();
-      toast({ kind: "ok", icon: "export", title: `Exported ${r.files.length} image${r.files.length === 1 ? "" : "s"}`, text: r.files[0]?.split("/").slice(-2).join("/"), timeout: 9000, actions: [{ label: "Show in Finder", run: () => api("/api/reveal", { path: r.files[0] }).catch(fail) }] });
+      toast({ kind: "ok", icon: "export", title: `Exported ${r.files.length} image${r.files.length === 1 ? "" : "s"}`, text: r.files[0]?.split(/[\\/]/).slice(-2).join("/"), timeout: 9000, actions: [{ label: `Show in ${FILE_MANAGER}`, run: () => api("/api/reveal", { path: r.files[0] }).catch(fail) }] });
     } catch (e) {
       fail(e, "Couldn't export");
     } finally {
@@ -2045,7 +2046,8 @@ function onKey(e) {
     e.preventDefault();
     e.stopPropagation();
   };
-  if (e.ctrlKey && e.metaKey && (k === "m" || e.code === "KeyM")) return take(), toggleMask();
+  // ⌃⌘M on a Mac; Ctrl+Alt+M on Windows, where ⌘ is the Windows key (and Win+M hides every window).
+  if (((e.ctrlKey && e.metaKey) || (IS_WIN && e.ctrlKey && e.altKey && !e.shiftKey)) && (k === "m" || e.code === "KeyM")) return take(), toggleMask();
   if (m && !e.shiftKey && k === "enter" && B.sel.length && !B.versionPreview) {
     return take(), bset({ aiPrompt: { ids: B.sel.slice(), openedAt: Date.now() } });
   }

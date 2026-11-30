@@ -7,6 +7,7 @@ import { Avatar, TeamMark } from "./avatars.js";
 import { B } from "./board-state.js";
 import { openVersionHistory } from "./board-versions.js";
 import { api, fail, set, toast, useStore } from "./store.js";
+import { THIS_COMPUTER } from "./platform.js";
 
 export function SharePopover({ anchor, onClose }) {
   const s = useStore();
@@ -112,7 +113,7 @@ export function SharePopover({ anchor, onClose }) {
           ? html`<div class="share-solo">
                 <i><${Icon} n="lock" s=${16} /></i>
                 <div class="grow">
-                  <b>Only on this Mac</b>
+                  <b>Only on ${THIS_COMPUTER}</b>
                   <span>${s.cloud?.signedIn ? "Move or sync this board online to share a link." : "Sign in to sync boards online and share them with anyone."}</span>
                 </div>
               </div>

@@ -8,13 +8,14 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { outputRoot } from "./files.js";
+import { appDataDir } from "./platform.js";
 
-const noteFile = () => process.env.SCREENSHOTTER_STUDIO_FILE || path.join(os.homedir(), "Library", "Application Support", "Screenshotter", "studio.json");
+const noteFile = () => process.env.SCREENSHOTTER_STUDIO_FILE || path.join(appDataDir(), "Screenshotter", "studio.json");
 
 /** Candidate studio.json files when running as an external MCP server without explicit SCREENSHOTTER_STUDIO_FILE. */
 function candidateNoteFiles(): string[] {
   if (process.env.SCREENSHOTTER_STUDIO_FILE) return [process.env.SCREENSHOTTER_STUDIO_FILE];
-  const base = path.join(os.homedir(), "Library", "Application Support");
+  const base = appDataDir();
   return [
     path.join(base, "Glassine", "studio.json"),
     path.join(base, "Glassine Dev", "studio.json"),
@@ -73,7 +74,7 @@ export function studioEndpoint(): StudioEndpoint | null {
   return null;
 }
 
-/** The folder of the Studio last opened on this Mac, else this process's own output folder. */
+/** The folder of the Studio last opened on this computer, else this process's own output folder. */
 export function studioFolder(): string {
   const raw = readMostRecentStudioNote();
   if (raw?.folder && existsSync(raw.folder)) return raw.folder;

@@ -3,14 +3,14 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { run } from "../util/exec.js";
 import { cacheDir, outputRoot } from "../util/files.js";
 import { imageSize } from "../util/image.js";
+import { convertImage } from "../util/imageops.js";
 import { unsplashResults } from "../render/photos.js";
 
 const hash = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 16);
 
-/** One in-flight job per key, so a grid of 40 tiles asking at once doesn't start 40 `sips`. */
+/** One in-flight job per key, so a grid of 40 tiles asking at once doesn't start 40 resizes. */
 const inflight = new Map<string, Promise<string>>();
 function once(key: string, make: () => Promise<string>): Promise<string> {
   const running = inflight.get(key);
@@ -20,7 +20,7 @@ function once(key: string, make: () => Promise<string>): Promise<string> {
   return job;
 }
 
-/** Cap concurrent `sips` resizes so opening a board with 150 large photos stays responsive. */
+/** Cap concurrent resizes so opening a board with 150 large photos stays responsive. */
 const MAX_RESIZE = Math.max(6, Math.min(10, os.cpus().length));
 let resizing = 0;
 const resizeQueue: Array<() => void> = [];
@@ -45,7 +45,7 @@ export async function thumbnail(file: string, edge: number): Promise<string> {
     withResizeSlot(async () => {
       if (existsSync(out)) return out;
       const tmp = `${out}.${process.pid}.tmp.jpg`;
-      await run("sips", ["-s", "format", "jpeg", "-s", "formatOptions", "78", "-Z", String(size), file, "--out", tmp]);
+      await convertImage(file, tmp, { format: "jpeg", quality: 78, maxEdge: size });
       renameSync(tmp, out);
       return out;
     }),
@@ -78,10 +78,7 @@ export async function scaledImage(file: string, maxEdge: number): Promise<string
     withResizeSlot(async () => {
       if (existsSync(out)) return out;
       const tmp = `${out}.${process.pid}.tmp${ext}`;
-      const args = jpeg
-        ? ["-s", "format", "jpeg", "-s", "formatOptions", "88", "-Z", String(bucket), file, "--out", tmp]
-        : ["-s", "format", "png", "-Z", String(bucket), file, "--out", tmp];
-      await run("sips", args);
+      await convertImage(file, tmp, jpeg ? { format: "jpeg", quality: 88, maxEdge: bucket } : { format: "png", maxEdge: bucket });
       renameSync(tmp, out);
       return out;
     }),

@@ -19,6 +19,7 @@ import { ConnectAgent, FigmaMark, ImportFigma, importFigFile, isFigFile, isFigma
 import { CreateTeamModal, MoveToTeamModal, SharedBoardsGrid, SignInModal, TeamBoardsGrid, TeamMembersModal, newTeamBoard, refreshAccount, refreshTeamBoards, signOutAccount } from "./cloud.js";
 import { S, answerConfirm, answerPrompt, api, dismiss, fail, native, pauseToast, restore, resumeToast, set, setTheme, themeNow, toast, touch, useStore } from "./store.js";
 import { openThread } from "./board-comments.js";
+import { THIS_COMPUTER, YOUR_COMPUTER, watchShortcutNames } from "./platform.js";
 import { showChat } from "./board-agent.js";
 
 const shortPath = (p) => (p ?? "").replace(/^\/Users\/[^/]+/, "~");
@@ -306,7 +307,7 @@ function Settings() {
                   <${SetRow} label=${teams.length ? "Start another team" : "Start a team"} hint="$20 a seat each month, billed yearly"><button class="btn sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>Create team</button><//>
                 </section>
                 <section class="card set-sec"><h4>Session</h4>
-                  <${SetRow} label="Sign out of this Mac" hint="Your boards stay in your account"><button class="btn sm" onClick=${() => signOutAccount().then(close)}>Sign out</button><//>
+                  <${SetRow} label=${`Sign out of ${THIS_COMPUTER}`} hint="Your boards stay in your account"><button class="btn sm" onClick=${() => signOutAccount().then(close)}>Sign out</button><//>
                 </section>`
             : html`<section class="card set-sec"><h4>Account</h4>
                   <${SetRow} label="You're not signed in" hint="Sign in to create teams, share boards and edit live with teammates"><button class="btn primary sm" onClick=${() => set({ modal: { kind: "signIn" } })}>Sign in</button><//>
@@ -330,7 +331,7 @@ function Settings() {
             </section>`}`}
           ${tab === "general" &&
           html`<section class="card set-sec"><h4>Appearance</h4>
-              <${SetRow} label="Theme" hint="System follows your Mac"><${Seg} value=${s.theme ?? "system"} options=${[{ value: "system", label: "System" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }]} onChange=${setTheme} /><//>
+              <${SetRow} label="Theme" hint=${`System follows ${YOUR_COMPUTER}`}><${Seg} value=${s.theme ?? "system"} options=${[{ value: "system", label: "System" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }]} onChange=${setTheme} /><//>
             </section>
             <section class="card set-sec"><h4>Library</h4>
               <${SetRow} label="Where your boards live" hint=${shortPath(s.opts?.outputRoot)}>
@@ -348,7 +349,7 @@ function Settings() {
             </section>`}
           ${tab === "agents" &&
           html`<section class="card set-sec"><h4>From your own terminal</h4>
-              <div class="note">Agents on this Mac chat with you on every board. To use ${s.opts?.appName ?? "Glassine"} from an agent you run yourself, add it to that agent once:</div>
+              <div class="note">Agents on ${THIS_COMPUTER} chat with you on every board. To use ${s.opts?.appName ?? "Glassine"} from an agent you run yourself, add it to that agent once:</div>
               <${ConnectAgent} />
             </section>`}
           ${tab === "keys" &&
@@ -699,6 +700,7 @@ const booted = new Promise((r) => (bootDone = r));
 
 async function boot() {
   render(html`<${App} />`, document.getElementById("root"));
+  watchShortcutNames();
   try {
     restoreTabs();
     const [opts] = await Promise.all([api("/api/options"), restore()]);

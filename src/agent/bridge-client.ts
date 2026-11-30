@@ -20,6 +20,7 @@ import { promisify } from "node:util";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import WebSocket from "ws";
 import { studioEndpoint } from "../util/studio.js";
+import { processTable } from "../util/processes.js";
 import { AGENT_CODENAMES, type BridgeAgentKind, type BridgeDeliveryPayload, type BridgeNamedBy } from "./bridge.js";
 
 const runExec = promisify(execFile);
@@ -106,12 +107,7 @@ async function discoverHostSession(): Promise<void> {
 
   // 1. Walk ancestor PIDs to find a Claude Code session file (supports live /rename updates).
   try {
-    const { stdout } = await runExec("ps", ["-axo", "pid=,ppid=,comm="], { timeout: 1500, maxBuffer: 4 * 1024 * 1024 });
-    const table = new Map<number, { ppid: number; comm: string }>();
-    for (const line of stdout.split("\n")) {
-      const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-      if (m) table.set(Number(m[1]), { ppid: Number(m[2]), comm: m[3].trim() });
-    }
+    const table = await processTable(1500);
     let pid = process.ppid;
     for (let i = 0; i < 32 && pid > 1; i++) {
       const candidate = path.join(sessionDir, `${pid}.json`);

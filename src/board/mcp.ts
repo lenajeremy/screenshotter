@@ -9,6 +9,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { outputRoot, resolveUserPath, slug } from "../util/files.js";
+import { fromFileRef } from "../util/platform.js";
 import {
   applyOps,
   expandOps,
@@ -1880,7 +1881,7 @@ export function registerBoardTools(server: McpServer) {
         let reference: { data: string; mimeType: string } | undefined;
         if (a.reference) {
           const refPath = b.nodes[a.reference]?.src ?? resolveUserPath(a.reference);
-          const cleanPath = refPath.replace(/^file:\/\//, "");
+          const cleanPath = fromFileRef(refPath);
           if (!existsSync(cleanPath)) throw new Error(`Reference image not found: ${a.reference}`);
           const ext = path.extname(cleanPath).toLowerCase();
           const mimeType = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : "image/png";

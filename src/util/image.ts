@@ -2,7 +2,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { run } from "./exec.js";
+import { convertImage, measureImage } from "./imageops.js";
 
 export interface ImageSize {
   width: number;
@@ -11,7 +11,7 @@ export interface ImageSize {
 
 const sizeCache = new Map<string, ImageSize>();
 
-/** Read PNG/JPEG/WebP dimensions straight from the file header (first 64 KB), falling back to `sips`. */
+/** Read PNG/JPEG/WebP/GIF/BMP dimensions straight from the file header (first 64 KB), else decode it. */
 export async function imageSize(file: string): Promise<ImageSize> {
   const st = statSync(file);
   const key = `${file}|${st.mtimeMs}|${st.size}`;
@@ -67,11 +67,15 @@ export async function imageSize(file: string): Promise<ImageSize> {
       return remember({ width: header.readUInt16LE(26) & 0x3fff, height: header.readUInt16LE(28) & 0x3fff });
     }
   }
-  const { stdout } = await run("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file]);
-  const width = Number(/pixelWidth:\s*(\d+)/.exec(stdout)?.[1]);
-  const height = Number(/pixelHeight:\s*(\d+)/.exec(stdout)?.[1]);
-  if (!width || !height) throw new Error(`Could not read image size of ${file}`);
-  return remember({ width, height });
+  // GIF: logical screen size, little-endian, right after the signature.
+  if (header.length >= 10 && /^GIF8[79]a$/.test(header.toString("ascii", 0, 6))) {
+    return remember({ width: header.readUInt16LE(6), height: header.readUInt16LE(8) });
+  }
+  // BMP: BITMAPINFOHEADER's width and height (a negative height is drawn top-down).
+  if (header.length >= 26 && header.toString("ascii", 0, 2) === "BM" && header.readUInt32LE(14) >= 40) {
+    return remember({ width: Math.abs(header.readInt32LE(18)), height: Math.abs(header.readInt32LE(22)) });
+  }
+  return remember(await measureImage(file));
 }
 
 /**
@@ -82,7 +86,7 @@ export async function previewBase64(file: string, maxEdge = 1000): Promise<strin
   const dir = await mkdtemp(path.join(tmpdir(), "screenshotter-preview-"));
   const out = path.join(dir, "preview.jpg");
   try {
-    await run("sips", ["-s", "format", "jpeg", "-s", "formatOptions", "80", "-Z", String(maxEdge), file, "--out", out]);
+    await convertImage(file, out, { format: "jpeg", quality: 80, maxEdge });
     return (await readFile(out)).toString("base64");
   } finally {
     await rm(dir, { recursive: true, force: true });

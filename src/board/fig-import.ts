@@ -6,6 +6,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { libraryFolder } from "../util/files.js";
+import { THIS_COMPUTER } from "../util/platform.js";
 import { freeSpot, htmlToNodes, newId, type BoardFont, type Op } from "./core.js";
 import { changeBoard, createBoard, getBoard } from "./store.js";
 import { forLatin, saveAsset } from "./web-import.js";
@@ -79,7 +80,7 @@ async function googleFonts(d: FigDoc, used: Map<string, Set<string>>, warnings: 
     const covered = new Set(synthesized.map((f) => f.family.toLowerCase()));
     const stillMissing = missing.filter((f) => !covered.has(f.toLowerCase()));
     if (stillMissing.length) {
-      warnings.add(`${stillMissing.join(", ")} ${stillMissing.length === 1 ? "isn't" : "aren't"} on Google Fonts: ${stillMissing.length === 1 ? "it shows" : "they show"} right where ${stillMissing.length === 1 ? "it's" : "they're"} installed on this Mac.`);
+      warnings.add(`${stillMissing.join(", ")} ${stillMissing.length === 1 ? "isn't" : "aren't"} on Google Fonts: ${stillMissing.length === 1 ? "it shows" : "they show"} right where ${stillMissing.length === 1 ? "it's" : "they're"} installed on ${THIS_COMPUTER}.`);
     }
   }
   return out;

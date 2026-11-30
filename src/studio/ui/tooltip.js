@@ -17,7 +17,7 @@ export function parseTipText(raw, explicitKbd) {
   const s = String(raw ?? "").trim();
   if (!s) return { text: "", keys: [] };
   if (explicitKbd) return { text: s, keys: splitKeys(explicitKbd) };
-  const m = /^(.*?)\s+\(([^()]{1,20})\)$/.exec(s);
+  const m = /^(.*?)\s+\(([^()]{1,24})\)$/.exec(s);
   if (!m) return { text: s, keys: [] };
   const body = m[1].trim();
   const cand = m[2].trim();
@@ -29,7 +29,8 @@ function looksLikeShortcut(cand) {
   if (NAMED_KEY.test(cand)) return true;
   if (/^[A-Z0-9\[\]\\\/+\-=,.⏎↵⌫⇥⎋]$/.test(cand)) return true;
   if (/^[⌘⌥⇧⌃]+([A-Za-z0-9\[\]\\\/+\-=,.⏎↵⌫⇥⎋|]|Enter|Esc|Tab|Space)$/i.test(cand)) return true;
-  if (/^(Ctrl|Alt|Shift|Cmd)\+([A-Za-z0-9\[\]\\\/+\-=,.]|Enter|Esc|Tab|Space)$/i.test(cand)) return true;
+  // Windows' way, one modifier or several: Ctrl+Z, Ctrl+Shift+O, Ctrl+Alt+M, Ctrl+Plus, Ctrl+Enter.
+  if (/^((Ctrl|Alt|Shift|Cmd)\+)+([A-Za-z0-9\[\]\\\/+\-=,.]|Enter|Esc|Tab|Space|Plus|Minus|Backspace|Delete)$/i.test(cand)) return true;
   return false;
 }
 

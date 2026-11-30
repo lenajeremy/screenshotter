@@ -6,6 +6,7 @@ import { Icon } from "./icons.js";
 import { openMenu } from "./menu.js";
 import { S, api, fail, fileUrl, sameList, set, toast, useStore, confirmDialog, when } from "./store.js";
 import { newBoard, openBoard } from "./board-state.js";
+import { FILE_MANAGER, THIS_COMPUTER } from "./platform.js";
 
 export async function refreshBoards() {
   const boards = await api("/api/boards").catch(() => null);
@@ -54,13 +55,13 @@ function BoardCard({ b, renaming, onRename }) {
   const [loaded, setLoaded] = useState(false);
   const [tall, setTall] = useState(false);
   // A board whose file can't be read: it can be shown in Finder (to recover it) or deleted, not opened.
-  const open = () => (b.damaged ? toast({ kind: "err", title: "This board can't be read", text: "Its file is damaged. Show it in Finder to recover it from a backup, or delete it.", timeout: 9000 }) : openBoard(b.id));
+  const open = () => (b.damaged ? toast({ kind: "err", title: "This board can't be read", text: `Its file is damaged. Show it in ${FILE_MANAGER} to recover it from a backup, or delete it.`, timeout: 9000 }) : openBoard(b.id));
   const more = (e) => {
     e.stopPropagation();
     const r = e.currentTarget.getBoundingClientRect();
     if (b.damaged)
       return openMenu(r.left, r.bottom + 4, [
-        { label: "Show in Finder", icon: "folder", run: () => api("/api/reveal", { path: b.file }).catch((err) => fail(err, "Couldn't show it")) },
+        { label: `Show in ${FILE_MANAGER}`, icon: "folder", run: () => api("/api/reveal", { path: b.file }).catch((err) => fail(err, "Couldn't show it")) },
         "-",
         { label: "Delete", icon: "trash", danger: true, run: () => removeBoard(b) },
       ]);
@@ -89,7 +90,7 @@ function BoardCard({ b, renaming, onRename }) {
         }} />` : html`<span class="bd-thumb-empty"><${Icon} n=${b.damaged ? "alert" : scratch ? "pen" : "frame"} s=${22} />${scratch && html`<small>Try things out here, a page each</small>`}</span>`}
       ${scratch && html`<span class="sp-badge scratch">Scratchpad</span>`}
       ${b.damaged && html`<span class="sp-badge damaged">Can't be read</span>`}
-      ${b.away && html`<span class="sp-badge online" title="Online, not on this Mac yet: opening it brings it here">Online</span>`}
+      ${b.away && html`<span class="sp-badge online" title=${`Online, not on ${THIS_COMPUTER} yet: opening it brings it here`}>Online</span>`}
       ${b.working.length > 0 && html`<span class="sp-badge"><i></i>Agent at work</span>`}
     </div>
     <div class="sp-info">

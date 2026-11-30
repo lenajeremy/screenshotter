@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { run } from "../util/exec.js";
+import { convertImage } from "../util/imageops.js";
 import path from "node:path";
 import { cacheDir, resolveUserPath } from "../util/files.js";
 import { unsplashKey } from "../util/keys.js";
@@ -342,7 +342,7 @@ export async function resolvePhoto(ref: string, canvas: { width: number; height:
   // HEIC (an iPhone photo, a Mac wallpaper): as a JPEG the renderer can draw.
   if (/\.hei[cf]$/i.test(file)) {
     const out = path.join(cacheDir("heic"), `${hash(file)}.jpg`);
-    if (!existsSync(out)) await run("sips", ["-s", "format", "jpeg", file, "--out", out]);
+    if (!existsSync(out)) await convertImage(file, out, { format: "jpeg", quality: 90 });
     return { path: out };
   }
   return { path: file };
