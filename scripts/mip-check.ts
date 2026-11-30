@@ -66,9 +66,17 @@ try {
     const un = el(ids.unsized) as HTMLImageElement, cr = el(ids.cropped) as HTMLImageElement;
     return { unsizedW: w(un.src), unsizedNatural: [un.naturalWidth, un.naturalHeight], unsizedBox: [un.offsetWidth, un.offsetHeight], croppedW: w(cr.src), croppedFull: !/[?&]w=/.test(cr.src), zoomedW: w(el(ids.zoomed).style.backgroundImage), zoomedFull: !/[?&]w=/.test(el(ids.zoomed).style.backgroundImage), autoW: w(el(ids.auto).style.backgroundImage) };
   }, { unsized: id("Unsized"), cropped: id("Cropped"), zoomed: id("Zoomed"), auto: id("Auto") });
-  // Fit shows the 1200px artboard at about 0.6: wait for the copies to settle.
-  await page.waitForTimeout(2500);
+  // Fit shows the 1200px artboard at about 0.6: wait for the copies to settle. Making a 2048 px copy
+  // of a 4000 px picture takes a moment (longer where the engine's browser makes them, as on
+  // Windows), so it's waited for, up to 15 s, rather than measured at a fixed time.
+  const z0 = await page.evaluate(async () => (await import("/ui/board-state.js" as string)).B.view.z);
   let s = await state();
+  for (let t = 0; t < 15_000; t += 250) {
+    await page.waitForTimeout(250);
+    s = await state();
+    const settled = (s.croppedFull || s.croppedW >= Math.min(2048, 1600 * z0 * 2)) && (s.zoomedFull || s.zoomedW >= Math.min(2048, 900 * z0 * 2));
+    if (t >= 2250 && settled) break;
+  }
   check(s.unsizedW === 0 && s.unsizedBox[0] === 3000 && s.unsizedBox[1] === 2000, `a picture sized by its file keeps the file's size (${s.unsizedBox.join("×")}, no smaller copy)`);
   check(s.autoW === 0, "a background sized auto keeps its own file too");
   // Cropped: a 400px box showing a 4000×1000 picture by cover draws it 1600px wide; at this zoom and 2x, that many screen pixels.
@@ -79,8 +87,11 @@ try {
   check(s.zoomedFull || s.zoomedW >= Math.min(2048, needBg), `a background drawn at 300% gets a copy as large as it's drawn (${s.zoomedW || "full"} px for ${Math.round(needBg)} needed)`);
   // Zoomed in to 400%: the full files.
   await page.evaluate(async () => (await import("/ui/board-canvas.js" as string)).zoomTo(4, { x: 300, y: 300 }));
-  await page.waitForTimeout(3000);
-  s = await state();
+  for (let t = 0; t < 15_000; t += 250) {
+    await page.waitForTimeout(250);
+    s = await state();
+    if (t >= 2750 && s.croppedFull && s.zoomedFull) break;
+  }
   check(s.croppedFull && s.zoomedFull, `zoomed in to 400%, both show their full files (${s.croppedW || "full"}, ${s.zoomedW || "full"})`);
   // A frame moved by 200px: the layer inside it is measured where it is now.
   const moved = await page.evaluate(async ({ box, inner }) => {
