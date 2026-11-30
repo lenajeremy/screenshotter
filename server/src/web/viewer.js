@@ -9,13 +9,15 @@
  *   - Inspect (layer selection, Layout/Appearance/Fill/CSS, Copy HTML/CSS) when owner enabled
  *   - Export (PNG 2× / SVG) when owner enabled
  */
-import { applyBoardHead, applyBoardOps, exportNodeElement, formatNodeCss, formatNodeHtml, patchNodeElement, pxNum, renderNodeTree } from "./render.js";
+import { applyBoardHead, applyBoardOps, exportNodeElement, faceOf, formatNodeCss, formatNodeHtml, patchNodeElement, pxNum, renderNodeTree } from "./render.js";
 
 const root = document.getElementById("app");
 const boot = window.__GLASSINE__ || {};
 const BOARD_ID = boot.boardId || location.pathname.split("/").filter(Boolean).pop();
 
 const state = {
+  /** Layers opened in the Layers list (artboards start folded, as in the app). */
+  openLayers: new Set(),
   loading: true,
   error: "",
   meta: null,
@@ -73,6 +75,7 @@ const ico = (path, s = 14) => {
 };
 
 const ICONS = {
+  chevron: `<path d="M9 6l6 6-6 6"/>`,
   back: `<path d="m15 18-6-6 6-6"/>`,
   sidebar: `<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>`,
   check: `<path d="M20 6 9 17l-5-5"/>`,
@@ -110,10 +113,9 @@ function ago(iso) {
 }
 
 function avatarEl(user, cls = "gl-av") {
-  if (user?.authorKind === "agent") return h("span", { class: `${cls} agent` }, ico(ICONS.spark, 10));
   if (user?.image) return h("img", { class: cls, src: user.image, alt: user.name || "" });
-  const init = (user?.name || user?.email || "?").trim().charAt(0).toUpperCase();
-  return h("span", { class: cls }, init);
+  const f = faceOf(user);
+  return h("span", { class: `${cls} face`, title: user?.name || "", style: { background: f.tint } }, f.emoji);
 }
 
 const currentPage = () => state.doc?.pages?.find((p) => p.id === state.pageId) ?? state.doc?.pages?.[0] ?? null;
@@ -173,7 +175,7 @@ function fitCanvas() {
   const sh = Math.max(200, stageEl.clientHeight - pad * 2);
   const bw = Math.max(1, maxX - minX);
   const bh = Math.max(1, maxY - minY);
-  const z = Math.min(1, Math.max(0.12, Math.min(sw / bw, sh / bh)));
+  const z = Math.min(1, Math.max(0.02, Math.min(sw / bw, sh / bh)));
   state.view = {
     z,
     x: (stageEl.clientWidth - bw * z) / 2 - minX * z,
@@ -208,12 +210,32 @@ function applyTransform() {
   worldEl.style.transform = `translate(${state.view.x}px, ${state.view.y}px) scale(${state.view.z})`;
   const zoomBtn = document.getElementById("vw-zoom-btn");
   if (zoomBtn) zoomBtn.textContent = `${Math.round(state.view.z * 100)}% ▾`;
-  // Scale artboard labels inversely so they stay crisp 12px at any zoom.
-  for (const lbl of worldEl.querySelectorAll(".vw-artboard-lbl")) {
-    lbl.style.transform = `scale(${1 / Math.max(0.2, state.view.z)})`;
-  }
+  const rects = [...artboardDom.keys()].map((id) => ({ id, ...artboardRect(id) }));
+  for (const lbl of worldEl.querySelectorAll(".vw-artboard-lbl")) fitLabel(lbl, lbl.parentElement, rects);
   syncLodVisibility();
   renderOverlay();
+}
+
+/**
+ * An artboard's name, as the app shows it: the same size at any zoom, cut with an ellipsis at the
+ * artboard's width, and left out when the artboard is too small on screen for it.
+ */
+function fitLabel(lbl, wrap, rects) {
+  const z = state.view.z || 1;
+  const w = Number(lbl.dataset.w) || wrap?.querySelector(".vw-artboard-box")?.offsetWidth || 0;
+  const room = w * z;
+  // Space above it on screen: an artboard close above (rows packed tight when zoomed far out) leaves none.
+  let above = Infinity;
+  const me = rects?.find((r) => r.id === wrap?.dataset.ab);
+  if (me) {
+    for (const r of rects) {
+      if (r.id === me.id || r.x >= me.x + me.w || r.x + r.w <= me.x || r.y + r.h > me.y) continue;
+      above = Math.min(above, (me.y - (r.y + r.h)) * z);
+    }
+  }
+  lbl.style.transform = `scale(${1 / z})`;
+  lbl.style.maxWidth = `${Math.max(0, room)}px`;
+  lbl.style.display = room < 28 || above < 20 ? "none" : "";
 }
 
 function syncLodVisibility() {
@@ -238,9 +260,11 @@ function createArtboardWrap(abId) {
 
   const wrap = h("div", {
     class: `vw-artboard-wrap ${state.selId && rootOf(state.selId) === abId ? "sel" : ""}`,
+    "data-ab": abId,
     style: { left: `${x}px`, top: `${y}px` },
   });
-  const lbl = h("div", { class: "vw-artboard-lbl", style: { transform: `scale(${1 / Math.max(0.2, state.view.z)})` } }, ab.name || "Artboard");
+  const lbl = h("div", { class: "vw-artboard-lbl", "data-w": w || "" }, ab.name || "Artboard");
+  fitLabel(lbl, wrap);
   const box = h("div", { class: "vw-artboard-box", style: { ...(w ? { width: `${w}px` } : {}), ...(ht ? { height: `${ht}px` } : {}) } });
 
   const tree = renderNodeTree(state.doc.nodes, abId, BOARD_ID, true);
@@ -664,7 +688,7 @@ function renderLeftPanel() {
         h("button", { class: "gl-icon-btn", title: "Hide sidebar", onClick: () => { state.leftOpen = false; renderLeftPanel(); renderReopenLeft(); } }, ico(ICONS.sidebar, 14)),
       ),
       h("div", { class: "vw-sub" },
-        h("span", {}, state.meta.teamName || state.meta.ownerName || "Glassine"),
+        h("span", {}, state.meta.teamName || (state.meta.viewer && state.meta.viewer.id === state.meta.ownerId ? "My boards" : state.meta.ownerName ? `${state.meta.ownerName}’s board` : "Glassine")),
         canSwitchVersions && h("span", {}, "·"),
         canSwitchVersions && h("button", {
           class: "vw-ver-btn",
@@ -712,14 +736,19 @@ function renderLeftPanel() {
   // Layers tree
   const layersSec = h("div", { class: "vw-sec grow" }, h("span", { class: "vw-sec-lbl" }, "Layers"));
   const page = currentPage();
+  // What's selected has its parents opened, so it shows.
+  for (let p = state.doc.nodes?.[state.selId]?.parent; p; p = state.doc.nodes?.[p]?.parent) state.openLayers.add(p);
   const walk = (id, depth) => {
     const n = state.doc.nodes?.[id];
     if (!n || n.hidden) return;
-    const glyph = depth === 0 ? "#" : n.type === "text" ? "T" : n.type === "image" ? "▣" : n.type === "svg" ? "◇" : "▤";
+    const kids = Array.isArray(n.children) ? n.children.filter((c) => state.doc.nodes?.[c] && !state.doc.nodes[c].hidden) : [];
+    const open = state.openLayers.has(id);
+    const glyph = depth === 0 ? "#" : n.type === "text" ? "T" : n.type === "image" ? "▣" : n.type === "svg" || n.type === "vector" ? "◇" : "▤";
     layersSec.appendChild(
-      h("button", {
-        class: `vw-layer-row ${state.selId === id ? "on" : ""}`,
-        style: { paddingLeft: `${8 + Math.min(depth, 5) * 14}px` },
+      h("div", {
+        class: `vw-layer-row ${depth === 0 ? "root" : ""} ${state.selId === id ? "on" : ""}`,
+        style: { paddingLeft: `${4 + depth * 12}px` },
+        role: "button",
         onClick: () => {
           if (!access().canInspect) return;
           state.selId = id;
@@ -728,9 +757,15 @@ function renderLeftPanel() {
           renderRightPanel();
           renderOverlay();
         },
-      }, h("span", { class: "k" }, glyph), h("span", { class: "nm" }, n.name || n.type)),
+      },
+        kids.length
+          ? h("button", { class: `tw ${open ? "open" : ""}`, title: open ? "Close" : "Open", onClick: (e) => { e.stopPropagation(); open ? state.openLayers.delete(id) : state.openLayers.add(id); renderLeftPanel(); } }, ico(ICONS.chevron, 10))
+          : h("span", { class: "tw" }),
+        h("span", { class: "k" }, glyph),
+        h("span", { class: "nm" }, n.name || n.type),
+      ),
     );
-    if (depth < 4 && Array.isArray(n.children)) for (const c of n.children) walk(c, depth + 1);
+    if (open) for (const c of kids) walk(c, depth + 1);
   };
   for (const abId of page?.children ?? []) walk(abId, 0);
   host.appendChild(layersSec);
@@ -742,6 +777,22 @@ function renderReopenLeft() {
   el.style.display = state.leftOpen ? "none" : "flex";
 }
 
+/** With no right panel (a view-only link), the way in still shows: Sign in, or Open app. */
+function renderCorner(show) {
+  let el = document.getElementById("vw-corner");
+  if (!show) return void el?.remove();
+  if (!el) {
+    el = h("div", { id: "vw-corner", class: "vw-corner" });
+    document.querySelector(".vw")?.appendChild(el);
+  }
+  el.textContent = "";
+  el.appendChild(
+    state.meta.viewer
+      ? h("a", { class: "gl-btn primary sm", href: `glassine://board/${encodeURIComponent(BOARD_ID)}` }, "Open app", ico(ICONS.out, 10))
+      : h("a", { class: "gl-btn primary sm", href: `/signin?next=${encodeURIComponent(location.pathname)}` }, "Sign in"),
+  );
+}
+
 function renderRightPanel() {
   const host = document.getElementById("vw-right");
   if (!host || !state.doc) return;
@@ -749,8 +800,10 @@ function renderRightPanel() {
   // Hide right panel cleanly on pure view-only Free links (zero clutter!).
   if (!a.canInspect && !a.canComment && !state.threads.length) {
     host.style.display = "none";
+    renderCorner(true);
     return;
   }
+  renderCorner(false);
   host.style.display = "flex";
   host.textContent = "";
 
@@ -1156,7 +1209,7 @@ function wireStageInteractions() {
     const my = e.clientY - sr.top;
     if (e.ctrlKey || e.metaKey) {
       const factor = Math.exp(-e.deltaY * 0.004);
-      const nz = Math.min(6, Math.max(0.08, state.view.z * factor));
+      const nz = Math.min(6, Math.max(0.02, state.view.z * factor));
       const wx = (mx - state.view.x) / state.view.z;
       const wy = (my - state.view.y) / state.view.z;
       state.view = { z: nz, x: mx - wx * nz, y: my - wy * nz };
@@ -1575,9 +1628,6 @@ async function init() {
     const a = access();
     state.tool = a.canInspect ? "inspect" : "hand";
     state.rightTab = a.canInspect ? "inspect" : "comments";
-    if (a.canInspect && !isMobile() && state.doc?.pages?.[0]?.children?.[0]) {
-      state.selId = state.doc.pages[0].children[0];
-    }
 
     // Load comments, people, and published versions in parallel (only what viewer has permission for).
     const tasks = [];

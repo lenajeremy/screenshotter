@@ -553,3 +553,45 @@ export async function exportNodeElement(domEl, name, format = "png") {
     URL.revokeObjectURL(svgUrl);
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Faces without photos, as the Mac app draws them (src/studio/ui/avatars.js): an animal on a soft
+// colour for a person, an emblem for a team, the same one every time for the same person or team.
+const ANIMALS = ["🦊", "🐼", "🐨", "🦁", "🐯", "🐸", "🐵", "🦉", "🐙", "🦄", "🐳", "🐝", "🦋", "🐢", "🦜", "🐰", "🐻", "🐶", "🐱", "🐧", "🦦", "🦔", "🐬", "🦩"];
+const EMBLEMS = ["🌿", "🔥", "🌊", "⭐", "🍋", "🪐", "🌸", "⚡", "🍀", "🌙", "🎈", "🧩", "🏔️", "🌵", "🍊", "💎"];
+const TINTS = ["#ffd9a8", "#c9e4ff", "#d6f5c4", "#f6d0ee", "#fff0a6", "#d9d2ff", "#bff0e4", "#ffc9c2"];
+const faceHash = (text, seed = 7) => {
+  let h = seed >>> 0;
+  for (const c of String(text ?? "")) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0;
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x2c1b3c6d) >>> 0;
+  h ^= h >>> 12;
+  return h >>> 0;
+};
+export const faceOf = (user) => {
+  const key = user?.id ?? user?.email ?? user?.name ?? "someone";
+  return { emoji: ANIMALS[faceHash(key) % ANIMALS.length], tint: TINTS[faceHash(key, 99) % TINTS.length] };
+};
+export const emblemOf = (team) => {
+  const key = typeof team === "string" ? team : (team?.id ?? team?.name ?? "team");
+  return { emoji: EMBLEMS[faceHash(key) % EMBLEMS.length], tint: TINTS[faceHash(key, 99) % TINTS.length] };
+};
+
+/** When something was edited, worded as the Mac app words it. */
+export function when(iso) {
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return "";
+  const s = (Date.now() - t) / 1000;
+  const start = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((start(new Date()) - start(new Date(t))) / 86400000);
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (days === 0) {
+    const h = Math.round(s / 3600);
+    return `${h} hour${h === 1 ? "" : "s"} ago`;
+  }
+  if (days === 1) return "yesterday";
+  const d = new Date(t);
+  if (days < 7) return d.toLocaleDateString(undefined, { weekday: "long" });
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: d.getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+}

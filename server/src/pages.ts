@@ -30,13 +30,15 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 function appShell(title: string, mountId: string, script: string, bootData: Record<string, unknown> = {}): string {
   const safeJson = JSON.stringify(bootData).replace(/</g, "\\u003c");
   return `<!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
   <title>${esc(title)} · ${esc(APP_NAME)}</title>
   <link rel="icon" type="image/svg+xml" href="/web/icon.svg">
-  <meta name="theme-color" content="#1c1c1e">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#2c2c2c" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <link rel="stylesheet" href="/web/web.css">
 </head>
 <body class="gl-body">
@@ -47,25 +49,54 @@ function appShell(title: string, mountId: string, script: string, bootData: Reco
 </html>`;
 }
 
+/**
+ * The small pages (sign in, the Mac's sign-in, invitations, privacy, errors), laid out as the Mac
+ * app's sign-in screen (src/studio/ui/styles.css, .gate): a column on the left, the product on the
+ * right, the app's colours in light or dark as the system is.
+ */
 function page(title: string, body: string, script = ""): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} · ${esc(APP_NAME)}</title>
+<meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="/web/icon.svg">
 <style>
-:root{--bg:#f6f6f4;--card:#fff;--line:#e6e6e1;--ink:#1a1a1a;--dim:#6b6b66;--accent:#1a1a1a;--bad:#c62f2f;color-scheme:light dark}
-@media (prefers-color-scheme:dark){:root{--bg:#151515;--card:#1d1d1d;--line:#2d2d2d;--ink:#f1f1ef;--dim:#9a9a95;--accent:#f1f1ef;--bad:#ff6b6b}}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:24px 16px}
-main{width:100%;max-width:380px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:32px}
-.brand{font-weight:600;font-size:13px;letter-spacing:.02em;color:var(--dim);margin:0 0 20px}
-h1{font-size:21px;line-height:1.25;margin:0 0 8px;font-weight:600}p{margin:0 0 16px;color:var(--dim)}
-label{display:block;font-size:13px;font-weight:500;margin:0 0 6px}
-input{width:100%;font:inherit;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;outline:none}
-input:focus{border-color:var(--dim)}.code{font:600 24px/1 ui-monospace,Menlo,monospace;letter-spacing:.25em;text-align:center}
-button,.button{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:12px;font:inherit;font-weight:500;padding:10px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:var(--card);cursor:pointer;text-decoration:none}
-button.quiet,.button.quiet{background:transparent;color:var(--ink);border-color:var(--line)}button:disabled{opacity:.5;cursor:default}
-.or{display:flex;align-items:center;gap:12px;color:var(--dim);font-size:13px;margin:18px 0 6px}.or:before,.or:after{content:"";flex:1;height:1px;background:var(--line)}
-.err{color:var(--bad);font-size:13px;margin:10px 0 0;min-height:1em}.big{font:600 28px/1 ui-monospace,Menlo,monospace;letter-spacing:.12em;margin:8px 0 20px;color:var(--ink)}
-.done{text-align:center}.small{font-size:13px}
-</style></head><body><main><p class="brand">${esc(APP_NAME)}</p>${body}</main>${script ? `<script>${script}</script>` : ""}</body></html>`;
+:root{--win:#1e1e1e;--panel:#2c2c2c;--panel-3:#383838;--line:rgba(255,255,255,.08);--line-2:rgba(255,255,255,.13);--text:#f5f5f5;--text-2:#cfcfcf;--text-3:#b4b4b4;--text-4:#ababab;--text-off:#6e6e6e;--lime:#d7ff3f;--lime-ink:#16190a;--focus:rgb(215 255 63 / .75);--accent-rgb:215 255 63;--danger:#ff9a9a;--show:#161616;--show-rgb:22 22 22;--shade:1;color-scheme:dark}
+@media (prefers-color-scheme:light){:root{--win:#efeff1;--panel:#fff;--panel-3:#eaeaee;--line:rgba(0,0,0,.07);--line-2:rgba(0,0,0,.11);--text:#18181b;--text-2:#3f3f46;--text-3:#52525b;--text-4:#5f5f69;--text-off:#a1a1aa;--lime:#d2ff4d;--lime-ink:#0d1100;--focus:#4d7c0f;--accent-rgb:63 98 18;--danger:#c81e1e;--show:#e6e6e9;--show-rgb:230 230 233;--shade:.3;color-scheme:light}}
+*{box-sizing:border-box}[hidden]{display:none!important}html,body{margin:0;height:100%}
+body{background:var(--win);color:var(--text);font:12.5px/1.45 -apple-system,"SF Pro Text",Inter,system-ui,sans-serif;letter-spacing:-.003em;-webkit-font-smoothing:antialiased}
+.gate{min-height:100%;display:grid;grid-template-columns:minmax(420px,560px) minmax(0,1fr)}
+.gate-form{display:grid;place-items:center;padding:56px 40px}
+main{width:min(360px,100%);display:flex;flex-direction:column}
+.mark{width:48px;height:48px;margin-bottom:20px;border-radius:13px;background:url(/web/icon.svg) center/cover;box-shadow:0 0 0 1px var(--line-2)}
+h1{margin:0 0 8px;font:600 26px/1.2 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:-.025em}
+p{margin:0 0 26px;font-size:14.5px;line-height:1.5;color:var(--text-3)}
+p b{color:var(--text);font-weight:560}
+form{display:flex;flex-direction:column;margin:0}
+label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+input{width:100%;height:42px;padding:0 13px;border:0;border-radius:10px;outline:none;background:var(--panel);color:var(--text);font:14px -apple-system,"SF Pro Text",Inter,system-ui,sans-serif;box-shadow:inset 0 0 0 1px var(--line-2);transition:box-shadow .14s}
+input::placeholder{color:var(--text-off)}
+input:focus{box-shadow:inset 0 0 0 1px var(--focus),0 0 0 3px rgb(var(--accent-rgb) / .16)}
+input.code{height:56px;text-align:center;font:600 24px ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.3em}
+button,.button{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;height:42px;margin-top:14px;padding:0 12px;border:0;border-radius:10px;background:var(--lime);color:var(--lime-ink);font:650 14px -apple-system,"SF Pro Text",Inter,system-ui,sans-serif;cursor:pointer;text-decoration:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 0 rgba(0,0,0,.08);transition:filter .12s,transform .08s}
+button:hover,.button:hover{filter:brightness(1.04)}button:active{transform:scale(.985)}
+button:disabled{background:var(--panel-3);color:var(--text-off);box-shadow:none;filter:none;cursor:default}
+button.quiet,.button.quiet{background:transparent;color:var(--text-2);font-weight:500;box-shadow:inset 0 0 0 1px var(--line-2)}
+button.quiet:hover,.button.quiet:hover{background:rgb(128 128 128 / .08);filter:none}
+#google{margin-top:0;background:#fff;color:#18181b;font-weight:600;box-shadow:inset 0 -1px 0 rgba(0,0,0,.1),0 0 0 1px var(--line)}
+#google:hover{background:#f1f1f2}
+.or{display:flex;align-items:center;gap:12px;margin:14px 0;color:var(--text-4);font-size:12px}
+.or:before,.or:after{content:"";flex:1;height:1px;background:var(--line-2)}
+.fine{margin:22px 0 0;font-size:12px;line-height:1.5;color:var(--text-4)}
+.fine a{color:var(--text-2);text-decoration:underline;text-underline-offset:2px}
+.err{margin:10px 0 0;min-height:1em;font-size:12.5px;line-height:1.45;color:var(--danger)}
+.big{margin:4px 0 12px;font:600 30px/1 ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.14em;color:var(--text)}
+.small{font-size:12.5px}
+.show{position:relative;overflow:hidden;background:var(--show);box-shadow:inset 1px 0 0 var(--line)}
+.show img{position:absolute;left:9%;top:13%;width:max(980px,118%);border-radius:12px;opacity:.72;box-shadow:0 0 0 1px var(--line-2),0 40px 100px rgb(0 0 0 / calc(.5 * var(--shade)))}
+.show:after{content:"";position:absolute;inset:0 0 0 1px;background:linear-gradient(90deg,var(--show) 0%,rgb(var(--show-rgb) / 0) 26%),linear-gradient(0deg,var(--show) 0%,rgb(var(--show-rgb) / 0) 38%),linear-gradient(180deg,var(--show) 5%,rgb(var(--show-rgb) / 0) 28%),linear-gradient(270deg,var(--show) 0%,rgb(var(--show-rgb) / 0) 26%)}
+@media (max-width:900px){.gate{grid-template-columns:minmax(0,1fr)}.show{display:none}.gate-form{padding:48px 24px}}
+</style></head><body><div class="gate"><section class="gate-form"><main><a class="mark" href="/" aria-label="${esc(APP_NAME)}"></a>${body}</main></section>
+<section class="show" aria-hidden="true"><picture><source media="(prefers-color-scheme: light)" srcset="/assets/glassine/hero-light-1440.webp"><img src="/assets/glassine/hero-1440.webp" alt=""></picture></section></div>${script ? `<script>${script}</script>` : ""}</body></html>`;
 }
 
 const api = `async function api(path, body) {
@@ -160,18 +191,22 @@ export function pageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
     return c.html(
       page(
         "Sign in",
-        `<h1 id="title">Sign in</h1><p id="lead">We'll email you a code: no password.</p>
-${google}<form id="email-form"><label for="email">Email</label><input id="email" type="email" autocomplete="email" required autofocus placeholder="you@company.com"><button id="send">Email me a code</button></form>
+        `<h1 id="title">Welcome to ${esc(APP_NAME)}</h1><p id="lead">Your team and your agents, designing on the same canvas.</p>
+${google}<form id="email-form"><label for="email">Email</label><input id="email" type="email" autocomplete="email" required autofocus placeholder="you@company.com"><button id="send">Continue with email</button></form>
+<p class="fine" id="fine">We'll email you a six-digit code. By continuing you agree to the <a href="/privacy">Privacy Policy</a>.</p>
 <form id="code-form" hidden><label for="code">Code</label><input id="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required><button id="verify">Sign in</button><button class="quiet" type="button" id="again">Use another email</button></form>
 <p class="err" id="err" role="alert"></p>`,
         `${api}
 const next = ${JSON.stringify(next)}, $ = (id) => document.getElementById(id), err = (e) => ($("err").textContent = e ? e.message || e : "");
 let email = "";
+// As in the app: ready once there's an email to send to.
+const ready = () => ($("send").disabled = !/\\S+@\\S+\\.\\S+/.test($("email").value));
+$("email").oninput = ready; ready();
 $("email-form").onsubmit = async (e) => { e.preventDefault(); err(); $("send").disabled = true;
   try { email = $("email").value.trim(); await api("/email-otp/send-verification-otp", { email, type: "sign-in" });
-    $("email-form").hidden = true; $("code-form").hidden = false; ${config.google ? `$("google").hidden = true; document.querySelector(".or").hidden = true;` : ""}
+    $("email-form").hidden = true; $("fine").hidden = true; $("code-form").hidden = false; ${config.google ? `$("google").hidden = true; document.querySelector(".or").hidden = true;` : ""}
     $("title").textContent = "Check your email"; $("lead").textContent = "Type the 6-digit code we sent to " + email + "."; $("code").focus();
-  } catch (x) { err(x); } finally { $("send").disabled = false; } };
+  } catch (x) { err(x); } finally { ready(); } };
 $("code-form").onsubmit = async (e) => { e.preventDefault(); err(); $("verify").disabled = true;
   try { await api("/sign-in/email-otp", { email, otp: $("code").value.replace(/\\D/g, "") }); location.replace(next); }
   catch (x) { err(x); $("verify").disabled = false; } };
