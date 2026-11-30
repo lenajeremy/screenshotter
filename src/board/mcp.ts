@@ -98,11 +98,17 @@ type Content = CallToolResult["content"];
 const text = (value: unknown): Content[number] => ({ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) });
 
 async function guard(fn: () => Promise<Content>): Promise<CallToolResult> {
+  let out: CallToolResult;
   try {
-    return { content: await fn() };
+    out = { content: await fn() };
   } catch (e) {
-    return { isError: true, content: [text(e instanceof Error ? e.message : String(e))] };
+    out = { isError: true, content: [text(e instanceof Error ? e.message : String(e))] };
   }
+  // Comments the person sent while the agent was busy (or that couldn't wake it): with whatever it
+  // asked for, so it sees them on its next step without having to go and look.
+  const queued = drainQueuedBridgeComments();
+  if (queued.length) out.content.push(text(`New from the person in Glassine, sent to you while you worked:\n\n${queued.map((q) => q.prompt).join("\n\n---\n\n")}`));
+  return out;
 }
 
 export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's built): a board is a design made of real HTML and CSS, on pages of artboards, that the person watches you build live in the Studio and can edit after you. Use it to show a screen, a flow or a component before writing the code.

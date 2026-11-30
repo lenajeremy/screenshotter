@@ -821,7 +821,7 @@ function DeliveryLine({ t, m, k }) {
     const via = d.via === "channel" ? "live channel" : d.via === "wait" ? "live bridge" : d.via === "cli" ? "local CLI" : "bridge";
     return html`<p class="bd-sent" title=${`Delivered to your local ${who} over ${via}`}>Sent to ${who}</p>`;
   }
-  if (d.status === "queued") return html`<p class="bd-sent" title="Queued on the live WebSocket bridge for this agent">Queued for ${who}</p>`;
+  if (d.status === "queued") return html`<p class="bd-sent" title=${`${who} gets this the next time it uses ${APP_NAME}. To have comments arrive right away, start Claude Code with Glassine as a channel.`}>Queued for ${who}: it gets this on its next ${APP_NAME} step</p>`;
   if (d.status === "sending" && !stale(d)) return html`<p class="bd-sent">Sending to ${who}…</p>`;
   const why = d.status === "sending" ? "it didn't finish sending" : d.error || "something went wrong";
   return html`<p class="bd-sent failed"><i></i>Couldn't reach ${who}: ${why}${again}</p>`;

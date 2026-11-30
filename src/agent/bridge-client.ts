@@ -5,12 +5,15 @@
  * coding agent's lifetime). Guarantees at most ONE WebSocket connection back to Glassine Studio
  * (`ws://127.0.0.1:<port>/agent-bridge`), keyed by `bridge:<process.pid>`.
  *
- * Wake-up strategies when Glassine pushes a comment over the WebSocket:
+ * Wake-up strategies when Glassine pushes a comment over the WebSocket, in order:
  *   1. If the agent is actively waiting inside `board_wait_comments`, resolve it immediately.
- *   2. If the host supports Claude Code Channels (`claude/channel`), emit
- *      `notifications/claude/channel` over stdio to wake the live Claude session instantly.
- *   3. Otherwise, hold the payload in an in-process pending queue so the next `board_*` call
- *      (or Studio's direct CLI fallback for Codex/Antigravity/opencode) delivers it cleanly.
+ *   2. If this Claude Code session was started with this server as a channel
+ *      (`claude --dangerously-load-development-channels server:<name>`), emit
+ *      `notifications/claude/channel` over stdio to wake it. Claude Code drops channel messages
+ *      from servers it wasn't started with, without a word, so this is only tried when the flag
+ *      is on the agent's command line (`channelFlagOn`).
+ *   3. Otherwise, hold the payload in an in-process queue: the agent's next Glassine tool call of
+ *      any kind returns it (mcp.ts `guard`), and Studio shows it as queued.
  */
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -228,6 +231,84 @@ export async function setBridgeAgentName(name: string, boardId?: string): Promis
   return effectiveAgentName();
 }
 
+/**
+ * Whether Claude Code was started with this server as a channel. Its command line is the only
+ * place that says so: `--dangerously-load-development-channels server:<name>` (or `--channels`),
+ * where <name> is what this server is called in the agent's MCP config.
+ */
+export function channelFlagOn(commandLine: string, ourNames: Set<string>): boolean {
+  const words = commandLine.split(/\s+/);
+  for (let i = 0; i < words.length; i++) {
+    if (words[i] !== "--channels" && words[i] !== "--dangerously-load-development-channels" && !/^--(dangerously-load-development-)?channels=/.test(words[i])) continue;
+    const values = words[i].includes("=") ? [words[i].slice(words[i].indexOf("=") + 1)] : [];
+    for (let j = i + 1; j < words.length && !words[j].startsWith("-"); j++) values.push(words[j]);
+    for (const v of values.flatMap((x) => x.split(","))) {
+      const m = /^server:(.+)$/.exec(v.replace(/^["']|["']$/g, ""));
+      if (m && ourNames.has(m[1].toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+/** What this server is called in Claude Code's MCP config (user, project and .mcp.json entries that run it). */
+function ourServerNames(): Set<string> {
+  const names = new Set(["screenshotter", "glassine"]);
+  const script = process.argv[1] ? path.resolve(process.argv[1]) : "";
+  const isUs = (name: string, entry: unknown) => {
+    const said = JSON.stringify(entry ?? "").toLowerCase();
+    return /screenshotter|glassine/.test(name.toLowerCase()) || (script && said.includes(script.toLowerCase())) || /glassine|screenshotter/.test(said);
+  };
+  const take = (servers: unknown) => {
+    if (servers && typeof servers === "object") for (const [name, entry] of Object.entries(servers)) if (isUs(name, entry)) names.add(name.toLowerCase());
+  };
+  const claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  for (const file of [path.join(os.homedir(), ".claude.json"), path.join(claudeHome, ".claude.json")]) {
+    try {
+      const cfg = JSON.parse(readFileSync(file, "utf8")) as { mcpServers?: unknown; projects?: Record<string, { mcpServers?: unknown }> };
+      take(cfg.mcpServers);
+      for (const [dir, project] of Object.entries(cfg.projects ?? {})) if (path.resolve(dir) === path.resolve(process.cwd())) take(project?.mcpServers);
+    } catch {}
+  }
+  try {
+    take((JSON.parse(readFileSync(path.join(process.cwd(), ".mcp.json"), "utf8")) as { mcpServers?: unknown }).mcpServers);
+  } catch {}
+  return names;
+}
+
+let channelCheck: Promise<void> | null = null;
+
+/** Look up the Claude Code process above this one and turn channel push on if it was started with us as a channel. */
+function checkChannel(): Promise<void> {
+  channelCheck ??= (async () => {
+    try {
+      const { stdout } = await runExec("ps", ["-axo", "pid=,ppid=,args="], { timeout: 2000, maxBuffer: 8 * 1024 * 1024 });
+      const table = new Map<number, { ppid: number; args: string }>();
+      for (const line of stdout.split("\n")) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+        if (m) table.set(Number(m[1]), { ppid: Number(m[2]), args: m[3] });
+      }
+      const names = ourServerNames();
+      let pid = process.ppid;
+      for (let i = 0; i < 32 && pid > 1; i++) {
+        const p = table.get(pid);
+        if (!p) break;
+        // The native binary (…/claude), or Node running the npm one (node …/claude, …/claude-code/cli.js).
+        const [exe = "", script = ""] = p.args.split(/\s+/);
+        const claudeName = /(^|\/)claude(\.exe)?$/i;
+        const isClaude = claudeName.test(exe) || (/(^|\/)node$/.test(exe) && claudeName.test(script)) || /@anthropic-ai\/claude-code|claude-code\/cli\.js/.test(p.args);
+        if (isClaude) {
+          const on = channelFlagOn(p.args, names);
+          if (process.env.GLASSINE_AGENT_CHANNEL_PUSH !== "0" && process.env.GLASSINE_AGENT_CHANNEL_PUSH !== "1") supportsChannelPush = on;
+          if (ws && ws.readyState === WebSocket.OPEN) sendHello();
+          return;
+        }
+        pid = p.ppid;
+      }
+    } catch {}
+  })();
+  return channelCheck;
+}
+
 /** Wire the MCP server instance & client identity once MCP initialization completes. */
 export function configureBridgeClient(opts: { server?: McpServer; clientName?: string; clientVersion?: string; forceChannelPush?: boolean }) {
   if (opts.server) mcpServer = opts.server;
@@ -235,7 +316,8 @@ export function configureBridgeClient(opts: { server?: McpServer; clientName?: s
   if (typeof opts.clientName === "string" && opts.clientName) {
     clientName = opts.clientName;
     agentKind = detectBridgeKind(clientName);
-    supportsChannelPush = opts.forceChannelPush ?? agentKind === "claude";
+    supportsChannelPush = opts.forceChannelPush ?? false;
+    if (opts.forceChannelPush === undefined && agentKind === "claude") checkChannel();
     updated = true;
   }
   if (typeof opts.clientVersion === "string" && opts.clientVersion) {
@@ -322,7 +404,9 @@ async function handleDelivery(payload: BridgeDeliveryPayload) {
     return;
   }
 
-  // Strategy 2: Native MCP push-wake via Claude Code Channels (`notifications/claude/channel`).
+  // Strategy 2: Native MCP push-wake via Claude Code Channels (`notifications/claude/channel`),
+  // only when this session was started with us as a channel (else Claude Code drops it silently).
+  if (channelCheck) await channelCheck;
   if (supportsChannelPush && mcpServer) {
     try {
       await mcpServer.server.notification({
@@ -347,7 +431,7 @@ async function handleDelivery(payload: BridgeDeliveryPayload) {
     }
   }
 
-  // Strategy 3: Queue for next board tool call (and Studio may also fall back to direct CLI run).
+  // Strategy 3: Queue for the agent's next Glassine tool call (mcp.ts returns it with any result).
   pendingQueue.push(item);
   if (pendingQueue.length > 50) pendingQueue.shift();
   sendJson({ t: "ack", deliveryId: payload.deliveryId, status: "queued", via: "queue" });

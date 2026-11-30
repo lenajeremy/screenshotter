@@ -6,9 +6,9 @@
  * conversation instantly.
  *
  * Sending comments to an agent is strictly local to THIS user's own agents (no Agentman daemon):
- *   1. Live external agent processes connected over Glassine's singleton WS bridge
- *      (woken instantly via Claude Code Channels `notifications/claude/channel`, or via
- *      `board_wait_comments` / queued delivery).
+ *   1. Live external agent processes connected over Glassine's singleton WS bridge: woken by
+ *      `board_wait_comments` or a Claude Code channel (only when the session was started with
+ *      one); else queued until the agent's next Glassine tool call (bridge-client.ts).
  *   2. Locally installed coding CLIs (Claude Code, Codex, Antigravity, opencode) dispatched
  *      directly via Glassine's built-in runner (`src/agent/chat.ts`).
  */
