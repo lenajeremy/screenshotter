@@ -376,6 +376,29 @@ function bestDecodedLodUrl(board, id, preferEdge) {
 /** Read-only virtualization & LOD telemetry for diagnostics and tests. */
 export const virtStats = { active: false, totalRoots: 0, live: 0, lod: 0, virtual: 0, totalNodes: 0, liveNodes: 0 };
 if (typeof window !== "undefined") window.__glassineVirt = virtStats;
+// For the canvas checks: where the zoomed-out pictures stand (asked for, waiting, made), on demand.
+if (typeof window !== "undefined")
+  window.__glassineLod = () => ({
+    queue: lodWarmQueue.length,
+    inFlight: lodWarmInFlight,
+    gestureLeft: Math.round(gestureUntil - performance.now()),
+    dragging: B.dragging ?? null,
+    fitPending: Boolean(B.view?.fitPending),
+    z: B.view?.z,
+    synced: [...lodSyncedTiers],
+    tiers: Object.fromEntries(
+      [...lodTiers].map(([edge, m]) => {
+        const c = { entries: m.size, ready: 0, warming: 0, failed: 0, stale: 0 };
+        for (const [id, e] of m) {
+          if (e.ready) c.ready++;
+          if (e.warming) c.warming++;
+          if (e.failed) c.failed++;
+          if (B.board && !isFreshLod(B.board, id, e)) c.stale++;
+        }
+        return [edge, c];
+      }),
+    ),
+  });
 
 let pageVirtCache = null;
 function countSubtree(nodes, id) {

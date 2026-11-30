@@ -8,15 +8,16 @@ import { IS_WIN } from "./platform.js";
 
 export type ProcessTable = Map<number, { ppid: number; comm: string }>;
 
-export async function processTable(timeoutMs = 3000): Promise<ProcessTable> {
+/** `commandLines`: each process's whole command line (program and arguments) instead of its name. */
+export async function processTable(timeoutMs = 3000, commandLines = false): Promise<ProcessTable> {
   const table: ProcessTable = new Map();
   const { stdout } = IS_WIN
     ? await run(
         "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Name)" }'],
+        ["-NoProfile", "-NonInteractive", "-Command", `Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.${commandLines ? "CommandLine" : "Name"})" }`],
         { timeoutMs: Math.max(timeoutMs, 8000) },
       )
-    : await run("ps", ["-axo", "pid=,ppid=,comm="], { timeoutMs });
+    : await run("ps", ["-axo", `pid=,ppid=,${commandLines ? "args" : "comm"}=`], { timeoutMs });
   for (const line of stdout.split(/\r?\n/)) {
     const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
     if (m) table.set(Number(m[1]), { ppid: Number(m[2]), comm: m[3].trim() });

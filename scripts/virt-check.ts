@@ -98,6 +98,7 @@ engine.stderr!.on("data", (d) => (engineSaid = (engineSaid + d).slice(-20_000)))
 // The page's requests for snapshots, and how they were answered.
 const lodAsked = new Map<string, number>();
 const noteLod = (what: string) => lodAsked.set(what, (lodAsked.get(what) ?? 0) + 1);
+let firstLodState: unknown = null;
 const base = `http://127.0.0.1:${port}/`;
 for (let i = 0; i < 80; i++) {
   try {
@@ -166,6 +167,7 @@ try {
     if (settled.virt.lod >= totalRoots - 2 && settled.loadedImgs >= totalRoots - 2) break;
   }
   const tLodMs = Math.round(performance.now() - tLod0);
+  firstLodState = await page.evaluate(() => (window as any).__glassineLod?.());
   check(settled.virt.lod >= totalRoots - 2 && settled.loadedImgs >= totalRoots - 2 && settled.dom < 1000, `Fit settles to crisp Bitmap LOD in ${tLodMs}ms (${settled.loadedImgs}/${settled.virt.lod} WebP bitmaps loaded, only ${settled.dom} DOM nodes for ${totalLayers} layers!)`);
   if (shotDir) {
     mkdirSync(shotDir, { recursive: true });
@@ -319,7 +321,8 @@ try {
 }
 
 if (failed) {
-  console.log(`\nSnapshot requests from the first page: ${[...lodAsked].map(([k, n]) => `${k} ×${n}`).join(", ") || "none"}`);
+  console.log(`\nThe first page's snapshots when Fit was measured: ${JSON.stringify(firstLodState)}`);
+  console.log(`Snapshot requests from the first page: ${[...lodAsked].map(([k, n]) => `${k} ×${n}`).join(", ") || "none"}`);
   console.log(`The engine said:\n${engineSaid.split("\n").filter((l) => !/SCREENSHOTTER_STUDIO_PORT|Studio running/.test(l)).slice(-40).join("\n") || "(nothing)"}`);
 }
 console.log(failed ? `\n${failed} failed` : "\nAll passed");

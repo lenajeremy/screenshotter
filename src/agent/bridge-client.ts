@@ -281,23 +281,21 @@ let channelCheck: Promise<void> | null = null;
 function checkChannel(): Promise<void> {
   channelCheck ??= (async () => {
     try {
-      const { stdout } = await runExec("ps", ["-axo", "pid=,ppid=,args="], { timeout: 2000, maxBuffer: 8 * 1024 * 1024 });
-      const table = new Map<number, { ppid: number; args: string }>();
-      for (const line of stdout.split("\n")) {
-        const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-        if (m) table.set(Number(m[1]), { ppid: Number(m[2]), args: m[3] });
-      }
+      // Command lines, from ps (macOS, Linux) or Windows' process list.
+      const table = await processTable(2000, true);
       const names = ourServerNames();
       let pid = process.ppid;
       for (let i = 0; i < 32 && pid > 1; i++) {
         const p = table.get(pid);
         if (!p) break;
-        // The native binary (…/claude), or Node running the npm one (node …/claude, …/claude-code/cli.js).
-        const [exe = "", script = ""] = p.args.split(/\s+/);
-        const claudeName = /(^|\/)claude(\.exe)?$/i;
-        const isClaude = claudeName.test(exe) || (/(^|\/)node$/.test(exe) && claudeName.test(script)) || /@anthropic-ai\/claude-code|claude-code\/cli\.js/.test(p.args);
+        // Windows quotes a program's path ("C:\…\claude.exe" …): the words are read without the quotes.
+        const args = p.comm.replace(/"/g, "");
+        // The native binary (…/claude, …\claude.exe), or Node running the npm one (node …/claude, …/claude-code/cli.js).
+        const [exe = "", script = ""] = args.split(/\s+/);
+        const claudeName = /(^|[\\/])claude(\.exe)?$/i;
+        const isClaude = claudeName.test(exe) || (/(^|[\\/])node(\.exe)?$/i.test(exe) && claudeName.test(script)) || /@anthropic-ai[\\/]claude-code|claude-code[\\/]cli\.js/i.test(args);
         if (isClaude) {
-          const on = channelFlagOn(p.args, names);
+          const on = channelFlagOn(args, names);
           if (process.env.GLASSINE_AGENT_CHANNEL_PUSH !== "0" && process.env.GLASSINE_AGENT_CHANNEL_PUSH !== "1") supportsChannelPush = on;
           if (ws && ws.readyState === WebSocket.OPEN) sendHello();
           return;
