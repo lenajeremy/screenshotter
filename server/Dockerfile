@@ -13,8 +13,10 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN chmod 644 package.json package-lock.json && npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
-# The website served at / (copied from the repo's site/ by scripts/site.mjs).
+# The website served at / (copied from the repo's site/ by scripts/site.mjs). Readable by the
+# node user, whatever modes the files arrived with.
 COPY site ./site
+RUN chmod -R a+rX site
 ENV PORT=8080
 EXPOSE 8080
 USER node
