@@ -51,11 +51,15 @@ updater reads that entry once a day: a newer version is downloaded, checked, and
 app quits (or at once, if the person says so). The server sends `/downloads/*.exe` to the
 downloads host as it does the disk images.
 
-## Signing (Azure Artifact Signing)
+## Signing (Azure Artifact Signing) — not set up
 
-Without a signature SmartScreen says "Windows protected your PC" and people have to choose
-More info › Run anyway (the Windows page says so while the manifest says unsigned). The workflow
-signs both the app and its installer as soon as these repository secrets exist:
+Glassine for Windows ships unsigned for now (decided 2026-11-30: Azure's signing service costs about
+$10 a month). SmartScreen says "Windows protected your PC" and people choose More info › Run anyway;
+the Windows page says so while the manifest says unsigned. Nothing else changes: the updater checks
+the publisher only once the running app is signed.
+
+The workflow is ready to sign both the app and its installer, and does as soon as these repository
+secrets exist:
 
 | Secret | What |
 |---|---|
