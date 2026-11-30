@@ -247,6 +247,23 @@ try {
   const bobOpen = await bobStudio.req("/api/cloud/boards/open", { id: teamBoardId, teamName: "Design Studio" });
   const assetRes = await fetch(bobStudio.base + assetUrl);
   check(bobOpen.status === 200 && assetRes.status === 200 && Buffer.from(await assetRes.arrayBuffer()).equals(pngBytes), "Bob's Studio proxies and caches the team picture identically");
+  check((await cloudCall(`/api/boards/${localBoard.id}`, { token: aAuth.browserTok })).status === 404, "the online board Alice moved into the team doesn't stay behind as her own");
+
+  // A board whose picture is already online (on Alice's own board) takes it along into the team, where Bob can see it.
+  const withPic = await cloudCall("/api/boards", { body: { name: "Online picture" }, token: aAuth.browserTok });
+  const picRes = await fetch(`${cloudBase}/api/boards/${withPic.json.id}/assets`, { method: "POST", headers: { Authorization: `Bearer ${aAuth.browserTok}`, "Content-Type": "image/png", Origin: cloudBase }, body: Buffer.concat([pngBytes, Buffer.from("online")]) });
+  const picUrl = ((await picRes.json()) as any).url as string;
+  const picDoc = { pages: [{ id: "p1", name: "Page 1", children: ["f9"] }], nodes: { f9: { id: "f9", type: "frame", name: "Card", parent: null, children: ["i9"], style: { left: "0px", top: "0px", width: "200px", height: "200px" } }, i9: { id: "i9", type: "image", name: "Photo", parent: "f9", src: picUrl, style: { width: "40px", height: "40px" } } } };
+  await fetch(`${cloudBase}/api/boards/${withPic.json.id}/doc`, { method: "PUT", headers: { Authorization: `Bearer ${aAuth.browserTok}`, "Content-Type": "application/json", Origin: cloudBase }, body: JSON.stringify({ board: picDoc }) });
+  await aliceStudio.req(`/api/board?id=${withPic.json.id}`);
+  const movedPic = await aliceStudio.req("/api/cloud/boards/move", { id: withPic.json.id, teamId, teamName: "Design Studio" });
+  const movedSrc = movedPic.json.board?.nodes?.i9?.src as string;
+  await bobStudio.req("/api/cloud/boards/open", { id: movedPic.json.board?.id, teamName: "Design Studio" });
+  const bobPic = movedSrc ? await fetch(bobStudio.base + movedSrc) : null;
+  check(
+    /^\/api\/boards\//.test(picUrl) && movedSrc?.startsWith(`/api/assets/${teamId}/`) && bobPic?.status === 200 && (await cloudCall(`/api/boards/${withPic.json.id}`, { token: aAuth.browserTok })).status === 404,
+    `a moved board's online pictures go to the team with it, and Bob sees them (${movedSrc})`,
+  );
 
   // Live SSE sync: Alice edits -> Bob receives; MCP agent edits Alice's disk -> Bob receives; presence relays.
   const aSse = openSSE(aliceStudio.base, teamBoardId);

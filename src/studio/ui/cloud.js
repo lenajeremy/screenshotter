@@ -254,10 +254,15 @@ export function TeamMembersModal({ Sheet }) {
     const boards = await api(`/api/cloud/teams/boards?team=${encodeURIComponent(teamId)}`)
       .then((r) => r.boards?.length ?? 0)
       .catch(() => null);
-    const what = boards === null ? "Its boards" : boards === 0 ? "It has no boards; its" : `Its ${boards} board${boards === 1 ? "" : "s"}`;
+    const text =
+      boards === 0
+        ? "It has no boards. Its members lose access to it. This can't be undone."
+        : boards === 1
+          ? "Its board, with its comments and version history, is deleted for everyone in the team, and its members lose access. This can't be undone."
+          : `Its ${boards ?? ""} boards, with their comments and version history, are deleted for everyone in the team, and its members lose access. This can't be undone.`.replace("Its  boards", "Its boards");
     const ok = await confirmDialog({
       title: `Delete “${name}”?`,
-      text: `${what}${boards === 0 ? " members lose access to it" : ", with their comments and version history, are deleted for everyone in the team, and its members lose access"}. This can't be undone.`,
+      text,
       confirm: "Delete team",
       danger: true,
     });

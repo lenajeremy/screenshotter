@@ -987,32 +987,37 @@ async function uploadForTarget(target: AssetUploadTarget, src: string): Promise<
   return uploadBoardAsset(target.boardId, src);
 }
 
-/** Collect every local file path referenced inside a node (or style/SVG) and upload it once. */
-async function rewriteNodeAssets(target: AssetUploadTarget, n: BoardNode, map: Map<string, string>): Promise<BoardNode> {
+/**
+ * Collect every local file path referenced inside a node (or style/SVG) and upload it once. `from`
+ * maps other online files (another board's or team's, as /api/... addresses) to their copies on this
+ * Mac, so they're uploaded to the target too: a board moving into a team takes its pictures along.
+ */
+async function rewriteNodeAssets(target: AssetUploadTarget, n: BoardNode, map: Map<string, string>, from?: Map<string, string>): Promise<BoardNode> {
   const out: BoardNode = { ...n, style: { ...n.style } };
+  const movable = (src: string) => isLocalRef(src) || Boolean(from?.has(src));
   const resolve = async (src: string) => {
-    if (!isLocalRef(src)) return src;
+    if (!movable(src)) return src;
     let url = map.get(src);
     if (!url) {
-      url = await uploadForTarget(target, src);
+      url = await uploadForTarget(target, from?.get(src) ?? src);
       map.set(src, url);
     }
     return url;
   };
-  if (out.src && isLocalRef(out.src)) out.src = await resolve(out.src);
-  if (out.poster && isLocalRef(out.poster)) out.poster = await resolve(out.poster);
+  if (out.src && movable(out.src)) out.src = await resolve(out.src);
+  if (out.poster && movable(out.poster)) out.poster = await resolve(out.poster);
   for (const [k, v] of Object.entries(out.style)) {
     if (typeof v !== "string" || !v.includes("url(")) continue;
     const refs: string[] = [];
-    mapCssUrls(v, (s) => (isLocalRef(s) && refs.push(s), s));
+    mapCssUrls(v, (s) => (movable(s) && refs.push(s), s));
     if (!refs.length) continue;
     for (const r of refs) await resolve(r);
     out.style[k] = mapCssUrls(v, (s) => map.get(s) ?? s);
   }
   if (out.type === "svg" || out.type === "vector") {
     const refs: string[] = [];
-    if (out.attrs) svgImageAttrs(out.tag, out.attrs, (s) => (isLocalRef(s) && refs.push(s), s));
-    for (const k of ["svg", "defs", "text"] as const) if (out[k]) mapSvgImages(out[k]!, (s) => (isLocalRef(s) && refs.push(s), s));
+    if (out.attrs) svgImageAttrs(out.tag, out.attrs, (s) => (movable(s) && refs.push(s), s));
+    for (const k of ["svg", "defs", "text"] as const) if (out[k]) mapSvgImages(out[k]!, (s) => (movable(s) && refs.push(s), s));
     if (refs.length) {
       for (const r of refs) await resolve(r);
       if (out.attrs) out.attrs = svgImageAttrs(out.tag, out.attrs, (s) => map.get(s) ?? s);
@@ -1087,10 +1092,17 @@ export async function rewriteOpsAssets(target: AssetUploadTarget, ops: Op[]): Pr
 /** Upload every local asset referenced by a whole board and move (or copy, for scratchpad) it into a team. */
 export async function moveLocalBoardToTeam(localBoardId: string, teamId: string, teamName?: string): Promise<{ id: string; teamId: string; name: string }> {
   const local = getBoard(localBoardId);
+  const was = getSyncMeta(localBoardId);
+  // Files the board already has online (its own, or another team's) go to the team too: the team's
+  // people can't open the old ones, and a moved board's old ones go with it.
+  const from = await ensureBoardTeamAssets(local);
+  for (const url of from.keys()) if (url.startsWith(`/api/assets/${teamId}/`)) from.delete(url);
   const map = new Map<string, string>();
   const nodes: Record<string, BoardNode> = {};
-  for (const [id, n] of Object.entries(local.nodes)) nodes[id] = await rewriteNodeAssets(teamId, n, map);
-  const fonts = await Promise.all((local.fonts ?? []).map(async (f) => ({ ...f, src: isLocalRef(f.src) ? await uploadTeamAsset(teamId, f.src) : f.src })));
+  for (const [id, n] of Object.entries(local.nodes)) nodes[id] = await rewriteNodeAssets(teamId, n, map, from);
+  const fonts = await Promise.all(
+    (local.fonts ?? []).map(async (f) => ({ ...f, src: isLocalRef(f.src) || from.has(f.src) ? await uploadTeamAsset(teamId, from.get(f.src) ?? f.src) : f.src })),
+  );
   const uploaded: Partial<Board> = {
     pages: local.pages,
     nodes,
@@ -1102,8 +1114,14 @@ export async function moveLocalBoardToTeam(localBoardId: string, teamId: string,
   const fetched = await fetchTeamBoard(created.id);
   setSyncMeta({ boardId: fetched.id, teamId, teamName, serverUrl: serverUrl(), syncedRev: fetched.rev });
   writeSyncedBoard({ ...fetched.doc, id: fetched.id, name: fetched.name, rev: fetched.rev });
-  // Moving removes the old unlinked local file; the scratchpad stays local as a copy.
+  // Moving removes the old one; the scratchpad stays as a copy. An online board of your own is
+  // deleted online too, or it would stay there (and on Home) beside its team copy.
   if (localBoardId !== "scratchpad") {
+    if (was && !was.teamId) {
+      await cloudFetch(`/api/boards/${encodeURIComponent(localBoardId)}`, { method: "DELETE" }).catch((e) => {
+        if (!(e instanceof CloudError && (e.status === 404 || e.status === 403))) throw e;
+      });
+    }
     try {
       deleteBoard(localBoardId);
     } catch {}

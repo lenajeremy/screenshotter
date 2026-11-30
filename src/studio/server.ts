@@ -1133,6 +1133,10 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     case "/api/cloud/boards/move": {
       const a = z.object({ id: z.string().min(1), teamId: z.string().min(1), teamName: z.string().optional() }).parse(await json(req));
       const moved = await moveLocalBoardToTeam(a.id, a.teamId, a.teamName);
+      if (a.id !== "scratchpad") {
+        closeLiveRoom(a.id);
+        onlineCache.boards = onlineCache.boards.filter((b) => b.id !== a.id);
+      }
       return send(200, await openTeamBoard(moved.id, a.teamName));
     }
     case "/api/cloud/live/presence": {
