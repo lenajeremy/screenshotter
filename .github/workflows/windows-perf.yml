@@ -1,5 +1,6 @@
-# How Glassine performs on Windows, every benchmark the Mac has, on a Windows runner (run by hand:
-# Actions › Windows performance › Run workflow). The runner has no graphics card, so the canvas is
+# How Glassine performs on Windows, every benchmark the Mac has, on a Windows runner: run by hand
+# (Actions › Windows performance › Run workflow, once this file is on the default branch), or by a
+# push whose commit message has [perf] in it. The runner has no graphics card, so the canvas is
 # drawn in software there: frame rates read lower than on a real PC, and are for comparing runs.
 #
 #   canvas-bench (Chromium, and the desktop app itself): frames per second panning, zooming,
@@ -12,12 +13,15 @@ name: Windows performance
 
 on:
   workflow_dispatch:
+  push:
+    branches: [glassine-windows, glassine]
 
 permissions:
   contents: read
 
 jobs:
   perf:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[perf]')
     runs-on: windows-latest
     timeout-minutes: 90
     env:
