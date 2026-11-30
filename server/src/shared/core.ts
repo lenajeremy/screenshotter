@@ -137,22 +137,19 @@ export interface Board {
 }
 
 /**
- * An agent that changed the board through the MCP. Agentman (the person's agent manager) knows it
- * by `session`, which is how a comment reaches it.
+ * An agent that changed the board through the MCP: its connection to Glassine (the bridge), which
+ * is how a comment reaches it.
  */
 export interface BoardAgent {
-  /** Its Agentman session id when known ("claude:<uuid>"), else one made from its kind and folder. */
+  /** Its bridge connection ("bridge:<pid>"); boards saved before the bridge may hold older keys. */
   key: string;
-  /** Agentman's id for its session. */
+  /** The connection comments go to (the same as `key` for bridge agents). */
   session?: string;
-  /**
-   * How `session` was worked out: from its own process (Claude Code's record of it), from the name
-   * of the tmux pane Agentman runs it in, or as the only agent Agentman lists in its folder (a guess).
-   */
+  /** How an older `session` was worked out (boards saved before the bridge). */
   how?: "process" | "tmux" | "folder";
   /** claude, codex, cursor-cli, opencode…; "agent" when it can't be told. */
   kind: string;
-  /** What the person calls it: Agentman's name for the session, else its kind and folder. */
+  /** What the person calls it: the name it was given, its session's name, or a codename. */
   name: string;
   cwd?: string;
   firstAt: string;
