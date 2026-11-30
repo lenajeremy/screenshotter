@@ -978,6 +978,7 @@ export async function openBoard(id) {
     // From another board (a new tab): close that one first, without showing Home in between.
     if (B.id && B.id !== board.id) closeBoard({ keepScreen: true });
     hydrateBoard(board, board._team);
+    if (!board._team) void bringOnline(board.id);
   } catch (e) {
     // A board that's gone (deleted, or its team left) leaves the tabs too.
     dropTab(id);
@@ -1019,6 +1020,24 @@ export async function switchBoard(id) {
   if (mine !== switching) return;
   closeBoard({ keepScreen: true });
   hydrateBoard(board, board._team);
+  if (!board._team) void bringOnline(board.id);
+}
+
+/**
+ * A board that's only on this Mac (an agent made it) goes online when you open it, under the same id,
+ * so the agent carries on and its changes sync. The board stays as it is on screen: it just turns
+ * live, keeping your selection, history and view. Signed out or offline, it stays on this Mac.
+ */
+async function bringOnline(id) {
+  try {
+    const res = await api("/api/cloud/boards/online", { id });
+    if (!res?.online || B.id !== id) return;
+    connectLive(id, res.live ?? { scope: "personal" });
+    await reload({ quiet: true });
+    notify();
+  } catch {
+    // It tries again the next time it's opened.
+  }
 }
 
 export function closeBoard({ toLibrary = true, keepScreen = false } = {}) {

@@ -270,6 +270,78 @@ try {
   const bobGotAgent = await waitFor(async () => bSse.events.find((e) => e.t === "ops" && e.ops?.some((o: any) => o.style?.backgroundColor === "#22aa66")));
   check(Boolean(bobGotAgent) && Boolean(bobGotAgent.agent), "an MCP agent's edit on Alice's disk streams live to Bob with agent attribution");
 
+  // Boards an agent makes through MCP stay on Alice's Mac until she opens one in the Studio; then it
+  // goes online under the same id, with its picture and comments, and the agent's next edits sync.
+  process.env.SCREENSHOTTER_OUTPUT_DIR = aliceStudio.lib;
+  const store = await import("../dist/board/store.js");
+  const agentBoard = store.createBoard("Agent directions", "agent");
+  const uiBoard = store.createBoard("Agent second try", "agent");
+  store.changeBoard(
+    agentBoard.id,
+    [
+      {
+        op: "add",
+        page: agentBoard.pages[0].id,
+        parent: null,
+        ids: ["a1"],
+        nodes: {
+          a1: { id: "a1", type: "frame", name: "Direction A", parent: null, children: ["p1"], style: { left: "0px", top: "0px", width: "400px", height: "300px", backgroundColor: "#ffffff" } },
+          p1: { id: "p1", type: "image", name: "Photo", parent: "a1", src: pngPath, style: { width: "40px", height: "40px" } },
+        },
+      },
+    ],
+    "agent",
+  );
+  const now = new Date().toISOString();
+  writeFileSync(
+    store.commentsFile(agentBoard.id),
+    JSON.stringify({
+      rev: 2,
+      threads: [
+        {
+          id: "thread1",
+          anchor: { page: agentBoard.pages[0].id, artboard: "a1", layer: "a1", names: { a1: "Direction A" } },
+          createdAt: now,
+          updatedAt: now,
+          messages: [
+            { id: "msg1", by: "claude", authorKind: "agent", authorName: "Claude Code", agentKey: "claude", agentKind: "claude", text: "Direction A leads with the photo.", createdAt: now },
+            { id: "msg2", by: "person", text: "Make it bigger.", createdAt: now },
+          ],
+        },
+      ],
+    }),
+  );
+  await aliceStudio.req(`/api/board?id=${agentBoard.id}`);
+  const notYet = await cloudCall(`/api/boards/${agentBoard.id}`, { token: aAuth.browserTok });
+  check(notYet.status === 404, `a board an agent makes stays on Alice's Mac, even when read (${notYet.status})`);
+
+  const online = await aliceStudio.req("/api/cloud/boards/online", { id: agentBoard.id });
+  const there = await cloudCall(`/api/boards/${agentBoard.id}`, { token: aAuth.browserTok });
+  const onlineSrc = there.json?.doc?.nodes?.p1?.src as string;
+  const onlinePic = onlineSrc ? await fetch(cloudBase + onlineSrc, { headers: { Authorization: `Bearer ${aAuth.browserTok}` } }) : null;
+  check(
+    online.status === 200 && online.json.online && online.json.live?.scope === "personal" && there.status === 200 && there.json.name === "Agent directions" && onlinePic?.status === 200 && Buffer.from(await onlinePic.arrayBuffer()).equals(pngBytes),
+    `opening it puts it online under the same id, with its picture (${online.status} ${there.status} ${onlineSrc})`,
+  );
+  const onlineComments = (await cloudCall(`/api/boards/${agentBoard.id}/comments`, { token: aAuth.browserTok })).json;
+  const thread = onlineComments.threads?.find((t: any) => t.id === "thread1");
+  check(
+    thread?.messages?.length === 2 && thread.messages[0].authorKind === "agent" && thread.messages[0].authorName === "Claude Code" && thread.messages[1].authorKind === "user",
+    "its comments go online too, the agent's still the agent's",
+  );
+
+  store.changeBoard(agentBoard.id, [{ op: "set", id: "a1", name: "Direction A, final" }], "agent");
+  const synced = await waitFor(async () => {
+    const r = await cloudCall(`/api/boards/${agentBoard.id}`, { token: aAuth.browserTok });
+    return r.json?.doc?.nodes?.a1?.name === "Direction A, final" ? r : null;
+  }).catch(() => null);
+  check(Boolean(synced), "the agent's next edit on Alice's Mac reaches the server");
+  const again = await aliceStudio.req("/api/cloud/boards/online", { id: agentBoard.id });
+  const scratch = await aliceStudio.req("/api/cloud/boards/online", { id: "scratchpad" });
+  check(again.json.online && scratch.status === 200 && scratch.json.online === false, "opening it again changes nothing; the scratchpad stays on the Mac");
+  if (prevOut === undefined) delete process.env.SCREENSHOTTER_OUTPUT_DIR;
+  else process.env.SCREENSHOTTER_OUTPUT_DIR = prevOut;
+
   // Live cursor & selection presence over SSE.
   await aliceStudio.req("/api/cloud/live/presence", { id: teamBoardId, p: { page: pageId, cursor: { x: 240, y: 180 }, selection: ["f1"] } });
   const bobGotPresence = await waitFor(async () => bSse.events.find((e) => e.t === "presence" && e.p?.cursor?.x === 240 && e.p?.selection?.[0] === "f1"));
@@ -324,6 +396,20 @@ try {
   await pageB.waitForSelector('[data-bid="t-live"]', { timeout: 10_000 });
   const liveText = await pageB.textContent('[data-bid="t-live"]');
   check(liveText?.includes("Hello live team"), "Alice's live layer addition renders immediately on Bob's open canvas");
+
+  // Clicking a board an agent made, on Home, puts it online, and the open board turns live in place.
+  const pageC = await browser.newPage({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 });
+  await pageC.goto(aliceStudio.base);
+  await pageC.evaluate(() => localStorage.removeItem("board:last"));
+  await pageC.goto(aliceStudio.base);
+  await pageC.click('.home-nav button:has-text("Recents")');
+  await pageC.waitForSelector(`.sp-card[data-board="${uiBoard.id}"]`, { timeout: 10_000 });
+  check((await cloudCall(`/api/boards/${uiBoard.id}`, { token: aAuth.browserTok })).status === 404, "the second agent board is still only on Alice's Mac");
+  await pageC.click(`.sp-card[data-board="${uiBoard.id}"]`);
+  await pageC.waitForSelector(".bd-head-sub, .bd-team-pill", { timeout: 10_000 });
+  const uiOnline = await waitFor(async () => ((await cloudCall(`/api/boards/${uiBoard.id}`, { token: aAuth.browserTok })).status === 200 ? true : null)).catch(() => false);
+  const pill = await pageC.waitForSelector(".bd-team-pill", { timeout: 10_000 }).then((e) => e.textContent()).catch(() => null);
+  check(uiOnline && Boolean(pill), `clicking it on Home puts it online, and the open board turns live (${pill?.trim()})`);
 } finally {
   await browser?.close().catch(() => undefined);
   aliceStudio?.stop();

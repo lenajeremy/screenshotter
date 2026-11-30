@@ -60,7 +60,7 @@ import {
   updateProfile,
   uploadBoardLod,
 } from "../cloud/client.js";
-import { closeAllLiveRooms, closeLiveRoom, openCloudBoard, openTeamBoard, pushSyncedOps, sendLivePresence, subscribeLive, triggerOutboxDrain, type PeerPresence } from "../cloud/sync.js";
+import { bringBoardOnline, closeAllLiveRooms, closeLiveRoom, openCloudBoard, openTeamBoard, pushSyncedOps, sendLivePresence, subscribeLive, triggerOutboxDrain, type PeerPresence } from "../cloud/sync.js";
 import { scheduleBoardThumb } from "../board/thumbs.js";
 import { cachedLodFile, ensureLodFile, lodStatus, warmLodBatch } from "../board/lod.js";
 import { drawLayers, maskFontsFor, previewDocument } from "../board/render.js";
@@ -1046,6 +1046,11 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     case "/api/cloud/boards/open": {
       const a = z.object({ id: z.string().min(1), teamName: z.string().optional() }).parse(await json(req));
       return send(200, await openTeamBoard(a.id, a.teamName));
+    }
+    case "/api/cloud/boards/online": {
+      // You opened a board that's only on this Mac: it goes online (agents' calls never come here).
+      const a = z.object({ id: z.string().min(1) }).parse(await json(req));
+      return send(200, await bringBoardOnline(a.id));
     }
     case "/api/cloud/boards/close": {
       const a = await json<{ id?: string }>(req);

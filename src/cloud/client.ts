@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { mapCssUrls, mapSvgImages, svgImageAttrs, type Board, type BoardNode, type Op } from "../board/core.js";
-import { boardThumb, clearSyncMeta, deleteBoard, getBoard, setSyncMeta, writeSyncedBoard } from "../board/store.js";
+import { boardThumb, clearSyncMeta, deleteBoard, getBoard, linkOnlineBoard, setSyncMeta, writeSyncedBoard } from "../board/store.js";
 import { cacheDir, ensureDir, outputRoot, resolveUserPath } from "../util/files.js";
 
 export const DEFAULT_SERVER_URL = "https://glassine.thesunset.live";
@@ -1089,6 +1089,41 @@ export async function moveLocalBoardToTeam(localBoardId: string, teamId: string,
     } catch {}
   }
   return { id: fetched.id, teamId, name: fetched.name };
+}
+
+/**
+ * Put a board that's only on this Mac online as a personal board under the same id, so agents
+ * working on it by that id carry on, now synced. It's made empty, its pictures, videos and fonts go
+ * up (they belong to the board), then its contents. A change made during the upload starts it over,
+ * with only new files to send. Returns the server's revision and owner once the board is linked.
+ */
+export async function uploadLocalBoard(id: string): Promise<{ rev: number; ownerId: string | null }> {
+  let ownerId: string | null = null;
+  try {
+    ownerId = (await cloudFetch<{ ownerId: string }>("/api/boards", { method: "POST", body: { id, name: (getBoard(id).name || "Untitled board").slice(0, 200) } })).ownerId;
+  } catch (e) {
+    if (!(e instanceof CloudError && e.status === 409)) throw e;
+    // Already there: an earlier try that didn't finish. Only ever this person's own personal board.
+    const there = await fetchCloudBoard(id);
+    if (there.teamId || there.role !== "owner") throw new CloudError(409, "A board with this id is already online.");
+    ownerId = there.ownerId ?? null;
+  }
+  const target = { teamId: null, boardId: id };
+  const map = new Map<string, string>();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const local = getBoard(id);
+    const nodes: Record<string, BoardNode> = {};
+    for (const [nid, n] of Object.entries(local.nodes)) nodes[nid] = await rewriteNodeAssets(target, n, map);
+    const fonts = await Promise.all((local.fonts ?? []).map(async (f) => ({ ...f, src: isLocalRef(f.src) ? await uploadBoardAsset(id, f.src) : f.src })));
+    const saved = await cloudFetch<{ rev: number }>(`/api/boards/${encodeURIComponent(id)}/doc`, {
+      method: "PUT",
+      body: { name: (local.name || "Untitled board").slice(0, 200), board: { pages: local.pages, nodes, tokens: local.tokens, fonts, shaders: local.shaders ?? [] } },
+      timeoutMs: 120_000,
+    });
+    const meta = { boardId: id, teamId: null, ownerId, scope: "personal" as const, serverUrl: serverUrl(), syncedRev: saved.rev };
+    if (linkOnlineBoard(meta, local.rev)) return { rev: saved.rev, ownerId };
+  }
+  throw new Error("The board kept changing while it was going online; it will try again next time it's opened.");
 }
 
 /** Ensure every /api/assets/:team/:hash and /api/boards/:id/assets/:hash referenced by a board is cached locally for headless exports/thumbnails. */

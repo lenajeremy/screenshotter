@@ -842,6 +842,21 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
   return result;
 }
 
+/**
+ * Link a board that was only on this Mac to the online copy just uploaded from it (same id), if
+ * nothing changed it since revision `uploadedRev` was read. Under the board's lock, so every change,
+ * yours or an agent's, either made it into the upload or comes after the link and is sent on like
+ * any change to an online board. False: it changed meanwhile, upload again.
+ */
+export function linkOnlineBoard(meta: SyncMeta, uploadedRev: number): boolean {
+  if (!validBoardId(meta.boardId)) throw new Error("Unknown board");
+  return withLock(meta.boardId, () => {
+    if (read(meta.boardId)?.rev !== uploadedRev) return false;
+    setSyncMeta(meta);
+    return true;
+  });
+}
+
 /** Write a team board snapshot received from the collaboration server under its file lock. */
 export function writeSyncedBoard(board: Board): void {
   if (!validBoardId(board.id)) throw new Error("Unknown board");

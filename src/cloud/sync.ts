@@ -5,14 +5,16 @@
  * WAL cache for fast MCP calls, and durably queues & rebases offline Studio/MCP edits until acked.
  */
 import { randomBytes } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
+import { copyFileSync, existsSync, watch, type FSWatcher } from "node:fs";
 import type http from "node:http";
-import { applySyncedCommentEvent, writeSyncedComments } from "../board/comments.js";
+import { applySyncedCommentEvent, getComments, writeSyncedComments, type CommentMessage } from "../board/comments.js";
 import { newId, type Board, type Op } from "../board/core.js";
 import { rebaseAndApplyOps, type HlcStamp } from "../board/crdt.js";
 import {
+  SCRATCHPAD,
   appendPendingSync,
   applyRemoteOpsToDisk,
+  commentsFile,
   drainSyncOutbox,
   getBoard,
   getSyncMeta,
@@ -28,10 +30,14 @@ import {
   CloudError,
   authToken,
   cloudFetch,
+  createCloudComment,
   fetchCloudBoard,
   fetchCloudComments,
+  replyCloudComment,
+  resolveCloudComment,
   rewriteOpsAssets,
   serverUrl,
+  uploadLocalBoard,
   type BoardAccessInfo,
   type BoardShareSettings,
 } from "./client.js";
@@ -281,6 +287,63 @@ export async function openCloudBoard(boardId: string, teamName?: string): Promis
 }
 
 export const openTeamBoard = openCloudBoard;
+
+type OnlineResult = { online: boolean; board?: Board; live?: ReturnType<typeof roomState> };
+const goingOnline = new Map<string, Promise<OnlineResult>>();
+
+/**
+ * A board that's only on this Mac goes online when you open it in the Studio, signed in: a personal
+ * board under the same id, with its files and comments, then live. Agents' own calls never do this,
+ * so what they make stays on this Mac until you open it. The scratchpad stays local (everyone's has
+ * the same id). Signed out or offline it stays local, and tries again the next time it's opened.
+ */
+export function bringBoardOnline(id: string): Promise<OnlineResult> {
+  const had = goingOnline.get(id);
+  if (had) return had;
+  const run = (async (): Promise<OnlineResult> => {
+    if (id === SCRATCHPAD || !authToken() || process.env.SCREENSHOTTER_NO_ACCOUNT === "1") return { online: false };
+    if (!getSyncMeta(id)) {
+      getBoard(id);
+      const started = Date.now();
+      const { rev } = await uploadLocalBoard(id);
+      await copyCommentsUp(id);
+      console.log(`[cloud] board ${id} is online (revision ${rev}, ${Date.now() - started} ms)`);
+    }
+    const room = ensureSyncedRoom(id);
+    return { online: true, board: getBoard(id), live: room ? roomState(room) : undefined };
+  })().finally(() => goingOnline.delete(id));
+  goingOnline.set(id, run);
+  return run;
+}
+
+/**
+ * The board's comments, copied to its new online copy: same threads, agents' messages still theirs.
+ * Opening an online board replaces its comments with the server's, so if the server won't take them
+ * (commenting needs a paid plan) they're kept beside the board as <id>.local.json.
+ */
+async function copyCommentsUp(id: string) {
+  const { threads } = getComments(id);
+  if (!threads.length) return;
+  const agentOf = (m: CommentMessage) => {
+    const agent = m.authorKind ? m.authorKind === "agent" : m.by !== "person" && !m.authorUserId;
+    if (!agent) return undefined;
+    return { key: (m.agentKey || m.by || "agent").slice(0, 120), name: (m.authorName || m.name || "Agent").slice(0, 120), ...(m.agentKind ? { kind: m.agentKind.slice(0, 60) } : {}) };
+  };
+  try {
+    for (const t of [...threads].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      const [first, ...replies] = t.messages.filter((m) => m.text?.trim());
+      if (!first) continue;
+      await createCloudComment(id, { id: t.id, anchor: t.anchor, text: first.text, mentions: first.mentions, agent: agentOf(first) });
+      for (const m of replies) await replyCloudComment(id, t.id, { id: m.id, text: m.text, mentions: m.mentions, agent: agentOf(m) });
+      if (t.resolved) await resolveCloudComment(id, t.id, true);
+    }
+    writeSyncedComments(id, await fetchCloudComments(id));
+  } catch (e) {
+    const file = commentsFile(id);
+    if (existsSync(file)) copyFileSync(file, file.replace(/\.json$/, ".local.json"));
+    console.error(`[cloud] board ${id}'s comments didn't all go online (kept in ${id}.local.json):`, (e as Error).message);
+  }
+}
 
 /** Ensure a live WebSocket room exists for a synced board (Personal or Team). */
 export function ensureSyncedRoom(boardId: string): LiveRoom | null {
