@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 /**
- * Deploy the Glassine landing site + Downloads page + signed Apple Silicon & Intel DMGs to Pier
- * (`glassine-landing.thesunset.live`).
+ * Deploy the signed Apple Silicon & Intel DMGs (and their manifest) to Pier's `glassine-landing`
+ * project (`glassine-landing.thesunset.live`). The website itself is served by the Glassine server
+ * at glassine.thesunset.live (server/scripts/site.mjs copies it there), so every page here becomes a
+ * redirect to the same page on that address; the installers stay here, where its Downloads links
+ * point.
  *
  * Stages `site/` into a temporary folder outside the git repo so root `.gitignore`'s `*.dmg` rule
  * does not strip `Glassine.dmg` / `Glassine-Intel.dmg` during `pier deploy`, while excluding legacy
  * Screenshotter DMGs, `.vercel`, and render sidecars.
  */
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +40,22 @@ try {
       return true;
     },
   });
+
+  // Every page: a redirect to the same page on the site's own address (old pages: its home).
+  const SITE = "https://glassine.thesunset.live";
+  const MOVED = new Set(["index.html", "downloads/index.html"]);
+  const pages = (dir) => readdirSync(dir).flatMap((n) => {
+    const full = path.join(dir, n);
+    return statSync(full).isDirectory() ? pages(full) : n.endsWith(".html") ? [full] : [];
+  });
+  for (const file of pages(stage)) {
+    const rel = path.relative(stage, file).split(path.sep).join("/");
+    const to = `${SITE}/${MOVED.has(rel) ? rel.replace(/index\.html$/, "") : ""}`;
+    writeFileSync(
+      file,
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Glassine</title><link rel="canonical" href="${to}"><meta http-equiv="refresh" content="0; url=${to}"><script>location.replace(${JSON.stringify(to)} + location.hash)</script></head><body><p>Glassine has moved to <a href="${to}">${to}</a>.</p></body></html>\n`,
+    );
+  }
 
   // Ensure Pier project config points to glassine-landing.
   const pierDir = path.join(stage, ".pier");
