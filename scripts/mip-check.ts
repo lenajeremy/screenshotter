@@ -16,7 +16,7 @@ const tmp = mkdtempSync(path.join(os.tmpdir(), "glassine-mip-"));
 const LIB = path.join(tmp, "library");
 mkdirSync(path.join(LIB, "images"), { recursive: true });
 writeFileSync(path.join(tmp, "studio.json"), JSON.stringify({ folder: LIB }));
-const env = { SCREENSHOTTER_OUTPUT_DIR: LIB, SCREENSHOTTER_STUDIO_FILE: path.join(tmp, "studio.json"), SCREENSHOTTER_SEEN_FILE: path.join(tmp, "seen.json"), SCREENSHOTTER_STYLE_FILE: path.join(tmp, "style.json"), SCREENSHOTTER_CACHE_DIR: path.join(tmp, "cache"), SCREENSHOTTER_AGENTMAN_SOCKET: path.join(tmp, "none.sock"), SCREENSHOTTER_NO_KEYCHAIN: "1", SCREENSHOTTER_NO_ACCOUNT: "1", SCREENSHOTTER_CHROME_PATH: chromium.executablePath() };
+const env = { SCREENSHOTTER_OUTPUT_DIR: LIB, SCREENSHOTTER_STUDIO_FILE: path.join(tmp, "studio.json"), SCREENSHOTTER_SEEN_FILE: path.join(tmp, "seen.json"), SCREENSHOTTER_STYLE_FILE: path.join(tmp, "style.json"), SCREENSHOTTER_CACHE_DIR: path.join(tmp, "cache"), SCREENSHOTTER_NO_KEYCHAIN: "1", SCREENSHOTTER_NO_ACCOUNT: "1", SCREENSHOTTER_CHROME_PATH: chromium.executablePath() };
 Object.assign(process.env, env);
 const boards = await import("../src/board/store.js");
 const core = await import("../src/board/core.js");

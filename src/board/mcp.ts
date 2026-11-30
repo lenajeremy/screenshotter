@@ -5,8 +5,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { outputRoot, resolveUserPath, slug } from "../util/files.js";
 import {
@@ -57,7 +56,7 @@ import { htmlToNodes, normalizeGridStyle, type BoardNode } from "./core.js";
 import { cssWithPhotos, dynamicPicture, isDynamicPicture, placePhotos } from "./photos.js";
 import { adoptCssPictures, adoptImage, adoptImages, changeBoard, createBoard, findBoard, getBoard, isSyncedBoard, listBoards, scratchPage, setBoardChangeHook, summarizeBoard, workingNow } from "./store.js";
 import { addVideoStills } from "./video.js";
-import { bridgeIdentity, drainQueuedBridgeComments, ensureBridgeConnected, isBridgeConnected, notifyBridgeBoardOps, setBridgeAgentName, waitForBridgeComments } from "../agent/bridge-client.js";
+import { bridgeIdentity, clientSupportsTasks, drainQueuedBridgeComments, ensureBridgeConnected, isBridgeConnected, isListening, notifyBridgeBoardOps, setBridgeAgentName, waitForBridgeComments, wakeMode } from "../agent/bridge-client.js";
 import { authToken, createCloudComment, fetchCloudComments, replyCloudComment } from "../cloud/client.js";
 import { importFigma } from "./figma-import.js";
 import { importFig } from "./fig-import.js";
@@ -80,7 +79,7 @@ interface AgentIdentity {
   cwd?: string;
 }
 
-/** Zero-Agentman identity for this MCP server process (in-app chat env or process-bound WS bridge). */
+/** This MCP server process's identity (in-app chat env or the process-bound WS bridge). */
 async function whoAmI(): Promise<AgentIdentity> {
   const given = process.env.SCREENSHOTTER_AGENT_IDENTITY;
   if (given) {
@@ -107,8 +106,14 @@ async function guard(fn: () => Promise<Content>): Promise<CallToolResult> {
   // asked for, so it sees them on its next step without having to go and look.
   const queued = drainQueuedBridgeComments();
   if (queued.length) out.content.push(text(`New from the person in Glassine, sent to you while you worked:\n\n${queued.map((q) => q.prompt).join("\n\n---\n\n")}`));
+  // An agent that can listen in the background but isn't: say so once, so comments can reach it idle.
+  else if (clientSupportsTasks() && !isListening() && !nudged) {
+    nudged = true;
+    out.content.push(text("Glassine: call board_listen once now (it runs in the background) so the person's comments reach you even when you're idle."));
+  }
   return out;
 }
+let nudged = false;
 
 export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's built): a board is a design made of real HTML and CSS, on pages of artboards, that the person watches you build live in the Studio and can edit after you. Use it to show a screen, a flow or a component before writing the code.
 - board_create (or board_list to find one), then board_write_html to add an artboard: one top-level element with an explicit width and height (e.g. 390×844 for a phone screen, 1440×900 for desktop; height "fit-content" to grow with its content), styled inline. Then add to it piece by piece: target the artboard (or a frame in it) and write one visual group per call (a header, a card, a row), so the person sees it come together.
@@ -129,7 +134,7 @@ export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's b
 - Screenshotter's own assets work here too: <img src="sticker:heart"> or "art:squiggle" for its stickers and illustrations; board_edit shape for its arrows, badges, laurels, ratings and sticky notes; board_edit device to show a screenshot, or one of the board's artboards, in Apple's device frame. Blur and filters are CSS (filter, backdrop-filter).
 - Sticky notes: board_edit shape with type "note" puts a handwritten note on the page, signed with your name. Leave one beside the work to say what you're doing or why ("Three hero variations below. B keeps the photo."), in a sentence or two. A note is a layer on the board, not a comment, and it stays until someone moves or deletes it: take yours away when it no longer applies. Answer the person's comments with board_comment, never with a note.
 - Shaders: live graphics drawn by the GPU (WebGL fragment shaders), as a frame's fill: a moving hero backdrop, a texture, or a finish laid over a picture. Any frame can have one, drawn over its CSS fills and behind its layers, so a shader frame lays out like any frame (a grid cell, an item in a stack) and holds words and pictures over its shader. Built-in presets: ${SHADER_PRESETS.map((p) => p.id).join(", ")} (film-grain is see-through: as a fill it blends as Overlay with the frame's fills under it, a photo say). In HTML: <section data-shader="aurora" data-params='{"intensity":1.3}' style="display:flex;flex-direction:column;justify-content:center;padding:64px;height:560px;border-radius:24px"><h1 style="color:#fff">…</h1></section>, or one with nothing in it as a layer of its own (<div data-shader="mesh-gradient" style="width:400px;height:300px"></div>; <canvas data-shader="…"> works too); data-blend="overlay" mixes it with the frame's own fills. board_edit { do: "shader", id: aFrame, preset: "mesh-gradient", params: { color1: "var(--brand)", warp: 1.2 } } gives a frame one (or changes it; remove: true takes it away); without id it adds a new frame with one (into, width, height). board_read what "shaders" lists every preset's params (numbers with their ranges, colours, choices). It plays on the canvas and in Preview; board_screenshot and exports show it frozen at its time (time / data-time, in seconds): pick a moment that looks good. Writing your own: board_edit { do: "shader", code } or <canvas data-shader="custom"><script type="x-shader/x-fragment">…</script></canvas>. It's GLSL ES 1.00 (or "#version 300 es" first): a main() that sets gl_FragColor (Shadertoy's mainImage, iTime and iResolution work too), given uniform float uTime (seconds), vec2 uRes (the size drawn, in pixels) and float uPx (pixels per design pixel: gl_FragCoord.xy / uPx is in the design's px); precision is set for you. Declare each parameter as a uniform with a comment and the person gets a slider, a colour picker (with the board's tokens) or a choice for it: "uniform float uWarp; // @param 0..2 = 1", "uniform float uSpacing; // @param 4..40 = 12 px" (a length in design px, given to you in drawn px), "uniform vec3 uTint; // @color = #ff5a1f", "uniform int uMode; // @choice soft|hard = soft"; its key in params is its name without the u (warp, tint). Your code is compiled as you write it and errors come back with their line numbers: fix them and send the code again (until then the layer shows the error). savePreset keeps a good one on the board to place again by name. Keep shaders light (a few noise octaves, short loops): one too slow to play is stopped at its still and says so.
-- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Screenshotter)", with the board's and the comment's ids and the layers it's on. The person usually sends several at once, as one numbered list: make every change it asks for with the tools above, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
+- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Glassine)", with the board's and the comment's ids and the layers it's on. To receive them while you're idle, call board_listen once when you start working on boards: in Claude Code it runs in the background and returns when a comment comes, even if you were waiting for the person; handle it, then call board_listen again. Comments sent while you're busy come with your next Glassine tool's result. The person usually sends several at once, as one numbered list: make every change it asks for with the tools above, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
 - Version history: board_read with what: "versions" lists named checkpoints, auto-saves, and agent milestones on the board. Call board_edit { do: "checkpoint", label, note } before major redesigns so the person can compare or revert cleanly, or board_edit { do: "restore", version } to non-destructively restore an earlier version (automatically backs up the current state first).`;
 
 const BoardRef = z.string().describe("The board's id (from board_list or board_create) or its name; \"scratchpad\" is the person's scratchpad.");
@@ -701,7 +706,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "List boards",
       description: "The boards in the person's Studio (designs made of HTML and CSS): their scratchpad first, then newest first, each with its pages and artboards (ids, names, sizes, positions).",
-      inputSchema: {},
+      inputSchema: z.object({}),
     },
     () => guard(async () => [text(listBoards().map(({ thumb: _t, ...b }) => b))]),
   );
@@ -712,10 +717,10 @@ export function registerBoardTools(server: McpServer) {
       title: "Make a board",
       description:
         "Make a new, empty board in the Studio (it appears under Boards, where the person can watch you work). Returns its id and its first page. Then add artboards with board_write_html. With scratchpad: true, it adds a new page to the person's scratchpad instead (one board that's always there for trying things out): use that when they ask you to use their scratchpad.",
-      inputSchema: {
+      inputSchema: z.object({
         name: z.string().max(120).describe("What it's for, e.g. \"Onboarding flow\" (with scratchpad, the new page's name)."),
         scratchpad: z.boolean().optional().describe("A new page on the person's scratchpad, not a new board."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -736,12 +741,12 @@ export function registerBoardTools(server: McpServer) {
       title: "Add, rename, or delete a page",
       description:
         'Manage pages on a board. Use action "add" (default) with `name` to create a new page (e.g. "Design system"), "rename" with `page` and `name`, or "delete" with `page`. Returns the page id and updated page list.',
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef,
         action: z.enum(["add", "rename", "delete"]).optional().describe('What to do: "add" (default), "rename", or "delete".'),
         name: z.string().optional().describe("Page name (required for add and rename)."),
         page: z.string().optional().describe("Existing page id (required for rename and delete)."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -774,7 +779,7 @@ export function registerBoardTools(server: McpServer) {
       title: "Manage shared design tokens",
       description:
         'Read, add, update, rename, or remove shared CSS custom property tokens (`var(--name)`) on a board. Omit `tokens` to list all current tokens; pass `tokens` to set, rename, or remove tokens in one atomic step.',
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef,
         tokens: z
           .array(
@@ -788,7 +793,7 @@ export function registerBoardTools(server: McpServer) {
           .max(200)
           .optional()
           .describe("Tokens to add, update, rename, or remove. Omit to list existing tokens."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -820,14 +825,14 @@ export function registerBoardTools(server: McpServer) {
       title: "Read a board",
       description:
         "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id on every element), \"tokens\", \"shaders\" (the shader presets, built in and the board's own, with their params), \"effects\" (all 16 optical & layer effects with their parameters), or \"versions\" (saved version checkpoints, auto-saves, and agent milestones).",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef,
         what: z.enum(["overview", "tree", "html", "tokens", "shaders", "effects", "versions"]).optional(),
         node: z.string().optional().describe("A layer's id, for tree and html. Default: every artboard on the page."),
         page: z.string().optional().describe("A page's id. Default: the first page."),
         depth: z.number().int().min(1).max(20).optional().describe("How many levels the tree goes down. Default 4."),
         measure: z.boolean().optional().describe("With tree: draw the board and add each layer's real box (x,y relative to its artboard, width×height). Slower."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -864,7 +869,7 @@ export function registerBoardTools(server: McpServer) {
       title: "Write HTML onto a board",
       description:
         "Add layers to a board from HTML with inline styles. Without `target`, each top-level element becomes a new artboard on the page (give it a width and height; it's placed to the right of the others unless you pass x/y). With `target` (a frame's id), the HTML goes inside it (at the end, or at `index`); `position` \"before\"/\"after\" puts it beside the target instead, and \"replace\" swaps the target for it. Write one visual group per call (a header, a row, a card) so the person sees the design come together. Returns the new layers' ids and outline.",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef,
         html: z.string().min(1).max(400_000),
         target: z.string().optional().describe("The frame to write into (or beside, with position)."),
@@ -874,7 +879,7 @@ export function registerBoardTools(server: McpServer) {
         x: z.number().optional().describe("For a new artboard: where its left edge goes on the page."),
         y: z.number().optional(),
         preview: z.boolean().optional().describe("Also return a picture of the artboard after the change. Default false."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -984,7 +989,7 @@ export function registerBoardTools(server: McpServer) {
       title: "Edit layers, pages, and tokens on a board",
       description:
         'Change a board in one atomic undoable batch (`changes`). Supports: page ({ do: "page", name } to add, { do: "page", id, name } to rename, { do: "page", id, delete: true } to delete), token ({ do: "token", name, value } to add/update shared CSS tokens var(--name), { do: "token", name, rename } to rename everywhere, value: null or remove: true to delete), style ({ do: "style", ids, style }), text ({ do: "text", id, text }), artboard ({ do: "artboard", name, width, height, page }), rename, delete, duplicate, move, visibility, lock, image, scale, vector, split, flatten, component, copy, detach, reset, shape, mask, shader, effects, path, boolean, transform, checkpoint, and restore. Returns what each change did.',
-      inputSchema: { board: BoardRef, changes: z.array(ChangeInputSchema).min(1).max(200) },
+      inputSchema: z.object({ board: BoardRef, changes: z.array(ChangeInputSchema).min(1).max(200) }),
     },
     (a) =>
       guard(async () => {
@@ -1540,14 +1545,14 @@ export function registerBoardTools(server: McpServer) {
       title: "Look at a board",
       description:
         "A picture of a layer (usually an artboard), drawn exactly as the Studio shows it, to check your work: alignment, spacing, overflow, contrast. Default: every artboard on the first page. Pictures longer than `maxEdge` px are scaled down; use a layer inside an artboard to see small details up close.",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef,
         nodes: z.array(z.string()).max(8).optional().describe("Layers to picture. Default: the first page's artboards (up to 8)."),
         page: z.string().optional(),
         scale: z.number().min(0.25).max(3).optional().describe("Pixels per CSS pixel. Default 1 (2 for small layers)."),
         maxEdge: z.number().int().min(200).max(2400).optional().describe("Default 1400."),
         boxes: z.boolean().optional().describe("Also list where every layer inside came out (x,y relative to its artboard, width×height)."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -1580,14 +1585,14 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Export layers as images",
       description: "Save layers (usually artboards) as PNG or JPEG files, at 1×, 2× or 3×. Returns the files. Default: every artboard on the first page, in a folder named after the board.",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef,
         nodes: z.array(z.string()).optional(),
         page: z.string().optional(),
         scale: z.number().min(0.5).max(4).optional().describe("Default 2."),
         format: z.enum(["png", "jpeg"]).optional(),
         output: z.string().optional().describe("A folder. Default: <output>/boards/<board name>/."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -1615,7 +1620,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Finish working on a board",
       description: "Call when you've finished with a board, so the person's canvas stops showing you at work on its artboards.",
-      inputSchema: { board: BoardRef, artboards: z.array(z.string()).optional().describe("Only these artboards. Default: all.") },
+      inputSchema: z.object({ board: BoardRef, artboards: z.array(z.string()).optional().describe("Only these artboards. Default: all.") }),
     },
     (a) =>
       guard(async () => {
@@ -1631,10 +1636,10 @@ export function registerBoardTools(server: McpServer) {
       title: "Connect agent to Glassine",
       description:
         "Idempotently ensure this agent process's single WebSocket bridge to Glassine Studio is open and attached to a board. Optionally give this agent a short name (used for @mentions and comment replies). Calling it repeatedly reuses the same process-bound connection and returns any comments queued for you.",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef.optional().describe("Optional board to attach to right away."),
         name: z.string().max(48).optional().describe("Optional short unique name for this agent (e.g. \"hero-designer\", \"pricing\") used for @mentions and replies."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -1658,15 +1663,41 @@ export function registerBoardTools(server: McpServer) {
   );
 
   server.registerTool(
+    "board_listen",
+    {
+      title: "Listen for comments from Glassine",
+      description:
+        "Call once when you start working on boards, so the person's comments reach you even while you're idle. In Claude Code it runs in the background as a task and returns when a comment arrives (the comment and how to reply); handle it, reply with board_comment, then call board_listen again. In other agents it returns at once and says how comments reach you there.",
+      inputSchema: z.object({
+        board: BoardRef.optional().describe("Only comments on this board. Default: every board."),
+      }),
+    },
+    (a) =>
+      guard(async () => {
+        // Claude Code's task-augmented calls never get here (mcp-wire.ts answers them with a task).
+        const b = a.board ? findBoard(a.board) : null;
+        await ensureBridgeConnected(b?.id);
+        const mode = wakeMode();
+        const how =
+          mode === "codex" || mode === "opencode"
+            ? `Comments from the person come into this chat by themselves (Glassine sends them through ${mode === "codex" ? "Codex's queue" : "opencode"}), and start a turn when you're idle. Nothing else to do.`
+            : mode === "channel"
+              ? "Comments come into this chat by themselves over this session's Glassine channel. Nothing else to do."
+              : "This agent can't run board_listen in the background, so Glassine can't wake you while you're idle. Comments sent to you come with your next Glassine tool's result; to wait for them now, call board_wait_comments.";
+        return [text(how)];
+      }),
+  );
+
+  server.registerTool(
     "board_wait_comments",
     {
       title: "Wait for comments from Glassine",
       description:
         "Listen on this agent's singleton WebSocket bridge for incoming comments sent from Glassine Studio (useful for review sessions on hosts without native push-wake). Returns immediately when comments arrive, or an empty list on timeout.",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef.optional().describe("Only wait for comments on this board."),
         timeoutSeconds: z.number().min(1).max(300).optional().describe("How long to wait in seconds (default 60, max 300)."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -1682,11 +1713,11 @@ export function registerBoardTools(server: McpServer) {
       title: "Read comments on boards",
       description:
         "The user's comments on boards: threads pinned to a layer or to a region of an artboard, each with what it's on (layer names and ids), its messages (from the user, you or another agent) and whether it's waiting on you. Default: the open threads addressed to you (or that you answered), on every board. A comment for you also arrives via the live bridge; answer it with board_comment.",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef.optional().describe("Only this board. Default: every board."),
         all: z.boolean().optional().describe("Every thread, not only those addressed to you."),
         resolved: z.boolean().optional().describe("Include resolved threads. Default false."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -1726,7 +1757,7 @@ export function registerBoardTools(server: McpServer) {
       title: "Bring a website onto a board",
       description:
         "Open a website and put it on a board as an artboard of ordinary layers: its layout (flex, grid, positions), words, pictures, vectors and fonts, as the browser draws it at `width` (its breakpoints follow). The pictures and fonts are copied onto the Mac, so it keeps working offline. Then change it with board_edit, board_write_html and the rest like any artboard. Leave out `board` to make a new board named after the site. A page behind a sign-in takes `cookies` or `headers`; a state opened by script takes `waitFor` (a selector) or `wait`. A site on this Mac (localhost) can load from this Mac's other ports (an API, a storage stand-in); a site on the web can't reach this Mac at all. Takes 5–40 seconds.",
-      inputSchema: {
+      inputSchema: z.object({
         url: z.string().describe("The page's address, e.g. example.com or https://example.com/pricing."),
         board: BoardRef.optional().describe("The board to put it on; left out, a new board named after the site."),
         page: z.string().optional().describe("The page of the board to put it on (its id); default the first."),
@@ -1752,7 +1783,7 @@ export function registerBoardTools(server: McpServer) {
         headers: z.record(z.string(), z.string()).optional().describe('Headers sent with every request to the page\'s own origin (e.g. {"Authorization": "Bearer …"}), never to other sites. Used for this import only.'),
         waitFor: z.string().optional().describe("A CSS selector to wait for (shown on screen) before the page is read, for a state the page opens by script: a dialog, a side panel. Waits up to 30 s, and brings nothing in if it never shows."),
         wait: z.number().int().min(0).max(30000).optional().describe("Milliseconds to wait once the page has settled (network quiet, fonts in), before it's read."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -1770,13 +1801,13 @@ export function registerBoardTools(server: McpServer) {
       title: "Bring a Figma design onto a board",
       description:
         "Put a Figma design on a board as artboards of ordinary layers: auto layout as flex, components expanded with their overrides, fills (pictures, gradients, blends), strokes, radii, shadows and blurs, text with its styles and fonts, and vectors and icons as SVG from Figma's own geometry. Best from a .fig file (in Figma: File › Save local copy): `file`, its path; it needs nothing else and has no limits. A Figma link works too (`url`), but needs a personal access token (the app's Settings › Figma, or FIGMA_TOKEN) and Figma lets free accounts read only a few files a month that way.",
-      inputSchema: {
+      inputSchema: z.object({
         file: z.string().optional().describe("A .fig file's path (File › Save local copy in Figma)."),
         figmaPage: z.string().optional().describe("With `file`: the Figma page to bring in, by name (default the first page with frames)."),
         url: z.string().optional().describe("Or a Figma link: figma.com/design/<key>/… (a frame's link has ?node-id=…)."),
         board: BoardRef.optional().describe("The board to put it on; left out, a new board named after the file."),
         page: z.string().optional().describe("The page of the board to put it on (its id); default the first."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -1795,7 +1826,7 @@ export function registerBoardTools(server: McpServer) {
       title: "Answer a comment on a board",
       description:
         "Reply in a comment's thread (the user sees it on the board in the Studio, by the comment), or start a thread of your own on a layer to point something out or ask about it. When the user sent several comments at once, `replies` answers them all in one call. Only the user resolves comments. This only talks about the design: change it with board_edit or board_write_html first, then say what you did.",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef,
         comment: z.string().optional().describe("The comment's id (from the message you got, or board_comments)."),
         reply: z.string().max(8000).optional().describe("What to say in the thread."),
@@ -1805,7 +1836,7 @@ export function registerBoardTools(server: McpServer) {
           .max(60)
           .optional()
           .describe("Instead of `comment` and `reply`: an answer for each of several comments (the user sent them together)."),
-      },
+      }),
     },
     (a) =>
       guard(async () => {
@@ -1855,7 +1886,7 @@ export function registerBoardTools(server: McpServer) {
       title: "Generate or edit an AI image on a board",
       description:
         "Generate an AI image (GPT Image or Gemini Nano Banana) or iteratively edit an existing image layer (`reference`) through Glassine's image studio API, save it to the library, and place or replace it on the board.",
-      inputSchema: {
+      inputSchema: z.object({
         board: BoardRef,
         prompt: z.string().min(1).max(2000).describe("What to generate, or how to edit the reference image."),
         provider: z.enum(["openai", "gemini"]).optional().describe("openai (GPT Image, default) or gemini (Nano Banana)."),
@@ -1874,7 +1905,7 @@ export function registerBoardTools(server: McpServer) {
         width: z.number().positive().optional().describe("New layer width in px (default 480)."),
         height: z.number().positive().optional().describe("New layer height in px (derived from aspect if omitted)."),
         name: z.string().optional(),
-      },
+      }),
     },
     (a) =>
       guard(async () => {

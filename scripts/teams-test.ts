@@ -75,7 +75,6 @@ async function startStudioChild(name: string) {
       SCREENSHOTTER_OUTPUT_DIR: lib,
       SCREENSHOTTER_CACHE_DIR: cache,
       SCREENSHOTTER_STUDIO_FILE: path.join(lib, "studio.json"),
-      SCREENSHOTTER_AGENTMAN_SOCKET: path.join(lib, "no-agentman.sock"),
       SCREENSHOTTER_NO_KEYCHAIN: "1",
       SCREENSHOTTER_APP_NAME: "Glassine",
       GLASSINE_SERVER_URL: cloudBase,

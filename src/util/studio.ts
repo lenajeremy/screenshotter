@@ -2,7 +2,7 @@
  * Where the Studio keeps its library and local HTTP/WebSocket bridge port.
  * The Studio writes this note on startup so external MCP server processes (spawned by
  * Claude Code, Codex, Antigravity, opencode) can find the same library folder and open
- * their singleton process-bound WebSocket back to Studio without needing Agentman.
+ * their singleton process-bound WebSocket back to Studio.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";

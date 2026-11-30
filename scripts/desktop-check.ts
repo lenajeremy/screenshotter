@@ -33,7 +33,6 @@ const ENV: Record<string, string> = {
   SCREENSHOTTER_SEEN_FILE: path.join(tmp, "seen.json"),
   SCREENSHOTTER_STYLE_FILE: path.join(tmp, "style.json"),
   SCREENSHOTTER_CACHE_DIR: path.join(tmp, "cache"),
-  SCREENSHOTTER_AGENTMAN_SOCKET: path.join(tmp, "none.sock"),
   SCREENSHOTTER_NO_KEYCHAIN: "1",
   // The shell is what's checked here; signing in has its own check in the UI's tests.
   SCREENSHOTTER_NO_ACCOUNT: "1",
