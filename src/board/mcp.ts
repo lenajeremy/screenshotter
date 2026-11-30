@@ -8,7 +8,7 @@ import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { outputRoot, resolveUserPath, slug } from "../util/files.js";
+import { fileNameOf, outputRoot, resolveUserPath, slug } from "../util/files.js";
 import { fromFileRef } from "../util/platform.js";
 import {
   applyOps,
@@ -1597,7 +1597,7 @@ export function registerBoardTools(server: McpServer) {
         const files: string[] = [];
         ids.forEach((id, i) => {
           if (!images[id]) return;
-          const f = path.join(folder, `${String(i + 1).padStart(2, "0")} ${b.nodes[id].name.replace(/[/:\\]/g, "-")}.${format === "jpeg" ? "jpg" : "png"}`);
+          const f = path.join(folder, `${String(i + 1).padStart(2, "0")} ${fileNameOf(b.nodes[id].name)}.${format === "jpeg" ? "jpg" : "png"}`);
           writeFileSync(f, images[id]);
           files.push(f);
         });

@@ -8,7 +8,7 @@ import { getBrowser } from "../render/browser.js";
 import { COLOURED_ART, artNames, stickerNames, svgSize } from "../render/images.js";
 import { setImageQuality } from "../render/photos.js";
 import { convertImage } from "../util/imageops.js";
-import { cacheDir, ensureDir, outputRoot, slug, timestamp } from "../util/files.js";
+import { cacheDir, ensureDir, fileNameOf, outputRoot, slug, timestamp } from "../util/files.js";
 import { noteStudioFolder } from "../util/studio.js";
 import { fromFileRef, openExternal, portablePath, revealFile } from "../util/platform.js";
 import { boardFile, boardWalFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, flushBoardSnapshots, getBoard, getSyncMeta, isSyncedBoard, listBoards, summarizeBoard, validBoardId, workingNow } from "../board/store.js";
@@ -1301,7 +1301,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       for (const id of a.nodes) {
         if (!images[id]) continue;
         // Two artboards called the same (a duplicate keeps its name) go to "Name" and "Name 2".
-        const name = (b.nodes[id]?.name ?? id).replace(/[/:\\]/g, "-");
+        const name = fileNameOf(b.nodes[id]?.name ?? id);
         const n = (taken.get(name.toLowerCase()) ?? 0) + 1;
         taken.set(name.toLowerCase(), n);
         const f = path.join(folder, `${name}${n > 1 ? ` ${n}` : ""}${a.scale && a.scale !== 1 ? ` @${a.scale}x` : ""}.${format === "jpeg" ? "jpg" : "png"}`);

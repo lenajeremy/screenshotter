@@ -16,10 +16,11 @@
     "node": ">=20"
   },
   "os": [
-    "darwin"
+    "darwin",
+    "win32"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/copy-ui.mjs && chmod +x dist/index.js",
+    "build": "tsc -p tsconfig.json && node scripts/copy-ui.mjs",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -28,6 +29,7 @@
     "desktop": "npm run build && electron desktop/main.js",
     "desktop:build": "node scripts/build-desktop.mjs",
     "desktop:build:intel": "node scripts/build-desktop.mjs --arch=x64",
+    "desktop:build:win": "node scripts/build-windows.mjs",
     "desktop:dmg": "node scripts/build-dmg.mjs --electron",
     "desktop:dmg:intel": "node scripts/build-dmg.mjs --electron --arch=x64",
     "desktop:check": "tsx scripts/desktop-check.ts",
@@ -69,6 +71,7 @@
     "htm": "^3.1.1",
     "playwright": "^1.63.0",
     "preact": "^10.29.8",
+    "resedit": "^2.0.3",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   },

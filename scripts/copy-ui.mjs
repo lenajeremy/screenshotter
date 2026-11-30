@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Copy the Studio UI (plain ES modules, no bundler) and its two tiny dependencies into dist.
-import { cpSync, mkdirSync, rmSync, copyFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -20,3 +20,5 @@ const pkg = (name) => {
 copyFileSync(path.join(pkg("preact"), "dist", "preact.module.js"), path.join(out, "ui", "vendor", "preact.js"));
 copyFileSync(path.join(pkg("preact"), "hooks", "dist", "hooks.module.js"), path.join(out, "ui", "vendor", "hooks.js"));
 copyFileSync(path.join(pkg("htm"), "dist", "htm.module.js"), path.join(out, "ui", "vendor", "htm.js"));
+// The MCP server runs as a program (npx screenshotter-mcp); Windows has no such bit, and needs none.
+if (process.platform !== "win32") chmodSync(path.join(root, "dist", "index.js"), 0o755);

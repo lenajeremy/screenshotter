@@ -5,27 +5,39 @@
  * `<app> mcp` serves MCP on stdin/stdout. It never touches your library, settings or Keychain.
  *
  *   npx tsx scripts/desktop-check.ts            the app from this checkout (electron desktop/main.js)
- *   npx tsx scripts/desktop-check.ts --app      the built one, build/<name>.app (npm run desktop:build)
+ *   npx tsx scripts/desktop-check.ts --app      the built one: build/<name>.app (npm run desktop:build), or
+ *                                               on Windows build/win-<arch>/<name>/<name>.exe (desktop:build:win)
+ *   npx tsx scripts/desktop-check.ts --exe=<path>   an installed copy (Windows: %LOCALAPPDATA%\Programs\Glassine\Glassine.exe)
  *   DESKTOP_SHOT=<file.png>                     a picture of the window, to look at
  *
- * Its window shows on your screen for a few seconds, without taking the focus.
+ * It runs on macOS and on Windows, checking each one's own window (traffic lights, or Windows'
+ * buttons over the bar and a menu button) and, on Windows, that keys are sealed and Ctrl+V pastes
+ * as ⌘V does. Its window shows on your screen for a few seconds, without taking the focus.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { _electron } from "playwright";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const NAME = process.env.SCREENSHOTTER_APP_NAME || "Screenshotter";
-const BUILT = process.argv.includes("--app");
-const exe = BUILT ? path.join(ROOT, "build", `${NAME}.app`, "Contents", "MacOS", NAME) : path.join(ROOT, "node_modules", "electron", "dist", "Electron.app", "Contents", "MacOS", "Electron");
+const WIN = process.platform === "win32";
+const NAME = process.env.SCREENSHOTTER_APP_NAME || (WIN ? "Glassine" : "Screenshotter");
+const ARCH = process.env.SCREENSHOTTER_ARCH || "x64";
+const GIVEN = process.argv.find((a) => a.startsWith("--exe="))?.slice(6);
+const BUILT = process.argv.includes("--app") || Boolean(GIVEN);
+const builtExe = WIN ? path.join(ROOT, "build", `win-${ARCH}`, NAME, `${NAME}.exe`) : path.join(ROOT, "build", `${NAME}.app`, "Contents", "MacOS", NAME);
+const devExe = WIN ? path.join(ROOT, "node_modules", "electron", "dist", "electron.exe") : path.join(ROOT, "node_modules", "electron", "dist", "Electron.app", "Contents", "MacOS", "Electron");
+const exe = GIVEN || (BUILT ? builtExe : devExe);
 const appArgs = BUILT ? [] : [path.join(ROOT, "desktop", "main.js")];
-if (!existsSync(exe)) throw new Error(`${exe} isn't there: ${BUILT ? "npm run desktop:build" : "npm install"} first`);
+if (!existsSync(exe)) throw new Error(`${exe} isn't there: ${BUILT ? (WIN ? "npm run desktop:build:win" : "npm run desktop:build") : "npm install"} first`);
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "glassine-desktop-check-"));
 const LIB = path.join(tmp, "library");
 mkdirSync(path.join(LIB, "images"), { recursive: true });
+// A picture in the library, for the engine to make a thumbnail of.
+const PICTURE = path.join(LIB, "images", "check.webp");
+copyFileSync(path.join(ROOT, "src", "studio", "ui", "welcome.webp"), PICTURE);
 writeFileSync(path.join(tmp, "studio.json"), JSON.stringify({ folder: LIB }));
 const ENV: Record<string, string> = {
   SCREENSHOTTER_OUTPUT_DIR: LIB,
@@ -34,7 +46,9 @@ const ENV: Record<string, string> = {
   SCREENSHOTTER_STYLE_FILE: path.join(tmp, "style.json"),
   SCREENSHOTTER_CACHE_DIR: path.join(tmp, "cache"),
   SCREENSHOTTER_AGENTMAN_SOCKET: path.join(tmp, "none.sock"),
-  SCREENSHOTTER_NO_KEYCHAIN: "1",
+  // The Mac's keys are in the Keychain, which a check never touches; Windows seals them in the app's
+  // own folder, which here is a throwaway one, so they're checked for real.
+  ...(WIN ? {} : { SCREENSHOTTER_NO_KEYCHAIN: "1" }),
   // The shell is what's checked here; signing in has its own check in the UI's tests.
   SCREENSHOTTER_NO_ACCOUNT: "1",
   SCREENSHOTTER_NO_SHELL_ENV: "1",
@@ -114,6 +128,24 @@ try {
     return drawn >= 3 ? true : `${drawn} layers drawn`;
   });
 
+  await check("the engine draws with its headless browser: a thumbnail, and an artboard exported as a PNG", async () => {
+    const phone = Object.values(boards.getBoard(b.id).nodes).find((n) => n.name === "Phone")!.id;
+    const r = await page.evaluate(
+      async ({ pic, id, phone }) => {
+        const res = await fetch(`/thumb?path=${encodeURIComponent(pic)}&w=200`);
+        const bmp = await createImageBitmap(await res.blob());
+        const { api } = await import("/ui/store.js" as string);
+        const out = await api("/api/board/export", { id, nodes: [phone], scale: 1, format: "png" });
+        return { type: res.headers.get("content-type"), w: bmp.width, files: out.files as string[] };
+      },
+      { pic: PICTURE, id: b.id, phone },
+    );
+    if (r.type !== "image/jpeg" || r.w !== 200) return `thumbnail ${r.type} ${r.w}px wide`;
+    const png = r.files[0] && existsSync(r.files[0]) ? readFileSync(r.files[0]) : null;
+    if (!png || png.readUInt32BE(0) !== 0x89504e47) return `export gave ${JSON.stringify(r.files)}`;
+    return png.readUInt32BE(16) === 390 && png.readUInt32BE(20) === 844 ? true : `exported ${png.readUInt32BE(16)} × ${png.readUInt32BE(20)}, not 390 × 844`;
+  });
+
   await check("the top bar drags the window; its buttons and fields don't", async () => {
     const r = await page.evaluate(() => {
       const bar = document.querySelector("[data-drag]") as HTMLElement | null;
@@ -124,29 +156,66 @@ try {
     return r.bar === "drag" && r.btn === "no-drag" ? true : JSON.stringify(r);
   });
 
-  await check("in full screen the top bar takes back the traffic lights' room, and gives it up again", async () => {
-    // The window isn't really sent full screen (that would take over the screen): the window's own
-    // events are raised, which is what the app listens to.
-    const inset = () => page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".topbar")!).paddingLeft));
-    const before = await inset();
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].emit("enter-full-screen"));
-    await sleep(250);
-    const full = await inset();
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].emit("leave-full-screen"));
-    await sleep(250);
-    const after = await inset();
-    return before >= 70 && full <= 16 && after === before ? true : `the bar starts ${before}px in, ${full}px in full screen, ${after}px after`;
-  });
-
-  await check("the window: traffic lights in the top bar, the window's colour, at least 1040 × 660", async () => {
-    const r = await app.evaluate(({ BrowserWindow }) => {
-      const w = BrowserWindow.getAllWindows()[0];
-      return { min: w.getMinimumSize(), lights: w.getWindowButtonPosition?.() ?? null, bg: w.getBackgroundColor() };
+  if (!WIN) {
+    await check("in full screen the top bar takes back the traffic lights' room, and gives it up again", async () => {
+      // The window isn't really sent full screen (that would take over the screen): the window's own
+      // events are raised, which is what the app listens to.
+      const inset = () => page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".topbar")!).paddingLeft));
+      const before = await inset();
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].emit("enter-full-screen"));
+      await sleep(250);
+      const full = await inset();
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].emit("leave-full-screen"));
+      await sleep(250);
+      const after = await inset();
+      return before >= 70 && full <= 16 && after === before ? true : `the bar starts ${before}px in, ${full}px in full screen, ${after}px after`;
     });
-    if (r.min[0] !== 1040 || r.min[1] !== 660) return `minimum ${r.min}`;
-    if (!r.lights || r.lights.x !== 20 || r.lights.y < 10 || r.lights.y > 22) return `traffic lights at ${JSON.stringify(r.lights)}`;
-    return /^#1e1e1e|^#efeff1/i.test(r.bg) ? true : `background ${r.bg}`;
-  });
+
+    await check("the window: traffic lights in the top bar, the window's colour, at least 1040 × 660", async () => {
+      const r = await app.evaluate(({ BrowserWindow }) => {
+        const w = BrowserWindow.getAllWindows()[0];
+        return { min: w.getMinimumSize(), lights: w.getWindowButtonPosition?.() ?? null, bg: w.getBackgroundColor() };
+      });
+      if (r.min[0] !== 1040 || r.min[1] !== 660) return `minimum ${r.min}`;
+      if (!r.lights || r.lights.x !== 20 || r.lights.y < 10 || r.lights.y > 22) return `traffic lights at ${JSON.stringify(r.lights)}`;
+      return /^#1e1e1e|^#efeff1/i.test(r.bg) ? true : `background ${r.bg}`;
+    });
+  } else {
+    await check("Windows' buttons have the far end of the top bar, the menu button its start, and there's no menu bar", async () => {
+      const r = await page.evaluate(() => {
+        const bar = document.querySelector(".topbar")!;
+        const cs = getComputedStyle(bar);
+        const menu = bar.querySelector(".tab-menu") as HTMLElement | null;
+        return { left: parseFloat(cs.paddingLeft), right: parseFloat(cs.paddingRight), menu: Boolean(menu), menuX: menu?.getBoundingClientRect().left ?? -1, win: document.documentElement.classList.contains("win") };
+      });
+      const w = await app.evaluate(({ BrowserWindow }) => {
+        const b = BrowserWindow.getAllWindows()[0];
+        return { min: b.getMinimumSize(), menuBar: b.isMenuBarVisible(), bg: b.getBackgroundColor() };
+      });
+      if (!r.win) return "the page isn't marked as on Windows (html.win)";
+      if (!r.menu || r.menuX > 16) return `menu button ${r.menu ? `at ${r.menuX}px` : "missing"}`;
+      if (r.right < 130) return `the bar leaves ${r.right}px for Windows' buttons`;
+      if (w.menuBar) return "a menu bar shows above the page";
+      if (w.min[0] !== 1040 || w.min[1] !== 660) return `minimum ${w.min}`;
+      return /^#1e1e1e|^#efeff1/i.test(w.bg) ? true : `background ${w.bg}`;
+    });
+
+    await check("keys are sealed for this person (DPAPI), never written as they are", async () => {
+      const r = await page.evaluate(async () => {
+        const { native } = await import("/ui/store.js" as string);
+        await native.call("setCloudToken", { key: "check-token-1234" });
+        const on = (await native.call("getSettings")).hasCloudToken;
+        return { on };
+      });
+      const file = path.join(ENV.GLASSINE_USER_DATA, "keys.json");
+      const raw = existsSync(file) ? readFileSync(file, "utf8") : "";
+      await page.evaluate(async () => (await import("/ui/store.js" as string)).native.call("setCloudToken", { key: "" }));
+      const after = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+      if (!r.on) return "the token didn't stay";
+      if (!raw.includes('"cloud"') || raw.includes("check-token-1234")) return `keys.json: ${raw.slice(0, 80)}`;
+      return after.cloud ? "removing the token left it in keys.json" : true;
+    });
+  }
 
   await check("the menus: Edit has the text commands, View zooms the board, not the page", async () => {
     const r = await app.evaluate(({ Menu }) => {
@@ -220,6 +289,24 @@ try {
     return figmaGot.includes("(figma)TESTDATA(/figma)") ? true : `Edit → Paste Figma HTML gave "${figmaGot.slice(0, 80)}"`;
   });
 
+  if (WIN)
+    await check("Ctrl+V pastes as ⌘V does: Figma frames go to the board, not into the page as text", async () => {
+      await page.evaluate(() => ((window as unknown as { __figmaPaste?: string }).__figmaPaste = ""));
+      await app.evaluate(async ({ clipboard, ClipboardItem }) => {
+        const figHtml = `<meta charset='utf-8'><span data-metadata="<!--(figmeta)e30=(/figmeta)-->"></span><span data-buffer="<!--(figma)CTRLV(/figma)-->"></span>`;
+        await clipboard.write([new ClipboardItem({ "text/html": new Blob([figHtml], { type: "text/html" }) })]);
+      });
+      await page.locator(".bd-world").first().click({ position: { x: 5, y: 5 }, force: true }).catch(() => undefined);
+      await app.evaluate(({ BrowserWindow }) => {
+        const wc = BrowserWindow.getAllWindows()[0].webContents;
+        wc.sendInputEvent({ type: "keyDown", keyCode: "V", modifiers: ["control"] });
+        wc.sendInputEvent({ type: "keyUp", keyCode: "V", modifiers: ["control"] });
+      });
+      await sleep(400);
+      const got = await page.evaluate(() => (window as unknown as { __figmaPaste?: string }).__figmaPaste ?? "");
+      return got.includes("(figma)CTRLV(/figma)") ? true : `Ctrl+V gave "${got.slice(0, 60)}"`;
+    });
+
   await check("links to other sites open in the browser, not the app", async () => {
     const before = page.url();
     const opened = await app.evaluate(({ shell }) => {
@@ -241,14 +328,29 @@ try {
   });
 
   if (process.env.DESKTOP_SHOT) {
-    // The whole window, traffic lights and all (needs Screen Recording for the terminal); else its page.
-    const id = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getMediaSourceId());
+    // The whole window, its own buttons and all: macOS's screencapture (needs Screen Recording for
+    // the terminal), or Windows' screen copied where the window is. Else just its page.
+    const shot = process.env.DESKTOP_SHOT;
     try {
-      execFileSync("screencapture", ["-x", "-o", `-l${id.split(":")[1]}`, process.env.DESKTOP_SHOT], { stdio: "ignore" });
+      if (WIN) {
+        const r = await app.evaluate(({ BrowserWindow, screen }) => {
+          const w = BrowserWindow.getAllWindows()[0];
+          w.showInactive();
+          w.moveTop();
+          return { b: w.getBounds(), k: screen.getDisplayMatching(w.getBounds()).scaleFactor };
+        });
+        await sleep(500);
+        const [x, y, w, h] = [r.b.x, r.b.y, r.b.width, r.b.height].map((v) => Math.round(v * r.k));
+        const ps = `Add-Type -AssemblyName System.Drawing; $b = New-Object System.Drawing.Bitmap ${w}, ${h}; $g = [System.Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(${x}, ${y}, 0, 0, $b.Size); $b.Save($env:DESKTOP_SHOT, [System.Drawing.Imaging.ImageFormat]::Png)`;
+        execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { stdio: "ignore", env: { ...process.env, DESKTOP_SHOT: shot } });
+      } else {
+        const id = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getMediaSourceId());
+        execFileSync("screencapture", ["-x", "-o", `-l${id.split(":")[1]}`, shot], { stdio: "ignore" });
+      }
     } catch {
-      await page.screenshot({ path: process.env.DESKTOP_SHOT });
+      await page.screenshot({ path: shot });
     }
-    console.log(`picture of the window: ${process.env.DESKTOP_SHOT}`);
+    console.log(`picture of the window: ${shot}`);
   }
 
   await check("quitting asks the page to save first, then quits", async () => {

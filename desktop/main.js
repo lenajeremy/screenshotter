@@ -916,6 +916,19 @@ button.primary{background:#d2ff4d;color:#0d1100;box-shadow:none}
 let quitting = false;
 let flushed = false;
 
+/**
+ * Windows: the installer's Start menu and desktop shortcuts get the app's id (NSIS can't write it),
+ * so a pinned shortcut and the running window share one taskbar button, and notifications find it.
+ */
+function markShortcuts() {
+  const places = [path.join(app.getPath("appData"), "Microsoft", "Windows", "Start Menu", "Programs"), app.getPath("desktop")];
+  for (const lnk of places.map((dir) => path.join(dir, `${PRODUCT}.lnk`))) {
+    try {
+      if (existsSync(lnk) && shell.readShortcutLink(lnk).appUserModelId !== APP_ID) shell.writeShortcutLink(lnk, "update", { appUserModelId: APP_ID });
+    } catch {}
+  }
+}
+
 /** Files opened with the app: from Finder's open-file event (macOS), or on its command line (Windows' Open with, a second launch). */
 function openFiles(files) {
   if (!files.length) return;
@@ -969,6 +982,7 @@ function main() {
     });
     app.setAboutPanelOptions({ applicationName: NAME, applicationVersion: app.getVersion(), copyright: `${NAME} — design with your agent.` });
     buildMenu();
+    if (IS_WIN && app.isPackaged) markShortcuts();
     makeWindow();
     startEngine();
     setUpUpdates();
