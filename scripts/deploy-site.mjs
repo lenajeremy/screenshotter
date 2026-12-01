@@ -52,7 +52,8 @@ async function there(name) {
   const res = await aws.fetch(keyUrl(name), { method: "HEAD" });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`The bucket couldn't look for downloads/${name} (${res.status}).`);
-  return (res.headers.get("etag") ?? "").replace(/"/g, "").toLowerCase();
+  // A small file can come back with a weak tag (W/"…"): the same MD5.
+  return (res.headers.get("etag") ?? "").replace(/^W\//i, "").replace(/"/g, "").toLowerCase();
 }
 
 async function send(name, bytes, headers) {
