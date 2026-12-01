@@ -69,7 +69,7 @@ const mockUpstream = http.createServer(async (req, res) => {
   for await (const c of req) chunks.push(c as Buffer);
   const raw = Buffer.concat(chunks).toString("utf8");
   upstreamCalls.push({ url: req.url ?? "", method: req.method ?? "", headers: req.headers, body: raw });
-  // Stands in for glassine-landing too, where the installers and their list are.
+  // Stands in for a downloads host too (DOWNLOADS_ORIGIN), where a server with no bucket sends them.
   if (req.url === "/downloads/manifest.json") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ app: "Glassine", version: "9.9.9", builds: {} }));
@@ -733,13 +733,18 @@ const bucketFiles = new Map<string, { bytes: Buffer; type: string }>();
 let bucketRefuses = "";
 let bucketPuts = 0;
 let unsigned = 0;
+let bucketLinks = 0;
 const fakeBucket = http.createServer(async (req, res) => {
   const chunks: Buffer[] = [];
   for await (const c of req) chunks.push(c as Buffer);
   const body = Buffer.concat(chunks);
   const auth = String(req.headers.authorization ?? "");
   const sha = String(req.headers["x-amz-content-sha256"] ?? "");
-  if (!auth.startsWith("AWS4-HMAC-SHA256 Credential=test-key/") || !auth.includes("Signature=") || !req.headers["x-amz-date"] || sha !== (req.method === "GET" ? "UNSIGNED-PAYLOAD" : createHash("sha256").update(body).digest("hex"))) {
+  const q = new URL(req.url ?? "/", "http://bucket").searchParams;
+  // A presigned link (the installers): signed in its query, for a GET.
+  const linked = req.method === "GET" && q.get("X-Amz-Algorithm") === "AWS4-HMAC-SHA256" && String(q.get("X-Amz-Credential")).startsWith("test-key/") && Boolean(q.get("X-Amz-Signature")) && Boolean(q.get("X-Amz-Expires"));
+  if (linked) bucketLinks++;
+  else if (!auth.startsWith("AWS4-HMAC-SHA256 Credential=test-key/") || !auth.includes("Signature=") || !req.headers["x-amz-date"] || sha !== (req.method === "GET" || req.method === "HEAD" ? "UNSIGNED-PAYLOAD" : createHash("sha256").update(body).digest("hex"))) {
     unsigned++;
     res.writeHead(403);
     return res.end("SignatureDoesNotMatch");
@@ -761,6 +766,10 @@ const fakeBucket = http.createServer(async (req, res) => {
     return res.end();
   }
   const f = bucketFiles.get(key);
+  if (req.method === "HEAD" && f) {
+    res.writeHead(200, { "Content-Type": f.type, "Content-Length": f.bytes.length, ETag: `"${md5(f.bytes)}"` });
+    return res.end();
+  }
   if (req.method !== "GET" || !f) {
     res.writeHead(404);
     return res.end("NoSuchKey");
@@ -818,6 +827,22 @@ const addedDown = await fetch(base + added.json.url, { headers: { Authorization:
 check(added.status === 201 && addedAgain.status === 201 && bucketPuts === putsBefore + 1 && addedRow.rows[0]?.in_bucket === true && addedRow.rows[0]?.size === newPicture.length && Buffer.from(await addedDown.arrayBuffer()).equals(newPicture), "a new file goes into the bucket (sent once, however often it's added), with its row as the index");
 bucketFiles.delete(`/glassine-files/teams/${teamId}/${added.json.hash}`);
 check((await fetch(base + added.json.url, { headers: { Authorization: `Bearer ${alice}` } })).status === 404 && unsigned === 0, "a file missing from the bucket is a 404, and every request to the bucket was signed");
+// The installers and their list come from the bucket too (downloads/), even with DOWNLOADS_ORIGIN set.
+const installer = Buffer.from("a disk image");
+bucketFiles.set("/glassine-files/downloads/Glassine.dmg", { bytes: installer, type: "application/x-apple-diskimage" });
+bucketFiles.set("/glassine-files/downloads/manifest.json", { bytes: Buffer.from(JSON.stringify({ app: "Glassine", version: "7.7.7", builds: {} })), type: "application/json" });
+const dmgLink = await fetch(`${base}/downloads/Glassine.dmg`, { redirect: "manual" });
+const dmgTo = dmgLink.headers.get("location") ?? "";
+const dmgBytes = dmgTo ? await fetch(dmgTo) : null;
+check(
+  dmgLink.status === 302 && dmgTo.startsWith(`${bucketEnv.STORAGE_ENDPOINT}/glassine-files/downloads/Glassine.dmg?`) && dmgTo.includes("X-Amz-Expires=3600") && dmgLink.headers.get("cache-control") === "no-store" &&
+    dmgBytes?.status === 200 && Buffer.from(await dmgBytes.arrayBuffer()).equals(installer) && bucketLinks === 1,
+  "an installer's address sends the browser straight into the bucket, with a link that works for an hour",
+);
+const listFromBucket = await call("/downloads/manifest.json");
+const noSuch = await fetch(`${base}/downloads/Glassine-Old.dmg`, { redirect: "manual" });
+const sneaky = await fetch(`${base}/downloads/..%2Fteams%2Fx.dmg`, { redirect: "manual" });
+check(listFromBucket.status === 200 && listFromBucket.json?.version === "7.7.7" && noSuch.status === 404 && sneaky.status === 404 && unsigned === 0, "the list of builds is read from the bucket, an installer it hasn't got is a 404, and only the downloads folder can be reached");
 
 // Deleting a team: only its owner can, and its boards, members and files go with it.
 const doomed = await call("/api/auth/organization/create", { body: { name: "Doomed", slug: "doomed" }, token: alice });

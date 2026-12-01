@@ -38,7 +38,10 @@ export interface Config {
    * _ACCESS_KEY_ID, _SECRET_ACCESS_KEY, _REGION, which Pier sets). Without it, Postgres.
    */
   bucket?: BucketConfig;
-  /** Where the Mac installers and their list are (DOWNLOADS_ORIGIN): the site's Downloads links go there. */
+  /**
+   * Where the installers and their list are when the server has no bucket (DOWNLOADS_ORIGIN, a host
+   * with /downloads/…). With a bucket they're in it, under downloads/ (site.ts). Empty: nowhere.
+   */
   downloadsOrigin: string;
 }
 
@@ -77,7 +80,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port,
     baseUrl,
     databaseUrl,
-    downloadsOrigin: (env.DOWNLOADS_ORIGIN?.trim() || "https://glassine-landing.thesunset.live").replace(/\/$/, ""),
+    downloadsOrigin: (env.DOWNLOADS_ORIGIN?.trim() || "").replace(/\/$/, ""),
     secret: secret || "development-only-secret-not-for-production-use",
     google: env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET ? { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET } : undefined,
     mail: env.RESEND_API_KEY && env.MAIL_FROM ? { resendKey: env.RESEND_API_KEY, from: env.MAIL_FROM } : undefined,

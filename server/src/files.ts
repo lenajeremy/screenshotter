@@ -80,6 +80,24 @@ export class Bucket {
     }
     return res;
   }
+
+  /** Whether the bucket has a file. */
+  async has(key: string): Promise<boolean> {
+    const res = await this.aws.fetch(this.url(key), { method: "HEAD" });
+    if (res.status === 404) return false;
+    if (!res.ok) throw new Error(`The bucket couldn't look for ${key} (${res.status}).`);
+    return true;
+  }
+
+  /**
+   * A link anyone can fetch a file from for the next `seconds` (a presigned GET), so a big file
+   * (an installer) goes to the browser straight from the bucket instead of through this server.
+   */
+  async link(key: string, seconds: number): Promise<string> {
+    const url = new URL(this.url(key));
+    url.searchParams.set("X-Amz-Expires", String(seconds));
+    return (await this.aws.sign(url.toString(), { method: "GET", aws: { signQuery: true } })).url;
+  }
 }
 
 function stored(where: "bucket" | "postgres", mime: string, size: number) {

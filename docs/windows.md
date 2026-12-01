@@ -43,13 +43,13 @@ has `[perf]`, or by hand once the file is on the default branch): `desktop-perf`
 ## Release
 
     node scripts/release-windows.mjs --ci     # the Windows workflow's latest installer (signed, once signing is set up)
-    node scripts/deploy-site.mjs              # publishes it with the Downloads pages
+    node scripts/deploy-site.mjs              # puts it in the bucket, with the list the Downloads pages read
 
 `release-windows` copies the installer to `site/downloads/Glassine-Setup.exe` and writes its own
 entry in `manifest.json` (`builds["win-x64"]`: version, size, SHA-256, signed). The Windows app's
 updater reads that entry once a day: a newer version is downloaded, checked, and installed when the
-app quits (or at once, if the person says so). The server sends `/downloads/*.exe` to the
-downloads host as it does the disk images.
+app quits (or at once, if the person says so). The server sends `/downloads/*.exe` into the
+project's bucket (`downloads/`, a link that works for an hour) as it does the disk images.
 
 ## Signing (Azure Artifact Signing) — not set up
 

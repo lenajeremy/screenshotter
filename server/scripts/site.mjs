@@ -3,8 +3,8 @@
 // dev, test and deploy; `--check` fails when the copy differs from site/.
 //
 // Only Glassine's own pages and what they use. Left out: the installers and everything else in
-// downloads/ except its page (they stay on the glassine-landing project, which the server sends
-// downloads to), and Screenshotter's old pages (features, changelog, appcast) and their pictures.
+// downloads/ except its pages (they're in the project's bucket, under downloads/, where the server
+// sends downloads; scripts/deploy-site.mjs puts them there), and Screenshotter's old pages (features, changelog, appcast) and their pictures.
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";

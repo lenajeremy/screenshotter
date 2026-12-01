@@ -1,73 +1,102 @@
 #!/usr/bin/env node
 /**
- * Deploy the signed Apple Silicon & Intel DMGs, the Windows installer (scripts/release-windows.mjs puts
- * it in site/downloads) and their manifest to Pier's `glassine-landing`
- * project (`glassine-landing.thesunset.live`). The website itself is served by the Glassine server
- * at glassine.thesunset.live (server/scripts/site.mjs copies it there), so every page here becomes a
- * redirect to the same page on that address; the installers stay here, where its Downloads links
- * point.
+ * Release the installers: put the Apple Silicon and Intel disk images, the Windows installer
+ * (scripts/release-windows.mjs puts it in site/downloads) and their list, site/downloads/manifest.json,
+ * in the Glassine project's bucket on Pier, under downloads/. The website (glassine.thesunset.live,
+ * served by the Glassine server, server/src/site.ts) sends its download links into the bucket and
+ * reads the list from there, within a minute of this.
  *
- * Stages `site/` into a temporary folder outside the git repo so root `.gitignore`'s `*.dmg` rule
- * does not strip `Glassine.dmg` / `Glassine-Intel.dmg` during `pier deploy`, while excluding legacy
- * Screenshotter DMGs, `.vercel`, and render sidecars.
+ * (Until 1 December 2026 the installers were on a Pier project of their own, glassine-landing, and
+ * this deployed them there. That project is gone.)
+ *
+ * Needs the bucket's keys: STORAGE_BUCKET, STORAGE_ENDPOINT, STORAGE_ACCESS_KEY_ID,
+ * STORAGE_SECRET_ACCESS_KEY and STORAGE_REGION, from the environment or the repo's .env.
+ *
+ * Only the files the list names go up, each checked against the list's SHA-256 first, and each
+ * before the list itself, so the list never names a file the bucket hasn't got. A file already there
+ * with the same bytes isn't sent again. `--check` only says what's there and what would go up.
  */
-import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const siteDir = path.join(root, "site");
-const stage = mkdtempSync(path.join(tmpdir(), "glassine-landing-deploy-"));
+const dir = path.join(root, "site", "downloads");
+const checkOnly = process.argv.includes("--check");
 
-const SKIP_DIRS = new Set([".vercel", ".git", "sources", "demo"]);
-const SKIP_FILES = (rel) => {
-  if (rel.endsWith(".mockup.json") || rel === ".gitignore" || rel === ".vercelignore") return true;
-  if (/^downloads\/Screenshotter.*\.dmg$/i.test(rel)) return true;
-  if (/^downloads\/Glassine-(arm64|x64)\.dmg$/i.test(rel)) return true;
-  return false;
-};
+if (existsSync(path.join(root, ".env"))) process.loadEnvFile(path.join(root, ".env"));
+const need = ["STORAGE_BUCKET", "STORAGE_ENDPOINT", "STORAGE_ACCESS_KEY_ID", "STORAGE_SECRET_ACCESS_KEY"];
+const missing = need.filter((k) => !process.env[k]?.trim());
+if (missing.length) {
+  console.error(`The bucket's keys aren't set (${missing.join(", ")}): put them in the repo's .env.`);
+  process.exit(1);
+}
+const { AwsClient } = createRequire(path.join(root, "server", "package.json"))("aws4fetch");
+const aws = new AwsClient({
+  accessKeyId: process.env.STORAGE_ACCESS_KEY_ID.trim(),
+  secretAccessKey: process.env.STORAGE_SECRET_ACCESS_KEY.trim(),
+  service: "s3",
+  region: process.env.STORAGE_REGION?.trim() || "auto",
+  retries: 2,
+});
+const bucketUrl = `${process.env.STORAGE_ENDPOINT.trim().replace(/\/$/, "")}/${encodeURIComponent(process.env.STORAGE_BUCKET.trim())}`;
+const keyUrl = (name) => `${bucketUrl}/downloads/${encodeURIComponent(name)}`;
 
-try {
-  cpSync(siteDir, stage, {
-    recursive: true,
-    filter: (src) => {
-      const rel = path.relative(siteDir, src).split(path.sep).join("/");
-      if (!rel) return true;
-      const parts = rel.split("/");
-      if (parts.some((p) => SKIP_DIRS.has(p))) return false;
-      if (SKIP_FILES(rel)) return false;
-      return true;
-    },
+const TYPES = { ".dmg": "application/x-apple-diskimage", ".exe": "application/vnd.microsoft.portable-executable", ".json": "application/json" };
+const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
+
+/** What the bucket has under that name: its MD5 (R2's ETag for a file sent in one piece), or null. */
+async function there(name) {
+  const res = await aws.fetch(keyUrl(name), { method: "HEAD" });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`The bucket couldn't look for downloads/${name} (${res.status}).`);
+  return (res.headers.get("etag") ?? "").replace(/"/g, "").toLowerCase();
+}
+
+async function send(name, bytes, headers) {
+  const res = await aws.fetch(keyUrl(name), {
+    method: "PUT",
+    body: bytes,
+    headers: { ...headers, "Content-Type": TYPES[path.extname(name)] ?? "application/octet-stream", "X-Amz-Content-Sha256": createHash("sha256").update(bytes).digest("hex") },
   });
+  const text = await res.text().catch(() => "");
+  if (!res.ok) throw new Error(`The bucket refused downloads/${name} (${res.status}${text ? `: ${text.slice(0, 200)}` : ""}).`);
+  const etag = (res.headers.get("etag") ?? "").replace(/"/g, "").toLowerCase();
+  const md5 = createHash("md5").update(bytes).digest("hex");
+  if (etag && /^[a-f0-9]{32}$/.test(etag) && etag !== md5) throw new Error(`The bucket kept something other than downloads/${name}.`);
+}
 
-  // Every page: a redirect to the same page on the site's own address (old pages: its home).
-  const SITE = "https://glassine.thesunset.live";
-  const MOVED = new Set(["index.html", "downloads/index.html", "downloads/windows/index.html"]);
-  const pages = (dir) => readdirSync(dir).flatMap((n) => {
-    const full = path.join(dir, n);
-    return statSync(full).isDirectory() ? pages(full) : n.endsWith(".html") ? [full] : [];
-  });
-  for (const file of pages(stage)) {
-    const rel = path.relative(stage, file).split(path.sep).join("/");
-    const to = `${SITE}/${MOVED.has(rel) ? rel.replace(/index\.html$/, "") : ""}`;
-    writeFileSync(
-      file,
-      `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Glassine</title><link rel="canonical" href="${to}"><meta http-equiv="refresh" content="0; url=${to}"><script>location.replace(${JSON.stringify(to)} + location.hash)</script></head><body><p>Glassine has moved to <a href="${to}">${to}</a>.</p></body></html>\n`,
-    );
+const listBytes = readFileSync(path.join(dir, "manifest.json"));
+const list = JSON.parse(listBytes.toString("utf8"));
+const builds = Object.entries(list.builds ?? {});
+if (!builds.length) throw new Error("site/downloads/manifest.json lists no builds.");
+
+for (const [id, build] of builds) {
+  const file = path.join(dir, build.file);
+  if (!existsSync(file)) throw new Error(`${build.file} (${id}) is in the list but not in site/downloads.`);
+  const bytes = readFileSync(file);
+  const sha = createHash("sha256").update(bytes).digest("hex");
+  if (build.sha256 && sha !== build.sha256) throw new Error(`${build.file} isn't the build the list describes (its SHA-256 is ${sha}, the list's ${build.sha256}).`);
+  const have = await there(build.file);
+  if (have === createHash("md5").update(bytes).digest("hex")) {
+    console.log(`${build.file}: already there (${mb(bytes.length)})`);
+    continue;
   }
-
-  // Ensure Pier project config points to glassine-landing.
-  const pierDir = path.join(stage, ".pier");
-  mkdirSync(pierDir, { recursive: true });
-  if (!existsSync(path.join(pierDir, "project.json"))) {
-    writeFileSync(path.join(pierDir, "project.json"), JSON.stringify({ project: "glassine-landing", server: "https://pier.thesunset.live" }, null, 2) + "\n");
+  if (checkOnly) {
+    console.log(`${build.file}: would go up (${mb(bytes.length)})${have === null ? "" : ", replacing what's there"}`);
+    continue;
   }
+  const t = Date.now();
+  process.stdout.write(`${build.file}: sending ${mb(bytes.length)}… `);
+  await send(build.file, bytes, { "Content-Disposition": `attachment; filename="${build.file}"` });
+  console.log(`done in ${((Date.now() - t) / 1000).toFixed(0)} s`);
+}
 
-  const r = spawnSync("pier", ["deploy", stage, "--prod"], { stdio: "inherit" });
-  if (r.error) throw r.error;
-  if (r.status !== 0) process.exit(r.status ?? 1);
-} finally {
-  rmSync(stage, { recursive: true, force: true });
+if (checkOnly) {
+  console.log(`manifest.json: ${(await there("manifest.json")) === createHash("md5").update(listBytes).digest("hex") ? "already there" : "would go up"} (version ${list.version})`);
+} else {
+  await send("manifest.json", listBytes, { "Cache-Control": "no-cache" });
+  console.log(`manifest.json: sent (version ${list.version}). The website shows it within a minute.`);
 }

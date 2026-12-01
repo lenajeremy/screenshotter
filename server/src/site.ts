@@ -1,9 +1,12 @@
 /**
  * The website at the root of glassine.thesunset.live: the landing page at `/`, its pictures, styles
  * and scripts, and the Downloads page. The files are the repo's site/, copied into server/site by
- * scripts/site.mjs. The installers stay on the glassine-landing project (they're hundreds of MB and
- * are released with the app), so their addresses here send the browser there, and the Downloads
- * page's list of builds is read from there so it always matches what's there.
+ * scripts/site.mjs. The installers are in the project's bucket, under downloads/ (they're hundreds of
+ * MB and are released with the app, by scripts/deploy-site.mjs), so their addresses here send the
+ * browser to a link straight into the bucket, and the Downloads page's list of builds is read from
+ * there so it always matches what's there. (Until 1 December 2026 they were on a Pier project of
+ * their own, glassine-landing; DOWNLOADS_ORIGIN still names a host like that for a server with no
+ * bucket.)
  *
  * Routes the server's own pages and API answer (/api, /b, /web, /signin, /boards...) come first; this
  * only answers what's left.
@@ -13,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import type { Config } from "./config.js";
+import type { Bucket } from "./files.js";
 import { measure, nameRouteAs, prefetched, visitorOf } from "./telemetry.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -51,33 +55,75 @@ async function siteFile(urlPath: string): Promise<{ file: string; type: string }
   return st?.isFile() ? { file, type } : null;
 }
 
-export function siteRoutes(config: Config) {
-  const app = new Hono();
-  let manifest: { at: number; body: string } | null = null;
+/** The installers' folder in the bucket. */
+const DOWNLOADS = "downloads/";
+/** How long a link into the bucket works. A download that has started carries on past it. */
+const LINK_SECONDS = 60 * 60;
 
-  // The installers: sent from glassine-landing, where each release puts them. Counted here, since
-  // this is the only place a download passes through.
-  // The Mac's disk images and Windows' installer. (The counter's "mac" names the build: apple_silicon,
-  // intel, windows or other, kept under that name so the dashboards' earlier counts still add up.)
-  app.get("/downloads/:file{.+\\.(dmg|exe)}", (c) => {
+export function siteRoutes(config: Config, bucket?: Bucket) {
+  let manifest: { at: number; body: string } | null = null;
+  /** Installers found in the bucket, and when: looked for again after a minute. */
+  const found = new Map<string, number>();
+  const app = new Hono();
+
+  const unavailable = (c: any) => c.text("Downloads aren't available right now. Try again in a minute.", 503);
+
+  // The installers: the Mac's disk images and Windows' installer, from the bucket. Counted here,
+  // since this is the only place a download passes through. (The counter's "mac" names the build:
+  // apple_silicon, intel, windows or other, kept under that name so the dashboards' earlier counts
+  // still add up.)
+  app.get("/downloads/:file{.+\\.(dmg|exe)}", async (c) => {
     const file = c.req.param("file");
     nameRouteAs(c, "(website download)");
-    if (c.req.method === "GET") {
+    if (!/^[\w-][\w.-]*\.(dmg|exe)$/.test(file)) return c.notFound();
+    const counted = () => {
+      if (c.req.method !== "GET") return;
       const mac = !/^glassine/i.test(file) ? "other" : /\.exe$/i.test(file) ? "windows" : /intel|x64|x86/i.test(file) ? "intel" : "apple_silicon";
       measure.downloads.add(1, { mac, visitor: visitorOf(c.req.raw.headers) });
+    };
+    c.header("Cache-Control", "no-store");
+    if (bucket) {
+      const key = DOWNLOADS + file;
+      try {
+        if (!(Date.now() - (found.get(key) ?? 0) < 60_000)) {
+          if (!(await bucket.has(key))) return c.notFound();
+          found.set(key, Date.now());
+        }
+        const link = await bucket.link(key, LINK_SECONDS);
+        counted();
+        return c.redirect(link, 302);
+      } catch (e) {
+        console.error(`[site] couldn't send ${file} from the bucket:`, (e as Error).message);
+        return unavailable(c);
+      }
     }
+    if (!config.downloadsOrigin) return unavailable(c);
+    counted();
     return c.redirect(`${config.downloadsOrigin}/downloads/${encodeURIComponent(file)}`, 302);
   });
 
-  // The list of builds (version, sizes, checksums) the Downloads page shows: read from beside the
-  // installers, kept for a minute.
+  // The list of builds (version, sizes, checksums) the Downloads page and Windows' updater read:
+  // from beside the installers, kept for a minute.
+  const readList = async (): Promise<string> => {
+    let body: string;
+    if (bucket) {
+      const res = await bucket.get(DOWNLOADS + "manifest.json");
+      if (!res) throw new Error(`the bucket has no ${DOWNLOADS}manifest.json`);
+      body = await res.text();
+    } else {
+      if (!config.downloadsOrigin) throw new Error("there's no bucket, and DOWNLOADS_ORIGIN isn't set");
+      const r = await fetch(`${config.downloadsOrigin}/downloads/manifest.json`, { signal: AbortSignal.timeout(5000) });
+      if (!r.ok) throw new Error(`${r.status}`);
+      body = await r.text();
+    }
+    JSON.parse(body);
+    return body;
+  };
   app.get("/downloads/manifest.json", async (c) => {
     nameRouteAs(c, "(website downloads list)");
     if (!manifest || Date.now() - manifest.at > 60_000) {
       try {
-        const r = await fetch(`${config.downloadsOrigin}/downloads/manifest.json`, { signal: AbortSignal.timeout(5000) });
-        if (!r.ok) throw new Error(`${r.status}`);
-        manifest = { at: Date.now(), body: await r.text() };
+        manifest = { at: Date.now(), body: await readList() };
       } catch (e) {
         console.error("[site] couldn't read the downloads list:", (e as Error).message);
         if (!manifest) return c.json({ error: "The list of downloads isn't available right now." }, 502);

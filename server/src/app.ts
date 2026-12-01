@@ -30,7 +30,8 @@ export async function startServer(config: Config) {
   console.log(`[plans] ${config.plans.mode === "preview" ? "preview: every account has Pro, every team has Team" : `enforced${config.plans.graceUntil ? `; teams from the preview keep Team until ${config.plans.graceUntil.toISOString().slice(0, 10)}` : ""}`}`);
 
   // Board files: in the project's bucket when there is one, else in Postgres (see files.ts).
-  const files = new Files(pool, config.bucket ? new Bucket(config.bucket) : undefined);
+  const bucket = config.bucket ? new Bucket(config.bucket) : undefined;
+  const files = new Files(pool, bucket);
   console.log(config.bucket ? `[files] kept in the bucket ${config.bucket.bucket}` : "[files] kept in Postgres (no STORAGE_BUCKET)");
   const stopMoving = new AbortController();
   const moving = untraced(() => files.moveIntoBucket(stopMoving.signal)).then((r) => {
@@ -70,7 +71,7 @@ export async function startServer(config: Config) {
   app.route("/api", boardRoutes(auth, pool, files, live));
   app.route("/", pageRoutes(auth, pool, config));
   // The website (landing page, Downloads): whatever the routes above don't answer.
-  app.route("/", siteRoutes(config));
+  app.route("/", siteRoutes(config, bucket));
 
   const server = serve({ fetch: app.fetch, port: config.port, hostname: "0.0.0.0" }) as http.Server;
   await new Promise<void>((ok) => (server.listening ? ok() : server.once("listening", () => ok())));
