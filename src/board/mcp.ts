@@ -57,7 +57,7 @@ import { htmlToNodes, normalizeGridStyle, type BoardNode } from "./core.js";
 import { cssWithPhotos, dynamicPicture, isDynamicPicture, placePhotos } from "./photos.js";
 import { adoptCssPictures, adoptImage, adoptImages, changeBoard, createBoard, findBoard, getBoard, isSyncedBoard, listBoards, scratchPage, setBoardChangeHook, summarizeBoard, workingNow } from "./store.js";
 import { addVideoStills } from "./video.js";
-import { bridgeIdentity, clientSupportsTasks, drainQueuedBridgeComments, ensureBridgeConnected, isBridgeConnected, isListening, notifyBridgeBoardOps, setBridgeAgentName, waitForBridgeComments, wakeMode } from "../agent/bridge-client.js";
+import { bridgeIdentity, checkAgyListen, clientSupportsTasks, drainQueuedBridgeComments, ensureBridgeConnected, isBridgeConnected, isListening, listensInBackground, notifyBridgeBoardOps, setBridgeAgentName, startListenTask, untilListenTaskDone, waitForBridgeComments, wakeMode } from "../agent/bridge-client.js";
 import { authToken, createCloudComment, fetchCloudComments, replyCloudComment } from "../cloud/client.js";
 import { importFigma } from "./figma-import.js";
 import { importFig } from "./fig-import.js";
@@ -108,7 +108,7 @@ async function guard(fn: () => Promise<Content>): Promise<CallToolResult> {
   const queued = drainQueuedBridgeComments();
   if (queued.length) out.content.push(text(`New from the person in Glassine, sent to you while you worked:\n\n${queued.map((q) => q.prompt).join("\n\n---\n\n")}`));
   // An agent that can listen in the background but isn't: say so once, so comments can reach it idle.
-  else if (clientSupportsTasks() && !isListening() && !nudged) {
+  else if ((clientSupportsTasks() || listensInBackground()) && !isListening() && !nudged) {
     nudged = true;
     out.content.push(text("Glassine: call board_listen once now (it runs in the background) so the person's comments reach you even when you're idle."));
   }
@@ -135,7 +135,7 @@ export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's b
 - Screenshotter's own assets work here too: <img src="sticker:heart"> or "art:squiggle" for its stickers and illustrations; board_edit shape for its arrows, badges, laurels, ratings and sticky notes; board_edit device to show a screenshot, or one of the board's artboards, in Apple's device frame. Blur and filters are CSS (filter, backdrop-filter).
 - Sticky notes: board_edit shape with type "note" puts a handwritten note on the page, signed with your name. Leave one beside the work to say what you're doing or why ("Three hero variations below. B keeps the photo."), in a sentence or two. A note is a layer on the board, not a comment, and it stays until someone moves or deletes it: take yours away when it no longer applies. Answer the person's comments with board_comment, never with a note.
 - Shaders: live graphics drawn by the GPU (WebGL fragment shaders), as a frame's fill: a moving hero backdrop, a texture, or a finish laid over a picture. Any frame can have one, drawn over its CSS fills and behind its layers, so a shader frame lays out like any frame (a grid cell, an item in a stack) and holds words and pictures over its shader. Built-in presets: ${SHADER_PRESETS.map((p) => p.id).join(", ")} (film-grain is see-through: as a fill it blends as Overlay with the frame's fills under it, a photo say). In HTML: <section data-shader="aurora" data-params='{"intensity":1.3}' style="display:flex;flex-direction:column;justify-content:center;padding:64px;height:560px;border-radius:24px"><h1 style="color:#fff">…</h1></section>, or one with nothing in it as a layer of its own (<div data-shader="mesh-gradient" style="width:400px;height:300px"></div>; <canvas data-shader="…"> works too); data-blend="overlay" mixes it with the frame's own fills. board_edit { do: "shader", id: aFrame, preset: "mesh-gradient", params: { color1: "var(--brand)", warp: 1.2 } } gives a frame one (or changes it; remove: true takes it away); without id it adds a new frame with one (into, width, height). board_read what "shaders" lists every preset's params (numbers with their ranges, colours, choices). It plays on the canvas and in Preview; board_screenshot and exports show it frozen at its time (time / data-time, in seconds): pick a moment that looks good. Writing your own: board_edit { do: "shader", code } or <canvas data-shader="custom"><script type="x-shader/x-fragment">…</script></canvas>. It's GLSL ES 1.00 (or "#version 300 es" first): a main() that sets gl_FragColor (Shadertoy's mainImage, iTime and iResolution work too), given uniform float uTime (seconds), vec2 uRes (the size drawn, in pixels) and float uPx (pixels per design pixel: gl_FragCoord.xy / uPx is in the design's px); precision is set for you. Declare each parameter as a uniform with a comment and the person gets a slider, a colour picker (with the board's tokens) or a choice for it: "uniform float uWarp; // @param 0..2 = 1", "uniform float uSpacing; // @param 4..40 = 12 px" (a length in design px, given to you in drawn px), "uniform vec3 uTint; // @color = #ff5a1f", "uniform int uMode; // @choice soft|hard = soft"; its key in params is its name without the u (warp, tint). Your code is compiled as you write it and errors come back with their line numbers: fix them and send the code again (until then the layer shows the error). savePreset keeps a good one on the board to place again by name. Keep shaders light (a few noise octaves, short loops): one too slow to play is stopped at its still and says so.
-- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Glassine)", with the board's and the comment's ids and the layers it's on. To receive them while you're idle, call board_listen once when you start working on boards: in Claude Code it runs in the background and returns when a comment comes, even if you were waiting for the person; handle it, then call board_listen again. Comments sent while you're busy come with your next Glassine tool's result. The person usually sends several at once, as one numbered list: make every change it asks for with the tools above, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
+- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Glassine)", with the board's and the comment's ids and the layers it's on. To receive them while you're idle, call board_listen once when you start working on boards: in Claude Code and Antigravity it runs in the background and returns when a comment comes, even if you were waiting for the person; handle it, then call board_listen again. Comments sent while you're busy come with your next Glassine tool's result. The person usually sends several at once, as one numbered list: make every change it asks for with the tools above, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
 - Version history: board_read with what: "versions" lists named checkpoints, auto-saves, and agent milestones on the board. Call board_edit { do: "checkpoint", label, note } before major redesigns so the person can compare or revert cleanly, or board_edit { do: "restore", version } to non-destructively restore an earlier version (automatically backs up the current state first).`;
 
 const BoardRef = z.string().describe("The board's id (from board_list or board_create) or its name; \"scratchpad\" is the person's scratchpad.");
@@ -1668,23 +1668,37 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Listen for comments from Glassine",
       description:
-        "Call once when you start working on boards, so the person's comments reach you even while you're idle. In Claude Code it runs in the background as a task and returns when a comment arrives (the comment and how to reply); handle it, reply with board_comment, then call board_listen again. In other agents it returns at once and says how comments reach you there.",
+        "Call once when you start working on boards, so the person's comments reach you even while you're idle. In Claude Code and Antigravity it runs in the background and returns when a comment arrives (the comment and how to reply): don't wait for it; when it returns, handle the comment, reply with board_comment, then call board_listen again. In other agents it returns at once and says how comments reach you there.",
       inputSchema: z.object({
         board: BoardRef.optional().describe("Only comments on this board. Default: every board."),
       }),
     },
-    (a) =>
+    (a, ctx) =>
       guard(async () => {
         // Claude Code's task-augmented calls never get here (mcp-wire.ts answers them with a task).
         const b = a.board ? findBoard(a.board) : null;
         await ensureBridgeConnected(b?.id);
+        const agy = bridgeIdentity().kind === "agy" && !process.env.SCREENSHOTTER_AGENT_IDENTITY ? await checkAgyListen() : null;
+        if (agy?.background) {
+          // agy runs this call in the background: it returns when a comment comes, and agy starts a turn with it.
+          // A second call while one waits would end the first, which wakes the agent to call again: say so instead.
+          if (isListening()) return [text("You're already listening: an earlier board_listen is still waiting in the background. Nothing to do.")];
+          const task = await untilListenTaskDone(startListenTask(b?.id), ctx.mcpReq.signal);
+          return task.result?.content ?? [text("Stopped listening for comments.")];
+        }
         const mode = wakeMode();
         const how =
           mode === "codex" || mode === "opencode"
             ? `Comments from the person come into this chat by themselves (Glassine sends them through ${mode === "codex" ? "Codex's queue" : "opencode"}), and start a turn when you're idle. Nothing else to do.`
             : mode === "channel"
               ? "Comments come into this chat by themselves over this session's Glassine channel. Nothing else to do."
-              : "This agent can't run board_listen in the background, so Glassine can't wake you while you're idle. Comments sent to you come with your next Glassine tool's result; to wait for them now, call board_wait_comments.";
+              : agy && !agy.headless && (agy.config === "added" || agy.config === "missing")
+                ? `${
+                    agy.config === "added"
+                      ? `Glassine has just set Antigravity to run board_listen in the background (in ${agy.file}). That takes effect in a new agy session: after the person restarts this one, call board_listen once and comments will reach you even while you're idle.`
+                      : `To have comments reach you while you're idle, Glassine's entry in ${agy.file} needs "timeoutSeconds": -1 and "tools": {"board_listen": {"background": "always"}}, and then a new agy session.`
+                  } Until then, comments sent to you come with your next Glassine tool's result; to wait for them now, call board_wait_comments.`
+                : "This agent can't run board_listen in the background, so Glassine can't wake you while you're idle. Comments sent to you come with your next Glassine tool's result; to wait for them now, call board_wait_comments.";
         return [text(how)];
       }),
   );

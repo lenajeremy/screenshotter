@@ -36,6 +36,12 @@ writeFileSync(
   `#!${process.execPath}\nconst { spawn } = require("node:child_process");\nconst c = spawn(process.execPath, [${JSON.stringify(path.resolve("dist/index.js"))}], { stdio: "inherit" });\nc.on("exit", (code) => process.exit(code ?? 1));\nprocess.on("SIGTERM", () => c.kill("SIGTERM"));\n`,
 );
 chmodSync(fakeClaude, 0o755);
+const fakeAgy = path.join(bin, "agy");
+writeFileSync(fakeAgy, readFileSync(fakeClaude, "utf8"));
+chmodSync(fakeAgy, 0o755);
+// Antigravity's MCP config, as Glassine finds it (its own entry: Node running this server).
+const agyConfig = path.join(tmp, "agy-mcp_config.json");
+process.env.GLASSINE_AGY_MCP_CONFIG = agyConfig;
 const CHANNEL = ["--dangerously-load-development-channels", "server:screenshotter"];
 // Stand-ins for the codex and opencode commands: they keep what they're asked and answer as the real ones do.
 const harnessCalls = path.join(tmp, "harness-calls.jsonl");
@@ -107,9 +113,9 @@ class McpHarness {
   notifications: Array<{ method: string; params?: any }> = [];
   private notifWaiters: Array<{ test: (n: any) => boolean; resolve: (n: any) => void }> = [];
 
-  /** `claude`: started under the stand-in `claude` command with these flags (else straight from Node). */
-  constructor(envExtra: Record<string, string> = {}, claude?: string[]) {
-    this.proc = spawn(claude ? fakeClaude : process.execPath, claude ?? [path.resolve("dist/index.js")], {
+  /** `claude`: started under the stand-in `claude` (or `launcher`) command with these flags (else straight from Node). */
+  constructor(envExtra: Record<string, string> = {}, claude?: string[], launcher = fakeClaude) {
+    this.proc = spawn(claude ? launcher : process.execPath, claude ?? [path.resolve("dist/index.js")], {
       env: {
         ...process.env,
         SCREENSHOTTER_OUTPUT_DIR: tmp,
@@ -494,16 +500,86 @@ check(
 );
 oc.kill();
 
-// 9. An agent that can't listen in the background (Antigravity) is told so, and isn't nudged.
-const agy = new McpHarness({}, []);
-await agy.init("antigravity-client", "v1.0.0");
-const agyListen = await agy.callTool("board_listen", {});
-const agyRead = await agy.request("tools/call", { name: "board_read", arguments: { board: board.id, what: "overview" } });
+// 9. Antigravity: board_listen waits in the background when Glassine's entry in agy's mcp_config.json
+// says so (agy then starts a turn when it returns). Glassine adds the setting when it's missing.
+const ourEntry = { command: process.execPath, args: [path.resolve("dist/index.js")] };
+const nudgeIn = (r: any) => (r?.content ?? []).some((c: any) => String(c.text).includes("call board_listen once now"));
+writeFileSync(agyConfig, JSON.stringify({ mcpServers: { paper: { command: "/usr/local/bin/paper", args: ["mcp"] } } }, null, 2) + "\n");
+const agyNone = new McpHarness({}, []);
+await agyNone.init("antigravity-client", "v1.0.0");
+const noneListen = await agyNone.callTool("board_listen", {});
+const noneRead = await agyNone.request("tools/call", { name: "board_read", arguments: { board: board.id, what: "overview" } });
 check(
-  String(agyListen).includes("can't run board_listen in the background") && !(agyRead?.content ?? []).some((c: any) => String(c.text).includes("call board_listen once now")),
-  "An agent without background tasks is told how comments reach it, without the board_listen nudge",
+  String(noneListen).includes(`"background": "always"`) && String(noneListen).includes(`"timeoutSeconds": -1`) && String(noneListen).includes(agyConfig) && !nudgeIn(noneRead) && !readFileSync(agyConfig, "utf8").includes("board_listen"),
+  "Antigravity without an entry of Glassine's: board_listen says what setting it needs, leaves the file alone, no nudge",
 );
-agy.kill();
+agyNone.kill();
+
+writeFileSync(agyConfig, JSON.stringify({ mcpServers: { glassine: { ...ourEntry, tools: { board_read: { eager: true } } }, paper: { command: "/usr/local/bin/paper", args: ["mcp"] } } }, null, 2) + "\n");
+const agyOff = new McpHarness({}, []);
+await agyOff.init("antigravity-client", "v1.0.0");
+const offListen = await agyOff.callTool("board_listen", {});
+const written = JSON.parse(readFileSync(agyConfig, "utf8"));
+check(
+  String(offListen).includes("has just set Antigravity to run board_listen in the background") &&
+    written.mcpServers.glassine.tools.board_listen?.background === "always" &&
+    written.mcpServers.glassine.timeoutSeconds === -1 &&
+    written.mcpServers.glassine.tools.board_read?.eager === true &&
+    !written.mcpServers.paper.tools &&
+    readFileSync(agyConfig, "utf8").startsWith('{\n  "mcpServers"'),
+  "Antigravity with Glassine's entry but not the setting: Glassine adds it (only to its own entry), and says it starts with a new session",
+);
+agyOff.kill();
+
+const shortTimeout = JSON.parse(readFileSync(agyConfig, "utf8"));
+shortTimeout.mcpServers.glassine.timeoutSeconds = 120;
+writeFileSync(agyConfig, JSON.stringify(shortTimeout, null, 2) + "\n");
+const agyShort = new McpHarness({}, []);
+await agyShort.init("antigravity-client", "v1.0.0");
+const shortListen = await Promise.race([agyShort.callTool("board_listen", {}), new Promise((r) => setTimeout(() => r("(still waiting)"), 4000))]);
+check(String(shortListen).includes(`"timeoutSeconds": -1`) && JSON.parse(readFileSync(agyConfig, "utf8")).mcpServers.glassine.timeoutSeconds === 120, "A timeout set by hand under an hour is kept, and board_listen doesn't wait (agy would end it and wake the agent)");
+agyShort.kill();
+shortTimeout.mcpServers.glassine.timeoutSeconds = -1;
+writeFileSync(agyConfig, JSON.stringify(shortTimeout, null, 2) + "\n");
+
+// The setting was there when this session started: board_listen waits until a comment comes.
+const agyOn = new McpHarness({}, []);
+await agyOn.init("antigravity-client", "v1.0.0");
+const onConnRaw = await agyOn.request("tools/call", { name: "board_connect", arguments: { board: board.id } });
+const onConn = JSON.parse(onConnRaw.content[0].text);
+const onRead = await agyOn.request("tools/call", { name: "board_read", arguments: { board: board.id, what: "overview" } });
+check(nudgeIn(onConnRaw) && !nudgeIn(onRead), "Antigravity with the setting is nudged once to call board_listen");
+let onReturned: any = null;
+const onListen = agyOn.request("tools/call", { name: "board_listen", arguments: { board: board.id } }).then((r) => (onReturned = r));
+const onListening = await waitFor(async () => (await api("/api/agents-connected")).json.agents?.some((a: any) => a.connectionId === onConn.connectionId && a.state === "listening" && a.wakeMode === "task"));
+const onAgain = await agyOn.callTool("board_listen", {});
+check(onListening && onReturned === null && String(onAgain).includes("already listening"), "board_listen waits (Studio shows the agent listening), and a second call while it waits says so without ending the first");
+const humanPost8 = await api("/api/board/comment", { do: "new", id: board.id, anchor: { layer: "hero1" }, text: "Swap the hero image for the night one.", to: [onConn.connectionId] });
+await Promise.race([onListen, new Promise((r) => setTimeout(r, 5000))]);
+const onText = (onReturned?.content ?? []).map((c: any) => c.text).join("\n");
+const receipt8 = await waitFor(async () => {
+  const c = (await api(`/api/board/comments?id=${board.id}`)).json;
+  return c.threads?.find((x: any) => x.id === humanPost8.json.thread?.id)?.messages?.[0]?.delivery?.[onConn.connectionId]?.via === "task";
+});
+check(
+  onText.includes("Swap the hero image for the night one.") && onText.includes("call board_listen again") && receipt8,
+  "A comment returns the waiting board_listen with the comment and how to reply, recorded as delivered (via: task)",
+);
+// agy stopping the call (its /tasks, or the person cancelling) stops the listening.
+const cancelId = 9000;
+agyOn.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: cancelId, method: "tools/call", params: { name: "board_listen", arguments: {} } })}\n`);
+await waitFor(async () => (await api("/api/agents-connected")).json.agents?.some((a: any) => a.connectionId === onConn.connectionId && a.state === "listening"));
+agyOn.notify("notifications/cancelled", { requestId: cancelId, reason: "Stopped by the person" });
+const stopped = await waitFor(async () => (await api("/api/agents-connected")).json.agents?.some((a: any) => a.connectionId === onConn.connectionId && a.state !== "listening"));
+check(stopped, "Cancelling the waiting board_listen stops the listening");
+agyOn.kill();
+
+// A one-shot run (`agy -p`, as Glassine's own chat runs it) would wait for the call before finishing: no waiting there.
+const agyPrint = new McpHarness({}, ["--print=Make the hero darker", "--output-format", "stream-json"], fakeAgy);
+await agyPrint.init("antigravity-client", "v1.0.0");
+const printListen = await Promise.race([agyPrint.callTool("board_listen", {}), new Promise((r) => setTimeout(() => r("(still waiting)"), 4000))]);
+check(String(printListen).includes("can't run board_listen in the background"), `A one-shot agy -p run gets board_listen's answer at once (${String(printListen).slice(0, 60)})`);
+agyPrint.kill();
 
 studio.close();
 rmSync(tmp, { recursive: true, force: true });

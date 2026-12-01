@@ -7,8 +7,9 @@
  *
  * How a comment from Glassine reaches the agent, in order (each only when the one before can't):
  *   1. The agent is waiting inside `board_wait_comments`: that call returns with it.
- *   2. Claude Code has `board_listen` running as an MCP task (mcp-wire.ts): the task completes with
- *      the comment, and Claude starts on it, idle or not.
+ *   2. `board_listen` is running in the background, and returns with the comment: in Claude Code as
+ *      an MCP task (mcp-wire.ts), in Antigravity as a tool call agy runs in the background (its
+ *      mcp_config.json says so, see `checkAgyListen`). Either way the agent starts on it, idle or not.
  *   3. This Claude Code session was started with this server as a channel
  *      (`claude --dangerously-load-development-channels server:<name>`): a
  *      `notifications/claude/channel`. Only when the flag is on its command line (`channelFlagOn`):
@@ -21,7 +22,7 @@
  */
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -334,6 +335,7 @@ export function configureBridgeClient(opts: { server?: McpServer; clientName?: s
     agentKind = detectBridgeKind(clientName);
     supportsChannelPush = opts.forceChannelPush ?? false;
     if (opts.forceChannelPush === undefined && agentKind === "claude") checkChannel();
+    if (agentKind === "agy" && !process.env.SCREENSHOTTER_AGENT_IDENTITY) void checkAgyListen();
     updated = true;
   }
   if (typeof opts.clientVersion === "string" && opts.clientVersion) {
@@ -421,7 +423,7 @@ async function handleDelivery(payload: BridgeDeliveryPayload) {
     return;
   }
 
-  // Strategy 2: Claude Code's background `board_listen` task completes with it.
+  // Strategy 2: a background `board_listen` (Claude Code's task, Antigravity's call) returns with it.
   const task = [...listenTasks.values()].find((t) => t.status === "working" && (!t.boardId || t.boardId === payload.boardId));
   if (task) {
     completeListenTask(task, [item]);
@@ -479,6 +481,14 @@ export interface ListenTask {
   createdAt: string;
   updatedAt: string;
   result?: { content: Array<{ type: "text"; text: string }> };
+  /** Antigravity's `board_listen` call is waiting on this task (`untilListenTaskDone`). */
+  onDone?: () => void;
+}
+
+function settle(t: ListenTask) {
+  const done = t.onDone;
+  t.onDone = undefined;
+  done?.();
 }
 
 const listenTasks = new Map<string, ListenTask>();
@@ -500,7 +510,11 @@ export function startListenTask(boardId?: string): ListenTask {
   const at = new Date().toISOString();
   const task: ListenTask = { id: `glassine-listen-${randomUUID()}`, ...(boardId ? { boardId } : {}), status: "working", createdAt: at, updatedAt: at };
   // One listener at a time: an older one still running is done (it would never hear anything).
-  for (const t of listenTasks.values()) if (t.status === "working") Object.assign(t, { status: "cancelled", updatedAt: at });
+  for (const t of listenTasks.values())
+    if (t.status === "working") {
+      Object.assign(t, { status: "cancelled", updatedAt: at });
+      settle(t);
+    }
   listenTasks.set(task.id, task);
   prune();
   void ensureBridgeConnected(boardId);
@@ -519,9 +533,24 @@ export function cancelListenTask(id: string): ListenTask | undefined {
   const t = listenTasks.get(id);
   if (t?.status === "working") {
     Object.assign(t, { status: "cancelled", updatedAt: new Date().toISOString() });
+    settle(t);
     if (!isListening()) sendJson({ t: "state", state: "idle" });
   }
   return t;
+}
+
+/** Until the task is done: a comment came, or the agent cancelled the call (`signal`). */
+export function untilListenTaskDone(task: ListenTask, signal?: AbortSignal): Promise<ListenTask> {
+  if (task.status !== "working") return Promise.resolve(task);
+  return new Promise((resolve) => {
+    const abort = () => cancelListenTask(task.id);
+    task.onDone = () => {
+      signal?.removeEventListener("abort", abort);
+      resolve(task);
+    };
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+  });
 }
 
 function completeListenTask(task: ListenTask, items: QueuedBridgeDelivery[]) {
@@ -529,6 +558,7 @@ function completeListenTask(task: ListenTask, items: QueuedBridgeDelivery[]) {
   task.status = "completed";
   task.updatedAt = new Date().toISOString();
   task.result = { content: [{ type: "text", text: `${items.map((i) => i.prompt).join("\n\n---\n\n")}\n\n${again}` }] };
+  settle(task);
   if (!isListening()) sendJson({ t: "state", state: "idle" });
   sendHello();
 }
@@ -537,6 +567,116 @@ function completeListenTask(task: ListenTask, items: QueuedBridgeDelivery[]) {
 function prune() {
   const old = Date.now() - 60 * 60_000;
   for (const [id, t] of listenTasks) if (t.status !== "working" && Date.parse(t.updatedAt) < old) listenTasks.delete(id);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Antigravity: `board_listen` as a tool call agy runs in the background. agy does that for a tool
+// whose entry in its mcp_config.json says `"tools": {"board_listen": {"background": "always"}}`:
+// the agent ends its turn while the call waits, and when the call returns (a comment came), agy
+// starts a turn with the result, idle or not. agy ends any tool call after 3 minutes unless the
+// server's entry says `"timeoutSeconds": -1` (an ended call wakes the agent too, for nothing), so
+// that's needed as well. agy reads the file when a session starts, so what counts is what it said
+// when this server started (agy starts its servers with the session). When Glassine's entry lacks
+// either, Glassine adds them, for the person's next agy session (a timeout set by hand is kept).
+// One-shot runs (`agy -p`, `agy acp`) wait for their background calls before finishing, so there
+// `board_listen` never waits (Glassine's own chat runs agy that way).
+
+export interface AgyListen {
+  /** board_listen waits in the background in this session. */
+  background: boolean;
+  /** What Glassine found in agy's config: the setting already there, added now (from the next session), or no entry of Glassine's. */
+  config: "on" | "added" | "missing" | "unreadable";
+  headless: boolean;
+  file: string;
+}
+
+let agyCheck: Promise<AgyListen> | null = null;
+let agyBackground = false;
+
+export function agyMcpConfigPath(): string {
+  return process.env.GLASSINE_AGY_MCP_CONFIG || path.join(os.homedir(), ".gemini", "config", "mcp_config.json");
+}
+
+/** This session runs board_listen in the background (known once `checkAgyListen` has answered). */
+export function listensInBackground(): boolean {
+  return agyBackground;
+}
+
+export function checkAgyListen(): Promise<AgyListen> {
+  agyCheck ??= (async () => {
+    const file = agyMcpConfigPath();
+    const config = agyListenConfig(file);
+    const headless = await agyHeadless();
+    agyBackground = config === "on" && !headless;
+    if (agyBackground && ws && ws.readyState === WebSocket.OPEN) sendHello();
+    return { background: agyBackground, config, headless, file };
+  })();
+  return agyCheck;
+}
+
+/** Whether Glassine's entries in agy's config run board_listen in the background; adds it when not. */
+function agyListenConfig(file: string): AgyListen["config"] {
+  let raw: string;
+  let cfg: { mcpServers?: Record<string, { command?: unknown; args?: unknown; timeoutSeconds?: unknown; tools?: Record<string, Record<string, unknown>> }> };
+  try {
+    raw = readFileSync(file, "utf8");
+    cfg = JSON.parse(raw);
+  } catch {
+    return "unreadable";
+  }
+  const ours = Object.values(cfg.mcpServers ?? {}).filter((e) => runsThisServer(e));
+  if (!ours.length) return "missing";
+  // No deadline, or one long enough that an idle agent is woken for nothing at most hourly.
+  const untimed = (e: (typeof ours)[number]) => e.timeoutSeconds === -1 || (typeof e.timeoutSeconds === "number" && e.timeoutSeconds >= 3600);
+  const listening = (e: (typeof ours)[number]) => e.tools?.board_listen?.background === "always" && untimed(e);
+  if (ours.every(listening)) return "on";
+  if (ours.some((e) => e.timeoutSeconds !== undefined && !untimed(e))) return "missing";
+  for (const e of ours) {
+    e.timeoutSeconds ??= -1;
+    e.tools = { ...(e.tools ?? {}), board_listen: { ...(e.tools?.board_listen ?? {}), background: "always" } };
+  }
+  try {
+    const indent = /^\{\r?\n(\t| +)"/.exec(raw)?.[1] ?? 2;
+    const tmp = `${file}.glassine-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(cfg, null, indent) + (raw.endsWith("\n") ? "\n" : ""));
+    renameSync(tmp, file);
+    return "added";
+  } catch {
+    return "unreadable";
+  }
+}
+
+/** A server entry that starts this server: node running this script, or the app's `<app> mcp`. */
+function runsThisServer(e: { command?: unknown; args?: unknown } | undefined): boolean {
+  if (!e || typeof e.command !== "string") return false;
+  const args = Array.isArray(e.args) ? e.args.map(String) : [];
+  const real = (p: string) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  const script = process.argv[1] ? real(process.argv[1]) : "";
+  if (script && args.some((a) => real(a) === script)) return true;
+  // The app: `<app> mcp` starts this engine with the app's own binary (desktop/main.js).
+  return args[0] === "mcp" && real(e.command) === real(process.execPath);
+}
+
+/** The agy that started this server is a one-shot run: `agy -p …`, `agy --print=…` or `agy acp`. */
+async function agyHeadless(): Promise<boolean> {
+  try {
+    const table = await processTable(2000, true);
+    let pid = process.ppid;
+    for (let i = 0; i < 8 && pid > 1; i++) {
+      const p = table.get(pid);
+      if (!p) break;
+      const args = p.comm.replace(/"/g, "");
+      if (/(^|[\\/])(agy|antigravity)(\.exe)?(\s|$)/i.test(args)) return /(^|\s)(-p|--print|--prompt)(=|\s|$)|(^|\s)acp(\s|$)/.test(args);
+      pid = p.ppid;
+    }
+  } catch {}
+  return false;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -699,7 +699,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         since: a.connectedAt,
         connectionId: a.connectionId,
         state: a.state,
-        wakeMode: a.capabilities.channelPush ? "channel" : "wait",
+        wakeMode: a.capabilities.wakeMode,
         bridge: true,
       })),
     });
