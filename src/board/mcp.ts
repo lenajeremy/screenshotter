@@ -68,6 +68,7 @@ import { EFFECT_TYPES, cleanEffects, defaultEffect, effectsCatalog } from "./cor
 import { compileShaders, errorWords } from "./shader-check.js";
 import { runBooleanOp, type BooleanOp } from "./boolean.js";
 import { listVersions, restoreVersion, saveVersion } from "./versions.js";
+import { studioApi } from "../util/studio.js";
 import { applyTransformCss, extractNodePathInBox, normalizePath, pointsToSvgPath, type RectBox } from "./vector-path.js";
 import { generateCloudImage, type CloudImageAspect } from "../cloud/client.js";
 import { ensureDir, timestamp } from "../util/files.js";
@@ -129,6 +130,28 @@ async function guard(fn: () => Promise<Content>, finishing = false): Promise<Cal
 }
 let nudged = false;
 
+/** Boards this agent changed since it last saved a version of them (board_done saves one). */
+const editedSinceVersion = new Set<string>();
+
+/**
+ * A version of a board in its history, where the person's history panel shows it: for a board
+ * that's online that's the cloud, which only the Studio can reach (it's signed in), so the Studio
+ * saves it; for one on this Mac, the library's history. `where` says when it couldn't go where the
+ * panel looks.
+ */
+async function saveAgentVersion(boardId: string, v: { kind: "manual" | "agent"; label: string; note?: string; by: string; agent: string }): Promise<{ entry: any; where?: string }> {
+  editedSinceVersion.delete(boardId);
+  if (isSyncedBoard(boardId)) {
+    const r = await studioApi("/api/board/versions/save", { id: boardId, ...v });
+    if (r?.entry) return { entry: r.entry };
+    return {
+      entry: saveVersion(boardId, { ...v, force: v.kind === "manual" }),
+      where: "Glassine isn't open, so this version is kept on this Mac only: the history of this board (it's online) won't show it.",
+    };
+  }
+  return { entry: saveVersion(boardId, { ...v, force: v.kind === "manual" }) };
+}
+
 export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's built): a board is a design made of real HTML and CSS, on pages of artboards, that the person watches you build live in the Studio and can edit after you. Use it to show a screen, a flow or a component before writing the code.
 - board_create (or board_list to find one), then board_write_html to add an artboard: one top-level element with an explicit width and height (e.g. 390×844 for a phone screen, 1440×900 for desktop; height "fit-content" to grow with its content), styled inline. Then add to it piece by piece: target the artboard (or a frame in it) and write one visual group per call (a header, a card, a row), so the person sees it come together.
 - Only inline styles count (style="…"): no classes, no <style> blocks, no scripts. Lay out with flexbox for one direction (a row of buttons, a stack of sections: display:flex, flex-direction, gap, padding, align-items) and CSS grid for two (cards in rows and columns, galleries, dashboards, bento layouts, a sidebar beside the main column, a form's labels and fields lined up): display:grid with grid-template-columns (repeat(3, 1fr); 240px 1fr; repeat(auto-fill, minmax(200px, 1fr)) for cards that wrap), gap, and on a child grid-column / grid-row (span 2, 1 / -1, 2 / span 3) or grid-template-areas with grid-area names. Grids are first-class: the person edits their tracks, gaps and cells in the panel and on the canvas, and board_read's tree describes them; shorthands (grid, grid-template, grid-area with slashes, place-*) are kept as their longhands. Elements that flow as blocks become flex columns. Words go in text elements (p, h1–h6, span); <img src> takes a file path or URL; inline <svg> for icons.
@@ -136,6 +159,7 @@ export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's b
 - board_edit changes layers in place (styles, words, names, order, duplicates, deletes, tokens, scale: a layer bigger or smaller with its type and spacing) without rewriting them; board_read shows the layer tree with ids (tree), the HTML (html) or the tokens.
 - Look before you call it done: board_screenshot an artboard (or one layer) after each meaningful change. Fix overflow and alignment it shows. When you've finished, call board_done.
 - Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Glassine)", with the board's and the comment's ids and the layers it's on. To receive them while you're idle, call board_listen once when you start working on boards: in Claude Code and Antigravity it runs in the background and returns when a comment comes, even if you were waiting for the person; handle it, then call board_listen again. Comments sent while you're busy come with your next Glassine tool's result. The person usually sends several at once, as one numbered list: make every change it asks for, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
+- Version history: board_done saves a version of the board in its history when you changed it (\`summary\` names it), so the person can go back to any round of your work. Before a big change (a redesign, a cleanup, deleting work), save one first: board_edit { do: "checkpoint", label, note }. board_read what: "versions" lists them; board_edit { do: "restore", version } goes back to one (the current state is kept as a version first).
 - Inline <svg> comes in as a vector layer with a layer for each part (groups, rects, circles, paths, lines, words), each with its SVG attributes; board_read tree lists them. board_edit vector sets a part's attributes (fill, stroke, d, stroke-linecap, stroke-linejoin, fill-rule…), text retypes an SVG <text>, and board_write_html with an svg layer (or a group in one) as the target adds SVG elements to it. split and flatten turn a vector drawn as one piece into parts and back.
 - Vector paths & booleans (Figma-style): board_edit { do: "path" } creates or updates an editable vector path layer from either an SVG \`d\` string or structured Bezier \`points\` ([{ x, y, handleIn, handleOut, radius }], closed), with automatic tight viewBox fitting and full stroke cap/join/dash & fill-rule controls (or pass \`convert: id\` to convert a frame/shape into an editable vector path). board_edit { do: "boolean", op: "union"|"subtract"|"intersect"|"exclude", ids } combines 2+ frames, shapes, SVGs, or paths using Skia PathKit into a single editable vector layer. board_edit { do: "transform", ids, rotate, rotateBy, flip } rotates or flips layers cleanly.
 - Optical & layer effects: any layer can carry live GPU/SVG optical effects via board_edit { do: "effects", id, add: { type: "glass", ... } } (glass, pattern-refraction, lens-distortion, warp, moving-blobs, slice-shift, pixel-stretch, gooey-merge, bloom, bokeh-blur, gradient-map, color-adjust, pixelate, crt-screen, outlines, chromatic-metal) or HTML attributes (<div data-glass> / <div data-effects='[...]'>). Call board_read with what: "effects" to inspect every effect's parameters.
@@ -148,8 +172,7 @@ export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's b
 - Real photos & AI images: <img src="unsplash:ramen bowl"> (or url(unsplash:skatepark)) puts in the top free Unsplash photo shaped to the layer ("#2" for the second). <img src="gpt-image:minimalist ceramic mug on stone"> or <img src="nano-banana:isometric neon arcade"> generates an AI image shaped to the layer; use board_generate_image for full control over provider (openai / gemini), aspect ratio, quality, transparent cutouts, or iterative editing of an existing image layer (\`reference\`).
 - Screenshotter's own assets work here too: <img src="sticker:heart"> or "art:squiggle" for its stickers and illustrations; board_edit shape for its arrows, badges, laurels, ratings and sticky notes; board_edit device to show a screenshot, or one of the board's artboards, in Apple's device frame. Blur and filters are CSS (filter, backdrop-filter).
 - Sticky notes: board_edit shape with type "note" puts a handwritten note on the page, signed with your name. Leave one beside the work to say what you're doing or why ("Three hero variations below. B keeps the photo."), in a sentence or two. A note is a layer on the board, not a comment, and it stays until someone moves or deletes it: take yours away when it no longer applies. Answer the person's comments with board_comment, never with a note.
-- Shaders: live graphics drawn by the GPU (WebGL fragment shaders), as a frame's fill: a moving hero backdrop, a texture, or a finish laid over a picture. Any frame can have one, drawn over its CSS fills and behind its layers, so a shader frame lays out like any frame (a grid cell, an item in a stack) and holds words and pictures over its shader. Built-in presets: ${SHADER_PRESETS.map((p) => p.id).join(", ")} (film-grain is see-through: as a fill it blends as Overlay with the frame's fills under it, a photo say). In HTML: <section data-shader="aurora" data-params='{"intensity":1.3}' style="display:flex;flex-direction:column;justify-content:center;padding:64px;height:560px;border-radius:24px"><h1 style="color:#fff">…</h1></section>, or one with nothing in it as a layer of its own (<div data-shader="mesh-gradient" style="width:400px;height:300px"></div>; <canvas data-shader="…"> works too); data-blend="overlay" mixes it with the frame's own fills. board_edit { do: "shader", id: aFrame, preset: "mesh-gradient", params: { color1: "var(--brand)", warp: 1.2 } } gives a frame one (or changes it; remove: true takes it away); without id it adds a new frame with one (into, width, height). board_read what "shaders" lists every preset's params (numbers with their ranges, colours, choices). It plays on the canvas and in Preview; board_screenshot and exports show it frozen at its time (time / data-time, in seconds): pick a moment that looks good. Writing your own: board_edit { do: "shader", code } or <canvas data-shader="custom"><script type="x-shader/x-fragment">…</script></canvas>. It's GLSL ES 1.00 (or "#version 300 es" first): a main() that sets gl_FragColor (Shadertoy's mainImage, iTime and iResolution work too), given uniform float uTime (seconds), vec2 uRes (the size drawn, in pixels) and float uPx (pixels per design pixel: gl_FragCoord.xy / uPx is in the design's px); precision is set for you. Declare each parameter as a uniform with a comment and the person gets a slider, a colour picker (with the board's tokens) or a choice for it: "uniform float uWarp; // @param 0..2 = 1", "uniform float uSpacing; // @param 4..40 = 12 px" (a length in design px, given to you in drawn px), "uniform vec3 uTint; // @color = #ff5a1f", "uniform int uMode; // @choice soft|hard = soft"; its key in params is its name without the u (warp, tint). Your code is compiled as you write it and errors come back with their line numbers: fix them and send the code again (until then the layer shows the error). savePreset keeps a good one on the board to place again by name. Keep shaders light (a few noise octaves, short loops): one too slow to play is stopped at its still and says so.
-- Version history: board_read with what: "versions" lists named checkpoints, auto-saves, and agent milestones on the board. Call board_edit { do: "checkpoint", label, note } before major redesigns so the person can compare or revert cleanly, or board_edit { do: "restore", version } to non-destructively restore an earlier version (automatically backs up the current state first).`;
+- Shaders: live graphics drawn by the GPU (WebGL fragment shaders), as a frame's fill: a moving hero backdrop, a texture, or a finish laid over a picture. Any frame can have one, drawn over its CSS fills and behind its layers, so a shader frame lays out like any frame (a grid cell, an item in a stack) and holds words and pictures over its shader. Built-in presets: ${SHADER_PRESETS.map((p) => p.id).join(", ")} (film-grain is see-through: as a fill it blends as Overlay with the frame's fills under it, a photo say). In HTML: <section data-shader="aurora" data-params='{"intensity":1.3}' style="display:flex;flex-direction:column;justify-content:center;padding:64px;height:560px;border-radius:24px"><h1 style="color:#fff">…</h1></section>, or one with nothing in it as a layer of its own (<div data-shader="mesh-gradient" style="width:400px;height:300px"></div>; <canvas data-shader="…"> works too); data-blend="overlay" mixes it with the frame's own fills. board_edit { do: "shader", id: aFrame, preset: "mesh-gradient", params: { color1: "var(--brand)", warp: 1.2 } } gives a frame one (or changes it; remove: true takes it away); without id it adds a new frame with one (into, width, height). board_read what "shaders" lists every preset's params (numbers with their ranges, colours, choices). It plays on the canvas and in Preview; board_screenshot and exports show it frozen at its time (time / data-time, in seconds): pick a moment that looks good. Writing your own: board_edit { do: "shader", code } or <canvas data-shader="custom"><script type="x-shader/x-fragment">…</script></canvas>. It's GLSL ES 1.00 (or "#version 300 es" first): a main() that sets gl_FragColor (Shadertoy's mainImage, iTime and iResolution work too), given uniform float uTime (seconds), vec2 uRes (the size drawn, in pixels) and float uPx (pixels per design pixel: gl_FragCoord.xy / uPx is in the design's px); precision is set for you. Declare each parameter as a uniform with a comment and the person gets a slider, a colour picker (with the board's tokens) or a choice for it: "uniform float uWarp; // @param 0..2 = 1", "uniform float uSpacing; // @param 4..40 = 12 px" (a length in design px, given to you in drawn px), "uniform vec3 uTint; // @color = #ff5a1f", "uniform int uMode; // @choice soft|hard = soft"; its key in params is its name without the u (warp, tint). Your code is compiled as you write it and errors come back with their line numbers: fix them and send the code again (until then the layer shows the error). savePreset keeps a good one on the board to place again by name. Keep shaders light (a few noise octaves, short loops): one too slow to play is stopped at its still and says so.`;
 
 const BoardRef = z.string().describe("The board's id (from board_list or board_create) or its name; \"scratchpad\" is the person's scratchpad.");
 
@@ -699,6 +722,7 @@ export function registerBoardTools(server: McpServer) {
   // so Studio UI and cloud sync receive deltas in <2ms without polling disk.
   setBoardChangeHook(({ id, board, applied, by, onlyWorking, agentName }) => {
     if (by !== "agent") return;
+    if (!onlyWorking && applied.some((o) => o.op !== "working" && o.op !== "agent")) editedSinceVersion.add(id);
     const agents = Object.values(board.agents ?? {});
     const presence = agents
       .filter((a) => a.last)
@@ -861,7 +885,14 @@ export function registerBoardTools(server: McpServer) {
           return [text({ id: b.id, name: b.name, rev: b.rev, pages: s.pages, tokens: b.tokens, ...(b.shaders?.length ? { shaderPresets: b.shaders.map((x) => x.name) } : {}), layers: s.layers, editedAt: b.updatedAt, lastEditBy: b.by })];
         }
         if (what === "tokens") return [text(b.tokens.length ? b.tokens : "No tokens yet. Add one with board_edit { do: \"token\", name, value }.")];
-        if (what === "versions") return [text({ currentRev: b.rev, versions: listVersions(b.id) })];
+        if (what === "versions") {
+          if (isSyncedBoard(b.id)) {
+            const r = await studioApi(`/api/board/versions?id=${encodeURIComponent(b.id)}`);
+            if (r) return [text({ versions: r.versions ?? [], ...(r.cloud ? { in: "the cloud (this board is online)" } : {}) })];
+            return [text({ currentRev: b.rev, versions: listVersions(b.id), note: "Glassine isn't open: these are the versions kept on this Mac; this board is online, so its history is in the cloud." })];
+          }
+          return [text({ currentRev: b.rev, versions: listVersions(b.id) })];
+        }
         if (what === "effects") return [text(`Optical & layer effects (board_edit { do: "effects", id, add: { type: "glass", ... } }, or <div data-glass> / <div data-effects='[...]'>):\n${effectsCatalog()}`)];
         if (what === "shaders") return [text(`Shader presets (board_edit { do: "shader", preset, params }, or <div data-shader="…" data-params='{…}'>). Each param: its range and default, or "colour", or its words.\n${shaderCatalog(b.shaders ?? [])}\n\nOptical & layer effects (board_edit { do: "effects", id, add: { type: "glass", ... } }, or <div data-glass> / <div data-effects='[...]'>):\n${effectsCatalog()}`)];
         if (what === "html") return [text(ids.map((id) => nodeHtml(b, id, { ids: true })).join("\n\n") || "The page is empty.")];
@@ -1505,15 +1536,9 @@ export function registerBoardTools(server: McpServer) {
                 applied = 0;
               }
               const me = await whoAmI();
-              const entry = saveVersion(b.id, {
-                kind: "manual",
-                label: c.label || `${me.name} checkpoint`,
-                note: c.note,
-                by: me.name,
-                agent: me.kind,
-                force: true,
-              });
-              results.push({ checkpoint: entry.id, rev: entry.rev, label: entry.label });
+              const label = c.label || `${me.name} checkpoint`;
+              const saved = await saveAgentVersion(b.id, { kind: "manual", label, note: c.note, by: me.name, agent: me.kind });
+              results.push({ checkpoint: saved.entry.id, rev: saved.entry.rev, label: saved.entry.label ?? label, ...(saved.where ? { note: saved.where } : {}) });
               break;
             }
             case "restore": {
@@ -1521,6 +1546,15 @@ export function registerBoardTools(server: McpServer) {
                 const saved = changeBoard(b.id, ops.splice(0), "agent");
                 b = saved.board;
                 applied = 0;
+              }
+              if (isSyncedBoard(b.id)) {
+                // An online board's versions are in the cloud: the Studio restores it there and
+                // brings this Mac's copy up to date (a restore on disk alone would split the two).
+                const r = await studioApi("/api/board/versions/restore", { id: b.id, version: c.version });
+                if (!r) throw new Error("Open Glassine to restore a version of this board: it's online, so its versions are in the cloud.");
+                b = getBoard(b.id);
+                results.push({ restored: c.version, rev: b.rev, backup: true });
+                break;
               }
               const me = await whoAmI();
               const out = restoreVersion(b.id, c.version, { by: me.name });
@@ -1633,14 +1667,26 @@ export function registerBoardTools(server: McpServer) {
     "board_done",
     {
       title: "Finish working on a board",
-      description: "Call when you've finished with a board, so the person's canvas stops showing you at work on its artboards.",
-      inputSchema: z.object({ board: BoardRef, artboards: z.array(z.string()).optional().describe("Only these artboards. Default: all.") }),
+      description:
+        "Call when you've finished with a board, so the person's canvas stops showing you at work on its artboards. If you changed the board, this also saves a version of it in its history (named by `summary`), so the person can see and go back to each round of your work.",
+      inputSchema: z.object({
+        board: BoardRef,
+        artboards: z.array(z.string()).optional().describe("Only these artboards. Default: all."),
+        summary: z.string().max(160).optional().describe('What you did this round, in a few words (e.g. "Home: compact cards, new tab bar"). It names the version saved in the board\'s history.'),
+      }),
     },
     (a) =>
       guard(async () => {
         const b = findBoard(a.board);
         changeBoard(b.id, [{ op: "working", ids: a.artboards, at: null }], "agent");
-        return [text("Done.")];
+        if (!editedSinceVersion.has(b.id)) return [text("Done.")];
+        const me = await whoAmI();
+        try {
+          const saved = await saveAgentVersion(b.id, { kind: "agent", label: a.summary?.trim() || `${me.name}'s changes`, by: me.name, agent: me.kind });
+          return [text(`Done. Saved a version of the board in its history ("${saved.entry.label ?? a.summary ?? `${me.name}'s changes`}").${saved.where ? ` ${saved.where}` : ""}`)];
+        } catch (e) {
+          return [text(`Done. (A version of your changes couldn't be saved in the board's history: ${(e as Error).message})`)];
+        }
       }, true),
   );
 

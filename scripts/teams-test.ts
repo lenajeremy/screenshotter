@@ -445,6 +445,63 @@ try {
   const pill = await pageC.waitForSelector(".bd-team-pill", { timeout: 10_000 }).then((e) => e.textContent()).catch(() => null);
   check(uiOnline && Boolean(pill), `clicking it on Home puts it online, and the open board turns live (${pill?.trim()})`);
 
+  // An outside agent's versions of an online board go to the cloud through Alice's Studio (it's
+  // signed in), where her history panel reads them; so do the Studio's auto-saves. On 1 December
+  // they went to the Mac only, and the panel of an online board said "No saved versions yet".
+  {
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+    const agent = new Client({ name: "claude-code", version: "2.1.333" });
+    await agent.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [path.resolve("dist/index.js")],
+        env: { ...(process.env as Record<string, string>), SCREENSHOTTER_STUDIO_FILE: path.join(aliceStudio.lib, "studio.json"), SCREENSHOTTER_NO_KEYCHAIN: "1" },
+        stderr: "ignore",
+      }),
+    );
+    const tool = async (name: string, args: Record<string, unknown>) => {
+      const r: any = await agent.callTool({ name, arguments: args });
+      const all = r.content.map((c: any) => c.text ?? "").join("\n");
+      const t = r.content.find((c: any) => c.type === "text" && !/^(Glassine: |New from the person in Glassine)/.test(c.text))?.text ?? "";
+      try {
+        return { json: JSON.parse(t), text: all };
+      } catch {
+        return { json: null as any, text: all };
+      }
+    };
+    const cloudVersions = async () => (await cloudCall(`/api/boards/${teamBoardId}/versions`, { token: aAuth.browserTok })).json?.versions ?? [];
+    const before = (await cloudVersions()).length;
+    const cp = await tool("board_edit", { board: teamBoardId, changes: [{ do: "style", ids: ["f1"], style: { borderRadius: "20px" } }, { do: "checkpoint", label: "Before cleanup", note: "Every direction so far." }] });
+    let vs = await cloudVersions();
+    const cpEntry = vs.find((v: any) => v.label === "Before cleanup");
+    check(cp.json?.results?.some((r: any) => r.checkpoint) && Boolean(cpEntry) && vs.length === before + 1, `an agent's checkpoint of an online board is saved in the cloud, where the history panel lists it (${before} → ${vs.length})`);
+    const cpDoc = cpEntry ? (await cloudCall(`/api/boards/${teamBoardId}/versions/${cpEntry.id}`, { token: aAuth.browserTok })).json : null;
+    check(cpDoc?.board?.nodes?.f1?.style?.borderRadius === "20px", "it holds the edit the agent made just before it");
+    await tool("board_edit", { board: teamBoardId, changes: [{ do: "style", ids: ["f1"], style: { borderRadius: "24px" } }] });
+    const done = await tool("board_done", { board: teamBoardId, summary: "Rounder pricing card" });
+    vs = await cloudVersions();
+    check(done.text.includes("Rounder pricing card") && vs.some((v: any) => v.kind === "agent" && v.label === "Rounder pricing card" && v.agent), "board_done after an agent's changes saves a version of its work in the cloud, named by its summary");
+    const listed = await tool("board_read", { board: teamBoardId, what: "versions" });
+    const panel = (await aliceStudio.req(`/api/board/versions?id=${teamBoardId}`)).json;
+    check(
+      listed.json?.versions?.some((v: any) => v.label === "Rounder pricing card") && panel.cloud && panel.versions.some((v: any) => v.label === "Before cleanup"),
+      "the agent's board_read versions and Alice's history panel both list them",
+    );
+    // The server restores from its saved copy, which the live room refreshes every 2 s: a restore
+    // sooner than that after an edit is lost to the live copy (a server issue, not the agent's).
+    await new Promise((r) => setTimeout(r, 2500));
+    const restored = await tool("board_edit", { board: teamBoardId, changes: [{ do: "restore", version: cpEntry?.id }] });
+    const aliceNow = (await aliceStudio.req(`/api/board?id=${teamBoardId}`)).json;
+    check(restored.json?.results?.[0]?.restored === cpEntry?.id && aliceNow.nodes?.f1?.style?.borderRadius === "20px", `an agent restores a version of an online board through the Studio: the cloud and Alice's Mac go back together (${restored.text.slice(0, 200)} | ${aliceNow.nodes?.f1?.style?.borderRadius})`);
+    await agent.close();
+    await aliceStudio.req("/api/board/ops", { id: teamBoardId, ops: [{ op: "set", id: "f1", style: { opacity: 0.95 } }] });
+    const auto1 = (await aliceStudio.req("/api/board/versions/auto", { id: teamBoardId, idle: true })).json;
+    const auto2 = (await aliceStudio.req("/api/board/versions/auto", { id: teamBoardId, idle: true })).json;
+    vs = await cloudVersions();
+    check(auto1.entry?.kind === "auto" && !auto2.entry && vs[0]?.kind === "auto", "the Studio's auto-save of an online board goes to the cloud too, once per state");
+  }
+
   // The team's owner deletes the team: its boards go, online and on both Macs.
   const bobMember = (await bobStudio.req("/api/cloud/account")).json.teams?.some((t: any) => t.id === teamId);
   const bobCantDelete = await bobStudio.req("/api/cloud/teams/delete", { teamId });

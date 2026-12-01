@@ -77,6 +77,7 @@ import { deleteThread, getThread, listThreads, send as sendChat, stop as stopCha
 import { VIDEO_EXT, readVideo } from "../board/video.js";
 import { runBooleanOp } from "../board/boolean.js";
 import { deleteVersion, duplicateVersionAsBoard, getVersionSnapshot, listVersions, maybeAutoSnapshot, restoreVersion, saveVersion, updateVersion } from "../board/versions.js";
+import { maybeCloudAutoSnapshot, saveBoardVersion, versionsInCloud } from "../cloud/board-versions.js";
 import type { Op } from "../board/core.js";
 import { createWelcomeBoard } from "../board/welcome.js";
 import { agentsNow, anchorFor, bringIn, deliver, deliverBatch, editMessage, getComments, markBatchSending, markSending, markThreadsForDispatch, remove, reply, sendPending, setResolved, startThread, writeSyncedComments, type AnchorInput } from "../board/comments.js";
@@ -927,7 +928,8 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       const changed = changeBoard(b.id, b.ops, "studio", b.base, { expand: false, reconcile: true });
       if (!b.ops.every((o) => o.op === "working" || o.op === "agent")) {
         scheduleBoardThumb(b.id);
-        maybeAutoSnapshot(b.id);
+        if (versionsInCloud(b.id)) void maybeCloudAutoSnapshot(b.id);
+        else maybeAutoSnapshot(b.id);
         if (isSyncedBoard(b.id)) void pushSyncedOps(b.id, changed.applied).catch((e) => console.error("[cloud] push", e));
       }
       return send(200, { rev: changed.board.rev, updatedAt: changed.board.updatedAt, stale: changed.stale || Boolean(changed.repaired) });
@@ -940,15 +942,15 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
           note: z.string().max(1000).optional(),
           kind: z.enum(["manual", "auto", "agent"]).optional(),
           published: z.boolean().optional(),
+          // An outside agent's checkpoint or finished work (its MCP server asks here, so a board
+          // that's online gets it in the cloud like the person's own).
+          by: z.string().max(80).optional(),
+          agent: z.string().max(40).optional(),
         })
         .parse(await json(req));
-      if (isSyncedBoard(a.id) && authToken()) {
-        const saved = await saveCloudVersion(a.id, { kind: a.kind ?? "manual", label: a.label, note: a.note, published: a.published });
-        const list = await listCloudVersions(a.id);
-        return send(200, { entry: saved.entry, versions: list.versions, cloud: true });
-      }
-      const entry = saveVersion(a.id, { kind: a.kind ?? "manual", label: a.label, note: a.note, by: "You", force: true });
-      return send(200, { entry, versions: listVersions(a.id) });
+      const saved = await saveBoardVersion(a.id, { kind: a.kind ?? "manual", label: a.label, note: a.note, published: a.published, by: a.by ?? "You", agent: a.agent });
+      if (saved.cloud) return send(200, { entry: saved.entry, versions: (await listCloudVersions(a.id)).versions, cloud: true });
+      return send(200, { entry: saved.entry, versions: listVersions(a.id) });
     }
     case "/api/board/versions/update": {
       const a = z
@@ -999,7 +1001,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/board/versions/auto": {
       const a = z.object({ id: z.string().min(1), idle: z.boolean().optional() }).parse(await json(req));
-      const entry = maybeAutoSnapshot(a.id, { idle: a.idle !== false });
+      const entry = versionsInCloud(a.id) ? await maybeCloudAutoSnapshot(a.id, { idle: a.idle !== false }) : maybeAutoSnapshot(a.id, { idle: a.idle !== false });
       return send(200, { entry });
     }
     case "/api/board/boolean": {

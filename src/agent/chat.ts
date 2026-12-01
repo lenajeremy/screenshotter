@@ -10,7 +10,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { libraryFolder } from "../util/files.js";
 import { getBoard } from "../board/store.js";
-import { saveVersion } from "../board/versions.js";
+import { saveBoardVersion } from "../cloud/board-versions.js";
 import { AGENTS, type AgentId, commandFor, findBin, launchFor, readLine, toolLabel } from "./agents.js";
 import { IS_WIN, THIS_COMPUTER } from "../util/platform.js";
 
@@ -264,12 +264,13 @@ function run(t: Thread, reply: AgentMessage, o: { bin: string; prompt: string; c
         const curBoard = getBoard(t.board);
         if (curBoard.rev > startRev) {
           const snippet = o.prompt.replace(/\s+/g, " ").trim().slice(0, 56);
-          saveVersion(t.board, {
+          // Online boards keep their versions in the cloud, where the history panel reads them.
+          void saveBoardVersion(t.board, {
             kind: "agent",
             label: snippet || `${AGENTS[t.agent].label} changes`,
             by: AGENTS[t.agent].label,
             agent: t.agent,
-          });
+          }).catch(() => undefined);
         }
       } catch {}
     }

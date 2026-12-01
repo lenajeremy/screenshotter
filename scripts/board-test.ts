@@ -849,6 +849,23 @@ const list = await call("board_list", {});
 check(list.json.find((x: any) => x.id === board).working.length >= 1, "the artboards being worked on are listed");
 await call("board_done", { board });
 check((await call("board_list", {})).json.find((x: any) => x.id === board).working.length === 0, "board_done clears them");
+{
+  // Each round of an agent's work is a version in the board's history (board_done saves it).
+  const v1 = await call("board_read", { board, what: "versions" });
+  const first = v1.json.versions.find((x: any) => x.kind === "agent");
+  check(Boolean(first?.by) && Boolean(first?.agent), "board_done after the agent's changes saves a version of the board in its history, with who made it");
+  await call("board_edit", { board, changes: [{ do: "style", ids: [card], style: { opacity: 0.8 } }] });
+  const d2 = await call("board_done", { board, summary: "Card a little lighter" });
+  const v2 = await call("board_read", { board, what: "versions" });
+  check(d2.text.includes("Card a little lighter") && v2.json.versions[0].label === "Card a little lighter" && v2.json.versions[0].kind === "agent", "named by board_done's summary");
+  const d3 = await call("board_done", { board });
+  const v3 = await call("board_read", { board, what: "versions" });
+  check(!d3.text.includes("Saved a version") && v3.json.versions.length === v2.json.versions.length, "with no changes since, board_done saves nothing");
+  const cp = await call("board_edit", { board, changes: [{ do: "style", ids: [card], style: { opacity: 0.9 } }, { do: "checkpoint", label: "Before cleanup" }] });
+  const d4 = await call("board_done", { board });
+  const v4 = await call("board_read", { board, what: "versions" });
+  check(cp.json.results.some((r: any) => r.checkpoint) && v4.json.versions[0].label === "Before cleanup" && !d4.text.includes("Saved a version"), "a checkpoint counts as a version: board_done right after it doesn't add another");
+}
 
 // Videos: an agent writes <video>; it's copied into the library with its first frame as its still.
 {

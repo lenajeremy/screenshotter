@@ -7,7 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { outputRoot } from "./files.js";
+import { libraryFolder, outputRoot } from "./files.js";
 import { appDataDir } from "./platform.js";
 
 const noteFile = () => process.env.SCREENSHOTTER_STUDIO_FILE || path.join(appDataDir(), "Screenshotter", "studio.json");
@@ -72,6 +72,32 @@ export function studioEndpoint(): StudioEndpoint | null {
   }
   if (envPort > 0) return { folder: outputRoot(), port: envPort };
   return null;
+}
+
+/**
+ * Ask the running Studio's local API (an agent's MCP server does, for what only the Studio can do:
+ * it's signed in to the person's account). Null when no Studio is running or it doesn't answer;
+ * throws with the Studio's message when it refuses.
+ */
+export async function studioApi<T = any>(route: string, body?: unknown, timeoutMs = 20_000): Promise<T | null> {
+  const ep = studioEndpoint();
+  // Only a Studio on this process's library: another one's boards aren't these.
+  if (!ep?.port || path.resolve(ep.folder) !== path.resolve(libraryFolder())) return null;
+  const port = ep.port;
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${port}${route}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { "X-Screenshotter": "studio", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch {
+    return null;
+  }
+  const out = (await res.json().catch(() => null)) as any;
+  if (!res.ok) throw new Error(out?.error || out?.message || `Glassine said ${res.status}`);
+  return out as T;
 }
 
 /** The folder of the Studio last opened on this computer, else this process's own output folder. */

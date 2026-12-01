@@ -723,6 +723,23 @@ export async function pushSyncedOps(boardId: string, ops: Op[], agent?: string):
 
 export const pushTeamOps = pushSyncedOps;
 
+/**
+ * Until the server has every edit made so far to an online board, agents' ones on disk included
+ * (or `timeoutMs` passes, e.g. offline): a version the server saves next is then of what the
+ * person sees. True when nothing is left to send.
+ */
+export async function settleBoardSync(boardId: string, timeoutMs = 5000): Promise<boolean> {
+  const room = rooms.get(boardId) ?? ensureSyncedRoom(boardId);
+  if (!room || room.closed) return false;
+  const end = Date.now() + timeoutMs;
+  const pause = () => new Promise((r) => setTimeout(r, 40));
+  while (room.drainingOutbox && Date.now() < end) await pause();
+  await drainOutbox(room);
+  void flushOutbound(room);
+  while (room.outbound.length && Date.now() < end) await pause();
+  return room.outbound.length === 0;
+}
+
 /** Immediately trigger an outbox drain for a board (called by /agent-bridge push & fs.watch). */
 export function triggerOutboxDrain(boardId: string): void {
   const room = rooms.get(boardId) ?? ensureSyncedRoom(boardId);

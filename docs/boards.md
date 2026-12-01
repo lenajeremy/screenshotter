@@ -135,6 +135,16 @@ Since Phase 1 a comment reaches an agent over the bridge (each agent's MCP proce
 
 Tested with real sessions on 30 November (Claude Code 2.1.332, Codex 0.172.0, opencode 2.2.0) and in `test:bridge` (every route, with stand-in `codex` and `opencode` commands via `GLASSINE_CODEX_BIN` / `GLASSINE_OPENCODE_BIN`), `test:board` and `test:ui`.
 
+## Version history: where versions live (1 December 2026)
+
+A board's versions live where its history panel reads them: on the server for a board that's online (synced), in `.studio/boards/.history/` on this Mac otherwise. Until 1 December an agent's checkpoint, the Studio's auto-saves and Glassine chat's milestones were always saved on the Mac, so an online board's panel said "No saved versions yet" although the user's agent had saved one.
+
+- Everything that saves a version goes through `saveBoardVersion` (`src/cloud/board-versions.ts`). For an online board it first waits until the server has every edit, agents' ones on disk included (`settleBoardSync`), so the version is of what the person sees.
+- Outside agents can't reach the server (only the Studio is signed in), so for an online board their MCP server asks the Studio's local API (`studioApi`, only a Studio on the same library): checkpoint, restore and `board_read` versions. Without the Studio, a checkpoint is kept on the Mac and the agent is told the panel won't show it; a restore is refused.
+- `board_done` saves a version (kind `agent`, named by its `summary`) when the agent changed the board since its last version, as Glassine's chat does at the end of a turn.
+- Auto-saves of an online board keep the local pace (10 minutes or 25 changes, or 3 minutes after the person stops) and skip a state already saved.
+- Known server issue: the server restores from its saved copy of a board, which the live room refreshes every 2 seconds, so a restore within about 2 seconds of an edit is overwritten by the live copy. It affects the panel's restore too. Not fixed yet (a server change).
+
 ## Next, in rough order
 
 1. **Released app.** The board tools reach agents once a release ships them: the installed app's MCP is the released one.
