@@ -57,6 +57,11 @@ async function siteFile(urlPath: string): Promise<{ file: string; type: string }
 
 /** The installers' folder in the bucket. */
 const DOWNLOADS = "downloads/";
+/** The design library's folder in the bucket. */
+const DESIGN = "design/";
+/** A file in it: plain names in folders (no dot folders, so never "..") with a type it holds. */
+const DESIGN_PATH = /^(?:[\w][\w+-]*(?:\.[\w+-]+)*\/)*[\w][\w+-]*(?:\.[\w+-]+)*\.(?:jpe?g|png|webp|md|json|html)$/i;
+
 /** How long a link into the bucket works. A download that has started carries on past it. */
 const LINK_SECONDS = 60 * 60;
 
@@ -130,6 +135,43 @@ export function siteRoutes(config: Config, bucket?: Bucket) {
       }
     }
     return c.body(manifest.body, 200, { "Content-Type": MIME[".json"], "Cache-Control": "public, max-age=60" });
+  });
+
+  // Glassine's design library: the pictures and studies its design guide cites (the app's MCP tool
+  // board_design_guide fetches one when an agent asks for it). They're in the bucket under design/,
+  // listed in design/manifest.json, put there by scripts/deploy-design-library.mjs. Each one is sent
+  // as a link into the bucket, like the installers; only what the list names can be reached.
+  let design: { at: number; files: Set<string> } | null = null;
+  const designFiles = async (): Promise<Set<string>> => {
+    if (design && Date.now() - design.at < 5 * 60_000) return design.files;
+    try {
+      const res = await bucket!.get(DESIGN + "manifest.json");
+      if (!res) throw new Error(`the bucket has no ${DESIGN}manifest.json`);
+      const list = (await res.json()) as { files?: Record<string, unknown> };
+      design = { at: Date.now(), files: new Set(Object.keys(list.files ?? {})) };
+    } catch (e) {
+      // Keep using the list we had; without one, nothing can be found.
+      if (!design) throw e;
+      console.error("[site] couldn't read the design library's list:", (e as Error).message);
+      design.at = Date.now();
+    }
+    return design.files;
+  };
+  app.get("/design/:path{.+}", async (c) => {
+    nameRouteAs(c, "(design library)");
+    const rel = c.req.param("path");
+    if (!DESIGN_PATH.test(rel)) return c.notFound();
+    if (!bucket) return c.text("The design library isn't available on this server.", 503);
+    try {
+      if (!(await designFiles()).has(rel)) return c.notFound();
+      const link = await bucket.link(DESIGN + rel, LINK_SECONDS);
+      if (c.req.method === "GET") measure.designReads.add(1, { kind: /\.(jpe?g|png|webp)$/i.test(rel) ? "picture" : "text" });
+      c.header("Cache-Control", "no-store");
+      return c.redirect(link, 302);
+    } catch (e) {
+      console.error(`[site] couldn't send design/${rel} from the bucket:`, (e as Error).message);
+      return c.text("The design library isn't available right now. Try again in a minute.", 503);
+    }
   });
 
   // A folder without its slash: add it, so the page's relative links resolve inside it.

@@ -20,5 +20,9 @@ const pkg = (name) => {
 copyFileSync(path.join(pkg("preact"), "dist", "preact.module.js"), path.join(out, "ui", "vendor", "preact.js"));
 copyFileSync(path.join(pkg("preact"), "hooks", "dist", "hooks.module.js"), path.join(out, "ui", "vendor", "hooks.js"));
 copyFileSync(path.join(pkg("htm"), "dist", "htm.module.js"), path.join(out, "ui", "vendor", "htm.js"));
+// Glassine's design guide (board_design_guide reads it): the skills' text. Their pictures and the
+// library they cite stay on Glassine's server (scripts/deploy-design-library.mjs).
+rmSync(path.join(root, "dist", "skills"), { recursive: true, force: true });
+cpSync(path.join(root, "skills"), path.join(root, "dist", "skills"), { recursive: true, filter: (src) => !/\.(DS_Store|jpe?g|png|webp|mp4)$/i.test(src) });
 // The MCP server runs as a program (npx screenshotter-mcp); Windows has no such bit, and needs none.
 if (process.platform !== "win32") chmodSync(path.join(root, "dist", "index.js"), 0o755);

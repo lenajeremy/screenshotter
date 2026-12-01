@@ -46,6 +46,7 @@ export const measure = {
   comments: meter.createCounter("glassine.comments.posted", { description: "Comments posted, by kind (thread, reply) and who (person, agent)" }),
   siteViews: meter.createCounter("glassine.site.views", { description: "Website pages opened, by page (home, downloads) and visitor (person, bot)" }),
   downloads: meter.createCounter("glassine.downloads", { description: "Installer downloads started, by build (mac: apple_silicon, intel, windows, other) and visitor (person, bot)" }),
+  designReads: meter.createCounter("glassine.design.reads", { description: "Files of the design library sent to agents' design guide, by kind (picture, text)" }),
   boardOpens: meter.createCounter("glassine.web.board.opens", {
     description: "Board links opened in a browser, by result (ok, unavailable: private, turned off or gone), how the person gets in (owner, team, invited, link), signed in or not, and visitor (person, bot)",
   }),
@@ -78,6 +79,7 @@ export function zeroCounters() {
   for (const page of ["home", "downloads"]) measure.siteViews.add(0, { page, visitor: "person" });
   measure.siteViews.add(0, { page: "home", visitor: "bot" });
   for (const mac of ["apple_silicon", "intel"]) measure.downloads.add(0, { mac, visitor: "person" });
+  for (const kind of ["picture", "text"]) measure.designReads.add(0, { kind });
   const opens: [string, string, boolean, string][] = [
     ["ok", "owner", true, "person"],
     ["ok", "team", true, "person"],

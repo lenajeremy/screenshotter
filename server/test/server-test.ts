@@ -844,6 +844,25 @@ const noSuch = await fetch(`${base}/downloads/Glassine-Old.dmg`, { redirect: "ma
 const sneaky = await fetch(`${base}/downloads/..%2Fteams%2Fx.dmg`, { redirect: "manual" });
 check(listFromBucket.status === 200 && listFromBucket.json?.version === "7.7.7" && noSuch.status === 404 && sneaky.status === 404 && unsigned === 0, "the list of builds is read from the bucket, an installer it hasn't got is a 404, and only the downloads folder can be reached");
 
+// The design library (design/ in the bucket): a file its list names is a link into the bucket; nothing else is.
+const scrollFrame = Buffer.from("a frame of a site's scroll");
+bucketFiles.set("/glassine-files/design/library/styles/sites/air/frames/0020.jpg", { bytes: scrollFrame, type: "image/jpeg" });
+bucketFiles.set("/glassine-files/design/library/styles/sites/air/secret.jpg", { bytes: scrollFrame, type: "image/jpeg" });
+bucketFiles.set("/glassine-files/design/manifest.json", { bytes: Buffer.from(JSON.stringify({ files: { "library/styles/sites/air/frames/0020.jpg": { size: scrollFrame.length } } })), type: "application/json" });
+const linksBefore = bucketLinks;
+const frameLink = await fetch(`${base}/design/library/styles/sites/air/frames/0020.jpg`, { redirect: "manual" });
+const frameTo = frameLink.headers.get("location") ?? "";
+const frameBytes = frameTo ? await fetch(frameTo) : null;
+const unlisted = await fetch(`${base}/design/library/styles/sites/air/secret.jpg`, { redirect: "manual" });
+const climbing = await fetch(`${base}/design/library/..%2F..%2Fdownloads/Glassine.dmg`, { redirect: "manual" });
+const dotted = await fetch(`${base}/design/.hidden/x.jpg`, { redirect: "manual" });
+const listItself = await fetch(`${base}/design/manifest.json`, { redirect: "manual" });
+check(
+  frameLink.status === 302 && frameTo.startsWith(`${bucketEnv.STORAGE_ENDPOINT}/glassine-files/design/library/styles/sites/air/frames/0020.jpg?`) && frameBytes?.status === 200 && Buffer.from(await frameBytes.arrayBuffer()).equals(scrollFrame) &&
+    unlisted.status === 404 && climbing.status === 404 && dotted.status === 404 && listItself.status === 404 && bucketLinks === linksBefore + 1 && unsigned === 0,
+  `a picture of the design library is a link into the bucket; one its list doesn't name, a climb out of design/ and the list itself are 404s (${frameLink.status}, ${unlisted.status}, ${climbing.status}, ${dotted.status}, ${listItself.status})`,
+);
+
 // Deleting a team: only its owner can, and its boards, members and files go with it.
 const doomed = await call("/api/auth/organization/create", { body: { name: "Doomed", slug: "doomed" }, token: alice });
 const doomedId = doomed.json.id;

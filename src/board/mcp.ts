@@ -69,6 +69,7 @@ import { compileShaders, errorWords } from "./shader-check.js";
 import { runBooleanOp, type BooleanOp } from "./boolean.js";
 import { listVersions, restoreVersion, saveVersion } from "./versions.js";
 import { studioApi } from "../util/studio.js";
+import { guideOpened, readGuide } from "./design-guide.js";
 import { applyTransformCss, extractNodePathInBox, normalizePath, pointsToSvgPath, type RectBox } from "./vector-path.js";
 import { generateCloudImage, type CloudImageAspect } from "../cloud/client.js";
 import { ensureDir, timestamp } from "../util/files.js";
@@ -104,12 +105,21 @@ const text = (value: unknown): Content[number] => ({ type: "text", text: typeof 
  * `finishing`: the agent is wrapping up (board_done), the moment it goes idle, so an agent that
  * could listen and isn't is reminded again, not only once.
  */
-async function guard(fn: () => Promise<Content>, finishing = false): Promise<CallToolResult> {
+async function guard(fn: () => Promise<Content>, finishing = false, designing = false): Promise<CallToolResult> {
   let out: CallToolResult;
   try {
     out = { content: await fn() };
   } catch (e) {
     out = { isError: true, content: [text(e instanceof Error ? e.message : String(e))] };
+  }
+  // An agent starting a design without the design guide: point it there once.
+  if (designing && !out.isError && !guideOpened() && !guideNudged) {
+    guideNudged = true;
+    out.content.unshift(
+      text(
+        'Glassine: before you design further, read the design guide: board_design_guide (no path lists it; { path: "website-design" } for a site or landing page, "designer" for any screen or component). It is how to make this look finished and specific to the product rather than generic, and you make its creative decisions yourself.',
+      ),
+    );
   }
   // Comments the person sent while the agent was busy (or that couldn't wake it): with whatever it
   // asked for, so it sees them on its next step without having to go and look.
@@ -129,6 +139,7 @@ async function guard(fn: () => Promise<Content>, finishing = false): Promise<Cal
   return out;
 }
 let nudged = false;
+let guideNudged = false;
 
 /** Boards this agent changed since it last saved a version of them (board_done saves one). */
 const editedSinceVersion = new Set<string>();
@@ -154,6 +165,7 @@ async function saveAgentVersion(boardId: string, v: { kind: "manual" | "agent"; 
 
 export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's built): a board is a design made of real HTML and CSS, on pages of artboards, that the person watches you build live in the Studio and can edit after you. Use it to show a screen, a flow or a component before writing the code.
 - board_create (or board_list to find one), then board_write_html to add an artboard: one top-level element with an explicit width and height (e.g. 390×844 for a phone screen, 1440×900 for desktop; height "fit-content" to grow with its content), styled inline. Then add to it piece by piece: target the artboard (or a frame in it) and write one visual group per call (a header, a card, a row), so the person sees it come together.
+- Make it beautiful: before you design a site, page, screen or illustration, read the design guide (board_design_guide). It shows what makes design good rather than generic and runs the whole job: you make the creative decisions and explain them in comments.
 - Only inline styles count (style="…"): no classes, no <style> blocks, no scripts. Lay out with flexbox for one direction (a row of buttons, a stack of sections: display:flex, flex-direction, gap, padding, align-items) and CSS grid for two (cards in rows and columns, galleries, dashboards, bento layouts, a sidebar beside the main column, a form's labels and fields lined up): display:grid with grid-template-columns (repeat(3, 1fr); 240px 1fr; repeat(auto-fill, minmax(200px, 1fr)) for cards that wrap), gap, and on a child grid-column / grid-row (span 2, 1 / -1, 2 / span 3) or grid-template-areas with grid-area names. Grids are first-class: the person edits their tracks, gaps and cells in the panel and on the canvas, and board_read's tree describes them; shorthands (grid, grid-template, grid-area with slashes, place-*) are kept as their longhands. Elements that flow as blocks become flex columns. Words go in text elements (p, h1–h6, span); <img src> takes a file path or URL; inline <svg> for icons.
 - The scratchpad: the person keeps one board, "scratchpad", for trying things out. When they say to use their scratchpad (or it's a quick experiment, not a design to keep), call board_create with scratchpad: true: it adds a page named for the try to the scratchpad instead of making a board. Pass that page's id as \`page\` when you write artboards.
 - board_edit changes layers in place (styles, words, names, order, duplicates, deletes, tokens, scale: a layer bigger or smaller with its type and spacing) without rewriting them; board_read shows the layer tree with ids (tree), the HTML (html) or the tokens.
@@ -770,7 +782,7 @@ export function registerBoardTools(server: McpServer) {
         const b = createBoard(a.name, "agent");
         changeBoard(b.id, workingOps(b, [], await whoAmI()), "agent");
         return [text({ id: b.id, name: b.name, page: b.pages[0], note: "Empty. Add an artboard with board_write_html (no target) or board_edit { do: \"artboard\" }." })];
-      }),
+      }, false, true),
   );
 
   server.registerTool(
@@ -1025,7 +1037,7 @@ export function registerBoardTools(server: McpServer) {
           if (images[root]) out.push({ type: "image", data: images[root].toString("base64"), mimeType: "image/png" });
         }
         return out;
-      }),
+      }, false, true),
   );
 
   server.registerTool(
@@ -1720,6 +1732,21 @@ export function registerBoardTools(server: McpServer) {
           }),
         ];
       }),
+  );
+
+  server.registerTool(
+    "board_design_guide",
+    {
+      title: "Read Glassine's design guide",
+      description:
+        'How to make a design beautiful and specific to the product rather than generic: read it before you design a website, landing page, app screen, component or product illustration. Three skills: website-design (the whole job, from a request to a finished design, where you make every creative decision yourself), designer (what good interfaces and creative direction are, measured on the best sites; for any design) and product-illustration (product windows, scenes, callouts, diagrams and charts in HTML). No path gives the index. A path reads a skill ("website-design"), one of its files ("designer/references/colour.md"), or the library they cite, fetched from Glassine when you ask: a frame of a real site\'s scroll ("air/frames/0020.jpg"), a 2x screen ("stripe-com s03"), a style\'s sample sheet ("samples/glass.jpg"), a site\'s study ("air/analysis.md").',
+      inputSchema: z.object({
+        path: z.string().max(300).optional().describe('What to read. None: the index. A skill ("designer"), a file of one ("designer/references/styles/glass.md"), or the library ("air/frames/0020.jpg", "stripe-com s03", "samples/glass.jpg", "air" for all of a site\'s frames).'),
+        part: z.number().int().min(1).optional().describe("A long text comes in parts: the part to read (the answer says how many there are)."),
+        maxEdge: z.number().int().min(200).max(2000).optional().describe("For a picture: its longest edge in px as you see it. Default 1200."),
+      }),
+    },
+    (a) => guard(async () => (await readGuide(a)) as Content),
   );
 
   server.registerTool(

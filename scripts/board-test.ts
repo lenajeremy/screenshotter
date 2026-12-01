@@ -5,6 +5,7 @@
  *   npm run build && npm run test:board
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -726,12 +727,37 @@ let AGENT = "";
 const claudeDir = path.join(out, "claude");
 mkdirSync(path.join(claudeDir, "sessions"), { recursive: true });
 writeFileSync(path.join(claudeDir, "sessions", `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: "test-session-1", cwd: process.cwd(), name: "design-agent", kind: "interactive" }));
+// Glassine's server, for the design guide's library: /design/<path> sends a link into the bucket
+// (here, /bucket/<path>), and anything it hasn't got is a 404.
+const designHits: string[] = [];
+const designPng = (await import("../src/util/png.js")).encodePng({ width: 640, height: 400, rgba: Buffer.alloc(640 * 400 * 4, 200) });
+const designJpg = path.join(out, "design-frame.jpg");
+writeFileSync(path.join(out, "design-frame.png"), designPng);
+await (await import("../src/util/imageops.js")).convertImage(path.join(out, "design-frame.png"), designJpg, { format: "jpeg" });
+const designLibrary: Record<string, Buffer> = {
+  "library/styles/sites/air/frames/0020.jpg": readFileSync(designJpg),
+  "library/styles/sites/air/frames-sheet.jpg": readFileSync(designJpg),
+  "library/mockups/sites/stripe-com/screens/s03.jpg": readFileSync(designJpg),
+  "library/mockups/sites/stripe-com/illustrations.md": Buffer.from("# Stripe\n\nThe study of Stripe's illustrations."),
+};
+const designServer = http.createServer((req, res) => {
+  const rel = decodeURIComponent((req.url ?? "").replace(/^\/(design|bucket)\//, ""));
+  if (req.url?.startsWith("/design/")) {
+    designHits.push(rel);
+    if (!designLibrary[rel]) return void res.writeHead(404).end();
+    return void res.writeHead(302, { Location: `/bucket/${rel}` }).end();
+  }
+  if (req.url?.startsWith("/bucket/") && designLibrary[rel]) return void res.writeHead(200).end(designLibrary[rel]);
+  res.writeHead(404).end();
+});
+await new Promise<void>((r) => designServer.listen(0, "127.0.0.1", r));
+const designOrigin = `http://127.0.0.1:${(designServer.address() as { port: number }).port}`;
 const client = new Client({ name: "board-test", version: "0.0.0" });
 await client.connect(
   new StdioClientTransport({
     command: "node",
     args: ["dist/index.js"],
-    env: { ...(process.env as Record<string, string>), SCREENSHOTTER_OUTPUT_DIR: out, SCREENSHOTTER_STUDIO_FILE: path.join(out, "studio.json"), CLAUDE_CONFIG_DIR: claudeDir },
+    env: { ...(process.env as Record<string, string>), SCREENSHOTTER_OUTPUT_DIR: out, SCREENSHOTTER_STUDIO_FILE: path.join(out, "studio.json"), CLAUDE_CONFIG_DIR: claudeDir, GLASSINE_DESIGN_ORIGIN: designOrigin, GLASSINE_DESIGN_CACHE: path.join(out, "design-cache") },
   }),
 );
 
@@ -752,6 +778,7 @@ const pngSize = (b: Buffer) => ({ width: b.readUInt32BE(16), height: b.readUInt3
 
 const made = await call("board_create", { name: "Onboarding" });
 const board = made.json.id;
+check(/^Glassine: before you design further, read the design guide: board_design_guide/.test(made.text), "the first board an agent makes points it at the design guide");
 const screen = await call("board_write_html", {
   board,
   html: `<div data-name="Welcome" style="width:390px;height:844px;background:#0a0a0b;color:#f4f4f5;font-family:Inter,sans-serif;padding:64px 24px 40px;display:flex;flex-direction:column;gap:16px"><h1 style="margin:0;font-size:34px;line-height:40px">Plan your week<br>in a minute</h1><p style="margin:0;color:#a1a1aa;font-size:16px">One list for everything you said you'd do.</p></div>`,
@@ -1690,6 +1717,41 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   const fxRemoved = await call("board_edit", { board: fxBoard, changes: [{ do: "effects", id: lensId, remove: true }] });
   check(fxRemoved.json.results?.[0]?.removedEffects === lensId, "board_edit removes effects cleanly");
 }
+
+// The design guide: the skills come with the app, the library they cite from Glassine's server.
+{
+  const index = await call("board_design_guide", {});
+  check(/- website-design: /.test(index.text) && /- designer: /.test(index.text) && /- product-illustration: /.test(index.text) && /"air\/frames\/0020\.jpg"/.test(index.text), "board_design_guide with no path lists the three skills and how to reach the library");
+  const skill = await call("board_design_guide", { path: "website-design" });
+  check(/^---\nname: website-design/.test(skill.text) && !/AskUserQuestion|Agentman|Desktop\/skills/.test(skill.text), "a skill reads by its name, Glassine's edition (no questions for the person, nothing of this Mac's own setup)");
+  const colour = await call("board_design_guide", { path: "references/colour.md" });
+  const old = await call("board_design_guide", { path: "~/Desktop/skills/designer/references/tells.md" });
+  check(/^# /m.test(colour.text) && /colour|color/i.test(colour.text.slice(0, 400)) && /tells|generated/i.test(old.text.slice(0, 600)), "a reference reads by the link a skill gives it, or by the path of the person's own skills folder");
+  const folder = await call("board_design_guide", { path: "designer/references/styles" });
+  check(/designer\/references\/styles\/glass\.md/.test(folder.text), "a folder of the guide lists its files");
+  const long = await call("board_design_guide", { path: "product-illustration/references/motion.md" });
+  const second = await call("board_design_guide", { path: "product-illustration/references/motion.md", part: 2 });
+  check(/^\(product-illustration\/references\/motion\.md: part 1 of \d+\. Read on with board_design_guide \{ path: "product-illustration\/references\/motion\.md", part: 2 \}\.\)/.test(long.text) && /part 2 of/.test(second.text) && long.text.length <= 61_000, "a long reference comes in parts of about 15,000 tokens");
+  const frame = await call("board_design_guide", { path: "air/frames/0020.jpg", maxEdge: 300 });
+  const { imageSize } = await import("../src/util/image.js");
+  writeFileSync(path.join(out, "design-seen.jpg"), frame.images[0] ?? Buffer.alloc(0));
+  const seen = frame.images[0] ? await imageSize(path.join(out, "design-seen.jpg")) : null;
+  check(seen?.width === 300 && Math.abs(seen.height - 187.5) <= 1 && designHits.includes("library/styles/sites/air/frames/0020.jpg") && /design-cache/.test(frame.text), `a frame of a site's scroll is fetched from Glassine's server and shown as small as asked (${seen?.width}×${seen?.height})`);
+  const hits = designHits.length;
+  await call("board_design_guide", { path: "air/frames/0020.jpg" });
+  check(designHits.length === hits, "the second time, it comes from this computer");
+  const screen2x = await call("board_design_guide", { path: "stripe-com s03" });
+  const sheet = await call("board_design_guide", { path: "air" });
+  const study = await call("board_design_guide", { path: "stripe-com/illustrations.md" });
+  check(
+    screen2x.images.length === 1 && designHits.includes("library/mockups/sites/stripe-com/screens/s03.jpg") && sheet.images.length === 1 && designHits.includes("library/styles/sites/air/frames-sheet.jpg") && /The study of Stripe's illustrations/.test(study.text),
+    "a 2x screen by its citation (stripe-com s03), a site's frames by its name, and a page's study, looked for among the style sites and then the illustration pages",
+  );
+  const nothing = await call("board_design_guide", { path: "nowhere/frames/0001.jpg" }, true);
+  const climb = await call("board_design_guide", { path: "designer/../../../etc/passwd" }, true);
+  check(/has nothing at "nowhere\/frames\/0001\.jpg"/.test(nothing.text) && /isn't a path in the design guide/.test(climb.text), "what the library hasn't got says so, and nothing outside the guide can be read");
+}
+designServer.close();
 
 console.log(`\nFiles in ${out}`);
 
