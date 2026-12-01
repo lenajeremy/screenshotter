@@ -1267,6 +1267,35 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/board/comment":
       return send(200, await commentRoute(await json(req)));
+    case "/api/board/agent-comment": {
+      // An outside agent's reply or new thread on an online board, from its MCP server: only the
+      // Studio is sure to be signed in (the app keeps the sign-in in Keychain), and a comment that
+      // only reaches this Mac is wiped by the next sync from the server.
+      const a = z
+        .object({
+          id: z.string().min(1),
+          do: z.enum(["reply", "new"]),
+          comment: z.string().optional(),
+          layer: z.string().optional(),
+          messageId: z.string().max(64).optional(),
+          threadId: z.string().max(64).optional(),
+          text: z.string().min(1).max(8000),
+          agent: z.object({ key: z.string().max(80), name: z.string().max(80), kind: z.string().max(40).optional() }),
+        })
+        .parse(await json(req));
+      if (!isSyncedBoard(a.id)) throw new HttpError(400, "That board isn't online: its comments are on this Mac.");
+      if (!authToken()) throw new HttpError(401, "Glassine isn't signed in.");
+      if (a.do === "reply") {
+        if (!a.comment) throw new HttpError(400, "Which comment?");
+        await replyCloudComment(a.id, a.comment, { ...(a.messageId ? { id: a.messageId } : {}), text: a.text, agent: a.agent });
+      } else {
+        if (!a.layer) throw new HttpError(400, "Which layer?");
+        await createCloudComment(a.id, { ...(a.threadId ? { id: a.threadId } : {}), anchor: anchorFor(getBoard(a.id), { layer: a.layer }), text: a.text, agent: a.agent });
+      }
+      const refreshed = await fetchCloudComments(a.id).catch(() => null);
+      if (refreshed) writeSyncedComments(a.id, refreshed);
+      return send(200, { ok: true });
+    }
     case "/api/board/delete": {
       const id = (await json<{ id: string }>(req)).id;
       // An online board (or one only online): deleted online too, else it would come back. Only its

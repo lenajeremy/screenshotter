@@ -10,7 +10,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, sta
 import path from "node:path";
 import { mapCssUrls, mapSvgImages, svgImageAttrs, type Board, type BoardNode, type Op } from "../board/core.js";
 import { boardThumb, clearSyncMeta, deleteBoard, getBoard, getSyncMeta, linkOnlineBoard, listBoards, setSyncMeta, writeSyncedBoard } from "../board/store.js";
-import { cacheDir, ensureDir, outputRoot, resolveUserPath } from "../util/files.js";
+import { cacheDir, ensureDir, libraryFolder, outputRoot, resolveUserPath } from "../util/files.js";
 import { LOCAL_REF, fromFileRef } from "../util/platform.js";
 
 export const DEFAULT_SERVER_URL = "https://glassine.thesunset.live";
@@ -111,8 +111,11 @@ interface StoredAccount {
   teams?: CloudTeam[];
 }
 
+// In the library's folder: the Studio's own, and the one an agent's MCP server points at the
+// Studio's, so an agent finds the person's sign-in. (outputRoot() was the agent's project folder
+// there, so agents never found it and their replies on online boards stayed on the Mac.)
 const accountFile = () => {
-  const dir = path.join(outputRoot(), ".studio");
+  const dir = path.join(libraryFolder(), ".studio");
   mkdirSync(dir, { recursive: true });
   return path.join(dir, "account.json");
 };

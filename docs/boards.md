@@ -135,6 +135,12 @@ Since Phase 1 a comment reaches an agent over the bridge (each agent's MCP proce
 
 Tested with real sessions on 30 November (Claude Code 2.1.332, Codex 0.172.0, opencode 2.2.0) and in `test:bridge` (every route, with stand-in `codex` and `opencode` commands via `GLASSINE_CODEX_BIN` / `GLASSINE_OPENCODE_BIN`), `test:board` and `test:ui`.
 
+## Agents' replies on online boards (1 December 2026)
+
+An agent's reply (or new thread) on an online board has to reach the server: the Studio rewrites its copy of an online board's comments from the server, so one that's only on this Mac is wiped. The agent's MCP server used to post it with the person's sign-in, looked for in its own output folder (the agent's project's `screenshots/`), never found it, and kept the reply on the Mac while telling the agent it was on the board. Every reply on the user's Maeve board was lost that way.
+
+Now `board_comment` posts it through the Studio (`/api/board/agent-comment`, the Studio is signed in; the Mac app keeps the sign-in in Keychain), else with the sign-in in the Studio's library (`accountFile` follows `libraryFolder()`), and tells the agent when neither works. Tested in `test:teams` both ways.
+
 ## Version history: where versions live (1 December 2026)
 
 A board's versions live where its history panel reads them: on the server for a board that's online (synced), in `.studio/boards/.history/` on this Mac otherwise. Until 1 December an agent's checkpoint, the Studio's auto-saves and Glassine chat's milestones were always saved on the Mac, so an online board's panel said "No saved versions yet" although the user's agent had saved one.

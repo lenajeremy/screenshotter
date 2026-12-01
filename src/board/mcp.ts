@@ -1919,8 +1919,24 @@ export function registerBoardTools(server: McpServer) {
         // Whoever answers is one of the board's agents, so the person can write back to it.
         changeBoard(b.id, workingOps(b, [], me), "agent");
         const by = { by: me.key, authorKind: "agent" as const, authorName: me.name, agentKind: me.kind, name: me.name };
-        const synced = isSyncedBoard(b.id) && Boolean(authToken());
+        const online = isSyncedBoard(b.id);
         const agentMeta = { key: me.key, name: me.name, kind: me.kind };
+        // On an online board the comment must reach the server: what's only on this Mac is wiped by
+        // the next sync from it, and the person never sees it (1 December: every reply of an agent's
+        // was lost this way while it was told they were on the board).
+        const postOnline = async (c: { do: "reply"; comment: string; messageId: string; text: string } | { do: "new"; layer: string; threadId: string; text: string }) => {
+          const viaStudio = await studioApi("/api/board/agent-comment", { id: b.id, ...c, agent: agentMeta }).catch((e: Error) => e);
+          if (viaStudio && !(viaStudio instanceof Error)) return;
+          // No Studio (or one from before this route): with the person's sign-in, if it's on disk.
+          if (authToken()) {
+            if (c.do === "reply") await replyCloudComment(b.id, c.comment, { id: c.messageId, text: c.text, agent: agentMeta });
+            else await createCloudComment(b.id, { id: c.threadId, anchor: anchorFor(getBoard(b.id), { layer: c.layer }), text: c.text, agent: agentMeta });
+            return;
+          }
+          throw new Error(viaStudio instanceof Error ? viaStudio.message : "Glassine isn't open, and its sign-in isn't on disk");
+        };
+        const notOnline = (e: unknown) =>
+          `It didn't reach the board, which is online, so the person can't see it (${(e as Error).message}). Try again once Glassine is open and signed in.`;
         if (a.replies?.length) {
           if (a.comment || a.on) throw new Error("Use `replies` on its own, or `comment` and `reply` for one comment.");
           const done: string[] = [];
@@ -1929,7 +1945,7 @@ export function registerBoardTools(server: McpServer) {
             try {
               if (!r.reply.trim()) throw new Error("Say something in its `reply`.");
               const res = reply(b.id, r.comment, { ...by, text: r.reply });
-              if (synced) await replyCloudComment(b.id, r.comment, { id: res.message.id, text: r.reply, agent: agentMeta }).catch(() => undefined);
+              if (online) await postOnline({ do: "reply", comment: r.comment, messageId: res.message.id, text: r.reply }).catch((e) => Promise.reject(new Error(notOnline(e))));
               done.push(r.comment);
             } catch (e) {
               failed.push({ comment: r.comment, error: (e as Error).message });
@@ -1941,15 +1957,13 @@ export function registerBoardTools(server: McpServer) {
         if (a.on) {
           if (!a.reply?.trim()) throw new Error("Say what the new comment is about in `reply`.");
           const made = startThread(b.id, { layer: a.on }, { ...by, text: a.reply });
-          if (synced) {
-            await createCloudComment(b.id, { id: made.thread.id, anchor: anchorFor(b, { layer: a.on }), text: a.reply, agent: agentMeta }).catch(() => undefined);
-          }
+          if (online) await postOnline({ do: "new", layer: a.on, threadId: made.thread.id, text: a.reply }).catch((e) => Promise.reject(new Error(notOnline(e))));
           return [text({ comment: made.thread.id, on: describeAnchor(getBoard(b.id), made.thread.anchor), note: "It's on the board in the Studio, by the layer." })];
         }
         if (!a.comment) throw new Error("Give the comment's id (`comment`), or a layer to start a thread on (`on`).");
         if (!a.reply?.trim()) throw new Error("Say something in `reply`. (Only the user resolves comments.)");
         const res = reply(b.id, a.comment, { ...by, text: a.reply });
-        if (synced) await replyCloudComment(b.id, a.comment, { id: res.message.id, text: a.reply, agent: agentMeta }).catch(() => undefined);
+        if (online) await postOnline({ do: "reply", comment: a.comment, messageId: res.message.id, text: a.reply }).catch((e) => Promise.reject(new Error(notOnline(e))));
         return [text({ comment: a.comment, messages: res.thread.messages.length, note: "The user sees it on the board in the Studio, in the comment's thread, and resolves it when they're happy." })];
       }),
   );

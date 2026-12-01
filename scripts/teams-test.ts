@@ -494,7 +494,37 @@ try {
     const restored = await tool("board_edit", { board: teamBoardId, changes: [{ do: "restore", version: cpEntry?.id }] });
     const aliceNow = (await aliceStudio.req(`/api/board?id=${teamBoardId}`)).json;
     check(restored.json?.results?.[0]?.restored === cpEntry?.id && aliceNow.nodes?.f1?.style?.borderRadius === "20px", `an agent restores a version of an online board through the Studio: the cloud and Alice's Mac go back together (${restored.text.slice(0, 200)} | ${aliceNow.nodes?.f1?.style?.borderRadius})`);
+    // An agent's reply on an online board reaches the server, where the person's Studio shows it
+    // (on 1 December every agent reply stayed on the Mac and the next sync wiped it).
+    const asked = await aliceStudio.req("/api/board/comment", { do: "new", id: teamBoardId, anchor: { layer: "f1" }, text: "Make the pricing card calmer." });
+    const askedId = asked.json?.thread?.id;
+    const answered = await tool("board_comment", { board: teamBoardId, comment: askedId, reply: "Softer shadow and less padding now." });
+    const onlineThread = async () => ((await cloudCall(`/api/boards/${teamBoardId}/comments`, { token: aAuth.browserTok })).json?.threads ?? []).find((t: any) => t.id === askedId);
+    const there = await waitFor(async () => ((await onlineThread())?.messages?.some((m: any) => m.authorKind === "agent" && m.text === "Softer shadow and less padding now.") ? true : null)).catch(() => false);
+    const inStudio = ((await aliceStudio.req(`/api/board/comments?id=${teamBoardId}`)).json?.threads ?? []).find((t: any) => t.id === askedId);
+    check(
+      Boolean(askedId) && !answered.text.includes("didn't reach") && there && inStudio?.messages?.some((m: any) => m.authorKind === "agent" && m.authorName && m.text === "Softer shadow and less padding now."),
+      "an agent's reply on an online board reaches the server through the Studio, and Alice's Studio shows it, by the agent",
+    );
     await agent.close();
+    // With no Studio to ask (closed, or an older one), the agent's server uses the person's sign-in
+    // kept in the Studio's library, not one in the agent's own folder.
+    const noStudio = path.join(tmpRoot, "studio-gone.json");
+    writeFileSync(noStudio, JSON.stringify({ folder: aliceStudio.lib, port: 9, at: new Date().toISOString() }));
+    const agent2 = new Client({ name: "claude-code", version: "2.1.333" });
+    await agent2.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [path.resolve("dist/index.js")],
+        cwd: tmpRoot,
+        env: { ...(process.env as Record<string, string>), SCREENSHOTTER_STUDIO_FILE: noStudio, SCREENSHOTTER_NO_KEYCHAIN: "1", GLASSINE_SERVER_URL: cloudBase },
+        stderr: "ignore",
+      }),
+    );
+    const r2: any = await agent2.callTool({ name: "board_comment", arguments: { board: teamBoardId, comment: askedId, reply: "Also tightened the price row." } });
+    const there2 = await waitFor(async () => ((await onlineThread())?.messages?.some((m: any) => m.authorKind === "agent" && m.text === "Also tightened the price row.") ? true : null)).catch(() => false);
+    check(!r2.isError && there2, "without a Studio to ask, the agent's reply still reaches the server with the sign-in in the Studio's library");
+    await agent2.close();
     await aliceStudio.req("/api/board/ops", { id: teamBoardId, ops: [{ op: "set", id: "f1", style: { opacity: 0.95 } }] });
     const auto1 = (await aliceStudio.req("/api/board/versions/auto", { id: teamBoardId, idle: true })).json;
     const auto2 = (await aliceStudio.req("/api/board/versions/auto", { id: teamBoardId, idle: true })).json;
