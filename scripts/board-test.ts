@@ -742,7 +742,8 @@ async function call(name: string, args: Record<string, unknown>, expectError = f
   check(Boolean(r.isError) === expectError, `${name}${expectError ? " (refuses)" : ""}: ${text.replace(/\s+/g, " ").slice(0, 140)}`);
   let json: any;
   try {
-    json = JSON.parse(r.content.find((c: any) => c.type === "text")?.text ?? "");
+    // Glassine's notes (a reminder to listen, comments that came while busy) go before the answer.
+    json = JSON.parse(r.content.find((c: any) => c.type === "text" && !/^(Glassine: |New from the person in Glassine)/.test(c.text))?.text ?? "");
   } catch {}
   return { json, text, images };
 }

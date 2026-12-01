@@ -207,7 +207,8 @@ class McpHarness {
 
   async callTool(name: string, args: Record<string, unknown> = {}, meta?: Record<string, unknown>) {
     const res = await this.request("tools/call", { name, arguments: args, ...(meta ? { _meta: meta } : {}) });
-    const txt = res?.content?.[0]?.text ?? "";
+    // Glassine's notes (a reminder to listen, comments that came while busy) go before the answer.
+    const txt = (res?.content ?? []).find((c: any) => !/^(Glassine: |New from the person in Glassine)/.test(String(c.text)))?.text ?? "";
     try {
       return JSON.parse(txt);
     } catch {
@@ -425,6 +426,7 @@ check(
   said.includes("Tighten the hero's line height.") && said.includes("board_comment") && !(again?.content ?? []).some((c: any) => String(c.text).includes("Tighten the hero")),
   "The queued comment comes with the agent's next tool call (board_read here), once",
 );
+check(String(nextStep?.content?.[0]?.text).includes("Tighten the hero's line height."), "It comes first in that result, so a long result (cut or saved to a file by the agent) can't hide it");
 plain.kill();
 
 // 7. Claude Code on protocol revision 2026-07-28 with the tasks extension: board_listen comes back
@@ -432,13 +434,23 @@ plain.kill();
 const modern = new McpHarness({}, []);
 const discovered = await modern.initModern("claude-code");
 check(discovered?.serverInfo?.name === "screenshotter" || Boolean(discovered?.capabilities), "A Claude Code client on revision 2026-07-28 is served (server/discover)");
-const mConn = await modern.callTool("board_connect", { board: board.id });
+const mConnRaw = await modern.request("tools/call", { name: "board_connect", arguments: { board: board.id } });
+const mConn = JSON.parse(mConnRaw.content.find((c: any) => !String(c.text).startsWith("Glassine: ")).text);
+check(String(mConnRaw?.content?.[0]?.text).includes("call board_listen once now"), "Claude Code that isn't listening is told to call board_listen, first in its first tool's result");
+const mRead = await modern.request("tools/call", { name: "board_read", arguments: { board: board.id, what: "overview" } });
+const mFinish = await modern.request("tools/call", { name: "board_done", arguments: { board: board.id } });
+check(
+  !JSON.stringify(mRead).includes("board_listen") && String(mFinish?.content?.[0]?.text).includes("Call board_listen now, before you finish"),
+  "Not again on every call, but again at board_done (it's about to go idle) while it still isn't listening",
+);
 const mStart = await modern.request("tools/call", { name: "board_listen", arguments: { board: board.id } });
 check(mStart?.resultType === "task" && mStart.status === "working" && typeof mStart.taskId === "string" && mStart.pollIntervalMs >= 250, `board_listen answers with a running task (${mStart?.resultType} ${mStart?.status})`);
 const mWorking = await modern.request("tasks/get", { taskId: mStart.taskId });
 check(mWorking?.resultType === "complete" && mWorking.status === "working" && !mWorking.result, "tasks/get says it's still listening");
 const viaTask = await waitFor(async () => (await api("/api/agents-connected")).json.agents?.some((a: any) => a.connectionId === mConn.connectionId && a.state === "listening"));
 check(viaTask, "Studio shows the agent as listening");
+const mFinishListening = await modern.request("tools/call", { name: "board_done", arguments: { board: board.id } });
+check(!JSON.stringify(mFinishListening).includes("board_listen"), "No reminder at board_done once it's listening");
 const humanPost4 = await api("/api/board/comment", { do: "new", id: board.id, anchor: { layer: "hero1" }, text: "Add a subtle shadow to the hero card.", to: [mConn.connectionId] });
 const taskDone = await waitFor(async () => (await modern.request("tasks/get", { taskId: mStart.taskId }))?.status === "completed");
 const mDone = await modern.request("tasks/get", { taskId: mStart.taskId });
@@ -546,9 +558,9 @@ writeFileSync(agyConfig, JSON.stringify(shortTimeout, null, 2) + "\n");
 const agyOn = new McpHarness({}, []);
 await agyOn.init("antigravity-client", "v1.0.0");
 const onConnRaw = await agyOn.request("tools/call", { name: "board_connect", arguments: { board: board.id } });
-const onConn = JSON.parse(onConnRaw.content[0].text);
+const onConn = JSON.parse(onConnRaw.content.find((c: any) => !String(c.text).startsWith("Glassine: ")).text);
 const onRead = await agyOn.request("tools/call", { name: "board_read", arguments: { board: board.id, what: "overview" } });
-check(nudgeIn(onConnRaw) && !nudgeIn(onRead), "Antigravity with the setting is nudged once to call board_listen");
+check(nudgeIn(onConnRaw) && String(onConnRaw.content[0].text).includes("call board_listen once now") && !nudgeIn(onRead), "Antigravity with the setting is nudged once to call board_listen, first in the result");
 let onReturned: any = null;
 const onListen = agyOn.request("tools/call", { name: "board_listen", arguments: { board: board.id } }).then((r) => (onReturned = r));
 const onListening = await waitFor(async () => (await api("/api/agents-connected")).json.agents?.some((a: any) => a.connectionId === onConn.connectionId && a.state === "listening" && a.wakeMode === "task"));

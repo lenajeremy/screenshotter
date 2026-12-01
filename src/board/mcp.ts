@@ -96,7 +96,14 @@ async function whoAmI(): Promise<AgentIdentity> {
 type Content = CallToolResult["content"];
 const text = (value: unknown): Content[number] => ({ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) });
 
-async function guard(fn: () => Promise<Content>): Promise<CallToolResult> {
+/**
+ * Runs a tool and adds what the agent must see whatever it asked for. Those notes go first: a long
+ * result is cut or saved to a file by the agent (Claude Code keeps only the start of a big one in
+ * view), and a note at its end was never read (a 157 KB board_list hid the board_listen reminder).
+ * `finishing`: the agent is wrapping up (board_done), the moment it goes idle, so an agent that
+ * could listen and isn't is reminded again, not only once.
+ */
+async function guard(fn: () => Promise<Content>, finishing = false): Promise<CallToolResult> {
   let out: CallToolResult;
   try {
     out = { content: await fn() };
@@ -106,11 +113,17 @@ async function guard(fn: () => Promise<Content>): Promise<CallToolResult> {
   // Comments the person sent while the agent was busy (or that couldn't wake it): with whatever it
   // asked for, so it sees them on its next step without having to go and look.
   const queued = drainQueuedBridgeComments();
-  if (queued.length) out.content.push(text(`New from the person in Glassine, sent to you while you worked:\n\n${queued.map((q) => q.prompt).join("\n\n---\n\n")}`));
-  // An agent that can listen in the background but isn't: say so once, so comments can reach it idle.
-  else if ((clientSupportsTasks() || listensInBackground()) && !isListening() && !nudged) {
+  if (queued.length) out.content.unshift(text(`New from the person in Glassine, sent to you while you worked:\n\n${queued.map((q) => q.prompt).join("\n\n---\n\n")}`));
+  // An agent that can listen in the background but isn't: say so, so comments can reach it idle.
+  else if ((clientSupportsTasks() || listensInBackground()) && !isListening() && (!nudged || finishing)) {
     nudged = true;
-    out.content.push(text("Glassine: call board_listen once now (it runs in the background) so the person's comments reach you even when you're idle."));
+    out.content.unshift(
+      text(
+        finishing
+          ? "Glassine: you aren't listening for the person's comments. Call board_listen now, before you finish (it runs in the background): it's how their comments on this board reach you once you're idle."
+          : "Glassine: call board_listen once now (it runs in the background) so the person's comments reach you even when you're idle.",
+      ),
+    );
   }
   return out;
 }
@@ -122,6 +135,7 @@ export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's b
 - The scratchpad: the person keeps one board, "scratchpad", for trying things out. When they say to use their scratchpad (or it's a quick experiment, not a design to keep), call board_create with scratchpad: true: it adds a page named for the try to the scratchpad instead of making a board. Pass that page's id as \`page\` when you write artboards.
 - board_edit changes layers in place (styles, words, names, order, duplicates, deletes, tokens, scale: a layer bigger or smaller with its type and spacing) without rewriting them; board_read shows the layer tree with ids (tree), the HTML (html) or the tokens.
 - Look before you call it done: board_screenshot an artboard (or one layer) after each meaningful change. Fix overflow and alignment it shows. When you've finished, call board_done.
+- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Glassine)", with the board's and the comment's ids and the layers it's on. To receive them while you're idle, call board_listen once when you start working on boards: in Claude Code and Antigravity it runs in the background and returns when a comment comes, even if you were waiting for the person; handle it, then call board_listen again. Comments sent while you're busy come with your next Glassine tool's result. The person usually sends several at once, as one numbered list: make every change it asks for, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
 - Inline <svg> comes in as a vector layer with a layer for each part (groups, rects, circles, paths, lines, words), each with its SVG attributes; board_read tree lists them. board_edit vector sets a part's attributes (fill, stroke, d, stroke-linecap, stroke-linejoin, fill-rule…), text retypes an SVG <text>, and board_write_html with an svg layer (or a group in one) as the target adds SVG elements to it. split and flatten turn a vector drawn as one piece into parts and back.
 - Vector paths & booleans (Figma-style): board_edit { do: "path" } creates or updates an editable vector path layer from either an SVG \`d\` string or structured Bezier \`points\` ([{ x, y, handleIn, handleOut, radius }], closed), with automatic tight viewBox fitting and full stroke cap/join/dash & fill-rule controls (or pass \`convert: id\` to convert a frame/shape into an editable vector path). board_edit { do: "boolean", op: "union"|"subtract"|"intersect"|"exclude", ids } combines 2+ frames, shapes, SVGs, or paths using Skia PathKit into a single editable vector layer. board_edit { do: "transform", ids, rotate, rotateBy, flip } rotates or flips layers cleanly.
 - Optical & layer effects: any layer can carry live GPU/SVG optical effects via board_edit { do: "effects", id, add: { type: "glass", ... } } (glass, pattern-refraction, lens-distortion, warp, moving-blobs, slice-shift, pixel-stretch, gooey-merge, bloom, bokeh-blur, gradient-map, color-adjust, pixelate, crt-screen, outlines, chromatic-metal) or HTML attributes (<div data-glass> / <div data-effects='[...]'>). Call board_read with what: "effects" to inspect every effect's parameters.
@@ -135,7 +149,6 @@ export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's b
 - Screenshotter's own assets work here too: <img src="sticker:heart"> or "art:squiggle" for its stickers and illustrations; board_edit shape for its arrows, badges, laurels, ratings and sticky notes; board_edit device to show a screenshot, or one of the board's artboards, in Apple's device frame. Blur and filters are CSS (filter, backdrop-filter).
 - Sticky notes: board_edit shape with type "note" puts a handwritten note on the page, signed with your name. Leave one beside the work to say what you're doing or why ("Three hero variations below. B keeps the photo."), in a sentence or two. A note is a layer on the board, not a comment, and it stays until someone moves or deletes it: take yours away when it no longer applies. Answer the person's comments with board_comment, never with a note.
 - Shaders: live graphics drawn by the GPU (WebGL fragment shaders), as a frame's fill: a moving hero backdrop, a texture, or a finish laid over a picture. Any frame can have one, drawn over its CSS fills and behind its layers, so a shader frame lays out like any frame (a grid cell, an item in a stack) and holds words and pictures over its shader. Built-in presets: ${SHADER_PRESETS.map((p) => p.id).join(", ")} (film-grain is see-through: as a fill it blends as Overlay with the frame's fills under it, a photo say). In HTML: <section data-shader="aurora" data-params='{"intensity":1.3}' style="display:flex;flex-direction:column;justify-content:center;padding:64px;height:560px;border-radius:24px"><h1 style="color:#fff">…</h1></section>, or one with nothing in it as a layer of its own (<div data-shader="mesh-gradient" style="width:400px;height:300px"></div>; <canvas data-shader="…"> works too); data-blend="overlay" mixes it with the frame's own fills. board_edit { do: "shader", id: aFrame, preset: "mesh-gradient", params: { color1: "var(--brand)", warp: 1.2 } } gives a frame one (or changes it; remove: true takes it away); without id it adds a new frame with one (into, width, height). board_read what "shaders" lists every preset's params (numbers with their ranges, colours, choices). It plays on the canvas and in Preview; board_screenshot and exports show it frozen at its time (time / data-time, in seconds): pick a moment that looks good. Writing your own: board_edit { do: "shader", code } or <canvas data-shader="custom"><script type="x-shader/x-fragment">…</script></canvas>. It's GLSL ES 1.00 (or "#version 300 es" first): a main() that sets gl_FragColor (Shadertoy's mainImage, iTime and iResolution work too), given uniform float uTime (seconds), vec2 uRes (the size drawn, in pixels) and float uPx (pixels per design pixel: gl_FragCoord.xy / uPx is in the design's px); precision is set for you. Declare each parameter as a uniform with a comment and the person gets a slider, a colour picker (with the board's tokens) or a choice for it: "uniform float uWarp; // @param 0..2 = 1", "uniform float uSpacing; // @param 4..40 = 12 px" (a length in design px, given to you in drawn px), "uniform vec3 uTint; // @color = #ff5a1f", "uniform int uMode; // @choice soft|hard = soft"; its key in params is its name without the u (warp, tint). Your code is compiled as you write it and errors come back with their line numbers: fix them and send the code again (until then the layer shows the error). savePreset keeps a good one on the board to place again by name. Keep shaders light (a few noise octaves, short loops): one too slow to play is stopped at its still and says so.
-- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Glassine)", with the board's and the comment's ids and the layers it's on. To receive them while you're idle, call board_listen once when you start working on boards: in Claude Code and Antigravity it runs in the background and returns when a comment comes, even if you were waiting for the person; handle it, then call board_listen again. Comments sent while you're busy come with your next Glassine tool's result. The person usually sends several at once, as one numbered list: make every change it asks for with the tools above, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
 - Version history: board_read with what: "versions" lists named checkpoints, auto-saves, and agent milestones on the board. Call board_edit { do: "checkpoint", label, note } before major redesigns so the person can compare or revert cleanly, or board_edit { do: "restore", version } to non-destructively restore an earlier version (automatically backs up the current state first).`;
 
 const BoardRef = z.string().describe("The board's id (from board_list or board_create) or its name; \"scratchpad\" is the person's scratchpad.");
@@ -1628,7 +1641,7 @@ export function registerBoardTools(server: McpServer) {
         const b = findBoard(a.board);
         changeBoard(b.id, [{ op: "working", ids: a.artboards, at: null }], "agent");
         return [text("Done.")];
-      }),
+      }, true),
   );
 
   server.registerTool(
