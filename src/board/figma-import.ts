@@ -452,6 +452,7 @@ export interface FigmaImportResult {
   layers: number;
   pictures: number;
   warnings: string[];
+  applied?: Op[];
 }
 
 const MAX_FRAMES = 12;
@@ -577,7 +578,7 @@ export async function importFigma(boardId: string | null | undefined, opts: { ur
     artboards.push({ id: root, name: made.nodes[root].name });
     layers += Object.keys(made.nodes).length;
   }
-  changeBoard(id, ops, by);
+  const changed = changeBoard(id, ops, by);
   progress(1, "Done");
-  return { board: id, name, artboards, layers, pictures: Object.keys(images).length, warnings: [...warnings].slice(0, 12) };
+  return { board: id, name, artboards, layers, pictures: Object.keys(images).length, warnings: [...warnings].slice(0, 12), applied: changed.applied };
 }

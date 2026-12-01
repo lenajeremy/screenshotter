@@ -1219,13 +1219,23 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       // A website onto a board (a new one, without `id`), as layers: it takes a while, so it says how far it's got.
       const a = z.object({ id: z.string().optional(), url: z.string(), width: z.number().optional(), fullPage: z.boolean().optional(), page: z.string().optional() }).parse(await json(req));
       const progress = jobProgress(url);
-      return send(200, await importWebsite(a.id || null, { url: a.url, width: a.width, fullPage: a.fullPage, page: a.page }, "studio", (f, step) => progress?.(f, step)));
+      const { applied, ...imported } = await importWebsite(a.id || null, { url: a.url, width: a.width, fullPage: a.fullPage, page: a.page }, "studio", (f, step) => progress?.(f, step));
+      scheduleBoardThumb(imported.board);
+      if (versionsInCloud(imported.board)) void maybeCloudAutoSnapshot(imported.board);
+      else maybeAutoSnapshot(imported.board);
+      if (isSyncedBoard(imported.board) && applied?.length) void pushSyncedOps(imported.board, applied).catch((e) => console.error("[cloud] import push", e));
+      return send(200, imported);
     }
     case "/api/board/import-figma": {
       // A Figma file (or one frame of it) onto a board (a new one, without `id`), as layers.
       const a = z.object({ id: z.string().optional(), url: z.string(), token: z.string().optional(), page: z.string().optional() }).parse(await json(req));
       const progress = jobProgress(url);
-      return send(200, await importFigma(a.id || null, { url: a.url, token: a.token, page: a.page }, "studio", (f, step) => progress?.(f, step)));
+      const { applied, ...imported } = await importFigma(a.id || null, { url: a.url, token: a.token, page: a.page }, "studio", (f, step) => progress?.(f, step));
+      scheduleBoardThumb(imported.board);
+      if (versionsInCloud(imported.board)) void maybeCloudAutoSnapshot(imported.board);
+      else maybeAutoSnapshot(imported.board);
+      if (isSyncedBoard(imported.board) && applied?.length) void pushSyncedOps(imported.board, applied).catch((e) => console.error("[cloud] import push", e));
+      return send(200, imported);
     }
     case "/api/chat/send": {
       const a = z.object({ thread: z.string().optional(), board: z.string(), agent: z.enum(["claude", "codex", "opencode", "agy"]), text: z.string().min(1).max(20000), page: z.string().optional(), selection: z.array(z.string()).max(200).optional() }).parse(await json(req));
@@ -1251,12 +1261,22 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         chunks.push(c as Buffer);
       }
       const progress = jobProgress(url);
-      return send(200, await importFig(url.searchParams.get("id") || null, { data: Buffer.concat(chunks), page: url.searchParams.get("page") ?? undefined, figmaPage: url.searchParams.get("figmaPage") ?? undefined }, "studio", (f, step) => progress?.(f, step)));
+      const { applied, ...imported } = await importFig(url.searchParams.get("id") || null, { data: Buffer.concat(chunks), page: url.searchParams.get("page") ?? undefined, figmaPage: url.searchParams.get("figmaPage") ?? undefined }, "studio", (f, step) => progress?.(f, step));
+      scheduleBoardThumb(imported.board);
+      if (versionsInCloud(imported.board)) void maybeCloudAutoSnapshot(imported.board);
+      else maybeAutoSnapshot(imported.board);
+      if (isSyncedBoard(imported.board) && applied?.length) void pushSyncedOps(imported.board, applied).catch((e) => console.error("[cloud] import push", e));
+      return send(200, imported);
     }
     case "/api/board/import-fig-paste": {
       // Frames copied in Figma (⌘C): what Figma put on the clipboard, as HTML.
       const a = z.object({ id: z.string().optional(), html: z.string().max(200 * 1024 * 1024), page: z.string().optional() }).parse(await json(req));
-      return send(200, await importFig(a.id || null, { html: a.html, page: a.page }, "studio"));
+      const { applied, ...imported } = await importFig(a.id || null, { html: a.html, page: a.page }, "studio");
+      scheduleBoardThumb(imported.board);
+      if (versionsInCloud(imported.board)) void maybeCloudAutoSnapshot(imported.board);
+      else maybeAutoSnapshot(imported.board);
+      if (isSyncedBoard(imported.board) && applied?.length) void pushSyncedOps(imported.board, applied).catch((e) => console.error("[cloud] import push", e));
+      return send(200, imported);
     }
     case "/api/figma-token": {
       // The token for this run (the Mac app keeps it in the Keychain for the next).

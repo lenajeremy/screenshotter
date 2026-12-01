@@ -26,14 +26,32 @@ export const SETTLE = String.raw`(async function (opts) {
   var vh = innerHeight, vw = innerWidth, cap = opts.maxHeight || 16000;
   var wait = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
   var lenis = window.lenis || window.__lenis;
+  function findScroller() {
+    var rootH = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0);
+    if (rootH > vh + 40 || !document.body) return null;
+    var best = null, bestH = vh + 80;
+    var els = document.body.getElementsByTagName("*");
+    for (var i = 0; i < els.length && i < 6000; i++) {
+      var el = els[i];
+      if (el.scrollHeight <= el.clientHeight + 80) continue;
+      var cs = getComputedStyle(el);
+      if (cs.overflowY !== "auto" && cs.overflowY !== "scroll") continue;
+      var r = el.getBoundingClientRect();
+      if (r.width >= vw * 0.85 && r.height >= vh * 0.85 && el.scrollHeight > bestH) { best = el; bestH = el.scrollHeight; }
+    }
+    return best;
+  }
+  var scroller = findScroller();
+  var scrollPos = function () { return scroller ? scroller.scrollTop : window.scrollY; };
   var go = function (y) {
+    if (scroller) scroller.scrollTop = y;
     window.scrollTo({ top: y, left: 0, behavior: "instant" });
     if (lenis && typeof lenis.scrollTo === "function") { try { lenis.scrollTo(y, { immediate: true, force: true }); } catch (e) {} }
   };
-  var docH = function () { return Math.min(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), cap); };
-  async function toTop() { for (var i = 0, still = 0; i < 40 && still < 4; i++) { go(0); await wait(100); still = window.scrollY === 0 ? still + 1 : 0; } }
+  var docH = function () { return Math.min(Math.max(scroller ? scroller.scrollHeight : 0, document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), cap); };
+  async function toTop() { for (var i = 0, still = 0; i < 40 && still < 4; i++) { go(0); await wait(100); still = scrollPos() === 0 ? still + 1 : 0; } }
   var moved = false;
-  for (var y = 0; y < docH(); y += vh * 0.75) { go(y); await wait(140); if (window.scrollY > 0) moved = true; }
+  for (var y = 0; y < docH(); y += vh * 0.75) { go(y); await wait(140); if (scrollPos() > 0) moved = true; }
   go(docH()); await wait(300);
   await toTop(); await wait(400);
   window.__ssSettled = []; window.__ssScrolled = moved;
@@ -261,6 +279,33 @@ export const SNAPSHOT = String.raw`(function (opts) {
   var CUT = opts.maxHeight || 16000;
   var VIEW_H = window.innerHeight;
   var W = document.documentElement.clientWidth;
+  // Pages whose scroll lives inside a full-viewport inner wrapper (html/body locked to 100vh):
+  // expand that wrapper when capturing fullPage so the whole page lays out instead of clipping at 1 viewport.
+  if (opts.fullPage && document.body) {
+    var rootH0 = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+    if (rootH0 <= VIEW_H + 40) {
+      var scBest = null, scBestH = VIEW_H + 80;
+      var scEls = document.body.getElementsByTagName("*");
+      for (var sci = 0; sci < scEls.length && sci < 6000; sci++) {
+        var sce = scEls[sci];
+        if (sce.scrollHeight <= sce.clientHeight + 80) continue;
+        var sccs = getComputedStyle(sce);
+        if (sccs.overflowY !== "auto" && sccs.overflowY !== "scroll") continue;
+        var scr = sce.getBoundingClientRect();
+        if (scr.width >= W * 0.85 && scr.height >= VIEW_H * 0.85 && sce.scrollHeight > scBestH) { scBest = sce; scBestH = sce.scrollHeight; }
+      }
+      if (scBest) {
+        scBest.scrollTop = 0;
+        for (var anc = scBest; anc && anc !== document.documentElement.parentElement; anc = anc.parentElement) {
+          if (!anc.style) continue;
+          anc.style.setProperty("height", "auto", "important");
+          anc.style.setProperty("max-height", "none", "important");
+          var acs = getComputedStyle(anc);
+          if (acs.overflowY === "auto" || acs.overflowY === "scroll" || acs.overflowY === "hidden") anc.style.setProperty("overflow-y", "visible", "important");
+        }
+      }
+    }
+  }
   var docH = Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0);
   var limitY = opts.fullPage ? Math.min(docH, CUT) : VIEW_H;
   var count = 0, warnings = [], shots = [], families = {}, cutOff = false;
@@ -356,6 +401,27 @@ export const SNAPSHOT = String.raw`(function (opts) {
   // Positioned holders, for fixed elements moved into the page: their top left in the document.
   function docRect(el) { var r = el.getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height }; }
 
+  function hasAnyTransform(cs) {
+    return cs.getPropertyValue("transform") !== "none" ||
+      (cs.getPropertyValue("translate") && cs.getPropertyValue("translate") !== "none") ||
+      (cs.getPropertyValue("scale") && cs.getPropertyValue("scale") !== "none") ||
+      (cs.getPropertyValue("rotate") && cs.getPropertyValue("rotate") !== "none");
+  }
+  function hasScaleOrRotate(cs) {
+    var tf = cs.getPropertyValue("transform");
+    if (tf !== "none") {
+      try {
+        var mt = new DOMMatrixReadOnly(tf);
+        if (Math.abs(mt.a - 1) > 1e-4 || Math.abs(mt.b) > 1e-4 || Math.abs(mt.c) > 1e-4 || Math.abs(mt.d - 1) > 1e-4) return true;
+      } catch (e) {}
+    }
+    var sc = cs.getPropertyValue("scale");
+    if (sc && sc !== "none" && sc !== "1") return true;
+    var rot = cs.getPropertyValue("rotate");
+    if (rot && rot !== "none" && rot !== "0deg") return true;
+    return false;
+  }
+
   function styleOf(el, cs, parentCs, tag, pseudo) {
     var d = defaultsFor(tag), out = {};
     for (var i = 0; i < INHERITED.length; i++) {
@@ -366,6 +432,10 @@ export const SNAPSHOT = String.raw`(function (opts) {
       var q = BOX[j], w = cs.getPropertyValue(q);
       if (w !== d[q]) out[q] = w;
     }
+    // Always preserve transform-origin on transformed elements (defaultsFor's 0x0 iframe has "0px 0px",
+    // which would otherwise strip a real transform-origin: 0 0 and fall back to 50% 50%!).
+    if (hasAnyTransform(cs)) out["transform-origin"] = cs.getPropertyValue("transform-origin");
+    else delete out["transform-origin"];
     // Lines that aren't drawn need no colour or style; nor do outlines, decorations or clamps that aren't there.
     ["top", "right", "bottom", "left"].forEach(function (s) {
       if (px(cs.getPropertyValue("border-" + s + "-width")) === 0 || cs.getPropertyValue("border-" + s + "-style") === "none") {
@@ -468,7 +538,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
   }
 
   /** Width and height: pixels where the box has its own size; nothing where it fills its holder or fits its content. */
-  function sizeOf(el, cs, style, rect, parentCs, replaced) {
+  function sizeOf(el, cs, style, rect, parentCs, replaced, inTransform) {
     var disp = cs.getPropertyValue("display"), pos = cs.getPropertyValue("position");
     var w = rect.width, h = rect.height;
     if (disp === "inline" && !replaced) return;
@@ -478,24 +548,40 @@ export const SNAPSHOT = String.raw`(function (opts) {
     var bs = cs.getPropertyValue("box-sizing") === "border-box";
     var padX = px(cs.paddingLeft) + px(cs.paddingRight) + px(cs.borderLeftWidth) + px(cs.borderRightWidth);
     var padY = px(cs.paddingTop) + px(cs.paddingBottom) + px(cs.borderTopWidth) + px(cs.borderBottomWidth);
+    var ownScaled = hasScaleOrRotate(cs);
+    var unscaled = Boolean(inTransform || ownScaled);
+    // Inside a transformed/scaled subtree (or on a transformed box itself), getBoundingClientRect() returns
+    // the screen-scaled box; use the element's unscaled local CSS box size so it never double-scales.
+    if (unscaled || cs.getPropertyValue("transform") !== "none") {
+      if (typeof el.offsetWidth === "number") {
+        w = el.offsetWidth;
+        h = el.offsetHeight;
+      } else {
+        var csw = px(cs.width), csh = px(cs.height);
+        if (csw > 0 || csh > 0) { w = bs ? csw : csw + padX; h = bs ? csh : csh + padY; }
+      }
+    }
     var cw = bs ? w : w - padX, ch = bs ? h : h - padY;
-    // A transformed box's rect is its drawn size: its own is in offsetWidth.
-    if (cs.getPropertyValue("transform") !== "none" && el.offsetWidth !== undefined) { cw = bs ? el.offsetWidth : el.offsetWidth - padX; ch = bs ? el.offsetHeight : el.offsetHeight - padY; }
     var fills = false;
     if (!out && !inFlex && !inlineLevel(disp) && el.parentElement) {
-      var pr = el.parentElement.getBoundingClientRect();
-      var inner = pr.width - px(parentCs.paddingLeft) - px(parentCs.paddingRight) - px(parentCs.borderLeftWidth) - px(parentCs.borderRightWidth);
-      fills = Math.abs(rect.width + px(cs.marginLeft) + px(cs.marginRight) - inner) < 1.5;
+      var inner;
+      if (unscaled && typeof el.parentElement.clientWidth === "number") {
+        inner = el.parentElement.clientWidth - px(parentCs.paddingLeft) - px(parentCs.paddingRight);
+      } else {
+        var pr = el.parentElement.getBoundingClientRect();
+        inner = pr.width - px(parentCs.paddingLeft) - px(parentCs.paddingRight) - px(parentCs.borderLeftWidth) - px(parentCs.borderRightWidth);
+      }
+      fills = Math.abs(w + px(cs.marginLeft) + px(cs.marginRight) - inner) < 1.5;
     }
     var hasWords = !replaced && (el.textContent || "").trim().length > 0;
-    var shrinkWrap = (inFlex || disp.indexOf("inline") === 0 || out) && hasWords && px(cs.flexGrow) === 0 && cs.getPropertyValue("flex-basis") === "auto";
+    var shrinkWrap = !unscaled && (inFlex || disp.indexOf("inline") === 0 || out) && hasWords && px(cs.flexGrow) === 0 && cs.getPropertyValue("flex-basis") === "auto";
     if (shrinkWrap && fitsContent(el, rect)) { /* it sizes itself to its words */ }
     else if (replaced || out || !fills) style.width = up(cw) + "px";
     var kids = el.children.length > 0 || (el.textContent || "").trim().length > 0;
     var clips = cs.getPropertyValue("overflow-x") !== "visible" || cs.getPropertyValue("overflow-y") !== "visible";
     if (replaced || out || !kids) style.height = up(ch) + "px";
     else if (clips && !inFlex) style.height = up(ch) + "px";
-    else {
+    else if (!unscaled) {
       // Room the content doesn't explain (a 32px button round one line of words, a tab bar whose tabs
       // stretch to fill it, a hero at least as tall as the window). A flex or grid box keeps it as a
       // minimum and places its content itself; anything else (a button centres its words, a table
@@ -509,9 +595,15 @@ export const SNAPSHOT = String.raw`(function (opts) {
         }
       }
     }
+    // Resolved CSSOM right/bottom on an absolute box with explicit width/height over-constrains it
+    // (e.g. negative right/bottom on a wide transformed canvas). Keep left+width / top+height clean.
+    if (out) {
+      if (style.width !== undefined && style.left !== undefined && style.right !== undefined && cs.marginLeft !== "auto" && cs.marginRight !== "auto") delete style.right;
+      if (style.height !== undefined && style.top !== undefined && style.bottom !== undefined && cs.marginTop !== "auto" && cs.marginBottom !== "auto") delete style.bottom;
+    }
     // Centred with auto margins: kept centred, not at today's pixels. Told by where it sits (an
     // equal gap each side of its holder), as the browser can report auto margins as 0.
-    if (!out && !inFlex && !inlineLevel(disp) && style.width && el.parentElement && parentCs) {
+    if (!unscaled && !out && !inFlex && !inlineLevel(disp) && style.width && el.parentElement && parentCs) {
       var hr = el.parentElement.getBoundingClientRect();
       var gapL = rect.left - (hr.left + px(parentCs.paddingLeft) + px(parentCs.borderLeftWidth));
       var gapR = hr.right - px(parentCs.paddingRight) - px(parentCs.borderRightWidth) - rect.right;
@@ -552,7 +644,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
     return { tag: tag, name: which === "::before" ? "Before" : "After", style: style, children: words ? [words] : [] };
   }
 
-  function svgOf(el, rect) {
+  function svgOf(el, rect, inTransform) {
     var clone = el.cloneNode(true);
     var src = el.querySelectorAll("*"), dst = clone.querySelectorAll("*");
     for (var i = 0; i < src.length && i < 4000; i++) {
@@ -580,9 +672,11 @@ export const SNAPSHOT = String.raw`(function (opts) {
       uses[k].replaceWith(g);
     }
     var ecs = getComputedStyle(el);
+    var sw = inTransform ? (px(ecs.width) || rect.width) : rect.width;
+    var sh = inTransform ? (px(ecs.height) || rect.height) : rect.height;
     clone.removeAttribute("class");
-    clone.setAttribute("width", r1(rect.width));
-    clone.setAttribute("height", r1(rect.height));
+    clone.setAttribute("width", r1(sw));
+    clone.setAttribute("height", r1(sh));
     clone.setAttribute("style", "color:" + ecs.color + ";fill:" + ecs.fill + ";stroke:" + ecs.stroke);
     if (!clone.getAttribute("xmlns")) clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
     return new XMLSerializer().serializeToString(clone);
@@ -627,7 +721,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
     if (/translate3d/.test(svg.getAttribute("style") || "")) return true;
     return svg.getElementsByTagName("*").length > 1200;
   }
-  function walk(el, parentCs, depth) {
+  function walk(el, parentCs, depth, inTransform) {
     if (SKIP[el.tagName] || depth > 60) return null;
     if (count >= MAX) { cutOff = true; return null; }
     var cs = getComputedStyle(el);
@@ -638,14 +732,14 @@ export const SNAPSHOT = String.raw`(function (opts) {
     var top = rect.top + scrollY;
     if (top > limitY) return null;
     var lifted = cs.position === "absolute" || cs.position === "fixed";
-    if (lifted && (rect.right < -2 || rect.left > W + 2 || rect.bottom + scrollY <= 0)) return null;
+    if (!inTransform && lifted && (rect.right < -2 || rect.left > W + 2 || rect.bottom + scrollY <= 0)) return null;
     // Kept for screen readers only (clipped to nothing, a pixel square): not drawn, so not a layer.
     if (cs.clip === "rect(0px, 0px, 0px, 0px)" || /^inset\(50%/.test(cs.clipPath) || (lifted && rect.width <= 1 && rect.height <= 1 && cs.overflow === "hidden")) return null;
     if (disp === "contents") {
       var flat = [];
       for (var c = el.firstChild; c; c = c.nextSibling) {
         if (c.nodeType === 3) { var t = textNode(c); if (t) flat.push(t); }
-        else if (c.nodeType === 1) { var k = walk(c, parentCs, depth + 1); if (k && k.tag === "#contents") flat.push.apply(flat, k.children); else if (k) flat.push(k); }
+        else if (c.nodeType === 1) { var k = walk(c, parentCs, depth + 1, inTransform); if (k && k.tag === "#contents") flat.push.apply(flat, k.children); else if (k) flat.push(k); }
       }
       return { tag: "#contents", children: flat };
     }
@@ -679,7 +773,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
       node = { tag: "img", attrs: { src: "shot:" + shots.length, alt: "" } };
       shots.push(shots.length);
     } else if (isSvg) {
-      node = { tag: "svg", markup: svgOf(el, rect) };
+      node = { tag: "svg", markup: svgOf(el, rect, inTransform) };
     } else if (PICTURED[tagName] || (tagName === "INPUT" && /^(checkbox|radio|range|color|file)$/i.test(el.type))) {
       el.setAttribute("data-ss-shot", shots.length);
       node = { tag: "img", attrs: { src: "shot:" + shots.length, alt: "" } };
@@ -697,7 +791,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
     // A link's colour and underline are its own, not the browser's blue.
     if (node.tag === "a") { style.color = cs.color; style["text-decoration-line"] = cs.getPropertyValue("text-decoration-line"); }
     var replaced = node.tag === "img" || node.tag === "video" || node.tag === "svg";
-    sizeOf(el, cs, style, rect, parentCs, replaced);
+    sizeOf(el, cs, style, rect, parentCs, replaced, inTransform);
     // Kept back by a reveal-on-scroll script that didn't run: shown as it's meant to be seen.
     // (Not when something else shows in its place, one of several that take turns, nor a menu or a
     // tooltip waiting to be opened: hidden, inert, or in a box floated over the page.)
@@ -732,10 +826,11 @@ export const SNAPSHOT = String.raw`(function (opts) {
       if (pushed) { var dr = docRect(el); positioned.push({ x: dr.x, y: dr.y, bt: px(cs.borderTopWidth), bl: px(cs.borderLeftWidth) }); }
       var before = pseudo(el, "::before", cs);
       if (before) node.children.push(before);
+      var childInTransform = Boolean(inTransform || hasScaleOrRotate(cs));
       for (var ch = el.firstChild; ch; ch = ch.nextSibling) {
         if (ch.nodeType === 3) { var tx = textNode(ch); if (tx) node.children.push(tx); }
         else if (ch.nodeType === 1) {
-          var kid = walk(ch, cs, depth + 1);
+          var kid = walk(ch, cs, depth + 1, childInTransform);
           if (kid && kid.tag === "#contents") node.children.push.apply(node.children, kid.children);
           else if (kid) node.children.push(kid);
         }

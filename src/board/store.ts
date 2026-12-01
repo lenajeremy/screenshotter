@@ -827,7 +827,7 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
     if (by === "agent" && !onlyWorking && isSyncedBoard(id)) {
       const designOps = applied.filter((o) => o.op !== "working" && o.op !== "agent");
       if (designOps.length) {
-        appendFileSync(syncOutboxFile(id), `${JSON.stringify({ ops: designOps, agent: agentName })}\n`);
+        appendFileSync(syncOutboxFile(id), `${JSON.stringify({ rev: next.rev, ops: designOps, agent: agentName })}\n`);
       }
     }
     if (boardChangeHook) {
@@ -881,7 +881,7 @@ export function applyRemoteOpsToDisk(id: string, ops: Op[], serverRev: number): 
 }
 
 /** Read and clear any ops written by external MCP agents for a synced team board. */
-export function drainSyncOutbox(id: string): Array<{ ops: Op[]; agent?: string }> {
+export function drainSyncOutbox(id: string): Array<{ rev?: number; ops: Op[]; agent?: string }> {
   if (!validBoardId(id)) return [];
   const file = syncOutboxFile(id);
   if (!existsSync(file)) return [];
@@ -889,12 +889,12 @@ export function drainSyncOutbox(id: string): Array<{ ops: Op[]; agent?: string }
     if (!existsSync(file)) return [];
     const raw = readFileSync(file, "utf8");
     rmSync(file, { force: true });
-    const out: Array<{ ops: Op[]; agent?: string }> = [];
+    const out: Array<{ rev?: number; ops: Op[]; agent?: string }> = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
       try {
-        const parsed = JSON.parse(line) as { ops?: Op[]; agent?: string };
-        if (Array.isArray(parsed.ops) && parsed.ops.length) out.push({ ops: parsed.ops, agent: parsed.agent });
+        const parsed = JSON.parse(line) as { rev?: number; ops?: Op[]; agent?: string };
+        if (Array.isArray(parsed.ops) && parsed.ops.length) out.push({ ...(typeof parsed.rev === "number" ? { rev: parsed.rev } : {}), ops: parsed.ops, agent: parsed.agent });
       } catch {}
     }
     return out;

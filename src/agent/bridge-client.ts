@@ -66,11 +66,13 @@ let welcomeWaiters: Array<() => void> = [];
 let ws: WebSocket | null = null;
 let connectedPort: number | null = null;
 let isConnected = false;
+let isWelcomed = false;
 let closed = false;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let connectPromise: Promise<boolean> | null = null;
 
 const attachedBoards = new Set<string>();
+const pendingBoardOps: Array<Record<string, unknown>> = [];
 const pendingQueue: QueuedBridgeDelivery[] = [];
 const waiters: Waiter[] = [];
 
@@ -762,6 +764,7 @@ export function ensureBridgeConnected(boardId?: string): Promise<boolean> {
     } catch {}
     ws = null;
     isConnected = false;
+    isWelcomed = false;
   }
 
   connectedPort = port;
@@ -798,12 +801,14 @@ export function ensureBridgeConnected(boardId?: string): Promise<boolean> {
         return;
       }
       if (msg.t === "welcome") {
+        isWelcomed = true;
         if (typeof msg.name === "string" && msg.name.trim()) {
           studioAssignedName = msg.name.trim();
           if (msg.namedBy === "user") userRenamedByStudio = true;
         }
         clearTimeout(timeout);
         for (const w of welcomeWaiters.splice(0)) w();
+        for (const queued of pendingBoardOps.splice(0)) sendJson(queued);
         finish(true);
         return;
       }
@@ -822,6 +827,7 @@ export function ensureBridgeConnected(boardId?: string): Promise<boolean> {
       if (ws === sock) {
         ws = null;
         isConnected = false;
+        isWelcomed = false;
       }
       finish(false);
       if (!closed) scheduleReconnect();
@@ -852,11 +858,7 @@ export function notifyBridgeBoardOps(payload: {
 }): boolean {
   if (!payload.boardId) return false;
   attachedBoards.add(payload.boardId);
-  if (!isBridgeConnected()) {
-    void ensureBridgeConnected(payload.boardId);
-    return false;
-  }
-  return sendJson({
+  const msg = {
     t: "board_ops",
     boardId: payload.boardId,
     rev: payload.rev,
@@ -865,7 +867,14 @@ export function notifyBridgeBoardOps(payload: {
     agent: payload.agent || effectiveAgentName(),
     ...(payload.working ? { working: payload.working } : {}),
     ...(payload.presence ? { presence: payload.presence } : {}),
-  });
+  };
+  if (!isBridgeConnected() || !isWelcomed) {
+    pendingBoardOps.push(msg);
+    if (pendingBoardOps.length > 64) pendingBoardOps.shift();
+    void ensureBridgeConnected(payload.boardId);
+    return false;
+  }
+  return sendJson(msg);
 }
 
 /** Drain any queued comment deliveries waiting for this MCP process. */

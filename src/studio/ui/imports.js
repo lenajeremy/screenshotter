@@ -1,7 +1,7 @@
 // Bringing something in: a website or a Figma file, onto a new board (or the open one), with its
 // progress as it goes. After it lands, the next step: what to ask your agent.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { B, bset, openBoard, select } from "./board-state.js";
+import { B, bset, openBoard, reloadBoard, select } from "./board-state.js";
 import { fit } from "./board-canvas.js";
 import { html } from "./controls.js";
 import { Icon } from "./icons.js";
@@ -22,7 +22,8 @@ export async function runImport(kind, body, onStep = () => undefined) {
   try {
     const r = await api(`/api/board/import-${kind === "figma" ? "figma" : "website"}?job=${job}`, body);
     const ids = kind === "figma" ? r.artboards.map((a) => a.id) : [r.artboard];
-    await openBoard(r.board);
+    if (B.id === r.board) await reloadBoard();
+    else await openBoard(r.board);
     requestAnimationFrame(() => {
       select(ids.slice(0, 1));
       fit(ids);
@@ -56,7 +57,8 @@ export async function saveFigmaToken(token) {
 
 /** After a Figma import: the board open on what came in, and anything worth knowing. */
 async function landed(r, { switchToAgent }) {
-  await openBoard(r.board);
+  if (B.id === r.board) await reloadBoard();
+  else await openBoard(r.board);
   // What came in on the page in view (a file's other pages are pages of the board).
   const ids = r.artboards.filter((a) => !a.page || a.page === B.page).map((a) => a.id);
   requestAnimationFrame(() => {

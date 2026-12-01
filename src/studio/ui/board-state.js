@@ -562,6 +562,11 @@ addEventListener("pagehide", () => {
   queue = queue.filter((q) => q.out);
 });
 
+/** Refresh the currently open board from disk without tearing down its live socket or undo stack. */
+export async function reloadBoard() {
+  await reload({ quiet: true });
+}
+
 /** Load the board from disk. An agent's change becomes a step you can undo. */
 async function reload({ quiet = false, agent = false } = {}) {
   if (!B.id) return;
@@ -813,7 +818,10 @@ function handleLiveMessage(boardId, m) {
         reload({ quiet: true });
       }
     } else if (B.board && typeof m.rev === "number" && m.rev > B.board.rev) {
-      B.board = { ...B.board, rev: m.rev };
+      // An ack for an external agent batch when our canvas is still behind means we missed its live ops:
+      // reload from disk rather than silently advancing B.board.rev past unapplied changes.
+      if (m.agent) void reload({ agent: true });
+      else B.board = { ...B.board, rev: m.rev };
     }
   } else if (m.t === "reject" || m.t === "sync") {
     if (B.live && typeof m.pendingCount === "number") B.live = { ...B.live, pendingCount: m.pendingCount };

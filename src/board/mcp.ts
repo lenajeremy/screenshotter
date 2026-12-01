@@ -1890,7 +1890,7 @@ export function registerBoardTools(server: McpServer) {
       guard(async () => {
         const b = a.board ? findBoard(a.board) : null;
         const me = await whoAmI();
-        const r = await importWebsite(b?.id ?? null, { url: a.url, width: a.width, fullPage: a.fullPage, page: a.page, cookies: a.cookies, headers: a.headers, waitFor: a.waitFor, wait: a.wait }, "agent");
+        const { applied: _a, ...r } = await importWebsite(b?.id ?? null, { url: a.url, width: a.width, fullPage: a.fullPage, page: a.page, cookies: a.cookies, headers: a.headers, waitFor: a.waitFor, wait: a.wait }, "agent");
         changeBoard(r.board, workingOps(getBoard(r.board), [r.artboard], me, "import"), "agent");
         return [text({ ...r, note: `It's on the board as the artboard ${r.artboard}. board_read it (tree) to find the layers, board_screenshot it to see it.` })];
       }),
@@ -1915,7 +1915,7 @@ export function registerBoardTools(server: McpServer) {
         if (!a.file && !a.url) throw new Error("Give a .fig file's path (`file`) or a Figma link (`url`).");
         const b = a.board ? findBoard(a.board) : null;
         const me = await whoAmI();
-        const r = a.file ? await importFig(b?.id ?? null, { file: a.file.replace(/^~(?=\/)/, process.env.HOME ?? "~"), figmaPage: a.figmaPage, page: a.page }, "agent") : await importFigma(b?.id ?? null, { url: a.url!, page: a.page }, "agent");
+        const { applied: _a, ...r } = a.file ? await importFig(b?.id ?? null, { file: a.file.replace(/^~(?=\/)/, process.env.HOME ?? "~"), figmaPage: a.figmaPage, page: a.page }, "agent") : await importFigma(b?.id ?? null, { url: a.url!, page: a.page }, "agent");
         changeBoard(r.board, workingOps(getBoard(r.board), r.artboards.map((x) => x.id), me, "import"), "agent");
         return [text({ ...r, note: `On the board as ${r.artboards.length} artboard${r.artboards.length === 1 ? "" : "s"}. board_read it (tree) to find the layers, board_screenshot an artboard to see it.` })];
       }),

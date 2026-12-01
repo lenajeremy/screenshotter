@@ -29,6 +29,7 @@ export interface FigImportResult {
   pictures: number;
   fonts: number;
   warnings: string[];
+  applied?: Op[];
 }
 
 const MAX_FRAMES = 80;
@@ -246,7 +247,7 @@ export async function importFig(boardId: string | null | undefined, o: FigImport
   const fonts = await googleFonts(d, ctx.fonts, ctx.warnings);
   const have = new Set((board.fonts ?? []).map((f) => [f.family.toLowerCase(), f.weight ?? "", f.style ?? "", f.stretch ?? "", f.unicodeRange ?? ""].join("|")));
   for (const font of fonts) if (!have.has([font.family.toLowerCase(), font.weight ?? "", font.style ?? "", font.stretch ?? "", font.unicodeRange ?? ""].join("|"))) ops.unshift({ op: "font", font });
-  changeBoard(id, ops, by);
+  const changed = changeBoard(id, ops, by);
   progress(1, "Done");
-  return { board: id, name, artboards, pages: groups.length, layers, pictures: ctx.pictures.size, fonts: fonts.length, warnings: [...ctx.warnings].slice(0, 12) };
+  return { board: id, name, artboards, pages: groups.length, layers, pictures: ctx.pictures.size, fonts: fonts.length, warnings: [...ctx.warnings].slice(0, 12), applied: changed.applied };
 }

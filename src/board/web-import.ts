@@ -52,6 +52,7 @@ export interface WebImportResult {
   pictures: number;
   fonts: number;
   warnings: string[];
+  applied?: Op[];
 }
 
 type Progress = (fraction: number, step: string) => void;
@@ -497,11 +498,17 @@ export async function snapshotWebsite(opts: WebImportOptions, progress: Progress
       for (const v of Object.values(n.style ?? {})) for (const m of v.matchAll(CSS_URL)) if (/^https?:/.test(m[2])) urls.add(m[2]);
     });
     const local = new Map<string, string>();
+    const localMaskData = new Map<string, string>();
+    const MASK_MIME: Record<string, string> = { svg: "image/svg+xml", png: "image/png", webp: "image/webp", gif: "image/gif", jpg: "image/jpeg", avif: "image/avif" };
     const list = [...urls].slice(0, 600);
     let done = 0;
     await inTurn(list, 8, async (u) => {
       const f = await getFile(u, fetching, "image");
-      if (f) local.set(u, saveAsset(f.buf, extOf(u, f.type, f.buf)));
+      if (f) {
+        const ext = extOf(u, f.type, f.buf);
+        local.set(u, saveAsset(f.buf, ext));
+        if (MASK_MIME[ext] && f.buf.length <= 64 * 1024) localMaskData.set(u, `data:${MASK_MIME[ext]};base64,${f.buf.toString("base64")}`);
+      }
       progress(0.6 + 0.25 * (++done / list.length), `Copying pictures (${done} of ${list.length})`);
     });
     const missed = list.length - local.size;
@@ -510,7 +517,14 @@ export async function snapshotWebsite(opts: WebImportOptions, progress: Progress
       if (n.attrs?.src) n.attrs.src = shots.get(n.attrs.src) ?? local.get(n.attrs.src) ?? (n.attrs.src.startsWith("shot:") ? "" : n.attrs.src);
       if (n.attrs?.poster) n.attrs.poster = shots.get(n.attrs.poster) ?? local.get(n.attrs.poster) ?? (n.attrs.poster.startsWith("shot:") ? "" : n.attrs.poster);
       if (n.attrs && n.tag === "img" && !n.attrs.src) n.attrs.src = null;
-      for (const [k, v] of Object.entries(n.style ?? {})) if (v.includes("url(")) n.style![k] = v.replace(CSS_URL, (m, _q, u: string) => (local.has(u) ? `url("${local.get(u)}")` : m));
+      for (const [k, v] of Object.entries(n.style ?? {})) {
+        if (!v.includes("url(")) continue;
+        const isMask = k === "mask-image" || k === "-webkit-mask-image";
+        n.style![k] = v.replace(CSS_URL, (m, _q, u: string) => {
+          if (isMask && localMaskData.has(u)) return `url("${localMaskData.get(u)}")`;
+          return local.has(u) ? `url("${local.get(u)}")` : m;
+        });
+      }
     });
 
     // Typefaces the page uses, from its own stylesheets and the ones it loads from elsewhere.
@@ -575,9 +589,9 @@ export async function importWebsite(boardId: string | null | undefined, opts: We
   const have = new Set((board.fonts ?? []).map((f) => [f.family.toLowerCase(), f.weight ?? "", f.style ?? "", f.unicodeRange ?? ""].join("|")));
   const ops: Op[] = [
     ...snap.fonts.filter((f) => !have.has([f.family.toLowerCase(), f.weight ?? "", f.style ?? "", f.unicodeRange ?? ""].join("|"))).map((font) => ({ op: "font" as const, font })),
-    { op: "add", nodes: got.nodes, ids: [root], parent: null, page: pid, place: true },
+    { op: "add", nodes: got.nodes, ids: [root], parent: null, page: pid },
   ];
-  changeBoard(id, ops, by);
+  const changed = changeBoard(id, ops, by);
   progress(1, "Done");
-  return { board: id, artboard: root, name: got.nodes[root].name, layers: Object.keys(got.nodes).length, pictures: snap.pictures, fonts: snap.fonts.length, warnings: [...snap.warnings, ...got.warnings].slice(0, 12) };
+  return { board: id, artboard: root, name: got.nodes[root].name, layers: Object.keys(got.nodes).length, pictures: snap.pictures, fonts: snap.fonts.length, warnings: [...snap.warnings, ...got.warnings].slice(0, 12), applied: changed.applied };
 }

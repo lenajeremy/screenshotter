@@ -566,6 +566,7 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
     }
     case "ack": {
       const idx = room.outbound.findIndex((b) => b.id === msg.id);
+      const acked = idx >= 0 ? room.outbound[idx] : undefined;
       if (idx >= 0) {
         room.outbound.splice(idx, 1);
         writePendingSync(room.boardId, toPersisted(room.outbound));
@@ -584,6 +585,7 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
         t: "ack",
         id: msg.id,
         rev: msg.rev,
+        ...(acked?.agent ? { agent: acked.agent } : {}),
         ...(msg.rebased ? { rebased: true } : {}),
         ...(Array.isArray(msg.ops) ? { ops: msg.ops } : {}),
         pendingCount: room.outbound.length,
@@ -653,20 +655,23 @@ async function resyncFromServer(room: LiveRoom, rejectReason?: string) {
 
 async function flushOutbound(room: LiveRoom) {
   if (!room.ws || room.ws.readyState !== WebSocket.OPEN) return;
-  for (const batch of [...room.outbound]) {
-    if (batch.sent || batch.uploading) continue;
+  // Strict FIFO: never let a later batch (e.g. moving an imported artboard) leapfrog an earlier
+  // batch that is still uploading its assets.
+  for (;;) {
+    const batch = room.outbound.find((b) => !b.sent);
+    if (!batch || batch.uploading) return;
     batch.uploading = true;
     try {
-      // Rewrite any local file references lazily right before sending (supports offline image pastes).
+      // Rewrite any local file references lazily right before sending (supports offline image pastes & imports).
       const rewritten = await rewriteOpsAssets({ teamId: room.teamId, boardId: room.boardId }, batch.ops);
       batch.ops = rewritten;
     } catch {
       // Still offline or asset upload failed temporarily — retry on next reconnect/flush.
       batch.uploading = false;
-      break;
+      return;
     }
     batch.uploading = false;
-    if (!room.ws || room.ws.readyState !== WebSocket.OPEN || !room.outbound.includes(batch)) break;
+    if (!room.ws || room.ws.readyState !== WebSocket.OPEN || !room.outbound.includes(batch)) return;
     batch.sent = true;
     try {
       room.ws.send(
@@ -681,7 +686,7 @@ async function flushOutbound(room: LiveRoom) {
       );
     } catch {
       batch.sent = false;
-      break;
+      return;
     }
   }
 }
@@ -694,18 +699,11 @@ export async function pushSyncedOps(boardId: string, ops: Op[], agent?: string):
   if (!meta) return;
   const room = ensureSyncedRoom(boardId);
 
-  let readyOps: Op[] = clean;
-  if (room?.ws && room.ws.readyState === WebSocket.OPEN) {
-    try {
-      readyOps = await rewriteOpsAssets({ teamId: meta.teamId, boardId }, clean);
-    } catch {
-      // Keep local refs in durable pending queue; flushOutbound will upload them once online.
-    }
-  }
-
+  // Enqueue synchronously BEFORE any async asset upload so follow-up edits (e.g. dragging a
+  // freshly imported site) can never overtake the batch that added the layers.
   const batch: OutboundBatch = {
     id: newId(10),
-    ops: readyOps,
+    ops: clean,
     ...(agent ? { agent } : {}),
     baseRev: room ? room.syncedRev : meta.syncedRev,
     hlc: nextHlc(),
@@ -753,6 +751,22 @@ async function drainOutbox(room: LiveRoom) {
   try {
     const entries = drainSyncOutbox(room.boardId);
     for (const e of entries) {
+      // Push to any open Studio UI tab immediately as well (deduped by rev if /agent-bridge already delivered it),
+      // so a fast cloud `ack` can never advance the UI's rev past unapplied agent ops.
+      let rev = e.rev;
+      if (typeof rev !== "number") {
+        try {
+          rev = getBoard(room.boardId).rev;
+        } catch {}
+      }
+      emit(room, {
+        t: "mcp_ops",
+        boardId: room.boardId,
+        ...(typeof rev === "number" ? { rev } : {}),
+        ops: e.ops,
+        onlyWorking: false,
+        ...(e.agent ? { agent: e.agent } : {}),
+      });
       await pushSyncedOps(room.boardId, e.ops, e.agent);
     }
   } catch {
