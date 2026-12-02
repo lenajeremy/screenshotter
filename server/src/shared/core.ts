@@ -68,6 +68,12 @@ export interface BoardNode {
   locked?: boolean;
   /** A component: the main one, which its copies follow. */
   isComponent?: boolean;
+  /** A component set: a frame holding component variants (direct child frames with `isComponent: true`). */
+  isComponentSet?: boolean;
+  /** On a variant inside a component set: its property values (e.g. { State: "Hover", Size: "md" }). */
+  variantProps?: Record<string, string>;
+  /** On a component set: ordered variant property names (e.g. ["Type", "Size", "State"]). */
+  variantOrder?: string[];
   /** A copy of a component (its top layer): the component it's a copy of. */
   instanceOf?: string;
   /** In a copy: the component's layer this one follows. */
@@ -1042,7 +1048,21 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
       if (!style.flexDirection) style.flexDirection = "column";
     } else if (style.display === "inline-flex") style.display = "flex";
     else if (style.display === "inline-grid") style.display = "grid";
-    const id = add({ type: "frame", name: nameFor(el, shader ? shaderName(el, shader) : "Frame"), parent, style, children: [], ...(shader ? { shader } : {}) });
+    const isSet = el.attrs["data-component-set"] !== undefined;
+    const isComp = !isSet && el.attrs["data-component"] !== undefined;
+    const rawVariant = el.attrs["data-variant"];
+    const vProps = isComp && rawVariant ? cleanVariantProps(parseVariantName(rawVariant)) : undefined;
+    const id = add({
+      type: "frame",
+      name: nameFor(el, shader ? shaderName(el, shader) : "Frame"),
+      parent,
+      style,
+      children: [],
+      ...(shader ? { shader } : {}),
+      ...(isSet ? { isComponentSet: true } : {}),
+      ...(isComp ? { isComponent: true } : {}),
+      ...(vProps ? { variantProps: vProps } : {}),
+    });
     const column = style.display === "flex" && (style.flexDirection ?? "row").startsWith("column");
     const kids: string[] = [];
     // Words between blocks become text layers of their own.
@@ -1093,6 +1113,26 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
     }
     flush();
     nodes[id].children = kids;
+    if (nodes[id].isComponentSet) {
+      const order: string[] = [];
+      let idx = 0;
+      for (const cid of kids) {
+        const cn = nodes[cid];
+        if (!cn || cn.type !== "frame") continue;
+        idx++;
+        cn.isComponent = true;
+        const parsed = cn.variantProps ?? cleanVariantProps(parseVariantName(cn.name));
+        if (parsed) {
+          cn.variantProps = parsed;
+          for (const k of Object.keys(parsed)) if (!order.includes(k)) order.push(k);
+        } else {
+          const fallbackKey = order[0] ?? "Property 1";
+          if (!order.includes(fallbackKey)) order.push(fallbackKey);
+          cn.variantProps = { [fallbackKey]: cn.name || (idx === 1 ? "Default" : `Variant ${idx}`) };
+        }
+      }
+      if (order.length) nodes[id].variantOrder = order;
+    }
     importCssMask(nodes, id);
     return id;
   };
@@ -1186,7 +1226,8 @@ export function nodeHtml(board: Board, id: string, opts: HtmlOptions = {}, depth
   // A shader is drawn on a canvas behind the frame's layers: the frame holds it (see shaders.ts).
   if (n.shader && n.type === "frame") Object.assign(style, shaderBoxStyle(style));
   const css = styleText(style);
-  const attrs = `${opts.ids ? ` data-id="${id}" data-name="${escAttr(n.name)}"${n.isComponent ? " data-component" : ""}${n.instanceOf ? ` data-copy-of="${n.instanceOf}"` : ""}` : ""}${n.mask ? ` data-mask="${n.mask}"` : ""}${effectsAttrs(n.effects)}${css ? ` style="${escAttr(css)}"` : ""}`;
+  const variantAttr = n.variantProps ? ` data-variant="${escAttr(formatVariantName(n.variantProps, n.parent ? board.nodes[n.parent]?.variantOrder : undefined))}"` : "";
+  const attrs = `${opts.ids ? ` data-id="${id}" data-name="${escAttr(n.name)}"${n.isComponentSet ? " data-component-set" : ""}${n.isComponent ? " data-component" : ""}${variantAttr}${n.instanceOf ? ` data-copy-of="${n.instanceOf}"` : ""}` : ""}${n.mask ? ` data-mask="${n.mask}"` : ""}${effectsAttrs(n.effects)}${css ? ` style="${escAttr(css)}"` : ""}`;
   switch (n.type) {
     case "text":
       return `<div${attrs}>${n.text ?? ""}</div>`;
@@ -1594,6 +1635,9 @@ export type Op =
       hidden?: boolean | null;
       locked?: boolean | null;
       isComponent?: boolean | null;
+      isComponentSet?: boolean | null;
+      variantProps?: Record<string, string> | null;
+      variantOrder?: string[] | null;
       instanceOf?: string | null;
       master?: string | null;
       overrides?: string[] | null;
@@ -1758,13 +1802,19 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
           n.tag = vectorTag(op.tag);
         }
         if (op.shader && n.type !== "frame") throw new OpError(`Only frames take a shader fill; ${n.name} is ${n.type === "text" ? "text" : n.type === "image" ? "a picture" : n.type === "video" ? "a video" : "a vector"} (put it in a frame with the shader).`);
-        for (const k of ["text", "src", "poster", "video", "svg", "defs", "shape", "hidden", "locked", "isComponent", "instanceOf", "master", "overrides", "mask", "shader", "effects"] as const) {
+        for (const k of ["text", "src", "poster", "video", "svg", "defs", "shape", "hidden", "locked", "isComponent", "isComponentSet", "variantProps", "variantOrder", "instanceOf", "master", "overrides", "mask", "shader", "effects"] as const) {
           if (op[k] === undefined) continue;
-          (back as Record<string, unknown>)[k] = n[k] ?? null;
+          const prevVal = n[k];
+          (back as Record<string, unknown>)[k] =
+            prevVal === undefined ? null : Array.isArray(prevVal) ? prevVal.slice() : k === "variantProps" ? { ...(prevVal as Record<string, string>) } : prevVal;
           if (k === "effects") {
             const cleaned = op.effects ? cleanEffects(op.effects) : undefined;
             if (!cleaned) delete n.effects;
             else n.effects = cleaned;
+          } else if (k === "variantProps") {
+            const cleaned = cleanVariantProps(op.variantProps);
+            if (!cleaned) delete n.variantProps;
+            else n.variantProps = cleaned;
           } else if (op[k] === null || op[k] === false || (Array.isArray(op[k]) && !(op[k] as string[]).length)) delete n[k];
           else (n as unknown as Record<string, unknown>)[k] = Array.isArray(op[k]) ? (op[k] as string[]).slice() : op[k];
         }
@@ -1991,7 +2041,7 @@ function followingCopy(board: Board, id: string, parent: string | null, rootAsIn
   const copy = (x: string, p: string | null, top: boolean): string => {
     const n = board.nodes[x];
     const nid = newId();
-    const { isComponent: _c, instanceOf: _i, overrides: _o, ...rest } = n;
+    const { isComponent: _c, isComponentSet: _cs, variantProps: _vp, variantOrder: _vo, instanceOf: _i, overrides: _o, ...rest } = n;
     nodes[nid] = { ...rest, id: nid, parent: p, style: { ...n.style }, master: x, ...(top && rootAsInstance ? { instanceOf: rootAsInstance } : {}), ...(n.children ? { children: [] } : {}), ...(n.attrs ? { attrs: { ...n.attrs } } : {}) };
     if (n.children) nodes[nid].children = n.children.filter((c) => board.nodes[c]).map((c) => copy(c, nid, false));
     return nid;
@@ -1999,23 +2049,31 @@ function followingCopy(board: Board, id: string, parent: string | null, rootAsIn
   return { id: copy(id, parent, true), nodes };
 }
 
-/** A new copy of a component. */
+/** A new copy of a component (or of a component set's default variant). */
 export function instanceTree(board: Board, main: string, parent: string | null): { id: string; nodes: Record<string, BoardNode> } {
-  if (!board.nodes[main]?.isComponent) throw new OpError(`${board.nodes[main]?.name ?? main} isn't a component.`);
-  const t = followingCopy(board, main, parent, main);
+  let targetId = main;
+  if (board.nodes[main]?.isComponentSet) {
+    const def = defaultVariantOf(board, main);
+    if (!def) throw new OpError(`${board.nodes[main]?.name ?? main} has no variants yet.`);
+    targetId = def.id;
+  }
+  if (!board.nodes[targetId]?.isComponent) throw new OpError(`${board.nodes[targetId]?.name ?? targetId} isn't a component.`);
+  const t = followingCopy(board, targetId, parent, targetId);
   const root = t.nodes[t.id];
+  const setId = componentSetOf(board, targetId);
+  if (setId && setId !== targetId && board.nodes[setId]) root.name = board.nodes[setId].name;
   // Where the component sits isn't part of it.
   for (const k of PLACEMENT) delete root.style[k];
   return t;
 }
 
 /**
- * A copy for duplicating or pasting: a component's copy is a copy of the component (so it follows
- * it); anything else is copied as it is (copies of components inside it stay copies).
+ * A copy for duplicating or pasting: a component's (or component set's) copy is a copy of it (so
+ * it follows it); anything else is copied as it is (copies of components inside it stay copies).
  */
 export function copyTree(board: Board, id: string, parent: string | null): { id: string; nodes: Record<string, BoardNode> } {
   const n = board.nodes[id];
-  if (n?.isComponent) {
+  if (n?.isComponent || n?.isComponentSet) {
     const t = instanceTree(board, id, parent);
     for (const k of PLACEMENT) if (n.style[k] !== undefined) t.nodes[t.id].style[k] = n.style[k];
     return t;
@@ -2023,9 +2081,18 @@ export function copyTree(board: Board, id: string, parent: string | null): { id:
   const t = cloneTree(board, id, parent);
   // A component inside what's copied comes out as a copy of it rather than a second component.
   for (const [orig, nid] of Object.entries(t.map)) {
-    if (orig === id || !board.nodes[orig].isComponent) continue;
+    if (orig === id) continue;
+    const origNode = board.nodes[orig];
+    if (origNode?.isComponentSet) {
+      delete t.nodes[nid].isComponentSet;
+      delete t.nodes[nid].variantOrder;
+    }
+    if (!origNode?.isComponent) continue;
     const c = t.nodes[nid];
     delete c.isComponent;
+    delete c.isComponentSet;
+    delete c.variantProps;
+    delete c.variantOrder;
     delete c.overrides;
     c.instanceOf = orig;
     const under = subtree(board, orig);
@@ -2036,6 +2103,9 @@ export function copyTree(board: Board, id: string, parent: string | null): { id:
       delete tn.overrides;
       if (o !== orig) {
         delete tn.isComponent;
+        delete tn.isComponentSet;
+        delete tn.variantProps;
+        delete tn.variantOrder;
         delete tn.instanceOf;
       }
     }
@@ -2096,7 +2166,7 @@ export function expandOps(input: Board, ops: Op[]): Op[] {
     const pre = w;
     if (!op || depth > 8) return;
     const sync = "sync" in op && op.sync;
-    // What can't be done inside a copy.
+    // What can't be done inside a copy or a component set.
     if (!sync) {
       if (op.op === "add" && op.parent) {
         const r = instanceRootOf(pre, op.parent);
@@ -2104,6 +2174,14 @@ export function expandOps(input: Board, ops: Op[]): Op[] {
         // one); a copy of another component can't go in, as the copy's next repair would drop it.
         const nodes = Object.values(op.nodes);
         if (r && (!nodes.every((n) => n.master) || nodes.some((n) => n.instanceOf))) throw new OpError(inCopyMessage(pre, r));
+        if (pre.nodes[op.parent]?.isComponentSet) {
+          for (const id of op.ids) {
+            const added = op.nodes[id];
+            if (!added || added.type !== "frame" || added.isComponentSet || added.instanceOf) {
+              throw new OpError("Only frames or components can go inside a component set.");
+            }
+          }
+        }
       }
       // A copy of a component inside that component (directly or transitively) would hold a copy of itself, without end.
       if (op.op === "add") {
@@ -2124,6 +2202,12 @@ export function expandOps(input: Board, ops: Op[]): Op[] {
         }
       }
       if (op.op === "move" && op.parent && pre.nodes[op.id]) {
+        const moved = pre.nodes[op.id];
+        if (pre.nodes[op.parent]?.isComponentSet) {
+          if (moved.type !== "frame") throw new OpError("Only frames or components can go inside a component set.");
+          if (moved.isComponentSet) throw new OpError("A component set can't go inside another component set.");
+          if (instanceRootOf(pre, moved.id)) throw new OpError("Detach the copy before adding it as a variant.");
+        }
         const holders = [op.parent, ...ancestors(pre, op.parent)];
         const holderSet = new Set(holders);
         const holderComps = holders.filter((h) => pre.nodes[h]?.isComponent);
@@ -2145,6 +2229,14 @@ export function expandOps(input: Board, ops: Op[]): Op[] {
         if (r && r !== op.id) throw new OpError(inCopyMessage(pre, r));
         const into = op.parent ? instanceRootOf(pre, op.parent) : undefined;
         if (into) throw new OpError(inCopyMessage(pre, into));
+      }
+    }
+    // Renaming a variant in "Prop=Val, ..." format keeps its variantProps in sync.
+    if (op.op === "set" && !sync && op.name !== undefined && op.variantProps === undefined) {
+      const target = pre.nodes[op.id];
+      if (target?.isComponent && target.parent && pre.nodes[target.parent]?.isComponentSet) {
+        const parsed = cleanVariantProps(parseVariantName(op.name));
+        if (parsed) op = { ...op, variantProps: parsed };
       }
     }
     // A change made in a copy is remembered, so the component leaves it alone from now on.
@@ -2182,12 +2274,21 @@ function propagate(pre: Board, post: Board, op: Op): Op[] {
   const out: Op[] = [];
   const fol = followersMap(post);
   if (op.op === "set") {
+    // If variantProps added a new property key on a variant, keep its parent set's variantOrder updated.
+    const afterSetNode = post.nodes[op.id];
+    if (op.variantProps && afterSetNode?.isComponent && afterSetNode.parent && post.nodes[afterSetNode.parent]?.isComponentSet) {
+      const setNode = post.nodes[afterSetNode.parent];
+      const curOrder = setNode.variantOrder ?? [];
+      const extra = Object.keys(afterSetNode.variantProps ?? {}).filter((k) => !curOrder.includes(k));
+      if (extra.length) out.push({ op: "set", id: setNode.id, variantOrder: [...curOrder, ...extra], sync: true });
+    }
     const main = mainOf(pre, op.id);
     if (!main) return out;
     const before = pre.nodes[op.id];
     const after = post.nodes[op.id];
     const isRoot = op.id === main;
-    const keys = changedKeys(before, op).filter((k) => !(isRoot && k.startsWith("style.") && PLACEMENT.includes(k.slice(6))));
+    const isVariantRoot = isRoot && Boolean(componentSetOf(post, main));
+    const keys = changedKeys(before, op).filter((k) => !(isRoot && k.startsWith("style.") && PLACEMENT.includes(k.slice(6))) && !(isVariantRoot && k === "name"));
     if (!keys.length) return out;
     for (const y of fol.get(op.id) ?? []) {
       const yn = post.nodes[y];
@@ -2209,6 +2310,21 @@ function propagate(pre: Board, post: Board, op: Op): Op[] {
     return out;
   }
   if (op.op === "add") {
+    if (op.parent && post.nodes[op.parent]?.isComponentSet && !op.sync) {
+      const setId = op.parent;
+      const setNode = post.nodes[setId];
+      const order = variantOrderOf(post, setId);
+      for (const id of op.ids) {
+        const added = post.nodes[id];
+        if (!added || added.type !== "frame") continue;
+        if (!added.isComponent || !added.variantProps) {
+          const nextProps = nextUniqueVariantProps(post, setId, added.variantProps ?? cleanVariantProps(parseVariantName(added.name)), id);
+          const nextOrder = [...new Set([...order, ...Object.keys(nextProps)])];
+          out.push({ op: "set", id, isComponent: true, variantProps: nextProps, name: formatVariantName(nextProps, nextOrder), sync: true });
+          if (nextOrder.join("\0") !== (setNode.variantOrder ?? []).join("\0")) out.push({ op: "set", id: setId, variantOrder: nextOrder, sync: true });
+        }
+      }
+    }
     if (!op.parent || !mainOf(pre, op.parent)) return out;
     for (const q of fol.get(op.parent) ?? []) out.push(...copiesInto(post, op.ids, op.parent, q));
     return out;
@@ -2233,6 +2349,30 @@ function propagate(pre: Board, post: Board, op: Op): Op[] {
   if (op.op === "move") {
     const was = pre.nodes[op.id];
     if (!was) return out;
+    // Moving a frame/component into or out of a Component Set updates its variant status automatically.
+    const wasInSet = Boolean(was.parent && pre.nodes[was.parent]?.isComponentSet);
+    const nowInSet = Boolean(op.parent && post.nodes[op.parent]?.isComponentSet);
+    if (nowInSet && was.parent !== op.parent && op.parent) {
+      const setId = op.parent;
+      const nextProps = nextUniqueVariantProps(post, setId, was.variantProps ?? cleanVariantProps(parseVariantName(was.name)), op.id);
+      const nextOrder = [...new Set([...variantOrderOf(post, setId), ...Object.keys(nextProps)])];
+      const clearPlace: Record<string, null> = {};
+      for (const k of PLACEMENT) if (was.style[k] !== undefined) clearPlace[k] = null;
+      out.push({
+        op: "set",
+        id: op.id,
+        isComponent: true,
+        variantProps: nextProps,
+        name: formatVariantName(nextProps, nextOrder),
+        ...(Object.keys(clearPlace).length ? { style: clearPlace } : {}),
+        sync: true,
+      });
+      if (nextOrder.join("\0") !== (post.nodes[setId].variantOrder ?? []).join("\0")) {
+        out.push({ op: "set", id: setId, variantOrder: nextOrder, sync: true });
+      }
+    } else if (wasInSet && !nowInSet && was.variantProps) {
+      out.push({ op: "set", id: op.id, variantProps: null, sync: true });
+    }
     const m0 = mainOf(pre, op.id);
     const m1 = mainOf(post, op.id);
     if (m0 && m0 === m1 && op.id !== m0) {
@@ -2365,6 +2505,7 @@ export function componentOps(board: Board, id: string): Op[] {
   const n = board.nodes[id];
   if (!n) throw new OpError(`There's no layer ${id}.`);
   if (n.type !== "frame") throw new OpError("Only a frame can be a component.");
+  if (n.isComponentSet) throw new OpError("This is already a component set.");
   if (n.isComponent) return [];
   const r = instanceRootOf(board, id);
   if (r) throw new OpError("A layer in a copy of a component can't become a component: detach the copy first.");
@@ -2373,8 +2514,737 @@ export function componentOps(board: Board, id: string): Op[] {
 
 /** Steps that make a frame an ordinary frame again: its copies stay, as ordinary layers. */
 export function uncomponentOps(board: Board, id: string): Op[] {
-  const ops: Op[] = [{ op: "set", id, isComponent: null }];
+  const n = board.nodes[id];
+  if (n?.isComponentSet) return uncomponentSetOps(board, id);
+  const ops: Op[] = [{ op: "set", id, isComponent: null, variantProps: null }];
   for (const r of instancesOf(board, id)) ops.push(...detachOps(board, r));
+  return ops;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Component variants: component sets holding variant components, with property matrices &
+// override-preserving variant swapping.
+
+export interface VariantProperty {
+  name: string;
+  values: string[];
+  booleanPair: { truthy: string; falsy: string } | null;
+}
+
+/** Normalize a variant property map (trim keys/values, drop empty keys). */
+export function cleanVariantProps(raw: Record<string, string> | null | undefined): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k ?? "").trim().slice(0, 60);
+    if (!key) continue;
+    const val = String(v ?? "").trim().slice(0, 80);
+    if (val) out[key] = val;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Parse a Figma-style variant name ("State=Hover, Size=Large") into key/value pairs. */
+export function parseVariantName(name: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of String(name ?? "").split(",")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+/** Format variant properties into a clean Figma-style label ("Type=Primary, Size=md"). */
+export function formatVariantName(props: Record<string, string>, order?: string[]): string {
+  const keys = [...(order ?? []).filter((k) => props[k] !== undefined), ...Object.keys(props).filter((k) => !(order ?? []).includes(k))];
+  return keys
+    .filter((k) => props[k] !== undefined && props[k] !== "")
+    .map((k) => `${k}=${props[k]}`)
+    .join(", ");
+}
+
+/** The component set a node is (or belongs to as a direct variant). */
+export function componentSetOf(board: Board, id: string): string | undefined {
+  const n = board.nodes[id];
+  if (!n) return undefined;
+  if (n.isComponentSet) return n.id;
+  if (n.isComponent && n.parent && board.nodes[n.parent]?.isComponentSet) return n.parent;
+  return undefined;
+}
+
+/** Direct child components (variants) of a component set. */
+export function variantsOf(board: Board, setId: string): BoardNode[] {
+  const s = board.nodes[setId];
+  if (!s?.isComponentSet) return [];
+  return (s.children ?? []).map((c) => board.nodes[c]).filter((c): c is BoardNode => Boolean(c?.isComponent));
+}
+
+/** The default (first) variant of a component set. */
+export function defaultVariantOf(board: Board, setId: string): BoardNode | undefined {
+  return variantsOf(board, setId)[0];
+}
+
+/** All instances on the board pointing to any variant in `setId`. */
+export function instancesOfSet(board: Board, setId: string): string[] {
+  const ids = new Set(variantsOf(board, setId).map((v) => v.id));
+  if (!ids.size) return [];
+  return Object.values(board.nodes)
+    .filter((n) => n.instanceOf && ids.has(n.instanceOf))
+    .map((n) => n.id);
+}
+
+/** A variant's property map, falling back to parsing its name if `variantProps` wasn't set. */
+export function variantPropsOf(board: Board, variantId: string): Record<string, string> {
+  const n = board.nodes[variantId];
+  if (!n) return {};
+  if (n.variantProps && Object.keys(n.variantProps).length) return { ...n.variantProps };
+  return parseVariantName(n.name);
+}
+
+/** Ordered list of property names in a component set. */
+export function variantOrderOf(board: Board, setId: string): string[] {
+  const s = board.nodes[setId];
+  if (!s?.isComponentSet) return [];
+  const order: string[] = [...(s.variantOrder ?? [])];
+  for (const v of variantsOf(board, setId)) {
+    for (const k of Object.keys(variantPropsOf(board, v.id))) if (!order.includes(k)) order.push(k);
+  }
+  return order.length ? order : ["Property 1"];
+}
+
+/** True/False, Yes/No, or On/Off 2-value pair (renders as a Switch toggle in the Inspector). */
+export function isBooleanPair(values: string[]): { truthy: string; falsy: string } | null {
+  if (values.length !== 2) return null;
+  const pairs: Array<[string, string]> = [
+    ["true", "false"],
+    ["yes", "no"],
+    ["on", "off"],
+  ];
+  const low = values.map((v) => v.trim().toLowerCase());
+  for (const [t, f] of pairs) {
+    const ti = low.indexOf(t);
+    const fi = low.indexOf(f);
+    if (ti >= 0 && fi >= 0) return { truthy: values[ti], falsy: values[fi] };
+  }
+  return null;
+}
+
+/** All properties and their distinct values across a component set, in stable order. */
+export function variantPropertiesOf(board: Board, setId: string): VariantProperty[] {
+  const order = variantOrderOf(board, setId);
+  const vars = variantsOf(board, setId);
+  const byProp = new Map<string, string[]>();
+  for (const k of order) byProp.set(k, []);
+  for (const v of vars) {
+    const p = variantPropsOf(board, v.id);
+    for (const k of order) {
+      const val = p[k];
+      if (!val) continue;
+      const list = byProp.get(k)!;
+      if (!list.includes(val)) list.push(val);
+    }
+  }
+  return order.map((name) => {
+    const values = byProp.get(name) ?? [];
+    return { name, values, booleanPair: isBooleanPair(values) };
+  });
+}
+
+function variantSignature(props: Record<string, string>, order: string[]): string {
+  return order.map((k) => `${k}=${props[k] ?? ""}`).join("\0");
+}
+
+/** Variant IDs in `setId` that collide with another variant sharing the exact same property values. */
+export function variantDuplicatesOf(board: Board, setId: string): Set<string> {
+  const order = variantOrderOf(board, setId);
+  const bySig = new Map<string, string[]>();
+  for (const v of variantsOf(board, setId)) {
+    const sig = variantSignature(variantPropsOf(board, v.id), order);
+    const arr = bySig.get(sig) ?? [];
+    arr.push(v.id);
+    bySig.set(sig, arr);
+  }
+  const dupes = new Set<string>();
+  for (const arr of bySig.values()) if (arr.length > 1) for (const id of arr) dupes.add(id);
+  return dupes;
+}
+
+/** Find the variant in `setId` matching `desired` properties (or closest match prioritizing `changedProp`). */
+export function findVariant(board: Board, setId: string, desired: Record<string, string>, changedProp?: string): BoardNode | undefined {
+  const vars = variantsOf(board, setId);
+  if (!vars.length) return undefined;
+  const order = variantOrderOf(board, setId);
+  let best: BoardNode | undefined;
+  let bestScore = -1;
+  for (const v of vars) {
+    const p = variantPropsOf(board, v.id);
+    let exact = true;
+    let score = 0;
+    for (const k of order) {
+      if (desired[k] === undefined) continue;
+      if (p[k] === desired[k]) score += k === changedProp ? 1000 : 1;
+      else exact = false;
+    }
+    if (exact) return v;
+    if (score > bestScore) {
+      bestScore = score;
+      best = v;
+    }
+  }
+  return best ?? vars[0];
+}
+
+function nextUniqueVariantProps(board: Board, setId: string, base?: Record<string, string>, ignoreId?: string): Record<string, string> {
+  const order = variantOrderOf(board, setId);
+  const existing = variantsOf(board, setId).filter((v) => v.id !== ignoreId);
+  const takenSigs = new Set(existing.map((v) => variantSignature(variantPropsOf(board, v.id), order)));
+  const firstProp = order[0] ?? "Property 1";
+  const candidate: Record<string, string> = {};
+  for (const k of order) {
+    const fallback = existing.length ? (variantPropsOf(board, existing[existing.length - 1].id)[k] ?? "Default") : "Default";
+    candidate[k] = base?.[k] ?? fallback;
+  }
+  if (base) for (const [k, v] of Object.entries(base)) if (v && candidate[k] === undefined) candidate[k] = v;
+  const checkOrder = [...new Set([...order, ...Object.keys(candidate)])];
+  if (!takenSigs.has(variantSignature(candidate, checkOrder))) return candidate;
+  // Collides: find next free "Variant N" on the primary property.
+  let n = existing.length + 1;
+  for (let tries = 0; tries < 500; tries++, n++) {
+    const next = { ...candidate, [firstProp]: n === 1 ? "Default" : `Variant ${n}` };
+    if (!takenSigs.has(variantSignature(next, checkOrder))) return next;
+  }
+  return { ...candidate, [firstProp]: `Variant ${Date.now()}` };
+}
+
+const SET_BASE_STYLE: Style = {
+  display: "flex",
+  flexDirection: "row",
+  gap: "20px",
+  padding: "20px",
+  alignItems: "flex-start",
+  width: "fit-content",
+  height: "fit-content",
+};
+
+/** Clone a variant frame as a fresh independent component (strips any inner isComponent/set markers). */
+function cloneAsVariant(board: Board, templateId: string, setId: string, props: Record<string, string>, order: string[]): { id: string; nodes: Record<string, BoardNode> } {
+  const t = cloneTree(board, templateId, setId);
+  const root = t.nodes[t.id];
+  for (const k of PLACEMENT) delete root.style[k];
+  root.isComponent = true;
+  delete root.isComponentSet;
+  delete root.variantOrder;
+  delete root.instanceOf;
+  delete root.master;
+  delete root.overrides;
+  root.variantProps = { ...props };
+  root.name = formatVariantName(props, order);
+  for (const [nid, node] of Object.entries(t.nodes)) {
+    if (nid === t.id) continue;
+    delete node.isComponent;
+    delete node.isComponentSet;
+    delete node.variantProps;
+    delete node.variantOrder;
+  }
+  return { id: t.id, nodes: t.nodes };
+}
+
+/**
+ * Add a variant to a component or component set.
+ * - On a standalone component: wraps it in a new Component Set (keeping the component's own ID so
+ *   all existing copies stay connected!) and adds a cloned second variant beside it.
+ * - On a component set or an existing variant: clones a new variant into the set with unique props.
+ */
+export function addVariantOps(board: Board, id: string, props?: Record<string, string>): { ops: Op[]; setId: string; variantId: string } {
+  const n = board.nodes[id];
+  if (!n) throw new OpError(`There's no layer ${id}.`);
+  if (n.type !== "frame") throw new OpError("Only a component or component set can have variants.");
+  if (instanceRootOf(board, id)) throw new OpError("Go to the main component to add a variant (or detach this copy).");
+  if (!n.isComponent && !n.isComponentSet) throw new OpError(`${n.name} isn't a component: make it a component first.`);
+
+  const cleaned = cleanVariantProps(props);
+  const existingSetId = componentSetOf(board, id);
+
+  // Case 1: Already a component set or a variant inside one.
+  if (existingSetId) {
+    const setNode = board.nodes[existingSetId];
+    const vars = variantsOf(board, existingSetId);
+    const tpl = n.isComponent ? n : vars[vars.length - 1];
+    const baseOrder = variantOrderOf(board, existingSetId);
+    const baseProps = tpl ? variantPropsOf(board, tpl.id) : undefined;
+    const mergedBase = cleaned ? { ...(baseProps ?? {}), ...cleaned } : baseProps;
+    const nextProps = nextUniqueVariantProps(board, existingSetId, mergedBase);
+    const nextOrder = [...new Set([...baseOrder, ...Object.keys(nextProps)])];
+    const ops: Op[] = [];
+
+    if (tpl) {
+      const t = cloneAsVariant(board, tpl.id, existingSetId, nextProps, nextOrder);
+      const afterIdx = (setNode.children ?? []).indexOf(tpl.id);
+      ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: existingSetId, index: afterIdx >= 0 ? afterIdx + 1 : undefined, sync: true });
+      // If `props` introduced a brand-new property key, backfill it onto existing sibling variants.
+      const newKeys = nextOrder.filter((k) => !baseOrder.includes(k));
+      if (newKeys.length) {
+        ops.push({ op: "set", id: existingSetId, variantOrder: nextOrder, sync: true });
+        for (const sib of vars) {
+          const sp = { ...variantPropsOf(board, sib.id) };
+          for (const k of newKeys) if (sp[k] === undefined) sp[k] = "Default";
+          ops.push({ op: "set", id: sib.id, variantProps: sp, name: formatVariantName(sp, nextOrder), sync: true });
+        }
+      }
+      return { ops, setId: existingSetId, variantId: t.id };
+    }
+    // Empty component set: create a starter variant frame.
+    const vid = newId();
+    const starter: BoardNode = {
+      id: vid,
+      type: "frame",
+      name: formatVariantName(nextProps, nextOrder),
+      parent: existingSetId,
+      isComponent: true,
+      variantProps: nextProps,
+      style: { width: "160px", height: "48px", backgroundColor: "#ffffff", borderRadius: "8px" },
+      children: [],
+    };
+    ops.push({ op: "add", nodes: { [vid]: starter }, ids: [vid], parent: existingSetId, sync: true });
+    if (nextOrder.join("\0") !== (setNode.variantOrder ?? []).join("\0")) ops.push({ op: "set", id: existingSetId, variantOrder: nextOrder, sync: true });
+    return { ops, setId: existingSetId, variantId: vid };
+  }
+
+  // Case 2: Standalone component -> wrap into a brand-new Component Set and add a second variant.
+  const setId = newId();
+  const page = !n.parent ? board.pages.find((p) => p.children.includes(n.id)) : undefined;
+  const idx = n.parent ? (board.nodes[n.parent]?.children ?? []).indexOf(n.id) : (page?.children ?? []).indexOf(n.id);
+  const setStyle: Style = { ...SET_BASE_STYLE };
+  for (const k of PLACEMENT) if (n.style[k] !== undefined) setStyle[k] = n.style[k];
+  // Offset set top-left by padding (20px) when placed by left/top so Variant 1 stays in the exact same spot!
+  if (setStyle.left !== undefined) {
+    const lx = pxValue(setStyle.left);
+    if (lx !== undefined) setStyle.left = `${Math.round(lx - 20)}px`;
+  }
+  if (setStyle.top !== undefined) {
+    const ty = pxValue(setStyle.top);
+    if (ty !== undefined) setStyle.top = `${Math.round(ty - 20)}px`;
+  }
+
+  const order = cleaned ? Object.keys(cleaned) : ["Property 1"];
+  const firstProps: Record<string, string> = {};
+  for (const k of order) firstProps[k] = "Default";
+  const secondProps: Record<string, string> = cleaned ? { ...firstProps, ...cleaned } : { [order[0]]: "Variant 2" };
+  if (variantSignature(firstProps, order) === variantSignature(secondProps, order)) {
+    secondProps[order[0]] = "Variant 2";
+  }
+
+  const setNode: BoardNode = {
+    id: setId,
+    type: "frame",
+    name: n.name,
+    parent: n.parent,
+    isComponentSet: true,
+    variantOrder: order,
+    style: setStyle,
+    children: [],
+  };
+  const clearPlace: Record<string, null> = {};
+  for (const k of PLACEMENT) if (n.style[k] !== undefined) clearPlace[k] = null;
+
+  const clone2 = cloneAsVariant(board, n.id, setId, secondProps, order);
+  const ops: Op[] = [
+    { op: "add", nodes: { [setId]: setNode }, ids: [setId], parent: n.parent, page: n.parent ? undefined : page?.id, index: idx >= 0 ? idx : undefined, sync: true },
+    { op: "move", id: n.id, parent: setId, index: 0, sync: true },
+    {
+      op: "set",
+      id: n.id,
+      variantProps: firstProps,
+      name: formatVariantName(firstProps, order),
+      ...(Object.keys(clearPlace).length ? { style: clearPlace } : {}),
+      sync: true,
+    },
+    { op: "add", nodes: clone2.nodes, ids: [clone2.id], parent: setId, index: 1, sync: true },
+  ];
+  return { ops, setId, variantId: clone2.id };
+}
+
+/** Combine 2+ selected frames or components into a single Component Set with variants. */
+export function combineAsVariantsOps(board: Board, ids: string[], name?: string): { ops: Op[]; setId: string; variantIds: string[] } {
+  const unique = [...new Set(ids)].filter((id) => board.nodes[id]);
+  const tops = unique.filter((id) => !ancestors(board, id).some((a) => unique.includes(a)));
+  if (tops.length < 2) throw new OpError("Pick at least two frames or components to combine as variants.");
+  for (const id of tops) {
+    const n = board.nodes[id];
+    if (n.type !== "frame") throw new OpError(`Only frames or components can be combined as variants (${n.name} isn't a frame).`);
+    if (n.isComponentSet) throw new OpError(`${n.name} is already a component set.`);
+    if (instanceRootOf(board, id)) throw new OpError(`Detach ${n.name} before combining it as a variant.`);
+  }
+  const first = board.nodes[tops[0]];
+  const parent = first.parent;
+  const page = !parent ? board.pages.find((p) => p.children.includes(first.id)) : undefined;
+  const idx = parent ? (board.nodes[parent]?.children ?? []).indexOf(first.id) : (page?.children ?? []).indexOf(first.id);
+
+  // Derive set name and variant property maps cleanly from existing names (supports "Prop=Val", "Prefix / Variant", or plain names).
+  const nodes = tops.map((id) => board.nodes[id]);
+  const allParsed = nodes.map((n) => cleanVariantProps(parseVariantName(n.name)));
+  let setName = name?.trim() || "";
+  const order: string[] = [];
+  const propsById = new Map<string, Record<string, string>>();
+
+  if (allParsed.every(Boolean)) {
+    for (const p of allParsed) for (const k of Object.keys(p!)) if (!order.includes(k)) order.push(k);
+    nodes.forEach((n, i) => {
+      const p: Record<string, string> = {};
+      for (const k of order) p[k] = allParsed[i]![k] ?? "Default";
+      propsById.set(n.id, p);
+    });
+    if (!setName) setName = "Component set";
+  } else {
+    // Check shared "Prefix / Suffix" naming pattern (e.g. "Button / Primary", "Button / Secondary").
+    const slashParts = nodes.map((n) => n.name.split("/").map((s) => s.trim()).filter(Boolean));
+    const sharedPrefix = slashParts.every((p) => p.length >= 2 && p[0] === slashParts[0][0]) ? slashParts[0][0] : "";
+    if (!setName) setName = sharedPrefix || first.name || "Component set";
+    order.push("Property 1");
+    const usedVals = new Set<string>();
+    nodes.forEach((n, i) => {
+      let val = sharedPrefix ? slashParts[i].slice(1).join(" / ") : n.name.trim();
+      if (!val || usedVals.has(val)) {
+        val = i === 0 && !usedVals.has("Default") ? "Default" : `Variant ${i + 1}`;
+        let k = i + 2;
+        while (usedVals.has(val)) val = `Variant ${k++}`;
+      }
+      usedVals.add(val);
+      propsById.set(n.id, { "Property 1": val });
+    });
+  }
+
+  const setStyle: Style = { ...SET_BASE_STYLE };
+  if (!parent || (!isFlex(board.nodes[parent]) && !isGrid(board.nodes[parent]))) {
+    const xs = nodes.map((n) => pxValue(n.style.left)).filter((v): v is number => v !== undefined);
+    const ys = nodes.map((n) => pxValue(n.style.top)).filter((v): v is number => v !== undefined);
+    if (xs.length) setStyle.left = `${Math.round(Math.min(...xs) - 20)}px`;
+    if (ys.length) setStyle.top = `${Math.round(Math.min(...ys) - 20)}px`;
+    if (parent) setStyle.position = "absolute";
+  }
+
+  const setId = newId();
+  const setNode: BoardNode = {
+    id: setId,
+    type: "frame",
+    name: setName,
+    parent,
+    isComponentSet: true,
+    variantOrder: order,
+    style: setStyle,
+    children: [],
+  };
+  const ops: Op[] = [
+    { op: "add", nodes: { [setId]: setNode }, ids: [setId], parent, page: parent ? undefined : page?.id, index: idx >= 0 ? idx : undefined, sync: true },
+  ];
+  nodes.forEach((n, i) => {
+    const clearPlace: Record<string, null> = {};
+    for (const k of PLACEMENT) if (n.style[k] !== undefined) clearPlace[k] = null;
+    const vp = propsById.get(n.id)!;
+    ops.push({ op: "move", id: n.id, parent: setId, index: i, sync: true });
+    ops.push({
+      op: "set",
+      id: n.id,
+      isComponent: true,
+      variantProps: vp,
+      name: formatVariantName(vp, order),
+      ...(Object.keys(clearPlace).length ? { style: clearPlace } : {}),
+      sync: true,
+    });
+  });
+  return { ops, setId, variantIds: tops };
+}
+
+/** Dissolve a component set back into an ordinary frame while keeping its variants as standalone components. */
+export function uncomponentSetOps(board: Board, setId: string): Op[] {
+  const s = board.nodes[setId];
+  if (!s?.isComponentSet) return [];
+  const ops: Op[] = [{ op: "set", id: setId, isComponentSet: null, variantOrder: null, sync: true }];
+  for (const v of variantsOf(board, setId)) {
+    ops.push({ op: "set", id: v.id, variantProps: null, sync: true });
+  }
+  return ops;
+}
+
+/** Add a new variant property column across every variant in a component set. */
+export function addVariantPropertyOps(board: Board, setId: string, propName: string, defaultValue = "Default"): Op[] {
+  const s = board.nodes[setId];
+  if (!s?.isComponentSet) throw new OpError("That isn't a component set.");
+  const key = propName.trim().slice(0, 60);
+  if (!key) throw new OpError("Give the property a name.");
+  const curOrder = variantOrderOf(board, setId);
+  if (curOrder.some((k) => k.toLowerCase() === key.toLowerCase())) throw new OpError(`There's already a property named “${key}”.`);
+  const val = defaultValue.trim().slice(0, 80) || "Default";
+  const nextOrder = [...curOrder, key];
+  const ops: Op[] = [{ op: "set", id: setId, variantOrder: nextOrder, sync: true }];
+  for (const v of variantsOf(board, setId)) {
+    const nextProps = { ...variantPropsOf(board, v.id), [key]: val };
+    ops.push({ op: "set", id: v.id, variantProps: nextProps, name: formatVariantName(nextProps, nextOrder), sync: true });
+  }
+  return ops;
+}
+
+/** Rename a variant property key across the component set and all its variants. */
+export function renameVariantPropertyOps(board: Board, setId: string, oldName: string, newName: string): Op[] {
+  const s = board.nodes[setId];
+  if (!s?.isComponentSet) throw new OpError("That isn't a component set.");
+  const to = newName.trim().slice(0, 60);
+  if (!to || to === oldName) return [];
+  const curOrder = variantOrderOf(board, setId);
+  if (!curOrder.includes(oldName)) return [];
+  if (curOrder.some((k) => k !== oldName && k.toLowerCase() === to.toLowerCase())) throw new OpError(`There's already a property named “${to}”.`);
+  const nextOrder = curOrder.map((k) => (k === oldName ? to : k));
+  const ops: Op[] = [{ op: "set", id: setId, variantOrder: nextOrder, sync: true }];
+  for (const v of variantsOf(board, setId)) {
+    const prev = variantPropsOf(board, v.id);
+    const next: Record<string, string> = {};
+    for (const [k, val] of Object.entries(prev)) next[k === oldName ? to : k] = val;
+    ops.push({ op: "set", id: v.id, variantProps: next, name: formatVariantName(next, nextOrder), sync: true });
+  }
+  return ops;
+}
+
+/** Remove a variant property column from the component set and all its variants. */
+export function deleteVariantPropertyOps(board: Board, setId: string, propName: string): Op[] {
+  const s = board.nodes[setId];
+  if (!s?.isComponentSet) throw new OpError("That isn't a component set.");
+  const curOrder = variantOrderOf(board, setId);
+  const vars = variantsOf(board, setId);
+  if (!curOrder.includes(propName)) return [];
+  if (curOrder.length <= 1 && vars.length > 1) throw new OpError("A component set with multiple variants needs at least one property.");
+  const nextOrder = curOrder.filter((k) => k !== propName);
+  const ops: Op[] = [{ op: "set", id: setId, variantOrder: nextOrder.length ? nextOrder : null, sync: true }];
+  for (const v of vars) {
+    const next = { ...variantPropsOf(board, v.id) };
+    delete next[propName];
+    const label = formatVariantName(next, nextOrder);
+    ops.push({ op: "set", id: v.id, variantProps: Object.keys(next).length ? next : null, ...(label ? { name: label } : {}), sync: true });
+  }
+  return ops;
+}
+
+/** Rename a value of `propName` across all variants in `setId` that currently have `oldVal`. */
+export function renameVariantValueOps(board: Board, setId: string, propName: string, oldVal: string, newVal: string): Op[] {
+  const s = board.nodes[setId];
+  if (!s?.isComponentSet) throw new OpError("That isn't a component set.");
+  const to = newVal.trim().slice(0, 80);
+  if (!to || to === oldVal) return [];
+  const order = variantOrderOf(board, setId);
+  const ops: Op[] = [];
+  for (const v of variantsOf(board, setId)) {
+    const cur = variantPropsOf(board, v.id);
+    if (cur[propName] !== oldVal) continue;
+    const next = { ...cur, [propName]: to };
+    ops.push({ op: "set", id: v.id, variantProps: next, name: formatVariantName(next, order), sync: true });
+  }
+  return ops;
+}
+
+/** Update one or more variant property values on a single variant, keeping its name and set order synced. */
+export function setVariantPropsOps(board: Board, variantId: string, patch: Record<string, string>): Op[] {
+  const v = board.nodes[variantId];
+  if (!v?.isComponent) throw new OpError("That layer isn't a variant.");
+  const setId = componentSetOf(board, variantId);
+  if (!setId || setId === variantId) throw new OpError("That component isn't inside a component set.");
+  const curOrder = variantOrderOf(board, setId);
+  const cur = variantPropsOf(board, variantId);
+  const next: Record<string, string> = { ...cur };
+  const addedKeys: string[] = [];
+  for (const [k, rawVal] of Object.entries(patch)) {
+    const key = k.trim().slice(0, 60);
+    const val = String(rawVal ?? "").trim().slice(0, 80);
+    if (!key || !val) continue;
+    next[key] = val;
+    if (!curOrder.includes(key) && !addedKeys.includes(key)) addedKeys.push(key);
+  }
+  const nextOrder = [...curOrder, ...addedKeys];
+  const ops: Op[] = [{ op: "set", id: variantId, variantProps: next, name: formatVariantName(next, nextOrder), sync: true }];
+  if (addedKeys.length) {
+    ops.push({ op: "set", id: setId, variantOrder: nextOrder, sync: true });
+    for (const sib of variantsOf(board, setId)) {
+      if (sib.id === variantId) continue;
+      const sp = { ...variantPropsOf(board, sib.id) };
+      for (const k of addedKeys) if (sp[k] === undefined) sp[k] = "Default";
+      ops.push({ op: "set", id: sib.id, variantProps: sp, name: formatVariantName(sp, nextOrder), sync: true });
+    }
+  }
+  return ops;
+}
+
+interface SavedOverrides {
+  overrides: string[];
+  style: Record<string, string | undefined>;
+  attrs: Record<string, string | undefined>;
+  fields: Record<string, unknown>;
+}
+
+function captureNodeOverrides(n: BoardNode): SavedOverrides | null {
+  if (!n.overrides?.length) return null;
+  const style: Record<string, string | undefined> = {};
+  const attrs: Record<string, string | undefined> = {};
+  const fields: Record<string, unknown> = {};
+  for (const k of n.overrides) {
+    if (k.startsWith("style.")) style[k.slice(6)] = n.style[k.slice(6)];
+    else if (k.startsWith("attrs.")) attrs[k.slice(6)] = n.attrs?.[k.slice(6)];
+    else fields[k] = (n as unknown as Record<string, unknown>)[k];
+  }
+  return { overrides: n.overrides.slice(), style, attrs, fields };
+}
+
+function applySavedOverridesToNode(node: BoardNode, saved: SavedOverrides) {
+  node.overrides = saved.overrides.slice();
+  for (const [k, v] of Object.entries(saved.style)) {
+    if (v === undefined) delete node.style[k];
+    else node.style[k] = v;
+  }
+  if (Object.keys(saved.attrs).length) {
+    node.attrs = { ...(node.attrs ?? {}) };
+    for (const [k, v] of Object.entries(saved.attrs)) {
+      if (v === undefined) delete node.attrs[k];
+      else node.attrs[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(saved.fields)) {
+    if (v === undefined) delete (node as unknown as Record<string, unknown>)[k];
+    else (node as unknown as Record<string, unknown>)[k] = v;
+  }
+}
+
+/**
+ * Swap a component instance to another variant (or component) in place while keeping its node ID,
+ * exact placement on the canvas/layout, and every user override on matching layers (matched by
+ * master-name path, falling back to layer name + type).
+ */
+export function swapVariantOps(board: Board, instanceId: string, targetVariantId: string): Op[] {
+  const inst = board.nodes[instanceId];
+  if (!inst?.instanceOf) throw new OpError(`${inst?.name ?? instanceId} isn't a copy of a component.`);
+  let targetId = targetVariantId;
+  if (board.nodes[targetId]?.isComponentSet) {
+    const def = defaultVariantOf(board, targetId);
+    if (!def) throw new OpError(`${board.nodes[targetId]?.name ?? targetId} has no variants yet.`);
+    targetId = def.id;
+  }
+  const target = board.nodes[targetId];
+  if (!target?.isComponent) throw new OpError(`${target?.name ?? targetId} isn't a component.`);
+  if (inst.instanceOf === targetId) return [];
+
+  // Prevent cycles if this instance sits inside another component master.
+  for (const a of ancestors(board, instanceId)) {
+    if (a === targetId || (board.nodes[a]?.isComponent && componentDependsOn(board, targetId, a))) {
+      throw new OpError(selfCopyMessage(board, targetId));
+    }
+  }
+
+  // 1. Capture root & descendant overrides from the current instance before swapping.
+  const rootSaved = captureNodeOverrides(inst);
+  interface DescOverride {
+    path: string;
+    name: string;
+    type: NodeType;
+    ordinal: number;
+    saved: SavedOverrides;
+    used: boolean;
+  }
+  const descOverrides: DescOverride[] = [];
+  const oldOrdCount = new Map<string, number>();
+  const walkOld = (id: string, prefix: string) => {
+    const dn = board.nodes[id];
+    if (!dn) return;
+    const mName = (dn.master && board.nodes[dn.master]?.name) || dn.name;
+    const p = prefix ? `${prefix}/${mName}` : mName;
+    const ordKey = `${mName}\0${dn.type}`;
+    const ord = oldOrdCount.get(ordKey) ?? 0;
+    oldOrdCount.set(ordKey, ord + 1);
+    const saved = captureNodeOverrides(dn);
+    if (saved) descOverrides.push({ path: p, name: mName, type: dn.type, ordinal: ord, saved, used: false });
+    for (const cid of dn.children ?? []) walkOld(cid, p);
+  };
+  for (const cid of inst.children ?? []) walkOld(cid, "");
+
+  // 2. Build the new root style, attrs, and fields (preserving placement + root overrides).
+  const nextStyle: Style = { ...target.style };
+  for (const k of PLACEMENT) delete nextStyle[k];
+  for (const k of PLACEMENT) if (inst.style[k] !== undefined) nextStyle[k] = inst.style[k];
+  if (rootSaved) {
+    for (const [k, v] of Object.entries(rootSaved.style)) {
+      if (PLACEMENT.includes(k)) continue;
+      if (v === undefined) delete nextStyle[k];
+      else nextStyle[k] = v;
+    }
+  }
+
+  const rootOverrideSet = new Set(rootSaved?.overrides ?? []);
+  const rootSet: Extract<Op, { op: "set" }> = {
+    op: "set",
+    id: instanceId,
+    replaceStyle: nextStyle,
+    instanceOf: targetId,
+    master: targetId,
+    overrides: rootSaved?.overrides.length ? rootSaved.overrides : null,
+    sync: true,
+  };
+  if (target.attrs || inst.attrs) {
+    const attrs: Record<string, string | null> = {};
+    for (const k of new Set([...Object.keys(inst.attrs ?? {}), ...Object.keys(target.attrs ?? {})])) {
+      if (rootOverrideSet.has(`attrs.${k}`)) continue;
+      attrs[k] = target.attrs?.[k] ?? null;
+    }
+    if (Object.keys(attrs).length) rootSet.attrs = attrs;
+  }
+  const oldSet = componentSetOf(board, inst.instanceOf);
+  const newSet = componentSetOf(board, targetId);
+  for (const f of FIELDS) {
+    if (rootOverrideSet.has(f)) continue;
+    if (f === "name") {
+      // Keep custom instance name; if swapping across different sets/components and name matched old component/set, update cleanly.
+      const oldDefaultName = (oldSet && board.nodes[oldSet]?.name) || board.nodes[inst.instanceOf]?.name;
+      const newDefaultName = (newSet && board.nodes[newSet]?.name) || target.name;
+      if (inst.name === oldDefaultName && newDefaultName && newDefaultName !== inst.name) rootSet.name = newDefaultName;
+      continue;
+    }
+    const tv = (target as unknown as Record<string, unknown>)[f];
+    const iv = (inst as unknown as Record<string, unknown>)[f];
+    if (JSON.stringify(tv ?? null) !== JSON.stringify(iv ?? null)) {
+      (rootSet as Record<string, unknown>)[f] = tv ?? null;
+    }
+  }
+
+  // 3. Build new child subtrees from the target variant and re-apply matching descendant overrides.
+  const ops: Op[] = [rootSet];
+  if (inst.children?.length) ops.push({ op: "delete", ids: inst.children.slice(), sync: true });
+
+  const newOrdCount = new Map<string, number>();
+  const matchOverride = (p: string, mName: string, type: NodeType, ord: number): DescOverride | undefined => {
+    const exact = descOverrides.find((o) => !o.used && o.path === p && o.type === type);
+    if (exact) return (exact.used = true), exact;
+    const byOrd = descOverrides.find((o) => !o.used && o.name === mName && o.type === type && o.ordinal === ord);
+    if (byOrd) return (byOrd.used = true), byOrd;
+    const byName = descOverrides.find((o) => !o.used && o.name === mName && o.type === type);
+    if (byName) return (byName.used = true), byName;
+    return undefined;
+  };
+
+  for (const mc of target.children ?? []) {
+    if (!board.nodes[mc]) continue;
+    const t = followingCopy(board, mc, instanceId);
+    const walkNew = (nid: string, prefix: string) => {
+      const dn = t.nodes[nid];
+      if (!dn) return;
+      const mName = (dn.master && board.nodes[dn.master]?.name) || dn.name;
+      const p = prefix ? `${prefix}/${mName}` : mName;
+      const ordKey = `${mName}\0${dn.type}`;
+      const ord = newOrdCount.get(ordKey) ?? 0;
+      newOrdCount.set(ordKey, ord + 1);
+      const hit = matchOverride(p, mName, dn.type, ord);
+      if (hit) applySavedOverridesToNode(dn, hit.saved);
+      for (const cid of dn.children ?? []) walkNew(cid, p);
+    };
+    walkNew(t.id, "");
+    ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: instanceId, sync: true });
+  }
   return ops;
 }
 
@@ -2454,8 +3324,26 @@ function describe(board: Board, id: string): string {
   if (n.mask) bits.push(maskWords(board, id));
   const maskedBy = maskOf(board, id);
   if (maskedBy) bits.push(`masked by #${maskedBy}${board.nodes[maskedBy]?.hidden ? " (mask hidden, so shown whole)" : ""}`);
-  if (n.isComponent) bits.push("component");
-  if (n.instanceOf) bits.push(`copy of component #${n.instanceOf}`);
+  if (n.isComponentSet) {
+    const props = variantPropertiesOf(board, id)
+      .map((p) => `${p.name}: ${p.values.join("|")}`)
+      .join(", ");
+    bits.push(`component set (${variantsOf(board, id).length} variants${props ? ` [${props}]` : ""})`);
+  } else if (n.isComponent) {
+    const setId = componentSetOf(board, id);
+    if (setId && setId !== id) {
+      const label = formatVariantName(variantPropsOf(board, id), board.nodes[setId]?.variantOrder);
+      bits.push(`variant${label ? ` (${label})` : ""}`);
+    } else bits.push("component");
+  }
+  if (n.instanceOf) {
+    const main = board.nodes[n.instanceOf];
+    const setId = main ? componentSetOf(board, main.id) : undefined;
+    if (setId && setId !== main?.id && board.nodes[setId]) {
+      const label = formatVariantName(variantPropsOf(board, main!.id), board.nodes[setId].variantOrder);
+      bits.push(`copy of ${board.nodes[setId].name}${label ? ` (${label})` : ""} #${n.instanceOf}`);
+    } else bits.push(`copy of component #${n.instanceOf}`);
+  }
   if (n.overrides?.length) bits.push(`changed in this copy: ${n.overrides.map((k) => k.replace(/^style\./, "")).join(", ")}`);
   if (n.hidden) bits.push("hidden");
   if (n.locked) bits.push("locked");

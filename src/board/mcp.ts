@@ -29,6 +29,16 @@ import {
   instanceTree,
   resetOps,
   uncomponentOps,
+  addVariantOps,
+  addVariantPropertyOps,
+  combineAsVariantsOps,
+  componentSetOf,
+  deleteVariantPropertyOps,
+  findVariant,
+  renameVariantPropertyOps,
+  setVariantPropsOps,
+  swapVariantOps,
+  variantPropsOf,
   maskOps,
   maskGroupOps,
   inFlow,
@@ -325,8 +335,38 @@ const ChangeSchema = z.discriminatedUnion("do", [
   }),
   z.object({ do: z.literal("component"), id: z.string().describe("A frame to make a component (or, with remove, to make ordinary again)."), remove: z.boolean().optional() }),
   z.object({
+    do: z.literal("componentSet"),
+    ids: z.array(z.string()).min(2).describe("Two or more frames or components to combine into a single component set with variants."),
+    name: z.string().optional().describe("Name for the component set."),
+  }),
+  z.object({
+    do: z.literal("variant"),
+    of: z.string().describe("A component, variant, or component set to add a new variant to."),
+    props: z.record(z.string(), z.string()).optional().describe('Variant properties for the new variant, e.g. { State: "Hover", Size: "lg" }.'),
+  }),
+  z.object({
+    do: z.literal("variantProps"),
+    id: z.string().describe("A variant inside a component set whose property values to update."),
+    props: z.record(z.string(), z.string()).describe('Property values to set, e.g. { State: "Disabled" }.'),
+  }),
+  z.object({
+    do: z.literal("variantProperty"),
+    id: z.string().describe("Component set id."),
+    name: z.string().describe("Variant property name (e.g. 'Size' or 'State')."),
+    value: z.string().optional().describe("Default value when adding a new property."),
+    rename: z.string().optional().describe("New name when renaming an existing property."),
+    remove: z.boolean().optional().describe("Remove this property from the component set."),
+  }),
+  z.object({
+    do: z.literal("swap"),
+    id: z.string().describe("An instance (copy of a component) to switch to another variant or component while preserving overrides."),
+    to: z.string().optional().describe("Target variant or component id."),
+    variant: z.record(z.string(), z.string()).optional().describe('Variant property values to switch to within the same component set, e.g. { State: "Hover" }.'),
+  }),
+  z.object({
     do: z.literal("copy"),
-    of: z.string().describe("The component to make a copy of."),
+    of: z.string().describe("The component or component set to make a copy of."),
+    variant: z.record(z.string(), z.string()).optional().describe("When copying a component set, pick the variant matching these properties."),
     into: z.string().optional().describe('A frame to put the copy in (at the end, or at `index`), or "page". Default: beside the component.'),
     before: z.string().optional(),
     after: z.string().optional(),
@@ -487,6 +527,11 @@ const CHANGE_DO_VALUES = [
   "page",
   "token",
   "component",
+  "componentSet",
+  "variant",
+  "variantProps",
+  "variantProperty",
+  "swap",
   "copy",
   "shape",
   "mask",
@@ -502,7 +547,7 @@ const CHANGE_DO_VALUES = [
 ] as const;
 
 const ChangeInputSchema = z.object({
-  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "copy", "detach", "reset", "shape", "mask", "shader", "effects", "path", "boolean", "transform", "checkpoint", or "restore".'),
+  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "shape", "mask", "shader", "effects", "path", "boolean", "transform", "checkpoint", or "restore".'),
   id: z.string().optional().describe("Target layer, page, or component id."),
   ids: z.array(z.string()).optional().describe("Target layer ids (for style, vector, scale, delete, visibility, lock, mask, boolean, transform)."),
   name: z.string().optional().describe('Name for page, token ("--brand" or "brand"), artboard, rename, shape, shader, path, or boolean result.'),
@@ -527,7 +572,10 @@ const ChangeInputSchema = z.object({
   locked: z.boolean().optional().describe("For lock: true locks, false unlocks."),
   delete: z.boolean().optional().describe("For page: true deletes page `id`."),
   remove: z.boolean().optional().describe("Remove token, component status, mask, shader, or effects."),
-  of: z.string().optional().describe("For copy: source component id."),
+  of: z.string().optional().describe("For copy or variant: source component or component set id."),
+  to: z.string().optional().describe("For swap: target variant or component id."),
+  props: z.record(z.string(), z.string()).optional().describe("For variant / variantProps: variant property key-value map."),
+  variant: z.record(z.string(), z.string()).optional().describe("For swap / copy: variant property key-value map to pick a variant in a component set."),
   type: z.string().optional().describe('For shape: shape type (arrow, line, ellipse, box, star, badge, note, etc.). For mask: "alpha", "vector", or "luminance".'),
   op: z.string().optional().describe('For boolean: "union", "subtract", "intersect", or "exclude".'),
   keep: z.boolean().optional().describe("For boolean: keep original input layers."),
@@ -1045,7 +1093,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Edit layers, pages, and tokens on a board",
       description:
-        'Change a board in one atomic undoable batch (`changes`). Supports: page ({ do: "page", name } to add, { do: "page", id, name } to rename, { do: "page", id, delete: true } to delete), token ({ do: "token", name, value } to add/update shared CSS tokens var(--name), { do: "token", name, rename } to rename everywhere, value: null or remove: true to delete), style ({ do: "style", ids, style }), text ({ do: "text", id, text }), artboard ({ do: "artboard", name, width, height, page }), rename, delete, duplicate, move, visibility, lock, image, scale, vector, split, flatten, component, copy, detach, reset, shape, mask, shader, effects, path, boolean, transform, checkpoint, and restore. Returns what each change did.',
+        'Change a board in one atomic undoable batch (`changes`). Supports: page ({ do: "page", name } to add, { do: "page", id, name } to rename, { do: "page", id, delete: true } to delete), token ({ do: "token", name, value } to add/update shared CSS tokens var(--name), { do: "token", name, rename } to rename everywhere, value: null or remove: true to delete), style ({ do: "style", ids, style }), text ({ do: "text", id, text }), artboard ({ do: "artboard", name, width, height, page }), rename, delete, duplicate, move, visibility, lock, image, scale, vector, split, flatten, component, componentSet, variant, variantProps, variantProperty, swap, copy, detach, reset, shape, mask, shader, effects, path, boolean, transform, checkpoint, and restore. Returns what each change did.',
       inputSchema: z.object({ board: BoardRef, changes: z.array(ChangeInputSchema).min(1).max(200) }),
     },
     (a) =>
@@ -1264,9 +1312,73 @@ export function registerBoardTools(server: McpServer) {
               ops.push(...(c.remove ? uncomponentOps(b, c.id) : componentOps(b, c.id)));
               results.push({ [c.remove ? "noLongerComponent" : "component"]: c.id });
               break;
+            case "componentSet": {
+              for (const id of c.ids) need(id);
+              const made = combineAsVariantsOps(b, c.ids, c.name);
+              ops.push(...made.ops);
+              touched.push(made.setId);
+              results.push({ componentSet: made.setId, variants: made.variantIds });
+              break;
+            }
+            case "variant": {
+              need(c.of);
+              const made = addVariantOps(b, c.of, c.props);
+              ops.push(...made.ops);
+              touched.push(made.variantId);
+              results.push({ variant: made.variantId, set: made.setId });
+              break;
+            }
+            case "variantProps": {
+              need(c.id);
+              ops.push(...setVariantPropsOps(b, c.id, c.props));
+              touched.push(c.id);
+              results.push({ variant: c.id, props: c.props });
+              break;
+            }
+            case "variantProperty": {
+              need(c.id);
+              if (c.remove) {
+                ops.push(...deleteVariantPropertyOps(b, c.id, c.name));
+                results.push({ set: c.id, removedProperty: c.name });
+              } else if (c.rename) {
+                ops.push(...renameVariantPropertyOps(b, c.id, c.name, c.rename));
+                results.push({ set: c.id, renamedProperty: c.name, to: c.rename });
+              } else {
+                ops.push(...addVariantPropertyOps(b, c.id, c.name, c.value ?? "Default"));
+                results.push({ set: c.id, property: c.name, value: c.value ?? "Default" });
+              }
+              touched.push(c.id);
+              break;
+            }
+            case "swap": {
+              const inst = need(c.id);
+              if (!inst.instanceOf) throw new Error(`${inst.name} isn't a copy of a component.`);
+              let targetId = c.to;
+              if (!targetId && c.variant) {
+                const setId = componentSetOf(b, inst.instanceOf);
+                if (!setId) throw new Error(`${inst.name}'s component isn't part of a component set.`);
+                const desired = { ...variantPropsOf(b, inst.instanceOf), ...c.variant };
+                const changedKey = Object.keys(c.variant)[0];
+                const hit = findVariant(b, setId, desired, changedKey);
+                if (!hit) throw new Error(`No matching variant in ${b.nodes[setId]?.name ?? setId}.`);
+                targetId = hit.id;
+              }
+              if (!targetId) throw new Error("Give `to` (target variant/component id) or `variant` (property values) to swap to.");
+              need(targetId);
+              ops.push(...swapVariantOps(b, c.id, targetId));
+              touched.push(c.id);
+              results.push({ swapped: c.id, to: targetId });
+              break;
+            }
             case "copy": {
               const m = need(c.of);
-              if (!m.isComponent) throw new Error(`${m.name} isn't a component: make it one first with { do: "component", id }.`);
+              if (!m.isComponent && !m.isComponentSet) throw new Error(`${m.name} isn't a component or component set: make it one first with { do: "component", id }.`);
+              let sourceId = c.of;
+              if (m.isComponentSet && c.variant) {
+                const hit = findVariant(b, m.id, c.variant, Object.keys(c.variant)[0]);
+                if (hit) sourceId = hit.id;
+              }
+              const srcNode = b.nodes[sourceId];
               let parent: string | null;
               let index: number | undefined;
               let page: string | undefined;
@@ -1280,21 +1392,21 @@ export function registerBoardTools(server: McpServer) {
                 if (need(c.into).type !== "frame") throw new Error(`${b.nodes[c.into].name} isn't a frame.`);
                 parent = c.into;
                 index = c.index;
-              } else if (c.into === "page" || !m.parent) {
+              } else if (c.into === "page" || !m.parent || m.isComponentSet || componentSetOf(b, m.id)) {
                 parent = null;
                 page = pageOf(b, c.of)?.id;
               } else {
                 parent = m.parent;
                 index = siblingsOf(b, c.of).indexOf(c.of) + 1;
               }
-              const t = instanceTree(b, c.of, parent);
+              const t = instanceTree(b, sourceId, parent);
               if (!parent) {
                 const spot = c.x !== undefined || c.y !== undefined ? { left: c.x ?? 0, top: c.y ?? 0 } : freeSpot(b, page ?? b.pages[0].id, 0);
                 Object.assign(t.nodes[t.id].style, { left: `${Math.round(spot.left)}px`, top: `${Math.round(spot.top)}px` });
               }
               ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent, page, index, place: !parent && c.x === undefined && c.y === undefined });
               touched.push(t.id);
-              results.push({ copy: t.id, of: c.of });
+              results.push({ copy: t.id, of: srcNode?.isComponent ? sourceId : t.nodes[t.id].instanceOf });
               break;
             }
             case "shape": {

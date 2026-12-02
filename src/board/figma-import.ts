@@ -445,7 +445,8 @@ export function nodeHtml(n: FigmaNode, parent: FigmaNode | null, ctx: Ctx): stri
         }),
       )}"`
     : "";
-  return `<div${name}${glassAttr} style="${attr(css(st))}">${inner}</div>`;
+  const compAttr = n.type === "COMPONENT_SET" ? " data-component-set" : n.type === "COMPONENT" ? " data-component" : "";
+  return `<div${name}${compAttr}${glassAttr} style="${attr(css(st))}">${inner}</div>`;
 }
 
 // ---------------------------------------------------------------------------------------------

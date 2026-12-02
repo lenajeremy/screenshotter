@@ -4,7 +4,7 @@ import { Component } from "preact";
 import { looksLikeUrl, openImportWebsite } from "./web-import.js";
 import { openGenerateImage } from "./image-gen.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { ancestors, canHold, cloneTree, componentOps, copyTree, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, resetOps, rootOf, siblingsOf, splitSvgOps, subtree, uncomponentOps } from "./board-core.js";
+import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, combineAsVariantsOps, componentOps, componentSetOf, copyTree, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, uncomponentOps, uncomponentSetOps } from "./board-core.js";
 import { maskGroupOps, maskOps, maskRuns } from "./board-core.js";
 import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, undo, useBoard, useBoardPick } from "./board-state.js";
 import { BoardCanvas, canvasEl, elOf, finishText, fit, placeNew, placeOf, shiftSteps, toWorld, worldBox, zoomBy, zoomTo } from "./board-canvas.js";
@@ -667,6 +667,7 @@ function NameInput({ value, onDone }) {
 
 export function layerIcon(n, b = B.board) {
   if (n.mask) return "mask";
+  if (n.isComponentSet) return "componentSet";
   if (n.isComponent) return "component";
   if (n.instanceOf) return "instance";
   if (n.type === "text") return "text";
@@ -839,8 +840,9 @@ function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, ca
     bset({ open: o });
   };
   const name = n.type === "text" && /^Text$|^Text \d+$/.test(n.name) ? plainText(n.text).slice(0, 40) || n.name : n.name;
+  const isComp = Boolean(n.isComponentSet || n.isComponent || n.instanceOf);
   // Each level steps in by the chevron and its gap, so a layer's chevron sits under its parent's icon.
-  return html`<div class="bd-row ${on ? "on" : ""} ${under ? "under" : ""} ${cap ? `cap-${cap}` : ""} ${hovered ? "hover" : ""} ${dropSettled ? "drop-settled" : ""} ${n.hidden ? "hidden" : ""} ${!n.parent ? "root" : ""} ${n.hidden || n.locked ? "kept" : ""}" data-lid=${id} style=${{ "--d": depth }}
+  return html`<div class="bd-row ${on ? "on" : ""} ${under ? "under" : ""} ${cap ? `cap-${cap}` : ""} ${hovered ? "hover" : ""} ${dropSettled ? "drop-settled" : ""} ${n.hidden ? "hidden" : ""} ${!n.parent ? "root" : ""} ${isComp ? "comp" : ""} ${n.hidden || n.locked ? "kept" : ""}" data-lid=${id} style=${{ "--d": depth }}
       onPointerEnter=${() => bset({ hover: id })} onPointerLeave=${() => B.hover === id && bset({ hover: null })}
       onDblClick=${(e) => (e.stopPropagation(), bset({ renaming: id }))}
       onContextMenu=${(e) => {
@@ -973,11 +975,20 @@ export function duplicateSelection() {
   const ops = [];
   const made = [];
   const addedByParent = new Map();
+  let simBoard = B.board;
   // Process siblings in index order so each inserted copy shifts later indices predictably.
   const ordered = ids.slice().sort((a, b) => siblingsOf(B.board, a).indexOf(a) - siblingsOf(B.board, b).indexOf(b));
   for (const id of ordered) {
     const n = node(id);
-    // A component's duplicate is a copy of it, which follows it.
+    // Duplicating a variant inside a component set creates a fresh variant right beside it (as Figma does).
+    if (n.isComponent && n.parent && node(n.parent)?.isComponentSet) {
+      const added = addVariantOps(simBoard, id);
+      ops.push(...added.ops);
+      simBoard = applyOps(simBoard, added.ops).board;
+      made.push(added.variantId);
+      continue;
+    }
+    // A component's (or component set's) duplicate is a copy of it, which follows it.
     const clone = copyTree(B.board, id, n.parent);
     const c = clone.nodes[clone.id];
     // A copy of a layer pinned to a grid cell takes the next free one, not the same.
@@ -990,7 +1001,7 @@ export function duplicateSelection() {
       c.style.left = `${Math.round((pxValue(n.style.left) ?? 0) + 16)}px`;
       c.style.top = `${Math.round((pxValue(n.style.top) ?? 0) + 16)}px`;
     }
-    if (!n.isComponent) c.name = n.name;
+    if (!n.isComponent && !n.isComponentSet) c.name = n.name;
     const sibs = siblingsOf(B.board, id);
     const parentKey = n.parent ?? "__page__";
     const prior = addedByParent.get(parentKey) ?? 0;
@@ -1646,7 +1657,7 @@ function onCut(e) {
  */
 function pasteTarget(kind = "frame") {
   const s = sel();
-  const fits = (x) => (!x || (!x.hidden && !x.locked)) && canHold(x, { type: kind });
+  const fits = (x) => (!x || (!x.hidden && !x.locked && !x.isComponentSet && !instanceRootOf(B.board, x.id))) && canHold(x, { type: kind });
   if (s.length === 1) {
     const n = node(s[0]);
     if (fits(n) && !(clip?.ids ?? []).includes(n.id)) return { into: n.id };
@@ -1694,9 +1705,9 @@ function pasteLayers(from) {
   const made = [];
   const nodes = {};
   for (const id of from.ids) {
-    // A component pasted on its own board is a copy of it; links to another board's components are let go.
+    // A component (or component set) pasted on its own board is a copy of it; links to another board's components are let go.
     const live = B.board.nodes[id];
-    const c = live?.isComponent ? copyTree(B.board, id, null) : cloneTree(fake, id, null);
+    const c = live?.isComponent || live?.isComponentSet ? copyTree(B.board, id, null) : cloneTree(fake, id, null);
     for (const n of Object.values(c.nodes)) {
       if ((n.master && !B.board.nodes[n.master]) || (n.instanceOf && !B.board.nodes[n.instanceOf]?.isComponent)) {
         delete n.master;
@@ -1704,6 +1715,9 @@ function pasteLayers(from) {
         delete n.overrides;
       }
       if (n.isComponent) delete n.isComponent;
+      if (n.isComponentSet) delete n.isComponentSet;
+      if (n.variantProps) delete n.variantProps;
+      if (n.variantOrder) delete n.variantOrder;
     }
     // A layer copied out of a component's copy pastes as an ordinary layer: it no longer follows the
     // component (a whole copy inside it still does).
@@ -1930,26 +1944,32 @@ export function makeComponent() {
   }
 }
 
-/** A copy of a component: into the selected frame, else beside the component (or in the view). */
+/** A copy of a component (or component set): into the selected frame, else beside the component (or in the view). */
 export function placeCopy(main, { into } = {}) {
   const m = node(main);
-  if (!m?.isComponent) return;
+  if (!m?.isComponent && !m?.isComponentSet) return;
+  const setId = componentSetOf(B.board, main);
   const target = into !== undefined ? into : (() => {
     const s = sel();
     const one = s.length === 1 ? node(s[0]) : null;
-    if (one && one.type === "frame" && one.id !== main && !ancestors(B.board, one.id).includes(main) && !instanceRootOf(B.board, one.id)) return one.id;
+    if (one && one.type === "frame" && !one.isComponentSet && one.id !== main && one.id !== setId && !ancestors(B.board, one.id).includes(main) && (!setId || !ancestors(B.board, one.id).includes(setId)) && !instanceRootOf(B.board, one.id)) return one.id;
     return undefined;
   })();
   let parent;
   let index;
   if (target) parent = target;
-  else if (m.parent && rootOf(B.board, main) && currentPage().children.includes(rootOf(B.board, main))) {
+  else if (!m.isComponentSet && !(m.parent && node(m.parent)?.isComponentSet) && m.parent && rootOf(B.board, main) && currentPage().children.includes(rootOf(B.board, main))) {
     parent = m.parent;
     index = siblingsOf(B.board, main).indexOf(main) + 1;
   } else parent = null;
-  const t = instanceTree(B.board, main, parent);
+  let t;
+  try {
+    t = instanceTree(B.board, main, parent);
+  } catch (e) {
+    return toast({ kind: "info", title: "Couldn't place a copy", text: e.message, timeout: 5000 });
+  }
   if (!parent) {
-    const spot = m.parent ? (() => {
+    const spot = m.parent && !m.isComponentSet ? (() => {
       const c = canvasEl.current.getBoundingClientRect();
       const p = toWorld(c.left + c.width / 2, c.top + c.height / 2);
       return { left: p.x, top: p.y };
@@ -1960,8 +1980,9 @@ export function placeCopy(main, { into } = {}) {
 }
 
 export function goToComponent(id) {
+  const n = node(id);
   const r = instanceRootOf(B.board, id);
-  const main = r && node(node(r).instanceOf);
+  const main = r ? node(node(r).instanceOf) : n?.isComponent && n.parent && node(n.parent)?.isComponentSet ? node(n.parent) : null;
   if (!main) return;
   const page = B.board.pages.find((p) => p.children.includes(rootOf(B.board, main.id)));
   if (page && page.id !== B.page) bset({ page: page.id });
@@ -1971,8 +1992,121 @@ export function goToComponent(id) {
 
 export const resetCopy = (id) => commit(resetOps(B.board, id), { label: "Reset" });
 export const detachCopy = (id) => commit(detachOps(B.board, instanceRootOf(B.board, id) ?? id), { label: "Detach" });
-export const stopComponent = (id) => commit(uncomponentOps(B.board, id), { label: "No longer a component" });
-export const selectCopies = (main) => select(instancesOf(B.board, main));
+export const stopComponent = (id) => commit(uncomponentOps(B.board, id), { label: node(id)?.isComponentSet ? "Dissolve component set" : "No longer a component" });
+export const dissolveComponentSet = (setId) => commit(uncomponentSetOps(B.board, setId), { label: "Dissolve component set" });
+export const selectCopies = (main) => select(node(main)?.isComponentSet ? instancesOfSet(B.board, main) : instancesOf(B.board, main));
+
+/** Add a variant to a component or component set (promotes standalone components into a set automatically). */
+export function addVariant(id, props) {
+  try {
+    const made = addVariantOps(B.board, id, props);
+    if (commit(made.ops, { label: "Add variant" }) !== false) {
+      const open = new Set(B.open);
+      open.add(made.setId);
+      bset({ open });
+      select(made.variantId);
+    }
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't add variant", text: e.message, timeout: 5000 });
+  }
+}
+
+/** Whether a selection of 2+ layers can be combined into a Component Set. */
+export function canCombineAsVariants(ids = outermost()) {
+  if (ids.length < 2) return false;
+  return ids.every((id) => {
+    const n = node(id);
+    return Boolean(n && n.type === "frame" && !n.isComponentSet && !instanceRootOf(B.board, id));
+  });
+}
+
+/** Combine 2+ selected frames or components into a Component Set. */
+export function combineAsVariants(ids = outermost(), name) {
+  try {
+    const made = combineAsVariantsOps(B.board, ids, name);
+    if (commit(made.ops, { label: "Combine as variants" }) !== false) {
+      const open = new Set(B.open);
+      open.add(made.setId);
+      bset({ open });
+      select(made.setId);
+    }
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't combine as variants", text: e.message, timeout: 5000 });
+  }
+}
+
+/** Swap one or more instances to target variant IDs while preserving overrides. */
+export function swapVariant(instanceId, targetVariantId) {
+  try {
+    const ops = swapVariantOps(B.board, instanceId, targetVariantId);
+    if (ops.length) commit(ops, { label: "Change variant" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't change variant", text: e.message, timeout: 5000 });
+  }
+}
+
+/** Batch-swap multiple instances (e.g. changing Size across 5 selected Button instances in one undo step). */
+export function swapVariantsBatch(pairs) {
+  try {
+    const ops = [];
+    let sim = B.board;
+    for (const [instId, targetId] of pairs) {
+      const step = swapVariantOps(sim, instId, targetId);
+      if (step.length) {
+        ops.push(...step);
+        sim = applyOps(sim, step).board;
+      }
+    }
+    if (ops.length) commit(ops, { label: "Change variant" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't change variant", text: e.message, timeout: 5000 });
+  }
+}
+
+export function addVariantProperty(setId, propName, defaultValue = "Default") {
+  try {
+    const ops = addVariantPropertyOps(B.board, setId, propName, defaultValue);
+    if (ops.length) commit(ops, { label: "Add variant property" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't add property", text: e.message, timeout: 5000 });
+  }
+}
+
+export function renameVariantProperty(setId, oldName, newName) {
+  try {
+    const ops = renameVariantPropertyOps(B.board, setId, oldName, newName);
+    if (ops.length) commit(ops, { label: "Rename property" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't rename property", text: e.message, timeout: 5000 });
+  }
+}
+
+export function deleteVariantProperty(setId, propName) {
+  try {
+    const ops = deleteVariantPropertyOps(B.board, setId, propName);
+    if (ops.length) commit(ops, { label: "Remove property" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't remove property", text: e.message, timeout: 5000 });
+  }
+}
+
+export function renameVariantValue(setId, propName, oldVal, newVal) {
+  try {
+    const ops = renameVariantValueOps(B.board, setId, propName, oldVal, newVal);
+    if (ops.length) commit(ops, { label: "Rename variant value" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't rename value", text: e.message, timeout: 5000 });
+  }
+}
+
+export function setVariantProps(variantId, patch) {
+  try {
+    const ops = setVariantPropsOps(B.board, variantId, patch);
+    if (ops.length) commit(ops, { label: "Edit variant" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't update variant", text: e.message, timeout: 5000 });
+  }
+}
 
 const hasOverrides = (id) => subtree(B.board, id).some((x) => node(x)?.overrides?.length);
 
@@ -2153,12 +2287,17 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     frame && (isFlex(one) ? { label: "Remove flex", icon: "freeLayout", kbd: "⌥⇧A", run: () => setFlex(one.id, false) } : { label: "Add flex", icon: "flexCol", kbd: "⇧A", run: () => (isGrid(one) ? setLayout([one.id], "flex") : setFlex(one.id, true)) }),
     frame && (isGrid(one) ? { label: "Remove grid", icon: "freeLayout", kbd: "⌥⇧G", run: () => setLayout([one.id], "free") } : { label: "Make a grid", icon: "grid", kbd: "⇧G", run: () => setLayout([one.id], "grid") }),
     any && "-",
-    frame && !one.isComponent && !instanceRootOf(B.board, one.id) && { label: "Make a component", icon: "component", kbd: "⌥⌘K", run: makeComponent },
-    one?.isComponent && { label: "Place a copy", icon: "instance", run: () => placeCopy(one.id) },
+    frame && !one.isComponent && !one.isComponentSet && !instanceRootOf(B.board, one.id) && { label: "Make a component", icon: "component", kbd: "⌥⌘K", run: makeComponent },
+    canCombineAsVariants(s) && { label: "Combine as variants", icon: "componentSet", run: () => combineAsVariants(s) },
+    (one?.isComponent || one?.isComponentSet) && { label: "Add variant", icon: "plus", run: () => addVariant(one.id) },
+    (one?.isComponent || one?.isComponentSet) && { label: "Place a copy", icon: "instance", run: () => placeCopy(one.id) },
     one?.isComponent && instancesOf(B.board, one.id).length > 0 && { label: `Select its ${instancesOf(B.board, one.id).length} cop${instancesOf(B.board, one.id).length === 1 ? "y" : "ies"}`, icon: "instance", run: () => selectCopies(one.id) },
+    one?.isComponentSet && instancesOfSet(B.board, one.id).length > 0 && { label: `Select all ${instancesOfSet(B.board, one.id).length} cop${instancesOfSet(B.board, one.id).length === 1 ? "y" : "ies"}`, icon: "instance", run: () => selectCopies(one.id) },
     one && instanceRootOf(B.board, one.id) && { label: "Go to the component", icon: "component", run: () => goToComponent(one.id) },
+    one?.isComponent && one.parent && node(one.parent)?.isComponentSet && { label: "Go to component set", icon: "componentSet", run: () => select(one.parent) },
     one && hasOverrides(one.id) && { label: "Reset to the component", icon: "refresh", run: () => resetCopy(one.id) },
     one && instanceRootOf(B.board, one.id) && { label: "Detach the copy", icon: "x", kbd: "⌥⌘B", run: () => detachCopy(one.id) },
+    one?.isComponentSet && { label: "Dissolve component set", icon: "x", run: () => dissolveComponentSet(one.id) },
     one?.isComponent && { label: "Stop being a component", icon: "x", run: () => stopComponent(one.id) },
     any && "-",
     any && {

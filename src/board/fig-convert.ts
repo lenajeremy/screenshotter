@@ -1280,7 +1280,8 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
   const glassAttr = glassAttrOf(c, n);
   const revZ = Boolean(autoLayout(n) && n.stackReverseZIndex);
   const inner = kids.map((k, idx) => nodeHtml(c, k, n, revZ ? { zIndex: String(kids.length - idx) } : undefined)).join("");
-  return `<div${name}${mask}${glassAttr} style="${attr(css(st))}">${inner}${gradStroke}</div>`;
+  const compAttr = n.isStateGroup ? " data-component-set" : n.type === "SYMBOL" && parent?.isStateGroup ? " data-component" : "";
+  return `<div${name}${compAttr}${mask}${glassAttr} style="${attr(css(st))}">${inner}${gradStroke}</div>`;
 }
 
 /** The box a w×h layer covers once its transform's turn (no move) is applied. */

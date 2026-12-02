@@ -36,6 +36,11 @@
   --iris-fg: #4c8dff;
   /* Behind white words (menus, size labels, a Delete button): deep enough for 4.5:1. */
   --iris-strong: #2f6fed;
+  /* Components, component sets & variants: Figma-familiar purple accent with 4.5:1 text contrast. */
+  --comp: #a875ff;
+  --comp-fg: #c29bff;
+  --comp-soft: rgba(168, 117, 255, 0.16);
+  --comp-strong: #7c3aed;
   --danger-strong: #dc2626;
   --pink: #ff5fa2;
   --amber: #ffb547;
@@ -113,6 +118,10 @@
   --iris-soft: rgba(47, 111, 237, 0.12);
   --iris-soft-panel: #e6eefd;
   --iris-fg: #1a52c7;
+  --comp: #8b3dff;
+  --comp-fg: #7c2ae8;
+  --comp-soft: rgba(139, 61, 255, 0.11);
+  --comp-strong: #7c3aed;
   --pink: #db2777;
   --amber: #b45309;
   --guide: #f0306f;
@@ -1001,6 +1010,8 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 /* A design's own default type, as a fresh web page has it (the app's UI font never leaks in). */
 .bd-world { font: 16px/normal Inter, -apple-system, system-ui, sans-serif; color: #000; -webkit-font-smoothing: antialiased; }
 .bd-world [data-bid] { user-select: none; -webkit-user-select: none; }
+/* Component sets wear a crisp purple dashed frame on the canvas (never baked into child exports). */
+.bd-world [data-comp-set="1"] { outline: 1.5px dashed var(--comp); outline-offset: -1px; border-radius: 6px; }
 .bd-world [contenteditable] { user-select: text; -webkit-user-select: text; cursor: text; }
 .bd-world .bd-dragging { opacity: 0.45; }
 /* Virtualized off-screen placeholders and zoomed-out Bitmap LOD snapshots. */
@@ -1008,9 +1019,12 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-lod { box-sizing: border-box; overflow: hidden; }
 .bd-lod-img { display: block; width: 100%; height: 100%; object-fit: fill; pointer-events: none; user-select: none; -webkit-user-select: none; }
 .bd-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
-.bd-label { position: absolute; display: flex; align-items: center; gap: 6px; height: 20px; font-size: 11.5px; color: var(--text-3); white-space: nowrap; pointer-events: auto; cursor: default; user-select: none; -webkit-user-select: none; }
+.bd-label { position: absolute; display: flex; align-items: center; gap: 5px; height: 20px; font-size: 11.5px; color: var(--text-3); white-space: nowrap; pointer-events: auto; cursor: default; user-select: none; -webkit-user-select: none; }
 .bd-label .t { overflow: hidden; text-overflow: ellipsis; }
 .bd-label:hover, .bd-label.on, .bd-label.hovered { color: var(--iris-fg); }
+.bd-label.comp { color: var(--comp-fg); font-weight: 500; }
+.bd-label.comp:hover, .bd-label.comp.on, .bd-label.comp.hovered { color: var(--comp-fg); }
+.bd-label.comp svg { flex: none; opacity: 0.95; }
 .bd-agent { display: inline-flex; align-items: center; gap: 5px; height: 17px; padding: 0 7px 0 6px; border-radius: 999px; background: var(--c, var(--lime)); color: #fff; font-size: 10.5px; font-weight: 650; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
 .bd-agent i { flex: none; background: #fff; }
 /* The artboard an agent is writing to, outlined in that agent's colour. */
@@ -1022,7 +1036,9 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-cpin.h { border-top: 1px dashed var(--iris); height: 0 !important; }
 .bd-cpin.v { border-left: 1px dashed var(--iris); width: 0 !important; }
 .bd-hover { position: absolute; box-shadow: 0 0 0 1.5px var(--iris); }
+.bd-hover.comp { box-shadow: 0 0 0 1.5px var(--comp); }
 .bd-sel { position: absolute; box-shadow: 0 0 0 1.25px var(--iris); transition: opacity 90ms ease-out; }
+.bd-sel.comp { box-shadow: 0 0 0 1.25px var(--comp); }
 .bd-sel.locked { box-shadow: 0 0 0 1.25px var(--text-3); }
 .bd-sel.measuring { box-shadow: 0 0 0 1.25px var(--guide); }
 /* Briefly hide selection bounds & handles while arrow-key nudging so pixel edges stay unobscured. */
@@ -1039,12 +1055,17 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 /* 4 crisp corner squares + 4 full-edge invisible hit strips, so small layers & padding handles stay uncluttered. */
 .bd-handle { position: absolute; pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; }
 .bd-handle.corner { width: 8px; height: 8px; margin: -4px 0 0 -4px; background: #fff; border-radius: 1.5px; box-shadow: 0 0 0 1.5px var(--iris); z-index: 2; }
+.bd-handle.corner.comp { box-shadow: 0 0 0 1.5px var(--comp); }
 .bd-handle.edge { background: transparent; z-index: 1; }
 .bd-handle.h-n, .bd-handle.h-s { cursor: ns-resize; }
 .bd-handle.h-e, .bd-handle.h-w { cursor: ew-resize; }
 .bd-handle.h-nw, .bd-handle.h-se { cursor: nwse-resize; }
 .bd-handle.h-ne, .bd-handle.h-sw { cursor: nesw-resize; }
 .bd-size { position: absolute; transform: translateX(-50%); padding: 2px 6px; border-radius: 4px; background: var(--iris-strong); color: #fff; font: 600 10.5px var(--mono); white-space: nowrap; }
+.bd-size.comp { background: var(--comp-strong); }
+.bd-add-var { position: absolute; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border: 0; border-radius: 999px; background: var(--comp-strong); color: #fff; font: 600 11px/1 var(--sans); white-space: nowrap; pointer-events: auto; cursor: pointer; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25); transition: transform 0.12s var(--ease), filter 0.12s; z-index: 3; }
+.bd-add-var:hover { transform: translateX(-50%) scale(1.04); filter: brightness(1.08); }
+.bd-add-var:active { transform: translateX(-50%) scale(0.97); }
 .bd-canvas.copying, .bd-canvas.copying * { cursor: copy !important; }
 .bd-ghost { position: absolute; background: rgba(76, 141, 255, 0.16); box-shadow: 0 0 0 1.5px var(--iris); pointer-events: none; }
 .bd-ghost.dup { background: rgba(76, 141, 255, 0.22); box-shadow: 0 0 0 1.5px var(--iris), 0 6px 18px -4px rgba(0, 0, 0, 0.24); }
@@ -1188,9 +1209,33 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 
 .bd-compbox { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); }
 .bd-compbox .t { display: flex; align-items: center; gap: 7px; font-size: 12.5px; }
-.bd-compbox .t span { margin-left: auto; color: var(--text-3); font-size: 11.5px; }
-.bd-compbox .hstack { display: flex; align-items: center; gap: 6px; }
+.bd-compbox .t > svg { color: var(--comp-fg); flex: none; }
+.bd-compbox .t b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-compbox .t span { margin-left: auto; color: var(--text-3); font-size: 11.5px; flex: none; }
+.bd-compbox .hstack { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .bd-compbox .spacer { flex: 1; }
+.bd-var-list { display: flex; flex-direction: column; gap: 6px; }
+.bd-var-row { display: grid; grid-template-columns: minmax(64px, 84px) minmax(0, 1fr); align-items: center; gap: 6px; }
+.bd-var-row.edit { grid-template-columns: minmax(0, 1fr) auto; }
+.bd-var-lbl { font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-var-in { height: 24px; width: 100%; min-width: 0; padding: 0 7px; border: 0; border-radius: 6px; background: var(--panel-3); color: var(--text); font: 11.5px var(--sans); box-shadow: inset 0 0 0 1px var(--line); }
+.bd-var-in:focus { outline: none; box-shadow: inset 0 0 0 1px var(--comp); }
+.bd-var-prop { display: flex; flex-direction: column; gap: 5px; padding: 6px 7px; border-radius: 7px; background: rgb(var(--ink) / 0.03); box-shadow: inset 0 0 0 1px var(--line); }
+.bd-var-subhead { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; font-weight: 600; color: var(--text-3); padding: 0 2px; margin-bottom: -3px; }
+.bd-var-prop-head { display: flex; align-items: center; gap: 4px; }
+.bd-app .bd-var-prop-head input,
+.bd-var-prop-head input { flex: 1; min-width: 0; height: 22px; padding: 0 5px; border: 0; border-radius: 5px; background: transparent; box-shadow: none; color: var(--text); font: 600 11px var(--sans); }
+.bd-app .bd-var-prop-head input:hover,
+.bd-var-prop-head input:hover { background: rgb(var(--ink) / 0.04); }
+.bd-app .bd-var-prop-head input:focus,
+.bd-var-prop-head input:focus { outline: none; background: var(--panel-3); box-shadow: inset 0 0 0 1px var(--comp); }
+.bd-var-vals { display: flex; flex-wrap: wrap; gap: 4px; }
+.bd-var-chip { display: inline-flex; align-items: center; height: 19px; padding: 0 6px; border-radius: 4px; background: var(--comp-soft); color: var(--comp-fg); font: 500 10.5px/1 var(--sans); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-var-warn { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-radius: 6px; background: rgba(255, 181, 71, 0.14); color: var(--amber); font: 500 11px/1.3 var(--sans); }
+.bd-row.comp > .ico { color: var(--comp-fg); }
+.bd-row.comp > .nm { color: var(--comp-fg); }
+.bd-asset.row .bd-var-badge { margin-left: auto; padding: 1px 6px; border-radius: 999px; background: var(--comp-soft); color: var(--comp-fg); font: 500 10px/15px var(--sans); flex: none; }
+.bd-asset.row.comp > svg { color: var(--comp-fg); }
 
 .bd-group { position: absolute; outline: 1px dashed var(--iris); }
 .bd-measure { position: absolute; background: var(--guide); }

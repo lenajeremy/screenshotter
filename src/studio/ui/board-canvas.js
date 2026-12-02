@@ -3,7 +3,7 @@
 import { Component } from "preact";
 import { Presence, PresenceBar, agentArtboards, colourOf } from "./board-presence.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { ancestors, cleanAttrs, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, instanceRootOf, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
+import { addVariantOps, ancestors, applyOps, cleanAttrs, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, instanceRootOf, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
 import { loadMaskFonts, maskActive, maskCss, maskOf, maskRuns, onMaskFonts, styleText } from "./board-core.js";
 import { mapSvgImages, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
 import { CANVAS_ONLY } from "./board-state.js";
@@ -12,7 +12,7 @@ import { QuickAiOverlay } from "./board-quick-ai.js";
 import { html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { api, fileUrl, toast } from "./store.js";
-import { openLayerMenu, startTextEdit } from "./board.js";
+import { addVariant, openLayerMenu, startTextEdit } from "./board.js";
 import { CommentLayer, closeThread, layersIn, startDraft } from "./board-comments.js";
 import { GridOverlay, gridAddPlace, gridDrop, gridDropOps, gridManyDrop, inGrid, intoGridStyle, leaveGridOps, patchStyle, resizeInGrid } from "./board-grid.js";
 import { ShaderCanvas } from "./board-shaders.js";
@@ -1618,7 +1618,7 @@ class Layer extends Component {
     if (root) style.position = "absolute";
     // A mask isn't drawn (its look masks the layers above it), but it's still there to pick; its words show faintly while typed.
     if (n.mask && maskActive(B.board, id)) style.opacity = editing === id ? "0.4" : "0";
-    const attrs = { "data-bid": id, style, ref: this.setRef };
+    const attrs = { "data-bid": id, ...(n.isComponentSet ? { "data-comp-set": "1" } : {}), style, ref: this.setRef };
     if (n.type === "text") {
       if (editing === id) return html`<${EditableText} id=${id} style=${style} />`;
       return html`<div ...${attrs} dangerouslySetInnerHTML=${{ __html: n.text ?? "" }}></div>`;
@@ -1756,7 +1756,7 @@ class LodRoot extends Component {
       ...(n.style.borderBottomLeftRadius ? { borderBottomLeftRadius: n.style.borderBottomLeftRadius } : {}),
       ...(n.style.boxShadow ? { boxShadow: n.style.boxShadow } : {}),
     };
-    return html`<div class="bd-lod" data-bid=${n.id} data-lod="1" style=${style} ref=${this.setRef}>
+    return html`<div class="bd-lod" data-bid=${n.id} data-lod="1" data-comp-set=${n.isComponentSet ? "1" : undefined} style=${style} ref=${this.setRef}>
       ${imgUrl && html`<img class="bd-lod-img" src=${imgUrl} decoding="sync" onLoad=${this.clearBackdrop} alt="" draggable=${false} />`}
     </div>`;
   }
@@ -2899,32 +2899,43 @@ function Overlay() {
   // Each agent marks the artboard it's on now (its latest move), in its own colour and with its name.
   const onIt = agentArtboards();
   const cr = getCanvasRect();
+  const isCompNode = (id) => {
+    const n = id && node(id);
+    return Boolean(n && (n.isComponentSet || n.isComponent || n.instanceOf));
+  };
+  const oneIsComp = isCompNode(one);
+  const hoverIsComp = isCompNode(b.hover);
   return html`<div class="bd-overlay ${b.nudging ? "nudging" : ""}">
     ${roots.map((id) => {
       const r = screenBox(id);
       if (!r || r.x + r.width < -60 || r.x > cr.width + 60 || r.y + r.height < -60 || r.y - 26 > cr.height + 60) return null;
       const agent = onIt.get(id);
       const selected = b.sel.includes(id);
+      const rn = b.board.nodes[id];
+      const comp = Boolean(rn && (rn.isComponentSet || rn.isComponent || rn.instanceOf));
       // When dozens of artboards are zoomed tiny (< 28 px wide), skip unreadable overlapping labels unless selected/hovered/active.
       if (roots.length > 20 && r.width < 28 && !selected && b.hover !== id && !agent) return null;
       const writing = agent && !["look", "read"].includes(agent.doing);
-      return html`<div key=${id} class="bd-label ${selected ? "on" : ""} ${b.hover === id ? "hovered" : ""} ${agent ? "working" : ""}" style=${{ left: r.x + "px", top: r.y - 22 + "px", maxWidth: Math.max(40, r.width) + "px", "--c": agent ? colourOf(agent.key) : undefined }} data-label=${id}>
-        ${agent && html`<span class="bd-agent"><i></i>${agent.name}</span>`}<span class="t">${b.board.nodes[id].name}</span></div>
+      return html`<div key=${id} class="bd-label ${selected ? "on" : ""} ${b.hover === id ? "hovered" : ""} ${agent ? "working" : ""} ${comp ? "comp" : ""}" style=${{ left: r.x + "px", top: r.y - 22 + "px", maxWidth: Math.max(40, r.width) + "px", "--c": agent ? colourOf(agent.key) : undefined }} data-label=${id}>
+        ${agent && html`<span class="bd-agent"><i></i>${agent.name}</span>`}
+        ${comp && html`<${Icon} n=${rn.isComponentSet ? "componentSet" : rn.isComponent ? "component" : "instance"} s=${11} />`}
+        <span class="t">${rn.name}</span></div>
         ${writing && html`<div class="bd-working" style=${{ left: r.x - 2 + "px", top: r.y - 2 + "px", width: r.width + 4 + "px", height: r.height + 4 + "px", "--c": colourOf(agent.key) }}></div>`}`;
     })}
     <${GridOverlay} />
     ${!b.vecEdit && parentScopes.map(([id, r]) => html`<div key=${"ps" + id} class="bd-parent-scope" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
     ${!b.vecEdit && box && !busy && !altDown && !b.editing && html`<${ParentPins} id=${one} box=${box} />`}
     ${!b.vecEdit && hoverKids.map(([id, r]) => html`<div key=${"hk" + id} class="bd-hover-child" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
-    ${!b.vecEdit && hoverObb && !altDown && html`<div class="bd-hover" style=${obbBoxStyle(hoverObb)}></div>`}
-    ${!b.vecEdit && sel.map(([id, obb]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${obbBoxStyle(obb)}></div>`)}
+    ${!b.vecEdit && hoverObb && !altDown && html`<div class="bd-hover ${hoverIsComp ? "comp" : ""}" style=${obbBoxStyle(hoverObb)}></div>`}
+    ${!b.vecEdit && sel.map(([id, obb]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${isCompNode(id) ? "comp" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${obbBoxStyle(obb)}></div>`)}
     ${!b.vecEdit && !busy && html`<${MaskLines} />`}
     ${!b.vecEdit && !busy && b.inspectHover && html`<${InspectHoverOverlay} hover=${b.inspectHover} />`}
     ${!b.vecEdit && !b.versionPreview && box && boxObb?.isAxisAligned && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
     ${!b.vecEdit && !b.versionPreview && boxObb && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} obb=${boxObb} active=${b.radius} />`}
     ${!b.vecEdit && !b.versionPreview && boxObb && !locked && !b.editing && picking() && !busy &&
-    HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} onDblClick=${(e) => hugOrFitHandle(e, one, h)} style=${handleStyle(boxObb, h)}></div>`)}
-    ${!b.vecEdit && box && !b.editing && (!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 8 + "px" }}>${sizeLabel(one, boxObb)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}
+    HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} ${oneIsComp ? "comp" : ""} h-${h}" data-handle=${h} onDblClick=${(e) => hugOrFitHandle(e, one, h)} style=${handleStyle(boxObb, h)}></div>`)}
+    ${!b.vecEdit && box && !b.editing && (!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size ${oneIsComp ? "comp" : ""}" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 8 + "px" }}>${sizeLabel(one, boxObb)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}
+    ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && !busy && node(one)?.isComponentSet && html`<button type="button" class="bd-add-var" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 32 + "px" }} title="Add a new variant to this component set" onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), addVariant(one))}><${Icon} n="plus" s=${11} />Add variant</button>`}
     ${!b.vecEdit && group && html`<div class="bd-group" style=${{ left: group.x + "px", top: group.y + "px", width: group.width + "px", height: group.height + "px" }}></div>
       ${!b.versionPreview && picking() && (!busy || busy === "smart") && html`<${SmartHandles} ids=${movable} active=${b.smart} />`}
       ${!b.versionPreview && picking() && !busy && HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} data-group="1" style=${handleStyle(group, h)}></div>`)}
@@ -4553,10 +4564,19 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
       // Option-drag duplicate: clone every dragged subtree and place the clones at the drop target!
       if (plan.dup) {
         const made = [];
+        let simBoard = base;
         const addClone = (id, parent, index, stylePatch) => {
+          // Option-dragging a variant inside a component set creates a new variant instead of a copy.
+          if (parent && simBoard.nodes[parent]?.isComponentSet && simBoard.nodes[id]?.isComponent) {
+            const added = addVariantOps(simBoard, id);
+            ops.push(...added.ops);
+            simBoard = applyOps(simBoard, added.ops).board;
+            made.push(added.variantId);
+            return;
+          }
           const clone = copyTree(base, id, parent);
           const root = clone.nodes[clone.id];
-          if (!base.nodes[id].isComponent) root.name = base.nodes[id].name;
+          if (!base.nodes[id].isComponent && !base.nodes[id].isComponentSet) root.name = base.nodes[id].name;
           Object.assign(root.style, stylePatch);
           for (const [k, v] of Object.entries(root.style)) if (v == null) delete root.style[k];
           ops.push({ op: "add", nodes: clone.nodes, ids: [clone.id], parent, page: parent ? undefined : B.page, ...(index !== undefined ? { index } : {}) });

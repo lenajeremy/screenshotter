@@ -1,10 +1,10 @@
 // The board's right panel: a layer's CSS in plain words (layout, size, flex, fill, border, shadow,
 // type), the board's tokens when nothing is selected, and artboard sizes while drawing a frame.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { attrText, camel, cleanAttrs, freeSpot, inFlow, instanceRootOf, instancesOf, isFlex, newId, pageOf, parseHtml, parseStyle, pxValue, renameTokenOps, round, serializeSvg, sizeWord, styleText, subtree, vectorName, videoSettings } from "./board-core.js";
+import { attrText, camel, cleanAttrs, componentSetOf, findVariant, freeSpot, inFlow, instanceRootOf, instancesOf, instancesOfSet, isFlex, newId, pageOf, parseHtml, parseStyle, pxValue, renameTokenOps, round, serializeSvg, sizeWord, styleText, subtree, variantDuplicatesOf, variantPropertiesOf, variantPropsOf, variantsOf, vectorName, videoSettings } from "./board-core.js";
 import { B, CANVAS_ONLY, bset, commit as commitOps, currentPage, node, select, useBoard } from "./board-state.js";
 import { elOf, fit, localSize, markExplicitAbsolute, placeOf, scalePlan, shiftSteps, srcUrl, toggleVideo, useVideo, vectorSpace, vectorStep, worldBox } from "./board-canvas.js";
-import { alignSelection, canAlign, detachCopy, distributeSelection, flattenVector, flipSelection, formatTransform, goToComponent, layerIcon, placeCopy, resetCopy, rotateBy90, selectCopies, setFlex, splitVector, stopComponent, transformOf } from "./board.js";
+import { addVariant, addVariantProperty, alignSelection, canAlign, canCombineAsVariants, combineAsVariants, deleteVariantProperty, detachCopy, dissolveComponentSet, distributeSelection, flattenVector, flipSelection, formatTransform, goToComponent, layerIcon, placeCopy, renameVariantProperty, resetCopy, rotateBy90, selectCopies, setFlex, setVariantProps, splitVector, stopComponent, swapVariant, swapVariantsBatch, transformOf } from "./board.js";
 import { maskSelection, removeMask, setMaskType, useAsMask } from "./board.js";
 import { maskOf, maskedBy } from "./board-core.js";
 import { styleWords, wordState, words } from "./board-canvas.js";
@@ -157,12 +157,12 @@ export function Inspector() {
   return html`<div class="panel-head bd-ihead">
       <span class="ico"><${Icon} n=${layerIcon(n)} s=${15} /></span>
       <h2>${many ? `${list.length} layers` : n.name}</h2>
-      ${!many && html`<span class="sub">${n.isComponent ? "Component" : n.instanceOf ? "Copy" : !n.parent && n.type === "frame" ? "Artboard" : n.shape ? "Shape" : { frame: "Frame", text: "Text", image: "Image", video: "Video", svg: "Vector", vector: "Vector" }[n.type]}</span>`}
+      ${!many && html`<span class="sub">${n.isComponentSet ? "Component set" : n.isComponent ? (componentSetOf(B.board, n.id) && componentSetOf(B.board, n.id) !== n.id ? "Variant" : "Component") : n.instanceOf ? "Copy" : !n.parent && n.type === "frame" ? "Artboard" : n.shape ? "Shape" : { frame: "Frame", text: "Text", image: "Image", video: "Video", svg: "Vector", vector: "Vector" }[n.type]}</span>`}
     </div>
     <div class="panel-body bd-insp">
       ${b.tool === "scale" && html`<${ScaleSection} />`}
       ${many && canBooleanSelection(list) && html`<${BooleanSection} />`}
-      ${!many && html`<${ComponentSection} />`}
+      <${ComponentSection} />
       <${LayoutSection} />
       ${allFrames && (list.every((id) => isGrid(node(id))) ? html`<${GridSection} />` : html`<${FlexSection} />`)}
       ${!many && n.type !== "vector" && html`<${ChildSection} />`}
@@ -430,29 +430,232 @@ void attrText;
 void serializeSvg;
 
 // ---------------------------------------------------------------------------------------------
-// Components: what a component or a copy is, and what to do with it
+// Components & Component Variants: component sets, variants, property matrices, and live switching
 
-function ComponentSection() {
-  const id = ids()[0];
-  const n = node(id);
-  const root = instanceRootOf(B.board, id);
-  if (n.isComponent) {
-    const copies = instancesOf(B.board, id).length;
-    return html`<div class="bd-compbox">
-      <div class="t"><${Icon} n="component" s=${14} /><b>Component</b><span>${copies ? `${copies} cop${copies === 1 ? "y follows" : "ies follow"} it` : "No copies yet"}</span></div>
-      <div class="hstack"><button class="btn sm" onClick=${() => placeCopy(id)}><${Icon} n="plus" s=${12} />Place a copy</button>
-        ${copies > 0 && html`<button class="btn sm ghost" onClick=${() => selectCopies(id)}>Select copies</button>`}
-        <span class="spacer"></span><button class="icon-btn sm" title="Stop being a component (its copies become ordinary layers)" onClick=${() => stopComponent(id)}><${Icon} n="x" s=${12} /></button></div>
+function InlinePropName({ value, onCommit, placeholder = "Property" }) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  const save = () => {
+    const trimmed = draft.trim();
+    if (trimmed && trimmed !== value) onCommit(trimmed);
+    else setDraft(value);
+  };
+  return html`<input type="text" value=${draft} placeholder=${placeholder}
+    onInput=${(e) => setDraft(e.target.value)}
+    onBlur=${save}
+    onKeyDown=${(e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") e.target.blur();
+      if (e.key === "Escape") (setDraft(value), e.target.blur());
+    }} />`;
+}
+
+function VariantValueInput({ value, options, listId, onCommit }) {
+  const [draft, setDraft] = useState(value ?? "");
+  useEffect(() => setDraft(value ?? ""), [value]);
+  const save = () => {
+    const trimmed = draft.trim();
+    if (trimmed && trimmed !== value) onCommit(trimmed);
+    else setDraft(value ?? "");
+  };
+  return html`<div>
+    <input class="bd-var-in" type="text" list=${listId} value=${draft} placeholder="Value"
+      onInput=${(e) => setDraft(e.target.value)}
+      onBlur=${save}
+      onKeyDown=${(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") e.target.blur();
+        if (e.key === "Escape") (setDraft(value ?? ""), e.target.blur());
+      }} />
+    ${options?.length > 0 && html`<datalist id=${listId}>${options.map((v) => html`<option key=${v} value=${v} />`)}</datalist>`}
+  </div>`;
+}
+
+function VariantControl({ prop, value, mixed = false, onPick }) {
+  if (!mixed && prop.booleanPair) {
+    const on = value === prop.booleanPair.truthy;
+    return html`<div class="bd-var-row">
+      <span class="bd-var-lbl" title=${prop.name}>${prop.name}</span>
+      <${Switch} checked=${on} onChange=${(checked) => onPick(checked ? prop.booleanPair.truthy : prop.booleanPair.falsy)} />
     </div>`;
   }
+  const shortSeg = !mixed && prop.values.length >= 2 && prop.values.length <= 3 && prop.values.every((v) => v.length <= 9);
+  if (shortSeg) {
+    return html`<div class="bd-var-row">
+      <span class="bd-var-lbl" title=${prop.name}>${prop.name}</span>
+      <${Seg} value=${value} options=${prop.values.map((v) => ({ value: v, label: v }))} onChange=${onPick} />
+    </div>`;
+  }
+  return html`<div class="bd-var-row">
+    <span class="bd-var-lbl" title=${prop.name}>${prop.name}</span>
+    <${Dropdown} value=${mixed ? "" : value} placeholder=${mixed ? "Mixed" : "Choose…"} options=${prop.values.map((v) => ({ value: v, label: v }))} onChange=${onPick} />
+  </div>`;
+}
+
+function swapTargetsFor(board) {
+  const out = [];
+  for (const x of Object.values(board.nodes)) {
+    if (x.isComponentSet && variantsOf(board, x.id).length) {
+      out.push({ value: x.id, label: x.name, isSet: true });
+    } else if (x.isComponent && !(x.parent && board.nodes[x.parent]?.isComponentSet)) {
+      out.push({ value: x.id, label: x.name, isSet: false });
+    }
+  }
+  return out;
+}
+
+function ComponentSection() {
+  const list = ids();
+  if (!list.length) return null;
+
+  // Multi-selection: batch-switch variants across instances of the same set, OR combine frames as variants.
+  if (list.length > 1) {
+    const instRoots = list.map((id) => node(id)).filter((n) => n?.instanceOf);
+    if (instRoots.length === list.length) {
+      const sets = instRoots.map((n) => componentSetOf(B.board, n.instanceOf));
+      const sharedSetId = sets[0] && sets.every((s) => s === sets[0]) ? sets[0] : null;
+      if (sharedSetId && node(sharedSetId)?.isComponentSet) {
+        const props = variantPropertiesOf(B.board, sharedSetId);
+        const setNode = node(sharedSetId);
+        return html`<div class="bd-compbox" data-comp-section="multi-instance">
+          <div class="t"><${Icon} n="instance" s=${14} /><b>${setNode.name}</b><span>${instRoots.length} copies</span></div>
+          <div class="bd-var-list">
+            ${props.map((p) => {
+              const vals = instRoots.map((r) => variantPropsOf(B.board, r.instanceOf)[p.name] ?? "");
+              const same = vals.every((v) => v === vals[0]);
+              return html`<${VariantControl} key=${p.name} prop=${p} value=${same ? vals[0] : ""} mixed=${!same} onPick=${(val) => {
+                const pairs = [];
+                for (const r of instRoots) {
+                  const desired = { ...variantPropsOf(B.board, r.instanceOf), [p.name]: val };
+                  const hit = findVariant(B.board, sharedSetId, desired, p.name);
+                  if (hit && hit.id !== r.instanceOf) pairs.push([r.id, hit.id]);
+                }
+                if (pairs.length) swapVariantsBatch(pairs);
+              }} />`;
+            })}
+          </div>
+        </div>`;
+      }
+    }
+    if (canCombineAsVariants(list)) {
+      return html`<div class="bd-compbox" data-comp-section="combine">
+        <div class="t"><${Icon} n="componentSet" s=${14} /><b>${list.length} frames</b><span>Variants</span></div>
+        <div class="hstack"><button class="btn sm" onClick=${() => combineAsVariants(list)}><${Icon} n="componentSet" s=${12} />Combine as variants</button></div>
+      </div>`;
+    }
+    return null;
+  }
+
+  const id = list[0];
+  const n = node(id);
+  const root = instanceRootOf(B.board, id);
+
+  // 1. Component Set selected
+  if (n.isComponentSet) {
+    const vars = variantsOf(B.board, id);
+    const props = variantPropertiesOf(B.board, id);
+    const copies = instancesOfSet(B.board, id).length;
+    const dupes = variantDuplicatesOf(B.board, id);
+    const addNextProp = () => {
+      const existing = new Set(props.map((p) => p.name.toLowerCase()));
+      let k = props.length + 1;
+      while (existing.has(`property ${k}`)) k++;
+      addVariantProperty(id, `Property ${k}`, "Default");
+    };
+    return html`<div class="bd-compbox" data-comp-section="set">
+      <div class="t"><${Icon} n="componentSet" s=${14} /><b>Component set</b><span>${vars.length} variant${vars.length === 1 ? "" : "s"}${copies ? ` · ${copies} cop${copies === 1 ? "y" : "ies"}` : ""}</span></div>
+      ${dupes.size > 0 && html`<div class="bd-var-warn">Some variants share identical values — edit them so instances can switch cleanly.</div>`}
+      <div class="bd-var-subhead">
+        <span>Properties</span>
+        <button class="icon-btn sm" title="Add a variant property" onClick=${addNextProp}><${Icon} n="plus" s=${11} /></button>
+      </div>
+      <div class="bd-var-list">
+        ${props.map((p) => html`<div key=${p.name} class="bd-var-prop">
+          <div class="bd-var-prop-head">
+            <${InlinePropName} value=${p.name} onCommit=${(next) => renameVariantProperty(id, p.name, next)} />
+            <button class="icon-btn sm" disabled=${props.length <= 1 && vars.length > 1} title=${props.length <= 1 && vars.length > 1 ? "Keep at least one property" : `Remove ${p.name}`} onClick=${() => deleteVariantProperty(id, p.name)}><${Icon} n="x" s=${11} /></button>
+          </div>
+          ${p.values.length > 0 && html`<div class="bd-var-vals">${p.values.map((v) => html`<span key=${v} class="bd-var-chip">${v}</span>`)}</div>`}
+        </div>`)}
+      </div>
+      <div class="hstack">
+        <button class="btn sm" onClick=${() => addVariant(id)}><${Icon} n="plus" s=${12} />Add variant</button>
+        <button class="btn sm ghost" title="Place a copy of the default variant" onClick=${() => placeCopy(id)}>Copy</button>
+        ${copies > 0 && html`<button class="btn sm ghost" onClick=${() => selectCopies(id)}>Copies</button>`}
+        <span class="spacer"></span>
+        <button class="icon-btn sm" title="Dissolve component set (keeps each variant as a component)" onClick=${() => dissolveComponentSet(id)}><${Icon} n="x" s=${12} /></button>
+      </div>
+    </div>`;
+  }
+
+  // 2. Variant inside a Component Set
+  const setId = n.isComponent ? componentSetOf(B.board, id) : undefined;
+  if (n.isComponent && setId && setId !== id) {
+    const setNode = node(setId);
+    const props = variantPropertiesOf(B.board, setId);
+    const cur = variantPropsOf(B.board, id);
+    const copies = instancesOf(B.board, id).length;
+    const isDupe = variantDuplicatesOf(B.board, setId).has(id);
+    return html`<div class="bd-compbox" data-comp-section="variant">
+      <div class="t"><${Icon} n="component" s=${14} /><b>Variant of ${setNode?.name ?? "set"}</b><span>${copies ? `${copies} cop${copies === 1 ? "y" : "ies"}` : "No copies"}</span></div>
+      ${isDupe && html`<div class="bd-var-warn">Matches another variant in this set — give it a unique value.</div>`}
+      <div class="bd-var-list">
+        ${props.map((p, idx) => html`<div key=${p.name} class="bd-var-row">
+          <span class="bd-var-lbl" title=${p.name}>${p.name}</span>
+          <${VariantValueInput} value=${cur[p.name] ?? ""} options=${p.values} listId=${`vl-${id}-${idx}`} onCommit=${(val) => setVariantProps(id, { [p.name]: val })} />
+        </div>`)}
+      </div>
+      <div class="hstack">
+        <button class="btn sm" onClick=${() => addVariant(id)}><${Icon} n="plus" s=${12} />Add variant</button>
+        <button class="btn sm ghost" onClick=${() => placeCopy(id)}>Place copy</button>
+        ${copies > 0 && html`<button class="btn sm ghost" onClick=${() => selectCopies(id)}>Copies</button>`}
+        <span class="spacer"></span>
+        <button class="btn sm ghost" title="Select parent component set" onClick=${() => select(setId)}>Set</button>
+      </div>
+    </div>`;
+  }
+
+  // 3. Standalone Component (not yet in a set)
+  if (n.isComponent) {
+    const copies = instancesOf(B.board, id).length;
+    return html`<div class="bd-compbox" data-comp-section="component">
+      <div class="t"><${Icon} n="component" s=${14} /><b>Component</b><span>${copies ? `${copies} cop${copies === 1 ? "y follows" : "ies follow"} it` : "No copies yet"}</span></div>
+      <div class="hstack">
+        <button class="btn sm" onClick=${() => addVariant(id)}><${Icon} n="plus" s=${12} />Add variant</button>
+        <button class="btn sm ghost" onClick=${() => placeCopy(id)}>Place copy</button>
+        ${copies > 0 && html`<button class="btn sm ghost" onClick=${() => selectCopies(id)}>Copies</button>`}
+        <span class="spacer"></span>
+        <button class="icon-btn sm" title="Stop being a component (its copies become ordinary layers)" onClick=${() => stopComponent(id)}><${Icon} n="x" s=${12} /></button>
+      </div>
+    </div>`;
+  }
+
+  // 4. Instance (copy of a variant or standalone component)
   if (root) {
     const main = node(node(root).instanceOf);
+    const instSetId = main ? componentSetOf(B.board, main.id) : undefined;
+    const isVariantInst = Boolean(instSetId && instSetId !== main?.id && node(instSetId)?.isComponentSet);
+    const props = isVariantInst ? variantPropertiesOf(B.board, instSetId) : [];
+    const curProps = isVariantInst && main ? variantPropsOf(B.board, main.id) : {};
     const changed = subtree(B.board, id).flatMap((x) => node(x).overrides ?? []);
     const words = [...new Set(changed.map((k) => (k === "text" ? "words" : k === "src" ? "picture" : k.replace(/^style\./, "").replace(/[A-Z]/g, (c) => " " + c.toLowerCase()))))];
-    return html`<div class="bd-compbox">
-      <div class="t"><${Icon} n="instance" s=${14} /><b>${root === id ? "Copy of" : "In a copy of"} ${main?.name ?? "a component"}</b></div>
+    const titleName = isVariantInst ? node(instSetId).name : main?.name ?? "a component";
+    const swapOpts = root === id ? swapTargetsFor(B.board) : [];
+    const currentSwapVal = isVariantInst ? instSetId : main?.id ?? "";
+    return html`<div class="bd-compbox" data-comp-section="instance">
+      <div class="t"><${Icon} n="instance" s=${14} /><b>${root === id ? titleName : `In ${titleName}`}</b>${isVariantInst && html`<span>Variant</span>`}</div>
+      ${isVariantInst && props.length > 0 && html`<div class="bd-var-list">
+        ${props.map((p) => html`<${VariantControl} key=${p.name} prop=${p} value=${curProps[p.name] ?? ""} onPick=${(val) => {
+          const hit = findVariant(B.board, instSetId, { ...curProps, [p.name]: val }, p.name);
+          if (hit && hit.id !== main.id) swapVariant(root, hit.id);
+        }} />`)}
+      </div>`}
+      ${root === id && swapOpts.length > 1 && html`<div class="bd-var-row">
+        <span class="bd-var-lbl">Swap</span>
+        <${Dropdown} value=${currentSwapVal} options=${swapOpts} onChange=${(targetId) => targetId && targetId !== currentSwapVal && swapVariant(root, targetId)} />
+      </div>`}
       <p class="bd-note">${words.length ? `Changed here: ${words.slice(0, 5).join(", ")}${words.length > 5 ? "…" : ""}. The rest follows the component.` : "Follows the component: change the component to change every copy, or change this copy alone here."}</p>
-      <div class="hstack"><button class="btn sm" onClick=${() => goToComponent(id)}>Go to the component</button>
+      <div class="hstack"><button class="btn sm" title="Go to the main component" onClick=${() => goToComponent(id)}>Go to main</button>
         ${words.length > 0 && html`<button class="btn sm ghost" onClick=${() => resetCopy(id)}>Reset</button>`}
         <span class="spacer"></span><button class="btn sm ghost" title="Make it ordinary layers (⌥⌘B)" onClick=${() => detachCopy(id)}>Detach</button></div>
     </div>`;

@@ -179,8 +179,14 @@ export function renderNodeTree(nodes, id, boardId, isRoot = false) {
 
   const el = document.createElement("div");
   el.dataset.nodeId = n.id;
+  if (n.isComponentSet) el.dataset.compSet = "1";
   if (isRoot) el.className = "gl-board-scope";
   applyNodeStyle(el, n.style, boardId, isRoot);
+  if (n.isComponentSet) {
+    el.style.outline = "1.5px dashed #9747ff";
+    el.style.outlineOffset = "-1px";
+    if (!n.style?.borderRadius) el.style.borderRadius = "6px";
+  }
   if (n.type === "text") {
     setSafeInlineText(el, n.text ?? "");
     return el;
@@ -201,6 +207,14 @@ export function patchNodeElement(el, node, boardId, isRoot = false) {
   const keepDisplay = isRoot ? el.style.display : null;
   el.style.cssText = "";
   applyNodeStyle(el, node.style, boardId, isRoot);
+  if (node.isComponentSet) {
+    el.dataset.compSet = "1";
+    el.style.outline = "1.5px dashed #9747ff";
+    el.style.outlineOffset = "-1px";
+    if (!node.style?.borderRadius) el.style.borderRadius = "6px";
+  } else {
+    delete el.dataset.compSet;
+  }
   if (isRoot && keepDisplay === "none") el.style.display = "none";
   if (node.type === "text") {
     setSafeInlineText(el, node.text ?? "");
@@ -360,6 +374,12 @@ export function applyBoardOps(inputDoc, ops) {
           if (op.effects !== undefined) op.effects === null ? delete n.effects : (n.effects = op.effects);
           if (op.video !== undefined) op.video === null ? delete n.video : (n.video = op.video);
           structural = true;
+        }
+        for (const ck of ["isComponent", "isComponentSet", "variantProps", "variantOrder", "instanceOf", "master", "overrides"]) {
+          if (op[ck] === undefined) continue;
+          if (op[ck] === null || op[ck] === false) delete n[ck];
+          else n[ck] = Array.isArray(op[ck]) ? [...op[ck]] : typeof op[ck] === "object" ? { ...op[ck] } : op[ck];
+          leftChanged = true;
         }
         const ab = rootArtboardOf(doc.nodes, n.id);
         if (structural) {

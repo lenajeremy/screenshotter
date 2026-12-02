@@ -3,7 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { openImportWebsite } from "./web-import.js";
 import { openGenerateImage } from "./image-gen.js";
-import { htmlToNodes, instanceRootOf, newId, pxValue } from "./board-core.js";
+import { htmlToNodes, instanceRootOf, newId, pxValue, variantsOf } from "./board-core.js";
 import { B, CANVAS_ONLY, commit, currentPage, node, useBoard } from "./board-state.js";
 import { canvasEl, placeNew, toWorld, worldBox } from "./board-canvas.js";
 import { placeCopy } from "./board.js";
@@ -191,7 +191,9 @@ export function AssetsPanel() {
       localStorage.setItem("board:tint", c);
     } catch {}
   };
-  const mains = Object.values(b.board.nodes).filter((n) => n.isComponent);
+  const sets = Object.values(b.board.nodes).filter((n) => n.isComponentSet && variantsOf(b.board, n.id).length > 0);
+  const mains = Object.values(b.board.nodes).filter((n) => n.isComponent && !(n.parent && b.board.nodes[n.parent]?.isComponentSet));
+  const compCount = sets.length + mains.length;
   return html`<div class="bd-assets">
     <${Section} title="AI image" collapsible id="bd-a-ai">
       <p class="bd-note">Generate or edit images with GPT Image and Gemini Nano Banana.</p>
@@ -201,9 +203,13 @@ export function AssetsPanel() {
       <p class="bd-note">Bring a page in as layers to change: its layout, words, pictures and fonts.</p>
       <button class="btn sm block" onClick=${() => openImportWebsite({ board: b.id })}><${Icon} n="globe" s=${13} />Import a website…</button>
     <//>
-    ${mains.length > 0 &&
-    html`<${Section} title="Components" count=${mains.length} collapsible id="bd-a-comps">
-      ${mains.map((m) => html`<${Tile} a=${{ kind: "component", id: m.id }} title="Click to place a copy, or drag it onto the canvas" class="row"><${Icon} n="component" s=${14} /><span class="nm">${m.name}</span><//>`)}
+    ${compCount > 0 &&
+    html`<${Section} title="Components" count=${compCount} collapsible id="bd-a-comps">
+      ${sets.map((m) => {
+        const vc = variantsOf(b.board, m.id).length;
+        return html`<${Tile} key=${m.id} a=${{ kind: "component", id: m.id }} title="Click to place a copy, or drag it onto the canvas" class="row comp"><${Icon} n="componentSet" s=${14} /><span class="nm">${m.name}</span><span class="bd-var-badge">${vc}</span><//>`;
+      })}
+      ${mains.map((m) => html`<${Tile} key=${m.id} a=${{ kind: "component", id: m.id }} title="Click to place a copy, or drag it onto the canvas" class="row comp"><${Icon} n="component" s=${14} /><span class="nm">${m.name}</span><//>`)}
     <//>`}
     <${Section} title="Shapes" collapsible id="bd-a-shapes">
       <div class="bd-tints">${TINTS.map((c) => html`<button class=${c === tint ? "on" : ""} style=${{ background: c }} title=${c} onClick=${() => pick(c)}></button>`)}</div>
