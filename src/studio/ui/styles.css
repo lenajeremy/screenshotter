@@ -41,6 +41,7 @@
   --comp-fg: #c29bff;
   --comp-soft: rgba(168, 117, 255, 0.16);
   --comp-strong: #7c3aed;
+  --comp-line: rgba(168, 117, 255, 0.72);
   --danger-strong: #dc2626;
   --pink: #ff5fa2;
   --amber: #ffb547;
@@ -122,6 +123,7 @@
   --comp-fg: #7c2ae8;
   --comp-soft: rgba(139, 61, 255, 0.11);
   --comp-strong: #7c3aed;
+  --comp-line: rgba(139, 61, 255, 0.6);
   --pink: #db2777;
   --amber: #b45309;
   --guide: #f0306f;
@@ -1010,8 +1012,8 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 /* A design's own default type, as a fresh web page has it (the app's UI font never leaks in). */
 .bd-world { font: 16px/normal Inter, -apple-system, system-ui, sans-serif; color: #000; -webkit-font-smoothing: antialiased; }
 .bd-world [data-bid] { user-select: none; -webkit-user-select: none; }
-/* Component sets wear a crisp purple dashed frame on the canvas (never baked into child exports). */
-.bd-world [data-comp-set="1"] { outline: 1.5px dashed var(--comp); outline-offset: -1px; border-radius: 6px; }
+/* A component set wears a dashed frame on the canvas only (never in what's exported). */
+.bd-world [data-comp-set="1"] { outline: 1px dashed var(--comp-line); outline-offset: -1px; border-radius: 6px; }
 .bd-world [contenteditable] { user-select: text; -webkit-user-select: text; cursor: text; }
 .bd-world .bd-dragging { opacity: 0.45; }
 /* Virtualized off-screen placeholders and zoomed-out Bitmap LOD snapshots. */
@@ -1063,9 +1065,13 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-handle.h-ne, .bd-handle.h-sw { cursor: nesw-resize; }
 .bd-size { position: absolute; transform: translateX(-50%); padding: 2px 6px; border-radius: 4px; background: var(--iris-strong); color: #fff; font: 600 10.5px var(--mono); white-space: nowrap; }
 .bd-size.comp { background: var(--comp-strong); }
-.bd-add-var { position: absolute; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border: 0; border-radius: 999px; background: var(--comp-strong); color: #fff; font: 600 11px/1 var(--sans); white-space: nowrap; pointer-events: auto; cursor: pointer; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25); transition: transform 0.12s var(--ease), filter 0.12s; z-index: 3; }
-.bd-add-var:hover { transform: translateX(-50%) scale(1.04); filter: brightness(1.08); }
-.bd-add-var:active { transform: translateX(-50%) scale(0.97); }
+/* A set's variants, named by their values just above each one; click a name to select it. */
+.bd-var-tag { position: absolute; height: 14px; padding: 0; border: 0; background: none; color: var(--comp-fg); opacity: 0.72; font: 500 10px/14px var(--sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; pointer-events: auto; cursor: default; transition: opacity 0.12s; }
+.bd-var-tag:hover, .bd-var-tag.on { opacity: 1; }
+/* The + on the side a set grows towards: adds a variant. */
+.bd-var-add { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 999px; background: var(--panel); color: var(--comp-fg); box-shadow: inset 0 0 0 1px var(--comp-line), 0 2px 8px rgb(0 0 0 / calc(0.3 * var(--shade))); pointer-events: auto; cursor: pointer; transition: background 0.12s, color 0.12s, box-shadow 0.12s; z-index: 3; }
+.bd-var-add:hover { background: var(--comp-strong); color: #fff; box-shadow: inset 0 0 0 1px var(--comp-strong), 0 2px 8px rgb(0 0 0 / calc(0.3 * var(--shade))); }
+.bd-var-add:active { transform: scale(0.94); }
 .bd-canvas.copying, .bd-canvas.copying * { cursor: copy !important; }
 .bd-ghost { position: absolute; background: rgba(76, 141, 255, 0.16); box-shadow: 0 0 0 1.5px var(--iris); pointer-events: none; }
 .bd-ghost.dup { background: rgba(76, 141, 255, 0.22); box-shadow: 0 0 0 1.5px var(--iris), 0 6px 18px -4px rgba(0, 0, 0, 0.24); }
@@ -1207,34 +1213,42 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 
 /* Components */
 
-.bd-compbox { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); }
-.bd-compbox .t { display: flex; align-items: center; gap: 7px; font-size: 12.5px; }
-.bd-compbox .t > svg { color: var(--comp-fg); flex: none; }
-.bd-compbox .t b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bd-compbox .t span { margin-left: auto; color: var(--text-3); font-size: 11.5px; flex: none; }
-.bd-compbox .hstack { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.bd-compbox .spacer { flex: 1; }
-.bd-var-list { display: flex; flex-direction: column; gap: 6px; }
-.bd-var-row { display: grid; grid-template-columns: minmax(64px, 84px) minmax(0, 1fr); align-items: center; gap: 6px; }
-.bd-var-row.edit { grid-template-columns: minmax(0, 1fr) auto; }
-.bd-var-lbl { font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bd-var-in { height: 24px; width: 100%; min-width: 0; padding: 0 7px; border: 0; border-radius: 6px; background: var(--panel-3); color: var(--text); font: 11.5px var(--sans); box-shadow: inset 0 0 0 1px var(--line); }
-.bd-var-in:focus { outline: none; box-shadow: inset 0 0 0 1px var(--comp); }
-.bd-var-prop { display: flex; flex-direction: column; gap: 5px; padding: 6px 7px; border-radius: 7px; background: rgb(var(--ink) / 0.03); box-shadow: inset 0 0 0 1px var(--line); }
-.bd-var-subhead { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; font-weight: 600; color: var(--text-3); padding: 0 2px; margin-bottom: -3px; }
-.bd-var-prop-head { display: flex; align-items: center; gap: 4px; }
-.bd-app .bd-var-prop-head input,
-.bd-var-prop-head input { flex: 1; min-width: 0; height: 22px; padding: 0 5px; border: 0; border-radius: 5px; background: transparent; box-shadow: none; color: var(--text); font: 600 11px var(--sans); }
-.bd-app .bd-var-prop-head input:hover,
-.bd-var-prop-head input:hover { background: rgb(var(--ink) / 0.04); }
-.bd-app .bd-var-prop-head input:focus,
-.bd-var-prop-head input:focus { outline: none; background: var(--panel-3); box-shadow: inset 0 0 0 1px var(--comp); }
-.bd-var-vals { display: flex; flex-wrap: wrap; gap: 4px; }
-.bd-var-chip { display: inline-flex; align-items: center; height: 19px; padding: 0 6px; border-radius: 4px; background: var(--comp-soft); color: var(--comp-fg); font: 500 10.5px/1 var(--sans); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bd-var-warn { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-radius: 6px; background: rgba(255, 181, 71, 0.14); color: var(--amber); font: 500 11px/1.3 var(--sans); }
-.bd-row.comp > .ico { color: var(--comp-fg); }
-.bd-row.comp > .nm { color: var(--comp-fg); }
-.bd-asset.row .bd-var-badge { margin-left: auto; padding: 1px 6px; border-radius: 999px; background: var(--comp-soft); color: var(--comp-fg); font: 500 10px/15px var(--sans); flex: none; }
+/* Components in the inspector: the panel's own sections and 24px fields; the component colour only on icons. */
+.section-head h3:has(> .bd-comp-title) { display: flex; min-width: 0; }
+.bd-comp-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.bd-comp-title > svg { flex: none; color: var(--comp-fg); }
+.bd-comp-title > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-comp-meta { font: 400 11px/16px var(--sans); color: var(--text-3); white-space: nowrap; padding-right: 2px; }
+.bd-comp { display: flex; flex-direction: column; gap: 8px; }
+.bd-comp-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: center; gap: 8px; min-height: 24px; }
+.bd-comp-row .lbl { font: 400 11px/16px var(--sans); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-comp-switch { display: flex; align-items: center; height: 24px; }
+.bd-comp-acts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.bd-app .bd-right .bd-comp .btn.sm { min-width: 0; height: 24px; padding: 0 8px; gap: 5px; border-radius: var(--r); background: var(--fill); box-shadow: none; color: var(--text); font: 500 11px/16px var(--sans); letter-spacing: inherit; }
+.bd-app .bd-right .bd-comp .btn.sm:hover { background: var(--fill-hi); }
+.bd-app .bd-right .bd-comp .btn.sm svg { flex: none; width: 12px; height: 12px; color: var(--text-2); }
+.bd-comp .btn.wide { width: 100%; }
+.bd-comp-link { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; height: 16px; padding: 0; border: 0; background: none; color: var(--text-2); font: 400 11px/16px var(--sans); white-space: nowrap; cursor: pointer; }
+.bd-comp-link:hover { color: var(--text); }
+.bd-comp-links { display: flex; align-items: center; gap: 16px; }
+.bd-comp-link svg { flex: none; width: 12px; height: 12px; color: var(--comp-fg); }
+.section-head .bd-comp-link { height: 24px; max-width: 120px; padding: 0 6px; border-radius: var(--r); overflow: hidden; text-overflow: ellipsis; }
+.section-head .bd-comp-link:hover { background: var(--fill); }
+.bd-comp-changed { margin: 0; font: 400 11px/16px var(--sans); color: var(--text-3); }
+.bd-comp-warn { display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px; border-radius: var(--r); background: rgb(255 181 71 / 0.12); color: var(--amber); font: 400 11px/16px var(--sans); }
+.bd-comp-warn svg { flex: none; margin-top: 2px; }
+/* A set's properties: the name (rename it in place), the values its variants take, and − on hover. */
+.bd-comp-props { display: flex; flex-direction: column; margin-left: -6px; }
+.bd-comp-prop { display: grid; grid-template-columns: 76px minmax(0, 1fr) 24px; align-items: center; gap: 4px; height: 28px; border-radius: var(--r); }
+.bd-comp-prop .vals { font: 400 11px/16px var(--sans); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-comp-prop .rm { opacity: 0; transition: opacity 0.12s; }
+.bd-comp-prop:hover .rm, .bd-comp-prop .rm:focus-visible { opacity: 1; }
+.bd-app .bd-right .bd-comp-name { width: 100%; min-width: 0; height: 24px; padding: 0 6px; border: 0; border-radius: var(--r); background: transparent; box-shadow: none; color: var(--text); font: 500 11px/16px var(--sans); text-overflow: ellipsis; }
+.bd-app .bd-right .bd-comp-name:hover { box-shadow: inset 0 0 0 1px var(--line-2); }
+.bd-app .bd-right .bd-comp-name:focus { outline: none; background: var(--fill); box-shadow: inset 0 0 0 1px var(--focus); }
+.bd-app .bd-right .bd-comp-val { padding: 0 8px; color: var(--text); font: 400 11px/16px var(--sans); }
+.bd-row.comp > .ico, .bd-app .bd-row.comp > .ico { color: var(--comp-fg); }
+.bd-asset.row .bd-var-count { margin-left: auto; flex: none; color: var(--text-3); font: 400 11px/16px var(--sans); }
 .bd-asset.row.comp > svg { color: var(--comp-fg); }
 
 .bd-group { position: absolute; outline: 1px dashed var(--iris); }
@@ -2827,8 +2841,6 @@ input:focus-visible, textarea:focus-visible { outline: none; }
 .bd-app .bd-track-raw { border-radius: var(--r); background: var(--fill); box-shadow: none; }
 .bd-app .bd-selcolor .n { font: 11px/16px var(--sans); }
 .bd-app .bd-right .cb-token { font-size: 10.5px; }
-.bd-app .bd-compbox { padding: 8px 10px; border-radius: 8px; background: var(--fill); box-shadow: none; }
-.bd-app .bd-compbox .t, .bd-app .bd-compbox .t span { font-size: 11px; }
 .bd-app .bd-presets button { height: 24px; padding: 0 8px; border-radius: var(--r); font-size: 11px; }
 .bd-app .bd-presets .dim { font: 11px/16px var(--sans); }
 /* A select's second word (a weight's number) shows in its menu, not in the field. */

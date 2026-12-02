@@ -194,7 +194,16 @@ export function AssetsPanel() {
   const sets = Object.values(b.board.nodes).filter((n) => n.isComponentSet && variantsOf(b.board, n.id).length > 0);
   const mains = Object.values(b.board.nodes).filter((n) => n.isComponent && !(n.parent && b.board.nodes[n.parent]?.isComponentSet));
   const compCount = sets.length + mains.length;
+  // The board's own components come first: on a design system board they're what Assets is for.
   return html`<div class="bd-assets">
+    ${compCount > 0 &&
+    html`<${Section} title="Components" count=${compCount} collapsible id="bd-a-comps">
+      ${sets.map((m) => {
+        const vc = variantsOf(b.board, m.id).length;
+        return html`<${Tile} key=${m.id} a=${{ kind: "component", id: m.id }} title="Click to place a copy, or drag it onto the canvas" class="row comp"><${Icon} n="componentSet" s=${14} /><span class="nm">${m.name}</span><span class="bd-var-count">${vc} variant${vc === 1 ? "" : "s"}</span><//>`;
+      })}
+      ${mains.map((m) => html`<${Tile} key=${m.id} a=${{ kind: "component", id: m.id }} title="Click to place a copy, or drag it onto the canvas" class="row comp"><${Icon} n="component" s=${14} /><span class="nm">${m.name}</span><//>`)}
+    <//>`}
     <${Section} title="AI image" collapsible id="bd-a-ai">
       <p class="bd-note">Generate or edit images with GPT Image and Gemini Nano Banana.</p>
       <button class="btn sm block" onClick=${() => openGenerateImage({ board: b.id })}><${Icon} n="wand" s=${13} />Generate image…</button>
@@ -203,14 +212,6 @@ export function AssetsPanel() {
       <p class="bd-note">Bring a page in as layers to change: its layout, words, pictures and fonts.</p>
       <button class="btn sm block" onClick=${() => openImportWebsite({ board: b.id })}><${Icon} n="globe" s=${13} />Import a website…</button>
     <//>
-    ${compCount > 0 &&
-    html`<${Section} title="Components" count=${compCount} collapsible id="bd-a-comps">
-      ${sets.map((m) => {
-        const vc = variantsOf(b.board, m.id).length;
-        return html`<${Tile} key=${m.id} a=${{ kind: "component", id: m.id }} title="Click to place a copy, or drag it onto the canvas" class="row comp"><${Icon} n="componentSet" s=${14} /><span class="nm">${m.name}</span><span class="bd-var-badge">${vc}</span><//>`;
-      })}
-      ${mains.map((m) => html`<${Tile} key=${m.id} a=${{ kind: "component", id: m.id }} title="Click to place a copy, or drag it onto the canvas" class="row comp"><${Icon} n="component" s=${14} /><span class="nm">${m.name}</span><//>`)}
-    <//>`}
     <${Section} title="Shapes" collapsible id="bd-a-shapes">
       <div class="bd-tints">${TINTS.map((c) => html`<button class=${c === tint ? "on" : ""} style=${{ background: c }} title=${c} onClick=${() => pick(c)}></button>`)}</div>
       <div class="bd-asset-grid shapes">${BOARD_SHAPES.map((k) => html`<${ShapeTile} k=${k} tint=${tint} />`)}</div>

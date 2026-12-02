@@ -3,7 +3,7 @@
 import { Component } from "preact";
 import { Presence, PresenceBar, agentArtboards, colourOf } from "./board-presence.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { addVariantOps, ancestors, applyOps, cleanAttrs, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, instanceRootOf, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
+import { addVariantOps, ancestors, applyOps, cleanAttrs, parseVariantName, variantsOf, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, instanceRootOf, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
 import { loadMaskFonts, maskActive, maskCss, maskOf, maskRuns, onMaskFonts, styleText } from "./board-core.js";
 import { mapSvgImages, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
 import { CANVAS_ONLY } from "./board-state.js";
@@ -2843,6 +2843,36 @@ function hugOrFitHandle(e, id, h) {
   }
 }
 
+/**
+ * A component set's own marks on the canvas, while it (or one of its variants) is selected or under
+ * the pointer: each variant's values just above it, where the set's padding leaves room, so the
+ * variants can be told apart without the layers; and a + on the side the set grows towards, to add
+ * one (after the selected variant, or at the end).
+ */
+function variantChrome(b, one, { busy, locked }) {
+  const n = one && node(one);
+  const hoverSet = !one && b.hover && node(b.hover)?.isComponentSet ? b.hover : null;
+  const setId = n?.isComponentSet ? one : n?.isComponent && n.parent && node(n.parent)?.isComponentSet ? n.parent : hoverSet;
+  if (!setId) return null;
+  const sr = screenBox(setId);
+  if (!sr) return null;
+  const boxes = variantsOf(B.board, setId).map((v) => [v, screenBox(v.id)]).filter(([, r]) => r);
+  const tags = boxes.map(([v, r]) => {
+    // Room above: up to the set's edge, or the variant above this one.
+    const above = boxes.reduce((y, [w, q]) => (w !== v && q.y + q.height <= r.y + 1 && q.x < r.x + r.width && q.x + q.width > r.x ? Math.max(y, q.y + q.height) : y), sr.y);
+    if (r.y - above < 15 || r.width < 24) return null;
+    const values = Object.values(parseVariantName(v.name));
+    return html`<button type="button" key=${"vt" + v.id} class="bd-var-tag ${b.sel.includes(v.id) ? "on" : ""}" style=${{ left: r.x + "px", top: r.y - 15 + "px", maxWidth: r.width + "px" }}
+      title=${v.name} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), select(v.id))}>${values.length ? values.join(" · ") : v.name}</button>`;
+  });
+  const canAdd = setId !== hoverSet && !busy && !locked && !b.versionPreview;
+  const column = /column/.test(node(setId).style?.flexDirection ?? "");
+  // Beside a row of variants; under a column, below the size label when the set itself is selected.
+  const at = column ? { left: sr.x + sr.width / 2 + "px", top: sr.y + sr.height + (one === setId ? 44 : 18) + "px" } : { left: sr.x + sr.width + 18 + "px", top: sr.y + sr.height / 2 + "px" };
+  return html`${tags}${canAdd && html`<button type="button" class="bd-var-add" style=${at} title=${n?.isComponentSet ? "Add a variant" : "Add a variant after this one"} aria-label="Add a variant"
+    onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), addVariant(one))}><${Icon} n="plus" s=${12} w=${2} /></button>`}`;
+}
+
 function Overlay() {
   // It follows everything: the view, the pointer, the selection.
   const b = useBoard();
@@ -2935,7 +2965,7 @@ function Overlay() {
     ${!b.vecEdit && !b.versionPreview && boxObb && !locked && !b.editing && picking() && !busy &&
     HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} ${oneIsComp ? "comp" : ""} h-${h}" data-handle=${h} onDblClick=${(e) => hugOrFitHandle(e, one, h)} style=${handleStyle(boxObb, h)}></div>`)}
     ${!b.vecEdit && box && !b.editing && (!busy || busy === "resize" || busy === "scale") && html`<div class="bd-size ${oneIsComp ? "comp" : ""}" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 8 + "px" }}>${sizeLabel(one, boxObb)}${busy === "scale" && b.scaling ? ` · ${Math.round(b.scaling * 100)}%` : ""}</div>`}
-    ${!b.vecEdit && !b.versionPreview && box && !locked && !b.editing && !busy && node(one)?.isComponentSet && html`<button type="button" class="bd-add-var" style=${{ left: box.x + box.width / 2 + "px", top: box.y + box.height + 32 + "px" }} title="Add a new variant to this component set" onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), addVariant(one))}><${Icon} n="plus" s=${11} />Add variant</button>`}
+    ${!b.vecEdit && !b.versionPreview && !b.editing && variantChrome(b, one, { busy, locked })}
     ${!b.vecEdit && group && html`<div class="bd-group" style=${{ left: group.x + "px", top: group.y + "px", width: group.width + "px", height: group.height + "px" }}></div>
       ${!b.versionPreview && picking() && (!busy || busy === "smart") && html`<${SmartHandles} ids=${movable} active=${b.smart} />`}
       ${!b.versionPreview && picking() && !busy && HANDLES.map((h) => html`<div key=${h} class="bd-handle ${isCorner(h) ? "corner" : "edge"} h-${h}" data-handle=${h} data-group="1" style=${handleStyle(group, h)}></div>`)}

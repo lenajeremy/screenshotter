@@ -5,7 +5,7 @@ import { looksLikeUrl, openImportWebsite } from "./web-import.js";
 import { openGenerateImage } from "./image-gen.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, combineAsVariantsOps, componentOps, componentSetOf, copyTree, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, uncomponentOps, uncomponentSetOps } from "./board-core.js";
-import { maskGroupOps, maskOps, maskRuns } from "./board-core.js";
+import { maskGroupOps, maskOps, maskRuns, parseVariantName } from "./board-core.js";
 import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, undo, useBoard, useBoardPick } from "./board-state.js";
 import { BoardCanvas, canvasEl, elOf, finishText, fit, placeNew, placeOf, shiftSteps, toWorld, worldBox, zoomBy, zoomTo } from "./board-canvas.js";
 import { Inspector } from "./board-inspector.js";
@@ -839,7 +839,9 @@ function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, ca
     }
     bset({ open: o });
   };
-  const name = n.type === "text" && /^Text$|^Text \d+$/.test(n.name) ? plainText(n.text).slice(0, 40) || n.name : n.name;
+  // A variant shows its values ("Primary · Medium"): the property names are the set's, said once in the inspector.
+  const values = n.isComponent && n.parent && B.board.nodes[n.parent]?.isComponentSet ? Object.values(parseVariantName(n.name)) : [];
+  const name = values.length ? values.join(" · ") : n.type === "text" && /^Text$|^Text \d+$/.test(n.name) ? plainText(n.text).slice(0, 40) || n.name : n.name;
   const isComp = Boolean(n.isComponentSet || n.isComponent || n.instanceOf);
   // Each level steps in by the chevron and its gap, so a layer's chevron sits under its parent's icon.
   return html`<div class="bd-row ${on ? "on" : ""} ${under ? "under" : ""} ${cap ? `cap-${cap}` : ""} ${hovered ? "hover" : ""} ${dropSettled ? "drop-settled" : ""} ${n.hidden ? "hidden" : ""} ${!n.parent ? "root" : ""} ${isComp ? "comp" : ""} ${n.hidden || n.locked ? "kept" : ""}" data-lid=${id} style=${{ "--d": depth }}
@@ -855,7 +857,7 @@ function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, ca
     <span class="ico"><${Icon} n=${layerIcon(n)} s=${14} /></span>
     ${renaming
       ? html`<${NameInput} value=${n.name} onDone=${(v) => (bset({ renaming: null }), v && v !== n.name && commit([{ op: "set", id, name: v }], { label: "Rename" }))} />`
-      : html`<span class="nm">${name}</span>`}
+      : html`<span class="nm" title=${values.length ? n.name : undefined}>${name}</span>`}
     <span class="acts">
       <button class="icon-btn sm ${n.locked ? "keep" : ""}" title=${n.locked ? "Unlock (⇧⌘L)" : "Lock (⇧⌘L)"} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), commit([{ op: "set", id, locked: n.locked ? null : true }], { label: n.locked ? "Unlock" : "Lock" }))}><${Icon} n=${n.locked ? "lock" : "unlock"} s=${12} /></button>
       <button class="icon-btn sm ${n.hidden ? "keep" : ""}" title=${n.hidden ? "Show (⇧⌘H)" : "Hide (⇧⌘H)"} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), commit([{ op: "set", id, hidden: n.hidden ? null : true }], { label: n.hidden ? "Show" : "Hide" }))}><${Icon} n=${n.hidden ? "eyeOff" : "eye"} s=${12} /></button>
