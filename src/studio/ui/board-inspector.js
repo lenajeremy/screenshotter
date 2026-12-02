@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { attrText, camel, cleanAttrs, freeSpot, inFlow, instanceRootOf, instancesOf, isFlex, newId, pageOf, parseHtml, parseStyle, pxValue, renameTokenOps, round, serializeSvg, sizeWord, styleText, subtree, vectorName, videoSettings } from "./board-core.js";
 import { B, CANVAS_ONLY, bset, commit as commitOps, currentPage, node, select, useBoard } from "./board-state.js";
-import { fit, localSize, markExplicitAbsolute, placeOf, scalePlan, shiftSteps, toggleVideo, useVideo, vectorSpace, vectorStep, worldBox } from "./board-canvas.js";
+import { elOf, fit, localSize, markExplicitAbsolute, placeOf, scalePlan, shiftSteps, srcUrl, toggleVideo, useVideo, vectorSpace, vectorStep, worldBox } from "./board-canvas.js";
 import { alignSelection, canAlign, detachCopy, distributeSelection, flattenVector, flipSelection, formatTransform, goToComponent, layerIcon, placeCopy, resetCopy, rotateBy90, selectCopies, setFlex, splitVector, stopComponent, transformOf } from "./board.js";
 import { maskSelection, removeMask, setMaskType, useAsMask } from "./board.js";
 import { maskOf, maskedBy } from "./board-core.js";
@@ -173,9 +173,9 @@ export function Inspector() {
       ${!many && n.shape && html`<${ShapeSection} />`}
       ${!many && n.type === "svg" && !n.shape && html`<${VectorSection} />`}
       <${LookSection} />
-      ${!allText && n.type !== "image" && n.type !== "video" && n.type !== "svg" && html`<${FillSection} key=${many ? "many" : n.id} />`}
-      ${n.type !== "svg" && html`<${LineSection} kind="border" />`}
-      ${n.type !== "svg" && html`<${ShadowSection} />`}
+      ${list.every((id) => !["text", "image", "video", "svg"].includes(node(id).type)) && html`<${FillSection} key=${many ? "many" : n.id} />`}
+      ${!list.some((id) => node(id).type === "svg") && html`<${LineSection} kind="border" />`}
+      ${!list.some((id) => node(id).type === "svg") && (list.every((id) => node(id).type === "text") || list.every((id) => node(id).type !== "text")) && html`<${ShadowSection} />`}
       <${EffectsSection} list=${list} Color=${BoardColor} commit=${commit} />
       <${FiltersSection} />
       <${MaskSection} />
@@ -250,13 +250,17 @@ function PartSection() {
     const to = { ...sp.from, [k === "w" ? "width" : "height"]: Math.max(0.1, v) * B.view.z };
     commit([vectorStep(n, sp, to)], { key: `vsize:${k}:${id}`, label: "Resize" });
   };
+  const finiteNum = (v, fb = undefined) => {
+    const x = parseFloat(v);
+    return Number.isFinite(x) ? x : fb;
+  };
   const stroke = shared((m) => attrOf(m, "stroke") ?? "");
   const hasStroke = stroke && stroke !== "none";
   const width = shared((m) => attrOf(m, "stroke-width") ?? "1");
   const dash = shared((m) => attrOf(m, "stroke-dasharray") ?? "");
   const cap = shared((m) => attrOf(m, "stroke-linecap") ?? "butt");
   const join = shared((m) => attrOf(m, "stroke-linejoin") ?? "miter");
-  const opacity = shared((m) => Number(attrOf(m, "opacity") ?? 1));
+  const opacity = shared((m) => finiteNum(attrOf(m, "opacity"), 1));
   return html`<${Section} title="Layout">
       ${canAlign() && html`<${AlignRow} many=${list.length > 2} />`}
       ${one && at && html`<div class="grid2">
@@ -265,14 +269,14 @@ function PartSection() {
         <${Num} label="W" value=${at.w} digits=${1} min=${0} onChange=${(v) => setBox("w", v)} />
         <${Num} label="H" value=${at.h} digits=${1} min=${0} onChange=${(v) => setBox("h", v)} />
       </div>`}
-      ${n.tag === "rect" && one && html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" value=${Number(n.attrs?.rx ?? 0)} min=${0} onChange=${(v) => setAttrs({ rx: v ? String(v) : null, ry: null }, "rx")} />`}
+      ${n.tag === "rect" && one && html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" value=${finiteNum(n.attrs?.rx, 0)} min=${0} onChange=${(v) => setAttrs({ rx: v ? String(v) : null, ry: null }, "rx")} />`}
       ${one && isVectorEditable(id) && html`<button class="btn sm bd-vec-enter" title="Edit path vertices and curves (Enter)" onClick=${() => enterVectorEdit(id)}><${Icon} n="penNib" s=${13} />Edit path</button>`}
     <//>
     <${Section} title="Paint">
       ${n.tag !== "line" && n.tag !== "polyline" && html`<${Paint} label="Fill" prop="fill" />`}
       <${Paint} label="Stroke" prop="stroke" />
       ${hasStroke && html`<div class="grid2">
-        <${Num} label="W" title="Stroke width" value=${width === "mixed" ? undefined : parseFloat(width)} placeholder="—" min=${0} digits=${2} step=${0.5} onChange=${(v) => setAttrs({ "stroke-width": v === undefined ? null : String(v) }, "sw")} />
+        <${Num} label="W" title="Stroke width" value=${width === "mixed" ? undefined : finiteNum(width, 1)} placeholder="—" min=${0} digits=${2} step=${0.5} onChange=${(v) => setAttrs({ "stroke-width": v === undefined ? null : String(v) }, "sw")} />
         <${Dropdown} value=${dash === "mixed" ? null : DASHES.some((d) => d.value === dash) ? dash : ""} placeholder="Mixed" options=${DASHES} onChange=${(v) => setAttrs({ "stroke-dasharray": v || null })} />
       </div>
       <div class="row"><label>Cap</label><${Seg} value=${cap === "mixed" ? null : cap} options=${[{ value: "butt", label: "Flat" }, { value: "round", label: "Round" }, { value: "square", label: "Square" }]} onChange=${(v) => setAttrs({ "stroke-linecap": v === "butt" ? null : v })} /></div>
@@ -305,7 +309,8 @@ function VectorEditInspector() {
   const cap = attrOf(n, "stroke-linecap") ?? "butt";
   const join = attrOf(n, "stroke-linejoin") ?? "miter";
   const fillRule = attrOf(n, "fill-rule") ?? "nonzero";
-  const opacity = Number(attrOf(n, "opacity") ?? 1);
+  const rawOp = parseFloat(attrOf(n, "opacity") ?? "1");
+  const opacity = Number.isFinite(rawOp) ? rawOp : 1;
   const closed = hasClosedLoop(net);
   const list = [ve.id];
 
@@ -485,10 +490,11 @@ function sizeStyle(id, axis, mode, value) {
   if (mode === "fixed") Object.assign(style, unfill, { [axis]: `${Math.max(0, Math.round(value ?? box[axis]))}px` });
   else if (mode === "fit") Object.assign(style, unfill, { [axis]: "fit-content" });
   else if (mode === "fill") {
+    const replaced = n.type === "image" || n.type === "video";
     if (main) Object.assign(style, { flexGrow: "1", flexBasis: "0px", [axis]: null });
-    else if (flexP) Object.assign(style, { alignSelf: "stretch", [axis]: null });
-    // In a grid: no size of its own, stretched across its cells.
-    else if (p && isGrid(p) && !isAbsolute(n)) Object.assign(style, { [axis]: null, [axis === "width" ? "justifySelf" : "alignSelf"]: stretched(p.style[axis === "width" ? "justifyItems" : "alignItems"]) ? null : "stretch" });
+    else if (flexP) Object.assign(style, { alignSelf: "stretch", [axis]: replaced ? "100%" : null });
+    // In a grid: no size of its own, stretched across its cells (replaced elements need 100% to stretch past intrinsic size).
+    else if (p && isGrid(p) && !isAbsolute(n)) Object.assign(style, { [axis]: replaced ? "100%" : null, [axis === "width" ? "justifySelf" : "alignSelf"]: stretched(p.style[axis === "width" ? "justifyItems" : "alignItems"]) ? null : "stretch" });
     else style[axis] = "100%";
   } else {
     const pb = p ? localSize(p.id) ?? worldBox(p.id) : null;
@@ -869,6 +875,10 @@ function ChildSection() {
     if (on) {
       if (!p) return commit([{ op: "set", id, style: { position: "absolute" } }], { label: "Absolute position" });
       const pb = worldBox(n.parent) ?? { x: 0, y: 0 };
+      const pel = elOf(n.parent);
+      const pcs = pel ? getComputedStyle(pel) : null;
+      const bl = pcs ? parseFloat(pcs.borderLeftWidth) || 0 : 0;
+      const bt = pcs ? parseFloat(pcs.borderTopWidth) || 0 : 0;
       const me = worldBox(id) ?? { ...pb, width: 100 };
       const sz = localSize(id);
       const at = placeOf(id);
@@ -879,8 +889,8 @@ function ChildSection() {
             id,
             style: {
               position: "absolute",
-              left: `${Math.round(inLayout ? me.x - pb.x : at.left)}px`,
-              top: `${Math.round(inLayout ? me.y - pb.y : at.top)}px`,
+              left: `${Math.round(inLayout ? me.x - pb.x - bl : at.left)}px`,
+              top: `${Math.round(inLayout ? me.y - pb.y - bt : at.top)}px`,
               width: n.style.width ?? `${Math.round(sz?.width ?? me.width)}px`,
             },
           },
@@ -890,7 +900,7 @@ function ChildSection() {
       );
     }
     if (!p) return commit([{ op: "set", id, style: { position: null } }], { label: "In the flow" });
-    if (inLayout) return commit([{ op: "set", id, style: { position: null, left: null, top: null, right: null, bottom: null } }], { label: "In the flow" });
+    if (inLayout) return commit([{ op: "set", id, style: { position: null, left: null, top: null, right: null, bottom: null, inset: null } }], { label: "In the flow" });
     return commit([{ op: "set", id, style: { position: null } }], { label: "In the flow" });
   };
   const tip = !p
@@ -1086,7 +1096,7 @@ function MaskSection() {
 // background-color; any above it are a one-colour gradient), a linear, radial or conic gradient, or
 // a picture. Anything the panel can't take apart stays as CSS.
 
-const COLOR = /^(#|rgb|hsl|oklch|oklab|lab\(|lch\(|color\(|var\(|transparent$|currentcolor$|[a-z]+$)/i;
+const COLOR = /^(#|rgb|hsl|oklch|oklab|lab\(|lch\(|color\(|color-mix\(|var\(|transparent$|currentcolor$|[a-z]+$)/i;
 
 /** A list split at its top-level commas (not the ones inside brackets). */
 function splitTop(v) {
@@ -1115,12 +1125,13 @@ function parseStops(parts) {
 }
 
 function parseFill(css) {
-  const t = css.trim();
+  const t = String(css ?? "").trim();
   const url = /^url\((.*)\)$/i.exec(t);
   if (url) return { kind: "image", url: url[1].replace(/^["']|["']$/g, "") };
   const g = /^(linear|radial|conic)-gradient\((.*)\)$/is.exec(t);
   if (!g) return COLOR.test(t) ? { kind: "solid", color: t } : { kind: "css", css: t };
   const args = splitTop(g[2]);
+  if (!args.length) return { kind: "css", css: t };
   const kind = g[1].toLowerCase();
   let cfg = args[0].replace(/\bin\s+[a-z-]+(\s+(shorter|longer|increasing|decreasing)\s+hue)?/i, "").trim();
   const isCfg = (a) => /^(to\s|from\s|at\s|circle|ellipse|closest|farthest|-?[\d.]+(deg|turn|rad|grad)\b)/i.test(a) || a === "";
@@ -1139,7 +1150,8 @@ function parseFill(css) {
     // A gradient the panel can't show (a size, a named position) stays as CSS.
     if (/closest|farthest|\d+px/i.test(cfg) || (/\bat\b/i.test(cfg) && !at)) return { kind: "css", css: t };
   } else if (kind === "conic") out.angle = 0;
-  out.stops = parseStops(rest);
+  out.stops = parseStops(rest).filter((x) => x.color);
+  if (out.stops.length < 2) return { kind: "css", css: t };
   // A one-colour gradient is a solid fill drawn above others.
   if (kind === "linear" && out.stops.length === 2 && out.stops[0].color === out.stops[1].color && out.stops.every((x) => x.pos === undefined)) return { kind: "solid", color: out.stops[0].color };
   return out;
@@ -1160,11 +1172,11 @@ function fillsOf(style) {
   const fills = [];
   let layers = splitTop(style.backgroundImage ?? "");
   let color = style.backgroundColor;
-  if (style.background && !style.backgroundImage && !style.backgroundColor) {
+  if (style.background && !style.backgroundImage) {
     const parts = splitTop(style.background);
     const last = parts[parts.length - 1];
     if (last && COLOR.test(last.trim()) && !/gradient|url\(/i.test(last)) {
-      color = last.trim();
+      if (!color) color = last.trim();
       parts.pop();
     }
     layers = parts;
@@ -1176,9 +1188,9 @@ function fillsOf(style) {
   const repeats = splitTop(style.backgroundRepeat ?? "");
   fills.forEach((f, i) => {
     if (f.kind !== "image") return;
-    f.size = sizes[i] || "cover";
-    f.pos = positions[i] || "center";
-    f.repeat = repeats[i] || (f.size === "auto" ? "repeat" : "no-repeat");
+    f.size = (sizes.length ? sizes[i % sizes.length] : "") || "cover";
+    f.pos = (positions.length ? positions[i % positions.length] : "") || "center";
+    f.repeat = (repeats.length ? repeats[i % repeats.length] : "") || (f.size === "auto" ? "repeat" : "no-repeat");
   });
   return fills;
 }
@@ -1266,7 +1278,7 @@ function FillSection() {
     ${fills.map((f, i) => {
       const set = (patch, key) => put(fills.map((x, j) => (j === i ? { ...x, ...patch } : x)), key && `fill${i}:${key}`);
       // Swatches are drawn through the board's tokens, as the canvas draws the fill.
-      const swatch = f.kind === "image" ? (f.url ? `url("${f.url.startsWith("/") ? fileUrl(f.url) : f.url}") center / cover` : "") : f.kind === "solid" ? solidSwatch(paint(f.color)) : f.stops ? fillCss({ ...f, stops: f.stops.map((x) => ({ ...x, color: paint(x.color) })) }, true) : resolveVars(fillCss(f, true), B.board.tokens);
+      const swatch = f.kind === "image" ? (f.url ? `url("${srcUrl(f.url)}") center / cover` : "") : f.kind === "solid" ? solidSwatch(paint(f.color)) : f.stops ? fillCss({ ...f, stops: f.stops.map((x) => ({ ...x, color: paint(x.color) })) }, true) : resolveVars(fillCss(f, true), B.board.tokens);
       return html`<${PopRow} key=${i} swatch=${swatch} label=${fillLabel(f)} sub=${fillSub(f)} removeTitle="Remove this fill" onRemove=${() => put(fills.filter((_, j) => j !== i))}>
         ${f.kind === "css"
           ? html`<textarea class="textarea bd-mono" rows="3" onKeyDown=${(e) => e.stopPropagation()} onChange=${(e) => set({ css: e.target.value.trim() })}>${f.css}</textarea>`
@@ -1281,9 +1293,10 @@ function FillSection() {
 
 function Gradient({ f, set }) {
   const stops = f.stops;
+  if (!stops?.length) return null;
   const [active, setActive] = useState(0);
   const at = (i) => stops[i].pos ?? Math.round((i / Math.max(1, stops.length - 1)) * 100);
-  const cur = Math.min(active, stops.length - 1);
+  const cur = Math.max(0, Math.min(active, stops.length - 1));
   const setStop = (i, patch, key) => set({ stops: stops.map((x, j) => (j === i ? { ...x, pos: at(j), ...patch } : x)) }, key && `s${i}${key}`);
   const bar = useRef();
   // The stops sit on a strip of the gradient: drag one along it, click the strip to add one.
@@ -1456,14 +1469,36 @@ function LineSection({ kind }) {
   <//>`;
 }
 
+/** Split a space-delimited CSS value while keeping balanced parentheses (e.g. color-mix(in srgb, var(--a) 50%, black)) intact. */
+function splitSpaceBalanced(s) {
+  const out = [];
+  let depth = 0, cur = "";
+  for (const ch of s ?? "") {
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    if (/\s/.test(ch) && depth === 0) {
+      if (cur) (out.push(cur), (cur = ""));
+    } else cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 function parseShadow(one) {
-  const t = one.trim();
-  const inset = /\binset\b/.test(t);
-  const bare = t.replace(/\binset\b/, "").trim();
-  const colorMatch = /(rgba?\([^)]*\)|hsla?\([^)]*\)|oklch\([^)]*\)|#[0-9a-f]{3,8}\b|var\([^)]*\)|\b[a-z]+\b(?![(\d]))/i.exec(bare);
-  const color = colorMatch?.[1] ?? "rgba(0,0,0,0.2)";
-  const nums = bare.replace(color, "").trim().split(/\s+/).filter(Boolean).map((x) => px(x) ?? 0);
-  return { x: nums[0] ?? 0, y: nums[1] ?? 0, blur: nums[2] ?? 0, spread: nums[3] ?? 0, color, inset };
+  const tokens = splitSpaceBalanced(one.trim());
+  let inset = false;
+  let color = null;
+  const nums = [];
+  for (const tok of tokens) {
+    if (/^inset$/i.test(tok)) {
+      inset = true;
+    } else if (/^-?(?:\d+\.?\d*|\.\d+)(?:px|rem|em)?$/i.test(tok)) {
+      nums.push(px(tok) ?? parseFloat(tok) ?? 0);
+    } else if (!color) {
+      color = tok;
+    }
+  }
+  return { x: nums[0] ?? 0, y: nums[1] ?? 0, blur: nums[2] ?? 0, spread: nums[3] ?? 0, color: color ?? "rgba(0,0,0,0.2)", inset };
 }
 const shadowsOf = (v) => (!v || v === "none" ? [] : splitTop(v).map(parseShadow));
 
@@ -1528,8 +1563,19 @@ function parseFilters(v) {
             out.push({ fn, ...parseDropShadowArgs(m[2]) });
           } else {
             const def = FILTERS.find((f) => f.id === fn && !f.shadow);
-            const num = parseFloat(m[2]);
-            out.push(def && !Number.isNaN(num) ? { fn: def.id, value: def.unit === "%" && !/%/.test(m[2]) && def.id !== "blur" ? num * 100 : num } : { fn: m[1], raw: cur.trim() });
+            const arg = m[2].trim();
+            const num = parseFloat(arg);
+            const angleUnit = /^(-?[\d.]+)(deg|rad|turn|grad)$/i.exec(arg);
+            if (def && def.id === "hue-rotate" && angleUnit) {
+              const mult = { deg: 1, turn: 360, rad: 57.2958, grad: 0.9 }[angleUnit[2].toLowerCase()];
+              out.push({ fn: def.id, value: round(Number(angleUnit[1]) * mult, 1) });
+            } else if (def && def.id === "blur" && /^[\d.]+(?:px|0)?$/i.test(arg) && !Number.isNaN(num)) {
+              out.push({ fn: def.id, value: num });
+            } else if (def && def.unit === "%" && /^[\d.]+%?$/.test(arg) && !Number.isNaN(num)) {
+              out.push({ fn: def.id, value: /%$/.test(arg) ? num : num * 100 });
+            } else {
+              out.push({ fn: m[1], raw: cur.trim() });
+            }
           }
         }
         cur = "";
@@ -1569,7 +1615,7 @@ function FiltersSection() {
       const sub = isShadow ? `${f.x}, ${f.y}, ${f.blur}` : def ? `${round(f.value, 1)}${def.unit === "deg" ? "°" : def.unit}` : "CSS";
       return html`<${PopRow} key=${i} swatch=${isShadow ? solidSwatch(paint(f.color)) : undefined} label=${label} sub=${sub} removeTitle="Remove this filter" onRemove=${() => put(all.filter((_, j) => j !== i))}>
         ${def
-          ? html`<${Seg} value=${f.on} options=${[{ value: "layer", label: "The layer" }, { value: "backdrop", label: "Behind it" }]} onChange=${(on) => set({ on })} />
+          ? html`<${Seg} value=${f.on} options=${[{ value: "layer", label: "The layer" }, { value: "backdrop", label: "Behind it" }]} onChange=${(on) => (on === "backdrop" && isShadow ? set({ on, fn: "blur", value: 4, x: undefined, y: undefined, blur: undefined, color: undefined }) : set({ on }))} />
             <${Dropdown} value=${f.fn} options=${FILTERS.filter((d) => !(f.on === "backdrop" && d.shadow)).map((d) => ({ value: d.id, label: d.label }))} onChange=${switchKind} />
             ${isShadow
               ? html`<div class="grid2">
@@ -1598,26 +1644,40 @@ function SelectionColors() {
     const key = isVar(c) ? c : c.toLowerCase();
     found.set(key, [...(found.get(key) ?? []), use]);
   };
-  const scan = (v, use) => {
-    for (const m of String(v ?? "").matchAll(COLOR_RE)) add(m[0], use);
+  const COLOR_STYLE_PROP = /color|background|border|outline|shadow|fill|stroke|filter|accent|caret|columnRule/i;
+  const isColorToken = (varExpr, styleProp) => {
+    const resolved = resolveVars(varExpr, B.board.tokens).trim();
+    if (resolved && resolved !== varExpr && (/^(#|rgb|hsl|oklch|oklab|lab\(|lch\(|color\(|color-mix\(|transparent$|currentcolor$)/i.test(resolved) || normalizeColor(resolved))) return true;
+    return Boolean(styleProp && COLOR_STYLE_PROP.test(styleProp));
+  };
+  const scan = (v, use, styleProp) => {
+    for (const m of String(v ?? "").matchAll(COLOR_RE)) {
+      if (isVar(m[0]) && !isColorToken(m[0], styleProp)) continue;
+      add(m[0], use);
+    }
   };
   for (const id of list)
     for (const x of subtree(B.board, id)) {
       const n = node(x);
-      for (const [k, v] of Object.entries(n.style)) scan(v, { id: x, k });
-      scan(n.text, { id: x, k: "text" });
-      for (const [k, v] of Object.entries(n.attrs ?? {})) scan(v, { id: x, k: `attrs.${k}` });
-      scan(n.defs, { id: x, k: "defs" });
+      for (const [k, v] of Object.entries(n.style)) scan(v, { id: x, k }, k);
+      // Only scan inline style="..." attributes inside rich text so plain words like "#abc123" aren't treated as colours.
+      if (n.text && n.text.includes("style=")) {
+        for (const sm of n.text.matchAll(/\bstyle\s*=\s*"([^"]*)"/gi)) scan(sm[1], { id: x, k: "text" }, "color");
+      }
+      for (const [k, v] of Object.entries(n.attrs ?? {})) scan(v, { id: x, k: `attrs.${k}` }, k);
+      scan(n.defs, { id: x, k: "defs" }, "fill");
       if (n.shape) for (const k of ["fill", "stroke", "labelColor"]) if (typeof n.shape[k] === "string" && HAS_COLOR.test(n.shape[k])) add(n.shape[k], { id: x, k: `shape.${k}` });
     }
   if (found.size < 2) return null;
   const replace = (from, to, key) => {
     const ops = new Map();
+    const esc = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(from.startsWith("#") ? `${esc}(?![0-9a-f])` : esc, isVar(from) ? "g" : "gi");
+    const swap = (v) => v.replace(re, to);
     for (const { id, k } of found.get(from)) {
       const n = node(id);
       const op = ops.get(id) ?? { op: "set", id };
-      const swap = (v) => v.replace(new RegExp(from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), isVar(from) ? "g" : "gi"), to);
-      if (k === "text") op.text = swap(op.text ?? n.text);
+      if (k === "text") op.text = (op.text ?? n.text).replace(/\bstyle\s*=\s*"([^"]*)"/gi, (_m, inner) => `style="${swap(inner)}"`);
       else if (k === "defs") op.defs = swap(op.defs ?? n.defs);
       else if (k.startsWith("attrs.")) (op.attrs ??= {})[k.slice(6)] = swap(op.attrs?.[k.slice(6)] ?? n.attrs[k.slice(6)]);
       else if (k.startsWith("shape.")) op.shape = { ...(op.shape ?? n.shape), [k.slice(6)]: to };
@@ -1795,7 +1855,7 @@ function TypeSection() {
       <datalist id="bd-fonts">${FONTS.map((f) => html`<option value=${f} />`)}</datalist>
     </div>
     <div class="grid2">
-      <${Dropdown} value=${weight === "mixed" ? null : weight || "400"} placeholder="Mixed" options=${WEIGHTS} onChange=${(v) => setStyle({ fontWeight: v === "400" ? null : v })} />
+      <${Dropdown} value=${weight === "mixed" ? null : weight === "bold" ? "700" : weight === "normal" ? "400" : weight || "400"} placeholder="Mixed" options=${WEIGHTS} onChange=${(v) => setStyle({ fontWeight: v === "400" ? null : v })} />
       <${Num} label="Size" value=${size === "mixed" ? undefined : size} placeholder=${size === "mixed" ? "—" : "16"} min=${1} onChange=${(v) => v && setStyle({ fontSize: `${v}px` }, "fs")} />
       <div class="bd-unit-field">
         <${Num} label="Line" title=${`Line height (${lh.unit === "unitless" ? "multiplier" : lh.unit})`} value=${lh.value} placeholder="auto" min=${0} step=${lh.unit === "unitless" ? 0.05 : 1} digits=${lh.unit === "unitless" ? 2 : 1}
@@ -2176,7 +2236,7 @@ function AdvancedSection() {
             active: show.textGrad,
             onAdd: () => (
               openBlock("textGrad"),
-              set({ backgroundImage: "linear-gradient(90deg, #4c8dff 0%, #d7ff3f 100%)", backgroundClip: "text", WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent" })
+              set({ backgroundImage: "linear-gradient(90deg, #4c8dff 0%, #d7ff3f 100%)", backgroundClip: "text", WebkitBackgroundClip: "text", webkitBackgroundClip: null, WebkitTextFillColor: "transparent", webkitTextFillColor: null })
             ),
           },
           { id: "textStroke", label: "Text stroke", hint: "outline", active: show.textStroke, onAdd: () => (openBlock("textStroke"), set(textStrokeToStyle({ width: 1, color: "#000000" }))) },
@@ -2214,7 +2274,7 @@ function AdvancedSection() {
   const gradFill = textGrad ? parseFill(s.backgroundImage) : null;
   const setGradFill = (patch, key) => {
     const next = { ...(gradFill?.stops ? gradFill : { kind: "linear", angle: 90, stops: [{ color: "#4c8dff", pos: 0 }, { color: "#d7ff3f", pos: 100 }] }), ...patch };
-    set({ backgroundImage: fillCss(next, true), backgroundClip: "text", WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent" }, key);
+    set({ backgroundImage: fillCss(next, true), backgroundClip: "text", WebkitBackgroundClip: "text", webkitBackgroundClip: null, WebkitTextFillColor: "transparent", webkitTextFillColor: null }, key);
   };
 
   const anyShown = Object.values(show).some(Boolean);
@@ -2407,9 +2467,9 @@ function AdvancedSection() {
 
       ${isText && show.textGrad &&
       html`<div class="bd-opt-block" data-opt-textgrad="1">
-        <div class="bd-opt-head"><span>Gradient text</span><button type="button" class="icon-btn sm" title="Remove gradient text" onClick=${() => (closeBlock("textGrad"), set({ backgroundImage: null, backgroundClip: null, WebkitBackgroundClip: null, WebkitTextFillColor: null }))}><${Icon} n="x" s=${11} /></button></div>
+        <div class="bd-opt-head"><span>Gradient text</span><button type="button" class="icon-btn sm" title="Remove gradient text" onClick=${() => (closeBlock("textGrad"), set({ backgroundImage: null, backgroundClip: null, WebkitBackgroundClip: null, webkitBackgroundClip: null, WebkitTextFillColor: null, webkitTextFillColor: null }))}><${Icon} n="x" s=${11} /></button></div>
         ${gradFill?.stops &&
-        html`<${PopRow} swatch=${fillCss({ ...gradFill, stops: gradFill.stops.map((x) => ({ ...x, color: paint(x.color) })) }, true)} label="Gradient fill" sub=${`${round(gradFill.angle ?? 90, 0)}°`} removeTitle="Remove gradient text" onRemove=${() => (closeBlock("textGrad"), set({ backgroundImage: null, backgroundClip: null, WebkitBackgroundClip: null, WebkitTextFillColor: null }))}>
+        html`<${PopRow} swatch=${fillCss({ ...gradFill, stops: gradFill.stops.map((x) => ({ ...x, color: paint(x.color) })) }, true)} label="Gradient fill" sub=${`${round(gradFill.angle ?? 90, 0)}°`} removeTitle="Remove gradient text" onRemove=${() => (closeBlock("textGrad"), set({ backgroundImage: null, backgroundClip: null, WebkitBackgroundClip: null, webkitBackgroundClip: null, WebkitTextFillColor: null, webkitTextFillColor: null }))}>
           <${Gradient} f=${gradFill} set=${setGradFill} />
         <//>`}
       </div>`}
@@ -2599,7 +2659,14 @@ function CssSection() {
       onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => e.stopPropagation()}
       onBlur=${() => {
         if (draft === null || draft === text) return setDraft(null);
-        const style = parseStyle(draft.replace(/\n/g, ";"));
+        // Only treat newlines outside parentheses as declaration separators so multi-line gradients/url() stay valid.
+        let depth = 0, norm = "";
+        for (const ch of draft) {
+          if (ch === "(") depth++;
+          else if (ch === ")") depth = Math.max(0, depth - 1);
+          norm += (ch === "\n" || ch === "\r") && depth === 0 ? ";" : ch === "\n" || ch === "\r" ? " " : ch;
+        }
+        const style = parseStyle(norm);
         setDraft(null);
         commit([{ op: "set", id, replaceStyle: style }], { label: "CSS" });
       }}></textarea>
@@ -3062,7 +3129,7 @@ function GridChildSection() {
   const id = list[0] ?? all[0];
   const n = node(id);
   const p = node(n.parent);
-  if (!list.length) return html`<${Section} title="In the grid"><${ChildSection} /><//>`;
+  if (!list.length) return null;
   const pg = gridOf(p.style);
   const geo = gridGeometry(p.id);
   const columns = Math.max(1, geo?.explicitCols || pg.columns.tracks.length || 1);
@@ -3111,7 +3178,6 @@ function GridChildSection() {
       <${CellPad} label="Where it sits in its cell" justify=${js} align=${as} onPick=${(j, a) => setStyle({ justifySelf: j, alignSelf: a }, null, list)} />
       <div class="bd-flex-side">
         <label class="bd-check" title="No size of its own: as big as its cells"><input type="checkbox" checked=${fills} onChange=${(e) => fill(e.target.checked)} />Fill the cell</label>
-        ${one && html`<${ChildSection} />`}
       </div>
     </div>
   <//>`;

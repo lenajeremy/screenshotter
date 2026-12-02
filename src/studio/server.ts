@@ -11,7 +11,7 @@ import { convertImage } from "../util/imageops.js";
 import { cacheDir, ensureDir, fileNameOf, outputRoot, slug, timestamp } from "../util/files.js";
 import { noteStudioFolder } from "../util/studio.js";
 import { fromFileRef, openExternal, portablePath, revealFile } from "../util/platform.js";
-import { boardFile, boardWalFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, flushBoardSnapshots, getBoard, getSyncMeta, isSyncedBoard, listBoards, summarizeBoard, validBoardId, workingNow } from "../board/store.js";
+import { boardFile, boardWalFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, flushBoardSnapshots, getBoard, getSyncMeta, isSyncedBoard, listBoards, summarizeBoard, validBoardId, workingNow, writeSyncedBoard } from "../board/store.js";
 import {
   CloudError,
   authToken,
@@ -30,6 +30,7 @@ import {
   downloadBoardAsset,
   downloadTeamAsset,
   editCloudCommentMessage,
+  ensureBoardTeamAssets,
   fetchBoardPeople,
   fetchCloudBoard,
   fetchCloudComments,
@@ -63,7 +64,7 @@ import {
   updateProfile,
   uploadBoardLod,
 } from "../cloud/client.js";
-import { bringBoardOnline, closeAllLiveRooms, closeLiveRoom, openCloudBoard, openTeamBoard, pushSyncedOps, sendLivePresence, subscribeLive, triggerOutboxDrain, type PeerPresence } from "../cloud/sync.js";
+import { bringBoardOnline, closeAllLiveRooms, closeLiveRoom, openCloudBoard, openTeamBoard, pushSyncedOps, reconnectOfflineRooms, releaseLiveRoomIfIdle, sendLivePresence, settleBoardSync, subscribeLive, triggerOutboxDrain, type PeerPresence } from "../cloud/sync.js";
 import { scheduleBoardThumb } from "../board/thumbs.js";
 import { cachedLodFile, ensureLodFile, lodStatus, warmLodBatch } from "../board/lod.js";
 import { drawLayers, maskFontsFor, previewDocument } from "../board/render.js";
@@ -76,7 +77,7 @@ import { attachStudioLiveWs, broadcastLocalBoardEvent, closeStudioLiveWs } from 
 import { deleteThread, getThread, listThreads, send as sendChat, stop as stopChat } from "../agent/chat.js";
 import { VIDEO_EXT, readVideo } from "../board/video.js";
 import { runBooleanOp } from "../board/boolean.js";
-import { deleteVersion, duplicateVersionAsBoard, getVersionSnapshot, listVersions, maybeAutoSnapshot, restoreVersion, saveVersion, updateVersion } from "../board/versions.js";
+import { createBoardFromSnapshot, deleteVersion, duplicateVersionAsBoard, getVersionSnapshot, listVersions, maybeAutoSnapshot, restoreVersion, saveVersion, updateVersion } from "../board/versions.js";
 import { maybeCloudAutoSnapshot, saveBoardVersion, versionsInCloud } from "../cloud/board-versions.js";
 import type { Op } from "../board/core.js";
 import { createWelcomeBoard } from "../board/welcome.js";
@@ -657,7 +658,11 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     return send(200, await getBoardCollaborators(id));
   }
   if (req.method === "GET" && url.pathname === "/api/cloud/images/models") return send(200, await getImageGenModels());
-  if (req.method === "GET" && url.pathname === "/api/cloud/signin/status") return send(200, deviceSignInStatus(url.searchParams.get("consume") === "1"));
+  if (req.method === "GET" && url.pathname === "/api/cloud/signin/status") {
+    const st = deviceSignInStatus(url.searchParams.get("consume") === "1");
+    if (st.status === "approved") reconnectOfflineRooms();
+    return send(200, st);
+  }
   if (req.method === "GET" && url.pathname === "/api/cloud/teams/boards") {
     const team = url.searchParams.get("team") ?? "";
     if (!team) throw new HttpError(400, "Missing team id");
@@ -922,7 +927,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
       return send(200, { items });
     }
     case "/api/board/ops": {
-      const b = await json<{ id: string; ops: Op[]; base?: number }>(req);
+      const b = await json<{ id: string; ops: Op[]; base?: number; client?: string }>(req);
       // The Studio sends steps with components' copies already worked out.
       // A copy placed meanwhile (by an agent) that they didn't know of is brought in line too.
       const changed = changeBoard(b.id, b.ops, "studio", b.base, { expand: false, reconcile: true });
@@ -931,6 +936,15 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         if (versionsInCloud(b.id)) void maybeCloudAutoSnapshot(b.id);
         else maybeAutoSnapshot(b.id);
         if (isSyncedBoard(b.id)) void pushSyncedOps(b.id, changed.applied).catch((e) => console.error("[cloud] push", e));
+        // Fan out local Studio edits immediately to any sibling browser tabs viewing the same board.
+        broadcastLocalBoardEvent(b.id, {
+          t: "studio_ops",
+          boardId: b.id,
+          rev: changed.board.rev,
+          ops: changed.applied,
+          updatedAt: changed.board.updatedAt,
+          ...(b.client ? { client: b.client } : {}),
+        });
       }
       return send(200, { rev: changed.board.rev, updatedAt: changed.board.updatedAt, stale: changed.stale || Boolean(changed.repaired) });
     }
@@ -983,8 +997,9 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     case "/api/board/versions/restore": {
       const a = z.object({ id: z.string().min(1), version: z.string().min(1) }).parse(await json(req));
       if (isSyncedBoard(a.id) && authToken()) {
+        await settleBoardSync(a.id, 3000).catch(() => false);
         const restored = await restoreCloudVersion(a.id, a.version);
-        await openCloudBoard(a.id);
+        await openCloudBoard(a.id, undefined, { discardPending: true });
         const list = await listCloudVersions(a.id);
         scheduleBoardThumb(a.id, 0);
         return send(200, { board: restored.board, rev: restored.rev, backup: true, versions: list.versions, cloud: true });
@@ -995,6 +1010,14 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/board/versions/duplicate": {
       const a = z.object({ id: z.string().min(1), version: z.string().min(1), name: z.string().max(160).optional() }).parse(await json(req));
+      if (isSyncedBoard(a.id) && authToken()) {
+        const snap = await getCloudVersion(a.id, a.version);
+        await ensureBoardTeamAssets(snap.board).catch(() => undefined);
+        const suffix = snap.entry?.label ? ` (${snap.entry.label})` : " (version copy)";
+        const created = createBoardFromSnapshot(snap.board, a.name, suffix);
+        scheduleBoardThumb(created.id, 0);
+        return send(200, { board: summarizeBoard(created), id: created.id });
+      }
       const created = duplicateVersionAsBoard(a.id, a.version, a.name);
       scheduleBoardThumb(created.id, 0);
       return send(200, { board: summarizeBoard(created), id: created.id });
@@ -1023,7 +1046,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/cloud/signin/email/verify": {
       const a = await json<{ email: string; code: string }>(req);
-      return send(200, await signInWithEmailCode(a.email ?? "", a.code ?? ""));
+      const signed = await signInWithEmailCode(a.email ?? "", a.code ?? "");
+      onlineCache.boards = [];
+      onlineCache.at = 0;
+      onlineCache.loaded = false;
+      reconnectOfflineRooms();
+      return send(200, signed);
     }
     case "/api/cloud/profile": {
       const a = await json<{ name: string }>(req);
@@ -1035,11 +1063,18 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/cloud/signout": {
       closeAllLiveRooms();
+      onlineCache.boards = [];
+      onlineCache.at = 0;
+      onlineCache.loaded = false;
       await signOut();
       return send(200, { ok: true });
     }
     case "/api/cloud/server": {
       const a = await json<{ serverUrl: string }>(req);
+      closeAllLiveRooms();
+      onlineCache.boards = [];
+      onlineCache.at = 0;
+      onlineCache.loaded = false;
       return send(200, { serverUrl: setServerUrl(a.serverUrl) });
     }
     case "/api/cloud/teams/create": {
@@ -1120,12 +1155,19 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/cloud/boards/close": {
       const a = await json<{ id?: string }>(req);
-      if (a.id) closeLiveRoom(a.id);
+      if (a.id) releaseLiveRoomIfIdle(a.id);
       return send(200, { ok: true });
     }
     case "/api/cloud/boards/rename": {
       const a = z.object({ id: z.string().min(1), name: z.string().trim().min(1).max(200) }).parse(await json(req));
-      return send(200, await renameTeamBoard(a.id, a.name));
+      const renamed = await renameTeamBoard(a.id, a.name);
+      if (boardExists(a.id)) {
+        try {
+          writeSyncedBoard({ ...getBoard(a.id), name: renamed.name });
+        } catch {}
+      }
+      for (const b of onlineCache.boards) if (b.id === a.id) b.name = renamed.name;
+      return send(200, renamed);
     }
     case "/api/cloud/boards/delete": {
       const a = z.object({ id: z.string().min(1) }).parse(await json(req));
@@ -1169,8 +1211,13 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         let localPath = a.referencePath;
         let mimeType = "";
         const teamMatch = /^\/api\/assets\/([^/]+)\/([a-f0-9]{16,64})$/i.exec(localPath);
+        const boardMatch = /^\/api\/boards\/([^/]+)\/assets\/([a-f0-9]{16,64})$/i.exec(localPath);
         if (teamMatch) {
-          const hit = await downloadTeamAsset(teamMatch[1], teamMatch[2]);
+          const hit = await downloadTeamAsset(decodeURIComponent(teamMatch[1]), teamMatch[2]);
+          localPath = hit.file;
+          mimeType = hit.mime;
+        } else if (boardMatch) {
+          const hit = await downloadBoardAsset(decodeURIComponent(boardMatch[1]), boardMatch[2]);
           localPath = hit.file;
           mimeType = hit.mime;
         } else {

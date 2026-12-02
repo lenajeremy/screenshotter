@@ -265,7 +265,21 @@ async function inTurn<T>(items: T[], n: number, job: (item: T, i: number) => Pro
 
 const CSS_URL = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
 
-/** A typeface's ranges: does it hold Latin letters (A, or the accented ones)? Faces for other scripts stay behind. */
+/** Does a @font-face unicode-range overlap any of the given Unicode code points? */
+export function rangeCoversCodePoints(range: string, codes: Set<number>): boolean {
+  if (!range.trim()) return true;
+  if (!codes.size) return false;
+  for (const part of range.split(",")) {
+    const m = /U\+([0-9A-F?]+)(?:-([0-9A-F]+))?/i.exec(part.trim());
+    if (!m) continue;
+    const lo = parseInt(m[1].replace(/\?/g, "0"), 16);
+    const hi = m[2] ? parseInt(m[2], 16) : parseInt(m[1].replace(/\?/g, "F"), 16);
+    for (const cp of codes) if (cp >= lo && cp <= hi) return true;
+  }
+  return false;
+}
+
+/** A typeface's ranges: does it hold Latin letters (A, or the accented ones)? Faces for other scripts stay behind unless used. */
 export function forLatin(range: string): boolean {
   if (!range.trim()) return true;
   for (const part of range.split(",")) {
@@ -285,7 +299,15 @@ function facesIn(css: string, base: string): { faces: Face[]; imports: string[] 
     const get = (p: string) => new RegExp(`(?:^|[;{\\s])${p}\\s*:\\s*([^;]+)`, "i").exec(m[1])?.[1].trim() ?? "";
     faces.push({ family: get("font-family").replace(/^["']|["']$/g, ""), weight: get("font-weight"), style: get("font-style"), unicodeRange: get("unicode-range"), src: get("src"), base });
   }
-  const imports = [...css.matchAll(/@import\s+(?:url\(\s*)?['"]?([^'")\s;]+)/gi)].map((m) => new URL(m[1], base).href);
+  const imports = [...css.matchAll(/@import\s+(?:url\(\s*)?['"]?([^'")\s;]+)/gi)]
+    .map((m) => {
+      try {
+        return new URL(m[1], base).href;
+      } catch {
+        return null;
+      }
+    })
+    .filter((u): u is string => Boolean(u));
   return { faces, imports };
 }
 
@@ -539,10 +561,21 @@ export async function snapshotWebsite(opts: WebImportOptions, progress: Progress
       for (const imp of found.imports) if (!sheets.includes(imp)) sheets.push(imp);
     }
     const used = new Set(snap.families.map((f) => f.toLowerCase()));
+    const nonAscii = new Set<number>();
+    walkTree(snap.root, (n) => {
+      for (const c of n.children ?? []) {
+        if (typeof c !== "string") continue;
+        for (const ch of c) {
+          const cp = ch.codePointAt(0)!;
+          if (cp > 0x7f) nonAscii.add(cp);
+        }
+      }
+    });
     const fonts: BoardFont[] = [];
     const seen = new Set<string>();
     for (const face of faces) {
-      if (!face.family || !used.has(face.family.toLowerCase()) || !forLatin(face.unicodeRange)) continue;
+      if (!face.family || !used.has(face.family.toLowerCase())) continue;
+      if (!forLatin(face.unicodeRange) && !rangeCoversCodePoints(face.unicodeRange, nonAscii)) continue;
       const key = [face.family.toLowerCase(), face.weight, face.style, face.unicodeRange].join("|");
       if (seen.has(key) || fonts.length >= 48) continue;
       seen.add(key);
@@ -551,7 +584,16 @@ export async function snapshotWebsite(opts: WebImportOptions, progress: Progress
       let file: string | undefined;
       if (/^data:/i.test(src)) {
         const m = /^data:([^;,]+)?(;base64)?,(.*)$/i.exec(src);
-        if (m) file = saveAsset(Buffer.from(decodeURIComponent(m[3]), m[2] ? "base64" : "utf8"), extOf("x.woff2", m[1]));
+        if (m) {
+          try {
+            const raw = m[2] ? m[3].replace(/\s+/g, "") : decodeURIComponent(m[3]);
+            const buf = Buffer.from(raw, m[2] ? "base64" : "utf8");
+            const ext = extOf("", m[1], buf);
+            file = saveAsset(buf, ext === "bin" ? "woff2" : ext);
+          } catch {
+            // Malformed data URI: skip this face.
+          }
+        }
       } else {
         const got2 = await getFile(src, fetching, "font");
         if (got2) file = saveAsset(got2.buf, extOf(src, got2.type, got2.buf));

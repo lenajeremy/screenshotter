@@ -116,7 +116,7 @@ function bringIntoView(p) {
   if (!id) return;
   const pg = pageOf(B.board, id);
   if (pg && pg.id !== B.page) {
-    bset({ page: pg.id, sel: [], hover: null });
+    bset({ page: pg.id, sel: [], hover: null, editing: null, vecEdit: null });
     requestAnimationFrame(() => requestAnimationFrame(() => bringIntoView(p)));
     return;
   }
@@ -147,7 +147,7 @@ function bringPeerIntoView(p) {
   const pr = p.presence;
   if (!pr) return;
   if (pr.page && pr.page !== B.page && B.board?.pages.some((pg) => pg.id === pr.page)) {
-    bset({ page: pr.page, sel: [], hover: null });
+    bset({ page: pr.page, sel: [], hover: null, editing: null, vecEdit: null });
     requestAnimationFrame(() => requestAnimationFrame(() => bringPeerIntoView(p)));
     return;
   }
@@ -229,6 +229,7 @@ export function Presence() {
     lastZ.current = b.view.z;
     if (!b.following || followGliding()) return;
     if (zoomed) followZoom = b.view.z;
+    if (followedPeer && !zoomed) return unfollow();
     if (followed && agents.some((p) => p.key === followed.key) && !watching(followed)) unfollow();
   }, [b.view.x, b.view.y, b.view.z]);
   useEffect(() => {

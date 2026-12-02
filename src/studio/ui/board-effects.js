@@ -15,13 +15,20 @@ const frameEl = (id) => document.querySelector(`.bd-canvas [data-bid="${id}"]`);
 // a Glass lens), refresh WebGL Liquid Glass backdrops cleanly on the next frame. When ONLY a glass
 // layer's own `effects` sliders change, skip backdrop re-capture so sliders run at 0.3ms GPU speed!
 let lastNodesRef = null;
+let lastTokensRef = null;
+let lastShadersRef = null;
 onBoard(() => {
   if (!BE?.refreshGlass || !B.board) return;
   const cur = B.board.nodes;
-  if (cur === lastNodesRef) return;
+  const curTok = B.board.tokens;
+  const curSh = B.board.shaders;
+  const globalsChanged = curTok !== lastTokensRef || curSh !== lastShadersRef;
+  lastTokensRef = curTok;
+  lastShadersRef = curSh;
+  if (cur === lastNodesRef && !globalsChanged) return;
   const prev = lastNodesRef;
   lastNodesRef = cur;
-  if (prev) {
+  if (!globalsChanged && prev) {
     const curKeys = Object.keys(cur);
     if (curKeys.length === Object.keys(prev).length) {
       let onlyGlassParams = true;

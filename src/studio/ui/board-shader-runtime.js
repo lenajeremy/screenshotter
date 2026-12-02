@@ -423,7 +423,7 @@
     const dpr = G.devicePixelRatio || 1;
     let zoom = 1;
     try {
-      zoom = still ? 1 : Math.max(0.01, Number(opts.zoom()) || 1);
+      zoom = still || L.data?.fixedZoom ? 1 : Math.max(0.01, Number(opts.zoom()) || 1);
     } catch {}
     let ratio = still ? Math.min(dpr, 4) : Math.min(dpr, opts.maxRatio) * zoom * L.quality;
     if (moving && !still) ratio *= 0.5;

@@ -597,13 +597,27 @@ function ExportPopover({ anchor, onClose }) {
 // =============================================================================================
 // Pages
 
+function openExportPopover() {
+  if (!B.rightOpen) bset({ rightOpen: true });
+  const click = () => document.querySelector(".bd-export")?.click();
+  if (document.querySelector(".bd-export")) click();
+  else requestAnimationFrame(click);
+}
+
+function switchPage(pageId) {
+  if (B.editing) finishText(B.editing, elOf(B.editing));
+  bset({ page: pageId, sel: [], hover: null, editing: null, vecEdit: null, view: { ...B.view, fitPending: true } });
+  if (B.live) sendLivePresence({ page: pageId, selection: [] }, { immediate: true });
+}
+
 function PagesList() {
   const b = useBoard(CANVAS_ONLY);
   const [renaming, setRenaming] = useState(null);
   const add = () => {
+    if (B.editing) finishText(B.editing, elOf(B.editing));
     const id = newId();
     commit([{ op: "addPage", page: { id, name: `Page ${B.board.pages.length + 1}`, children: [] } }], { label: "Add page" });
-    bset({ page: id, sel: [] });
+    bset({ page: id, sel: [], editing: null, vecEdit: null });
     setRenaming(id);
   };
   const menu = (e, p) => {
@@ -615,7 +629,7 @@ function PagesList() {
   };
   return html`<section class="bd-pages">
     <div class="bd-head"><h3>Pages</h3><button class="icon-btn sm" title="Add a page" onClick=${add}><${Icon} n="plus" s=${14} /></button></div>
-    ${b.board.pages.map((p) => html`<div key=${p.id} class="bd-page ${p.id === (b.page ?? b.board.pages[0].id) ? "on" : ""}" onClick=${() => p.id !== B.page && (bset({ page: p.id, sel: [], hover: null, view: { ...B.view, fitPending: true } }), B.live && sendLivePresence({ page: p.id, selection: [] }, { immediate: true }))} onDblClick=${() => setRenaming(p.id)} onContextMenu=${(e) => menu(e, p)}>
+    ${b.board.pages.map((p) => html`<div key=${p.id} class="bd-page ${p.id === (b.page ?? b.board.pages[0].id) ? "on" : ""}" onClick=${() => p.id !== B.page && switchPage(p.id)} onDblClick=${() => setRenaming(p.id)} onContextMenu=${(e) => menu(e, p)}>
         <${Icon} n="page" s=${14} />
         ${renaming === p.id
           ? html`<${NameInput} value=${p.name} onDone=${(v) => (setRenaming(null), v && v !== p.name && commit([{ op: "setPage", id: p.id, name: v }], { label: "Rename page" }))} />`
@@ -694,6 +708,7 @@ function LayersList() {
   // the rounded ones: "t" where a block starts, "b" where it ends.
   const lit = (r) => Boolean(r && (r.on || r.under));
   for (let i = 0; i < rows.length; i++) rows[i].cap = lit(rows[i]) ? (lit(rows[i - 1]) ? "" : "t") + (lit(rows[i + 1]) ? "" : "b") : "";
+  lastLayerOrder = rows.map((r) => r.id);
   const { step, width } = indentFor(deepest, room);
   const ROW_H = 24;
   const virtual = rows.length > 150;
@@ -847,6 +862,8 @@ function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, ca
 }
 
 /** Click a row to select it (⇧ for a range, ⌘ to add); drag it to move the layer. */
+let lastLayerOrder = [];
+
 function layerDown(e) {
   const row = e.target.closest?.(".bd-row");
   if (!row || e.button !== 0) return;
@@ -859,10 +876,11 @@ function layerDown(e) {
   const id = row.dataset.lid;
   if (e.metaKey || e.ctrlKey) select(id, { toggle: true });
   else if (e.shiftKey && B.sel.length) {
-    const ids = [...document.querySelectorAll(".bd-rows .bd-row")].map((r) => r.dataset.lid);
+    const ids = lastLayerOrder.length ? lastLayerOrder : [...document.querySelectorAll(".bd-rows .bd-row")].map((r) => r.dataset.lid);
     const a = ids.indexOf(B.sel[B.sel.length - 1]);
     const z = ids.indexOf(id);
-    select(ids.slice(Math.min(a, z), Math.max(a, z) + 1));
+    if (a >= 0 && z >= 0) select(ids.slice(Math.min(a, z), Math.max(a, z) + 1));
+    else select(id);
   } else if (!B.sel.includes(id)) select(id);
   const list = row.closest(".bd-rows");
   const x0 = e.clientX;
@@ -873,7 +891,10 @@ function layerDown(e) {
     if (!live && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
     live = true;
     const over = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.(".bd-row");
-    if (!over || over.dataset.lid === id || ancestors(B.board, over.dataset.lid).includes(id)) return bset({ drop: null });
+    if (!over || over.dataset.lid === id || ancestors(B.board, over.dataset.lid).includes(id)) {
+      target = null;
+      return bset({ drop: null });
+    }
     const r = over.getBoundingClientRect();
     const lr = list.getBoundingClientRect();
     const oid = over.dataset.lid;
@@ -951,7 +972,10 @@ export function duplicateSelection() {
   if (!ids.length) return;
   const ops = [];
   const made = [];
-  for (const id of ids) {
+  const addedByParent = new Map();
+  // Process siblings in index order so each inserted copy shifts later indices predictably.
+  const ordered = ids.slice().sort((a, b) => siblingsOf(B.board, a).indexOf(a) - siblingsOf(B.board, b).indexOf(b));
+  for (const id of ordered) {
     const n = node(id);
     // A component's duplicate is a copy of it, which follows it.
     const clone = copyTree(B.board, id, n.parent);
@@ -968,7 +992,10 @@ export function duplicateSelection() {
     }
     if (!n.isComponent) c.name = n.name;
     const sibs = siblingsOf(B.board, id);
-    ops.push({ op: "add", nodes: clone.nodes, ids: [clone.id], parent: n.parent, page: n.parent ? undefined : currentPage().id, index: sibs.indexOf(id) + 1 + made.filter((m) => node(m)?.parent === n.parent).length });
+    const parentKey = n.parent ?? "__page__";
+    const prior = addedByParent.get(parentKey) ?? 0;
+    ops.push({ op: "add", nodes: clone.nodes, ids: [clone.id], parent: n.parent, page: n.parent ? undefined : currentPage().id, index: sibs.indexOf(id) + 1 + prior });
+    addedByParent.set(parentKey, prior + 1);
     made.push(clone.id);
   }
   commit(ops, { label: "Duplicate" });
@@ -1000,16 +1027,20 @@ export function wrapSelection({ free = false } = {}) {
   const flowing = parent && inFlow(B.board, ordered[0]);
   const style = free ? { position: "relative", width: `${Math.round(maxX - minX)}px`, height: `${Math.round(maxY - minY)}px` } : { display: "flex", flexDirection: row ? "row" : "column", ...(gap ? { gap: `${gap}px` } : {}) };
   if (!flowing) {
-    // Where it goes on its parent (or the page): where the layers were.
+    // Where it goes on its parent (or the page): where the layers were (inside any parent border).
     const pb = parent ? worldBox(parent) : { x: 0, y: 0 };
-    Object.assign(style, parent ? { position: "absolute" } : {}, { left: `${Math.round(minX - pb.x)}px`, top: `${Math.round(minY - pb.y)}px` });
+    const pel = parent ? elOf(parent) : null;
+    const pcs = pel ? getComputedStyle(pel) : null;
+    const bl = pcs ? parseFloat(pcs.borderLeftWidth) || 0 : 0;
+    const bt = pcs ? parseFloat(pcs.borderTopWidth) || 0 : 0;
+    Object.assign(style, parent ? { position: "absolute" } : {}, { left: `${Math.round(minX - pb.x - bl)}px`, top: `${Math.round(minY - pb.y - bt)}px` });
   }
   const ops = [{ op: "add", nodes: { [id]: { id, type: "frame", name: free ? "Group" : "Frame", parent, style, children: [] } }, ids: [id], parent, page: parent ? undefined : currentPage().id, index: sibs.indexOf(ordered[0]) }];
   ordered.forEach((x, k) => {
     ops.push({ op: "move", id: x, parent: id, index: k });
     const b = all[k] ?? { x: minX, y: minY };
-    if (free) ops.push({ op: "set", id: x, style: { position: "absolute", left: `${Math.round(b.x - minX)}px`, top: `${Math.round(b.y - minY)}px` } });
-    else ops.push({ op: "set", id: x, style: { position: null, left: null, top: null } });
+    if (free) ops.push({ op: "set", id: x, style: { position: "absolute", left: `${Math.round(b.x - minX)}px`, top: `${Math.round(b.y - minY)}px`, right: null, bottom: null } });
+    else ops.push({ op: "set", id: x, style: { position: null, left: null, top: null, right: null, bottom: null, gridColumn: null, gridRow: null, gridArea: null } });
   });
   commit(ops, { label: "Wrap in frame" });
   select(id);
@@ -1065,10 +1096,28 @@ export function ungroupSelection() {
     let at = sibs.indexOf(id);
     const flowing = n.parent && (isFlex(node(n.parent)) || isGrid(node(n.parent)));
     const pb = n.parent ? worldBox(n.parent) : { x: 0, y: 0 };
+    const pel = n.parent ? elOf(n.parent) : null;
+    const pcs = pel ? getComputedStyle(pel) : null;
+    const bl = pcs ? parseFloat(pcs.borderLeftWidth) || 0 : 0;
+    const bt = pcs ? parseFloat(pcs.borderTopWidth) || 0 : 0;
+    const wasFlow = isFlex(n) || isGrid(n);
     for (const c of n.children) {
       const cb = worldBox(c);
       ops.push({ op: "move", id: c, parent: n.parent, page: n.parent ? undefined : currentPage().id, index: at++ });
-      if (!flowing && cb) ops.push({ op: "set", id: c, style: { ...(n.parent ? { position: "absolute" } : { position: null }), left: `${Math.round(cb.x - pb.x)}px`, top: `${Math.round(cb.y - pb.y)}px` } });
+      if (!flowing && cb) {
+        ops.push({
+          op: "set",
+          id: c,
+          style: {
+            ...(n.parent ? { position: "absolute" } : { position: null }),
+            left: `${Math.round(cb.x - pb.x - bl)}px`,
+            top: `${Math.round(cb.y - pb.y - bt)}px`,
+            right: null,
+            bottom: null,
+            ...(wasFlow ? { flexGrow: null, flexBasis: null, flex: null, alignSelf: null, gridColumn: null, gridRow: null, gridArea: null } : {}),
+          },
+        });
+      }
       freed.push(c);
     }
     ops.push({ op: "delete", ids: [id] });
@@ -1096,10 +1145,10 @@ export function flattenVector(id) {
   }
 }
 
-/** Lay a frame's layers out by hand (each where it is now) or with flex (inferring direction, order, gap, padding & alignment, as Figma's ⇧A does). */
-export function setFlex(id, on) {
+/** Ops to lay one frame out by hand (`on = false`) or with flex (`on = true`), or null when a hidden frame can't be measured. */
+export function flexOps(id, on) {
   const n = node(id);
-  if (!n || n.type !== "frame") return;
+  if (!n || n.type !== "frame") return [];
   if (on) {
     const fb = worldBox(id);
     const el = elOf(id);
@@ -1163,21 +1212,30 @@ export function setFlex(id, on) {
       });
     }
     ops.unshift({ op: "set", id, style });
-    for (const c of kids) ops.push({ op: "set", id: c, style: { position: null, left: null, top: null, right: null, bottom: null } });
-    return commit(ops, { label: "Add flex" });
+    for (const c of kids) ops.push({ op: "set", id: c, style: { position: null, inset: null, left: null, top: null, right: null, bottom: null } });
+    return ops;
   }
   const fb = worldBox(id);
   const el = elOf(id);
   // A hidden frame isn't drawn, so there's nowhere to measure its layers from.
-  if (!fb || !el) return toast({ kind: "info", title: "Show the frame first", text: "Its layers are placed where they're drawn, and a hidden frame isn't drawn." });
+  if (!fb || !el) {
+    toast({ kind: "info", title: "Show the frame first", text: "Its layers are placed where they're drawn, and a hidden frame isn't drawn." });
+    return null;
+  }
   const cs = getComputedStyle(el);
   const ops = [{ op: "set", id, style: { display: null, flexDirection: null, flexWrap: null, gap: null, rowGap: null, columnGap: null, justifyContent: null, alignItems: null, position: n.style.position ?? (n.parent ? "relative" : null), width: `${Math.round(fb.width)}px`, height: `${Math.round(fb.height)}px` } }];
   for (const c of n.children ?? []) {
     const cb = worldBox(c);
     if (!cb) continue;
-    ops.push({ op: "set", id: c, style: { position: "absolute", left: `${Math.round(cb.x - fb.x - (parseFloat(cs.borderLeftWidth) || 0))}px`, top: `${Math.round(cb.y - fb.y - (parseFloat(cs.borderTopWidth) || 0))}px`, width: `${Math.round(cb.width)}px`, height: node(c).type === "text" ? node(c).style.height ?? null : `${Math.round(cb.height)}px`, flexGrow: null, flexBasis: null, alignSelf: null } });
+    ops.push({ op: "set", id: c, style: { position: "absolute", inset: null, left: `${Math.round(cb.x - fb.x - (parseFloat(cs.borderLeftWidth) || 0))}px`, top: `${Math.round(cb.y - fb.y - (parseFloat(cs.borderTopWidth) || 0))}px`, right: null, bottom: null, width: `${Math.round(cb.width)}px`, height: node(c).type === "text" ? node(c).style.height ?? null : `${Math.round(cb.height)}px`, flexGrow: null, flexBasis: null, alignSelf: null } });
   }
-  commit(ops, { label: "Remove flex" });
+  return ops;
+}
+
+/** Lay a frame's layers out by hand (each where it is now) or with flex (inferring direction, order, gap, padding & alignment, as Figma's ⇧A does). */
+export function setFlex(id, on) {
+  const ops = flexOps(id, on);
+  if (ops?.length) commit(ops, { label: on ? "Add flex" : "Remove flex" });
 }
 
 /**
@@ -1302,30 +1360,65 @@ export function formatTransform({ deg = 0, flipX = false, flipY = false }) {
   return parts.length ? parts.join(" ") : null;
 }
 
-/** Rotate the selected layer(s) 90° clockwise, preserving any flips. */
+/** Update rotation or horizontal/vertical flip inside a CSS transform while preserving other transform functions. */
+function patchTransformStr(raw, { addDeg = 0, toggleFlipX = false, toggleFlipY = false }) {
+  let t = (raw ?? "").trim();
+  if (t === "none") t = "";
+  if (addDeg) {
+    const rotRe = /\brotate\(\s*(-?[\d.]+)deg\s*\)/;
+    const m = rotRe.exec(t);
+    const prev = m ? Number(m[1]) || 0 : 0;
+    const next = Math.round((((prev + addDeg) % 360) + 360) % 360 * 10) / 10;
+    if (m) t = t.replace(rotRe, next ? `rotate(${next}deg)` : "");
+    else if (next) t = `rotate(${next}deg)${t ? ` ${t}` : ""}`;
+  }
+  const toggleAxis = (axis) => {
+    const fn = axis === "x" ? "scaleX" : "scaleY";
+    const axisRe = new RegExp(`\\b${fn}\\(\\s*(-?[\\d.]+)\\s*\\)`);
+    const am = axisRe.exec(t);
+    if (am) {
+      const v = -(Number(am[1]) || 1);
+      t = t.replace(axisRe, Math.abs(v - 1) < 1e-4 ? "" : `${fn}(${v})`);
+      return;
+    }
+    const scRe = /\bscale\(\s*(-?[\d.]+)(?:\s*,\s*(-?[\d.]+))?\s*\)/;
+    const sm = scRe.exec(t);
+    if (sm) {
+      let sx = Number(sm[1]) || 1;
+      let sy = sm[2] !== undefined ? Number(sm[2]) || 1 : sx;
+      if (axis === "x") sx = -sx;
+      else sy = -sy;
+      t = t.replace(scRe, Math.abs(sx - 1) < 1e-4 && Math.abs(sy - 1) < 1e-4 ? "" : sx === sy ? `scale(${sx})` : `scale(${sx}, ${sy})`);
+      return;
+    }
+    t = `${t ? `${t} ` : ""}${fn}(-1)`;
+  };
+  if (toggleFlipX) toggleAxis("x");
+  if (toggleFlipY) toggleAxis("y");
+  const clean = t.replace(/\s+/g, " ").trim();
+  return clean || null;
+}
+
+/** Rotate the selected layer(s) 90° clockwise, preserving any flips and other CSS transforms. */
 export function rotateBy90(list = sel()) {
   const ids = list.filter((id) => node(id) && !node(id).locked && node(id).type !== "vector");
   if (!ids.length) return;
   commit(
-    ids.map((id) => {
-      const tf = transformOf(node(id));
-      const deg = ((tf.deg + 90) % 360 + 360) % 360;
-      return { op: "set", id, style: { transform: formatTransform({ ...tf, deg }) } };
-    }),
+    ids.map((id) => ({ op: "set", id, style: { transform: patchTransformStr(node(id)?.style?.transform, { addDeg: 90 }) } })),
     { label: "Rotate 90°" },
   );
 }
 
-/** Mirror the selected layer(s) horizontally ("x") or vertically ("y"), preserving rotation. */
+/** Mirror the selected layer(s) horizontally ("x") or vertically ("y"), preserving rotation and other CSS transforms. */
 export function flipSelection(axis, list = sel()) {
   const ids = list.filter((id) => node(id) && !node(id).locked && node(id).type !== "vector");
   if (!ids.length) return;
   commit(
-    ids.map((id) => {
-      const tf = transformOf(node(id));
-      const next = axis === "x" ? { ...tf, flipX: !tf.flipX } : { ...tf, flipY: !tf.flipY };
-      return { op: "set", id, style: { transform: formatTransform(next) } };
-    }),
+    ids.map((id) => ({
+      op: "set",
+      id,
+      style: { transform: patchTransformStr(node(id)?.style?.transform, axis === "x" ? { toggleFlipX: true } : { toggleFlipY: true }) },
+    })),
     { label: axis === "x" ? "Flip horizontal" : "Flip vertical" },
   );
 }
@@ -1337,17 +1430,67 @@ export const canAlign = () => {
 };
 
 function restack(where) {
-  const ids = outermost();
+  const ids = outermost().filter((id) => !node(id)?.locked);
   if (!ids.length) return;
-  const ops = [];
+  const byParent = new Map();
   for (const id of ids) {
-    const n = node(id);
-    const sibs = siblingsOf(B.board, id);
-    const i = sibs.indexOf(id);
-    const to = where === "front" ? sibs.length - 1 : where === "back" ? 0 : where === "forward" ? Math.min(sibs.length - 1, i + 1) : Math.max(0, i - 1);
-    if (to !== i) ops.push({ op: "move", id, parent: n.parent, page: n.parent ? undefined : currentPage().id, index: to });
+    const p = node(id).parent ?? null;
+    if (!byParent.has(p)) byParent.set(p, []);
+    byParent.get(p).push(id);
   }
-  commit(ops, { label: "Reorder" });
+  const ops = [];
+  for (const [parent, group] of byParent) {
+    const sibs = siblingsOf(B.board, group[0]).slice();
+    const page = parent ? undefined : currentPage().id;
+    const sorted = group.slice().sort((a, b) => sibs.indexOf(a) - sibs.indexOf(b));
+    if (where === "front") {
+      // Ascending order moved to the top preserves relative z-order among selected layers.
+      for (const id of sorted) {
+        const i = sibs.indexOf(id);
+        const to = sibs.length - 1;
+        if (i !== to) {
+          sibs.splice(i, 1);
+          sibs.splice(to, 0, id);
+          ops.push({ op: "move", id, parent, page, index: to });
+        }
+      }
+    } else if (where === "back") {
+      // Descending order moved to index 0 preserves relative z-order among selected layers.
+      for (const id of sorted.slice().reverse()) {
+        const i = sibs.indexOf(id);
+        if (i !== 0) {
+          sibs.splice(i, 1);
+          sibs.splice(0, 0, id);
+          ops.push({ op: "move", id, parent, page, index: 0 });
+        }
+      }
+    } else if (where === "forward") {
+      let ceiling = sibs.length - 1;
+      for (const id of sorted.slice().reverse()) {
+        const i = sibs.indexOf(id);
+        const to = Math.min(ceiling, i + 1);
+        if (to !== i) {
+          sibs.splice(i, 1);
+          sibs.splice(to, 0, id);
+          ops.push({ op: "move", id, parent, page, index: to });
+        }
+        ceiling = to - 1;
+      }
+    } else {
+      let floor = 0;
+      for (const id of sorted) {
+        const i = sibs.indexOf(id);
+        const to = Math.max(floor, i - 1);
+        if (to !== i) {
+          sibs.splice(i, 1);
+          sibs.splice(to, 0, id);
+          ops.push({ op: "move", id, parent, page, index: to });
+        }
+        floor = to + 1;
+      }
+    }
+  }
+  if (ops.length) commit(ops, { label: "Reorder" });
 }
 
 const toggleAll = (key) => {
@@ -1397,7 +1540,12 @@ function selectAll() {
 }
 
 function selectParent() {
-  if (B.editing) return bset({ editing: null });
+  if (B.editing) {
+    const el = elOf(B.editing);
+    if (el) finishText(B.editing, el);
+    else bset({ editing: null });
+    return;
+  }
   if (B.tool !== "move") return bset({ tool: "move" });
   const s = sel();
   if (!s.length) return;
@@ -1498,7 +1646,7 @@ function onCut(e) {
  */
 function pasteTarget(kind = "frame") {
   const s = sel();
-  const fits = (x) => canHold(x, { type: kind });
+  const fits = (x) => (!x || (!x.hidden && !x.locked)) && canHold(x, { type: kind });
   if (s.length === 1) {
     const n = node(s[0]);
     if (fits(n) && !(clip?.ids ?? []).includes(n.id)) return { into: n.id };
@@ -1663,26 +1811,35 @@ function pasteLayers(from) {
       }
     }
     const index = t.after ? (f.children ?? []).indexOf(t.after) + 1 : undefined;
-    commit([{ op: "add", nodes, ids: made, parent: t.into, index }], { label: "Paste" });
+    const pasteOps = [];
+    if (!vec && !(isGrid(f) && !handLaid) && !(isFlex(f) && !handLaid) && !f.style.position) {
+      pasteOps.push({ op: "set", id: t.into, style: { position: "relative" } });
+    }
+    pasteOps.push({ op: "add", nodes, ids: made, parent: t.into, index });
+    commit(pasteOps, { label: "Paste" });
   }
   select(made, { record: false });
 }
 
 let styleClip = null;
+const SKIP_STYLE_KEYS = ["left", "top", "right", "bottom", "position"];
 function copyStyles() {
   const s = sel();
   if (s.length !== 1) return;
-  const { left, top, position, ...style } = node(s[0]).style;
+  const { left, top, right, bottom, position, ...style } = node(s[0]).style;
   void left;
   void top;
+  void right;
+  void bottom;
   void position;
   styleClip = style;
   toast({ kind: "ok", icon: "copy", title: "Copied the styles", timeout: 1600 });
 }
 function pasteStyles() {
   if (!styleClip) return;
-  const s = sel();
-  commit(s.map((id) => ({ op: "set", id, style: Object.fromEntries([...Object.keys(node(id).style).filter((k) => !["left", "top", "position"].includes(k)).map((k) => [k, null]), ...Object.entries(styleClip)]) })), { label: "Paste styles" });
+  const s = sel().filter((id) => !node(id)?.locked);
+  if (!s.length) return;
+  commit(s.map((id) => ({ op: "set", id, style: Object.fromEntries([...Object.keys(node(id).style).filter((k) => !SKIP_STYLE_KEYS.includes(k)).map((k) => [k, null]), ...Object.entries(styleClip)]) })), { label: "Paste styles" });
 }
 
 // =============================================================================================
@@ -1942,7 +2099,33 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     stack.length > 1 && { label: "Select layer…", icon: "layers", children: layerStackItems(stack), run: () => setTimeout(() => selectLayerMenu(x, y, stack)) },
     stack.length > 1 && "-",
     any && { label: "Copy", icon: "copy", kbd: "⌘C", run: () => document.execCommand("copy") },
-    { label: "Paste", icon: "paste", kbd: "⌘V", run: () => navigator.clipboard?.readText?.().then((t) => t && onPaste({ preventDefault() {}, clipboardData: { files: [], getData: (k) => (k === "text/plain" ? t : "") } })).catch(() => toast({ kind: "info", title: "Press ⌘V to paste", timeout: 2400 })) },
+    {
+      label: "Paste",
+      icon: "paste",
+      kbd: "⌘V",
+      run: async () => {
+        try {
+          let htmlText = "";
+          let plain = "";
+          if (navigator.clipboard?.read) {
+            const items = await navigator.clipboard.read();
+            for (const item of items) {
+              if (!htmlText && item.types.includes("text/html")) htmlText = await (await item.getType("text/html")).text();
+              if (!plain && item.types.includes("text/plain")) plain = await (await item.getType("text/plain")).text();
+            }
+          } else if (navigator.clipboard?.readText) {
+            plain = await navigator.clipboard.readText();
+          }
+          if (htmlText || plain) {
+            onPaste({ preventDefault() {}, clipboardData: { files: [], getData: (k) => (k === "text/html" ? htmlText : k === "text/plain" ? plain : "") } });
+          } else {
+            toast({ kind: "info", title: "Press ⌘V to paste", timeout: 2400 });
+          }
+        } catch {
+          toast({ kind: "info", title: "Press ⌘V to paste", timeout: 2400 });
+        }
+      },
+    },
     !any && { label: "Import a website…", icon: "globe", run: () => openImportWebsite({ board: B.id }) },
     !any && { label: "Generate image…", icon: "wand", kbd: "⇧⌘P", run: () => openGenerateImage({ board: B.id }) },
     one?.type === "image" && one.src && { label: "Edit image with AI…", icon: "wand", run: () => openGenerateImage({ board: B.id, targetId: one.id, mode: "edit", referencePath: one.src, referenceName: one.name }) },
@@ -1991,7 +2174,7 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     any && { label: s.every((id) => node(id).hidden) ? "Show" : "Hide", icon: "eye", kbd: "⇧⌘H", run: () => toggleAll("hidden") },
     any && { label: s.every((id) => node(id).locked) ? "Unlock" : "Lock", icon: "lock", kbd: "⇧⌘L", run: () => toggleAll("locked") },
     any && "-",
-    any && { label: "Export…", icon: "export", run: () => document.querySelector(".bd-topbar .btn.primary")?.click() },
+    any && { label: "Export…", icon: "export", run: openExportPopover },
     any && { label: "Delete", icon: "trash", kbd: "⌫", danger: true, run: deleteSelection },
   ]);
 }
@@ -2075,7 +2258,7 @@ function onKey(e) {
   if (m && (k === "=" || k === "+")) return take(), zoomBy(1.25, undefined, { animate: true });
   if (m && k === "-") return take(), zoomBy(0.8, undefined, { animate: true });
   if (m && (k === "0" || e.code === "Digit0")) return take(), fit();
-  if (m && k === "e") return take(), document.querySelector(".bd-topbar .btn.primary")?.click();
+  if (m && k === "e") return take(), openExportPopover();
   if (m && k === "]") return take(), restack("forward");
   if (m && k === "[") return take(), restack("backward");
   if (m) return;
@@ -2149,7 +2332,7 @@ export function boardCommand(name) {
     duplicate: () => !typingNow() && duplicateSelection(),
     delete: () => !typingNow() && (B.vecEdit ? vecDeleteSelection() : deleteSelection()),
     mask: () => !typingNow() && toggleMask(),
-    exportImage: () => document.querySelector(".bd-topbar .btn.primary")?.click(),
+    exportImage: () => openExportPopover(),
     toggleLeft: () => bset({ leftOpen: !B.leftOpen }),
     // ⌘\ (the app's menu calls it Focus Mode): both side panels away, or back.
     focus: togglePanels,

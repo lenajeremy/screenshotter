@@ -368,7 +368,10 @@ export function parseHtml(src: string): HEl {
           j = end < 0 ? n : end + 1;
         } else {
           let e = j;
-          while (e < n && !/[\s>]/.test(src[e])) e++;
+          while (e < n && !/[\s>]/.test(src[e])) {
+            if (src[e] === "/" && src[e + 1] === ">") break;
+            e++;
+          }
           value = src.slice(j, e);
           j = e;
         }
@@ -1066,7 +1069,18 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
       }
       // What a mask shows, as boards write it out: its layers are this frame's own.
       if (c.attrs["data-mask-scope"] !== undefined) {
-        for (const inner of c.children) if (typeof inner !== "string") for (const g of inner.children) if (typeof g !== "string") kids.push(...[convert(g, id, column)].filter((x): x is string => Boolean(x)));
+        for (const inner of c.children) {
+          if (typeof inner === "string") continue;
+          for (const g of inner.children) {
+            if (typeof g === "string") continue;
+            const k = convert(g, id, column);
+            if (k) {
+              const fx = effectsFromAttrs(g.attrs, warnings);
+              if (fx) nodes[k].effects = fx;
+              kids.push(maskFromHtml(nodes[k], g));
+            }
+          }
+        }
         continue;
       }
       const k = convert(c, id, column);
@@ -1129,9 +1143,30 @@ export interface HtmlOptions {
   code?: boolean;
 }
 
-/** CSS with each url(…) passed through `fn` (a local path made a loadable URL). */
+/** CSS with each url(…) passed through `fn` (a local path made a loadable URL). Fragment-only #id refs stay untouched. */
 export function mapCssUrls(value: string, fn: (src: string) => string): string {
-  return value.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g, (_, _q: string, src: string) => `url("${fn(src.trim())}")`);
+  return value.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g, (m, _q: string, src: string) => {
+    const trimmed = src.trim();
+    if (!trimmed || trimmed.startsWith("#")) return m;
+    return `url("${fn(trimmed)}")`;
+  });
+}
+
+function mergeSvgOpenStyle(openTag: string, extraCss: string): string {
+  if (!extraCss) return openTag;
+  if (/\sstyle\s*=\s*"([^"]*)"/i.test(openTag)) {
+    return openTag.replace(/\sstyle\s*=\s*"([^"]*)"/i, (_, cur: string) => {
+      const base = cur.trim().replace(/;+$/, "");
+      return ` style="${base ? `${base};` : ""}${extraCss}"`;
+    });
+  }
+  if (/\sstyle\s*=\s*'([^']*)'/i.test(openTag)) {
+    return openTag.replace(/\sstyle\s*=\s*'([^']*)'/i, (_, cur: string) => {
+      const base = cur.trim().replace(/;+$/, "");
+      return ` style="${escAttr(base ? `${base};` : "")}${extraCss}"`;
+    });
+  }
+  return openTag.replace(/^<svg\b/i, `<svg style="${extraCss}"`);
 }
 
 export function nodeHtml(board: Board, id: string, opts: HtmlOptions = {}, depth = 0): string {
@@ -1168,7 +1203,7 @@ export function nodeHtml(board: Board, id: string, opts: HtmlOptions = {}, depth
       const inner = `display:block;width:100%;height:100%${n.style.overflow ? `;overflow:${n.style.overflow}` : ""}`;
       // Its pictures (<image href>) load as an image layer's do.
       const pics = (s: string) => (opts.src ? mapSvgImages(s, opts.src) : s);
-      if (n.svg) return `<div${attrs}>${pics(n.svg).replace(/^<svg\b/i, `<svg style="${inner}"`)}</div>`;
+      if (n.svg) return `<div${attrs}>${pics(n.svg).replace(/^<svg\b[^>]*>/i, (open) => mergeSvgOpenStyle(open, inner))}</div>`;
       const kids = (n.children ?? []).map((c) => nodeHtml(board, c, opts, depth + 1)).join("");
       return `<div${attrs}><svg xmlns="http://www.w3.org/2000/svg"${attrText(n.attrs)} style="${inner}">${n.defs ? `<defs>${pics(n.defs)}</defs>` : ""}${kids}</svg></div>`;
     }
@@ -1356,7 +1391,7 @@ export function scaleOps(board: Board, id: string, k: number, inherited: Inherit
       const ls = inherited.letterSpacing ?? absPx(first("letterSpacing"));
       if (ls) (set.style ??= {}).letterSpacing = `${NUM(ls * k)}px`;
     }
-    if (!set.style && set.text === undefined) ops.shift();
+    if (!set.style && set.text === undefined && !set.shader && !set.effects) ops.shift();
   }
   return ops;
 }
@@ -1589,7 +1624,7 @@ export type Op =
   /** Remember an agent that worked on the board (and on which artboards). */
   | { op: "agent"; agent: Omit<BoardAgent, "firstAt" | "lastAt" | "artboards" | "last">; artboards?: string[]; at: string; touch?: Omit<AgentTouch, "at"> }
   /** The whole design at once (how the Studio undoes a change an agent made). */
-  | { op: "replace"; pages: BoardPage[]; nodes: Record<string, BoardNode>; tokens: BoardToken[]; name?: string; shaders?: BoardShader[] };
+  | { op: "replace"; pages: BoardPage[]; nodes: Record<string, BoardNode>; tokens: BoardToken[]; name?: string; shaders?: BoardShader[]; fonts?: BoardFont[] };
 
 export class OpError extends Error {}
 
@@ -1597,7 +1632,14 @@ const misplaced = (n: BoardNode) =>
   n.type === "vector" ? `${n.name} is part of a vector: it can only go inside a vector layer (or a group in one).` : `Only a vector's parts (shapes, paths, groups) go inside a vector layer; ${n.name} can go in a frame.`;
 
 export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[] } {
-  const board: Board = { ...input, nodes: { ...input.nodes }, pages: input.pages.slice(), tokens: input.tokens.slice() };
+  const board: Board = {
+    ...input,
+    nodes: { ...input.nodes },
+    pages: input.pages.slice(),
+    tokens: input.tokens.slice(),
+    ...(input.fonts ? { fonts: input.fonts.slice() } : {}),
+    ...(input.shaders ? { shaders: input.shaders.slice() } : {}),
+  };
   const copied = new Set<string>();
   const mut = (id: string): BoardNode => {
     const n = board.nodes[id];
@@ -1651,22 +1693,28 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
       case "add": {
         const list = listOf(op.parent, op.page);
         let at = op.index === undefined || op.index < 0 || op.index > list.length ? list.length : op.index;
+        const placed = new Map<string, BoardNode>();
         if (op.place && !op.parent) {
           const pid = op.page ?? board.pages[0]?.id;
           const roots = op.ids.map((id) => op.nodes[id]).filter(Boolean);
           const left0 = Math.min(...roots.map((n) => pxValue(n.style.left) ?? 0)), top0 = Math.min(...roots.map((n) => pxValue(n.style.top) ?? 0));
           const spot = pid ? freeSpot(board, pid, 0) : { left: left0, top: top0 };
-          for (const n of roots) n.style = { ...n.style, left: `${Math.round(spot.left + (pxValue(n.style.left) ?? 0) - left0)}px`, top: `${Math.round(spot.top + (pxValue(n.style.top) ?? 0) - top0)}px` };
+          for (const n of roots) {
+            placed.set(n.id, {
+              ...n,
+              style: { ...n.style, left: `${Math.round(spot.left + (pxValue(n.style.left) ?? 0) - left0)}px`, top: `${Math.round(spot.top + (pxValue(n.style.top) ?? 0) - top0)}px` },
+            });
+          }
         }
         for (const [id, n] of Object.entries(op.nodes)) {
           if (board.nodes[id]) throw new OpError(`A layer ${id} is already on the board.`);
-          board.nodes[id] = n;
+          board.nodes[id] = placed.get(id) ?? n;
         }
         const holder = op.parent ? board.nodes[op.parent] : null;
         for (const id of op.ids) {
           const n = board.nodes[id];
           if (!n) throw new OpError(`The layers to add don't include ${id}.`);
-          if (board.nodes[id] !== op.nodes[id]) throw new OpError(`Layer ${id} isn't one of the new layers.`);
+          if (board.nodes[id] !== (placed.get(id) ?? op.nodes[id])) throw new OpError(`Layer ${id} isn't one of the new layers.`);
           if (!canHold(holder, n)) throw new OpError(misplaced(n));
           board.nodes[id] = { ...n, parent: op.parent };
           list.splice(at++, 0, id);
@@ -1849,15 +1897,27 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
         break;
       }
       case "replace":
-        undo.push({ op: "replace", pages: board.pages.map((p) => ({ ...p, children: p.children.slice() })), nodes: { ...board.nodes }, tokens: board.tokens.slice(), name: board.name, ...(op.shaders ? { shaders: board.shaders?.slice() ?? [] } : {}) });
+        undo.push({
+          op: "replace",
+          pages: board.pages.map((p) => ({ ...p, children: p.children.slice() })),
+          nodes: { ...board.nodes },
+          tokens: board.tokens.slice(),
+          name: board.name,
+          ...(op.shaders ? { shaders: board.shaders?.slice() ?? [] } : {}),
+          ...(op.fonts ? { fonts: board.fonts?.slice() ?? [] } : {}),
+        });
         if (!op.pages?.length) throw new OpError("A board keeps at least one page.");
         board.pages = op.pages.map((p) => ({ ...p, children: p.children.slice() }));
         board.nodes = { ...op.nodes };
-        board.tokens = op.tokens.slice();
+        board.tokens = (op.tokens ?? []).slice();
         if (op.name) board.name = op.name;
         if (op.shaders) {
           if (op.shaders.length) board.shaders = op.shaders.slice();
           else delete board.shaders;
+        }
+        if (op.fonts) {
+          if (op.fonts.length) board.fonts = op.fonts.slice();
+          else delete board.fonts;
         }
         copied.clear();
         pageCopied.clear();
@@ -1965,9 +2025,19 @@ export function copyTree(board: Board, id: string, parent: string | null): { id:
     if (orig === id || !board.nodes[orig].isComponent) continue;
     const c = t.nodes[nid];
     delete c.isComponent;
+    delete c.overrides;
     c.instanceOf = orig;
     const under = subtree(board, orig);
-    for (const o of under) if (t.map[o]) t.nodes[t.map[o]].master = o;
+    for (const o of under) {
+      const tn = t.map[o] ? t.nodes[t.map[o]] : undefined;
+      if (!tn) continue;
+      tn.master = o;
+      delete tn.overrides;
+      if (o !== orig) {
+        delete tn.isComponent;
+        delete tn.instanceOf;
+      }
+    }
   }
   return { id: t.id, nodes: t.nodes };
 }
@@ -1992,6 +2062,26 @@ function changedKeys(before: BoardNode, op: Extract<Op, { op: "set" }>): string[
 const inCopyMessage = (board: Board, root: string) =>
   `This is a copy of the component “${board.nodes[board.nodes[root].instanceOf ?? ""]?.name ?? "?"}”: layers inside it can be changed or hidden, not added, moved or deleted. Change the component to change every copy, or detach this one.`;
 
+/** True if component `compId` transitively contains an instance of `targetCompId` (prevents mutual cycles A → B → A). */
+function componentDependsOn(board: Board, compId: string, targetCompId: string): boolean {
+  if (compId === targetCompId) return true;
+  const seen = new Set<string>([compId]);
+  const stack = [compId];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    for (const x of subtree(board, cur)) {
+      const inst = board.nodes[x]?.instanceOf;
+      if (!inst) continue;
+      if (inst === targetCompId) return true;
+      if (!seen.has(inst)) {
+        seen.add(inst);
+        stack.push(inst);
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Steps as they are to be applied, components included: a change to a component is made in its
  * copies too (as steps of their own, so undo takes them back with it), a change made in a copy is
@@ -2014,7 +2104,7 @@ export function expandOps(input: Board, ops: Op[]): Op[] {
         const nodes = Object.values(op.nodes);
         if (r && (!nodes.every((n) => n.master) || nodes.some((n) => n.instanceOf))) throw new OpError(inCopyMessage(pre, r));
       }
-      // A copy of a component inside that component would hold a copy of itself, without end.
+      // A copy of a component inside that component (directly or transitively) would hold a copy of itself, without end.
       if (op.op === "add") {
         // Up from each new copy: through the new layers holding it, then from where they land.
         const a = op;
@@ -2024,14 +2114,24 @@ export function expandOps(input: Board, ops: Op[]): Op[] {
         };
         for (const n of Object.values(a.nodes)) {
           if (!n.instanceOf) continue;
-          for (let x = holder(n.id), i = 0; x && i < 1000; x = holder(x), i++) if (x === n.instanceOf) throw new OpError(selfCopyMessage(pre, n.instanceOf));
+          for (let x = holder(n.id), i = 0; x && i < 1000; x = holder(x), i++) {
+            const hx = a.nodes[x] ?? pre.nodes[x];
+            if (x === n.instanceOf || (hx?.isComponent && componentDependsOn(pre, n.instanceOf, x))) {
+              throw new OpError(selfCopyMessage(pre, n.instanceOf));
+            }
+          }
         }
       }
       if (op.op === "move" && op.parent && pre.nodes[op.id]) {
-        const holders = new Set([op.parent, ...ancestors(pre, op.parent)]);
+        const holders = [op.parent, ...ancestors(pre, op.parent)];
+        const holderSet = new Set(holders);
+        const holderComps = holders.filter((h) => pre.nodes[h]?.isComponent);
         for (const x of subtree(pre, op.id)) {
           const m = pre.nodes[x].instanceOf;
-          if (m && holders.has(m)) throw new OpError(selfCopyMessage(pre, m));
+          if (!m) continue;
+          if (holderSet.has(m) || holderComps.some((hc) => componentDependsOn(pre, m, hc))) {
+            throw new OpError(selfCopyMessage(pre, m));
+          }
         }
       }
       if (op.op === "delete")
@@ -2154,12 +2254,12 @@ function propagate(pre: Board, post: Board, op: Op): Op[] {
 }
 
 /** Where, among a copy's layers, the copy of a component's layer goes: after the copy of the one before it. */
-function mappedIndex(board: Board, id: string, into: string, except?: string): number {
+function mappedIndex(board: Board, id: string, into: string, except?: string, shadowMasters?: (string | undefined)[]): number {
   const p = board.nodes[board.nodes[id].parent!];
   const at = (p.children ?? []).indexOf(id);
-  const kids = (board.nodes[into].children ?? []).filter((c) => c !== except);
+  const masters = shadowMasters ?? (board.nodes[into].children ?? []).filter((c) => c !== except).map((c) => board.nodes[c]?.master);
   for (let i = at - 1; i >= 0; i--) {
-    const k = kids.findIndex((c) => board.nodes[c]?.master === p.children![i]);
+    const k = masters.indexOf(p.children![i]);
     if (k >= 0) return k + 1;
   }
   return 0;
@@ -2167,9 +2267,13 @@ function mappedIndex(board: Board, id: string, into: string, except?: string): n
 
 function copiesInto(board: Board, ids: string[], parent: string, into: string): Op[] {
   const ops: Op[] = [];
+  // Track shadow masters across multi-child inserts so [A, B] inserted at index 0 preserve [A, B] order instead of reversing to [B, A].
+  const shadowMasters = (board.nodes[into]?.children ?? []).map((c) => board.nodes[c]?.master);
   for (const id of ids) {
     const t = followingCopy(board, id, into);
-    ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: into, index: mappedIndex(board, id, into), sync: true });
+    const index = mappedIndex(board, id, into, undefined, shadowMasters);
+    shadowMasters.splice(index, 0, id);
+    ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: into, index, sync: true });
   }
   void parent;
   return ops;
@@ -2230,10 +2334,13 @@ export function reconcileOps(board: Board): Op[] {
     if (m.children && n.children) {
       // Layers the component has that this copy lacks, and ones following a layer it no longer has here.
       const have = new Set(n.children.map((c) => board.nodes[c]?.master));
+      const shadowMasters = n.children.map((c) => board.nodes[c]?.master);
       for (const mc of m.children) {
         if (!board.nodes[mc] || have.has(mc)) continue;
         const t = followingCopy(board, mc, n.id);
-        ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: n.id, index: mappedIndex(board, mc, n.id), sync: true });
+        const index = mappedIndex(board, mc, n.id, undefined, shadowMasters);
+        shadowMasters.splice(index, 0, mc);
+        ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: n.id, index, sync: true });
       }
       const gone = n.children.filter((c) => {
         const mm = board.nodes[c]?.master;
@@ -3360,7 +3467,7 @@ function vectorMaskSvg(board: Board, id: string, type: MaskType): string {
   // Its size is the box it's drawn in (mask-size), as an inline <svg> at 100% of its layer.
   let head = open[0].replace(/\s(width|height)="[^"]*"/gi, "").replace(/^<svg\b/i, '<svg width="100%" height="100%"');
   if (!/\sxmlns=/.test(head)) head = head.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
-  if (color) head = head.replace(/^<svg\b/i, `<svg style="color:${escAttr(resolveTokens(color, board.tokens))}"`);
+  if (color) head = mergeSvgOpenStyle(head, `color:${escAttr(resolveTokens(color, board.tokens))}`);
   let body = markup.slice(open[0].length).replace(/<\/svg>\s*$/i, "");
   // A vector mask is its outline: every painted pixel counts as solid.
   if (type === "vector") body = `<defs><filter id="bd-solid" x="-50%" y="-50%" width="200%" height="200%"><feComponentTransfer><feFuncA type="linear" slope="255"/></feComponentTransfer></filter></defs><g filter="url(#bd-solid)">${body}</g>`;
@@ -3397,14 +3504,19 @@ export function maskCss(board: Board, id: string, opts: { src?: (src: string) =>
   if (L !== undefined) {
     box.marginLeft = L;
     if (W) box.width = W;
+    else if (R !== undefined) box.width = `calc(100% - ${inCalc(L)} - ${inCalc(R)})`;
   } else if (R !== undefined) {
     if (W) Object.assign(box, { marginLeft: `calc(100% - ${inCalc(R)} - ${inCalc(W)})`, width: W });
     else box.marginRight = R;
   } else if (W) box.width = W;
-  if (T !== undefined && !T.includes("%")) Object.assign(box, { marginTop: T, height: H ?? `calc(100% - ${inCalc(T)})` });
-  else if (T !== undefined) {
+  if (T !== undefined && !T.includes("%")) {
+    Object.assign(box, {
+      marginTop: T,
+      height: H ?? (Bm !== undefined ? `calc(100% - ${inCalc(T)} - ${inCalc(Bm)})` : `calc(100% - ${inCalc(T)})`),
+    });
+  } else if (T !== undefined) {
     // A top in % is of the frame's height, which a margin can't say: a grid row can.
-    Object.assign(scope, { display: "grid", gridTemplateRows: `${T} ${H ?? "1fr"}` });
+    Object.assign(scope, { display: "grid", gridTemplateRows: Bm !== undefined && !H ? `${T} 1fr ${Bm}` : `${T} ${H ?? "1fr"}` });
     box.gridRow = "2";
   } else if (Bm !== undefined) {
     Object.assign(scope, { display: "flex", flexDirection: "column", justifyContent: "flex-end" });
@@ -3669,8 +3781,10 @@ export async function loadMaskFonts(board: Board, fetcher: Fetcher = globalThis.
       const job = (async () => {
         try {
           const weights = [...w.weights].sort();
-          const url = `https://fonts.googleapis.com/css2?family=${encodeURIComponent(name).replace(/%20/g, "+")}:ital,wght@${[0, 1].flatMap((i) => weights.map((x) => `${i},${x}`)).join(";")}&display=block`;
-          const res = await fetcher(url, opts.node ? { headers: { "User-Agent": GOOGLE_UA } } : undefined);
+          const fam = encodeURIComponent(name).replace(/%20/g, "+");
+          const fetchOpts = opts.node ? { headers: { "User-Agent": GOOGLE_UA } } : undefined;
+          let res = await fetcher(`https://fonts.googleapis.com/css2?family=${fam}:ital,wght@${[0, 1].flatMap((i) => weights.map((x) => `${i},${x}`)).join(";")}&display=block`, fetchOpts);
+          if (!res.ok && (res as { status?: number }).status === 400) res = await fetcher(`https://fonts.googleapis.com/css2?family=${fam}:wght@${weights.join(";")}&display=block`, fetchOpts);
           if (!res.ok) return;
           const css = await res.text();
           const faces = (css.match(FACE_RE) ?? []).filter((f) => coversAny(f, w.chars.size ? w.chars : new Set([65])));

@@ -323,16 +323,14 @@ export function restoreVersion(
   return { board: nextBoard, backup, restored };
 }
 
-/** Duplicate any historical version into a brand-new independent board. */
-export function duplicateVersionAsBoard(boardId: string, versionId: string, name?: string): Board {
-  const { entry, board: snap } = getVersionSnapshot(boardId, versionId);
+/** Create a brand-new independent local board from any board snapshot (local or cloud version). */
+export function createBoardFromSnapshot(snap: Board, name?: string, fallbackSuffix = " (version copy)"): Board {
   const now = new Date().toISOString();
   const id = newId(12);
-  const suffix = entry.label ? ` (${entry.label})` : " (version copy)";
   const copy: Board = {
     ...structuredClone(snap),
     id,
-    name: name?.trim() || `${snap.name}${suffix}`,
+    name: name?.trim() || `${snap.name || "Untitled board"}${fallbackSuffix}`,
     rev: 0,
     createdAt: now,
     updatedAt: now,
@@ -345,6 +343,13 @@ export function duplicateVersionAsBoard(boardId: string, versionId: string, name
   writeFileSync(tmp, JSON.stringify(copy));
   renameSync(tmp, f);
   return copy;
+}
+
+/** Duplicate any historical version into a brand-new independent board. */
+export function duplicateVersionAsBoard(boardId: string, versionId: string, name?: string): Board {
+  const { entry, board: snap } = getVersionSnapshot(boardId, versionId);
+  const suffix = entry.label ? ` (${entry.label})` : " (version copy)";
+  return createBoardFromSnapshot(snap, name, suffix);
 }
 
 /** Remove all version history files for a deleted board. */

@@ -121,7 +121,8 @@ export function parseLetterSpacing(v) {
   const t = String(v).trim().toLowerCase();
   if (!t || t === "normal" || t === "0") return { value: 0, unit: "em" };
   if (/px$/i.test(t)) return { value: round(parseFloat(t), 2), unit: "px" };
-  if (/em$/i.test(t)) return { value: round(parseFloat(t), 3), unit: "em" };
+  if (/rem$/i.test(t)) return { value: round(parseFloat(t) * 16, 2), unit: "px" };
+  if (/^-?[\d.]+em$/i.test(t)) return { value: round(parseFloat(t), 3), unit: "em" };
   const n = pxValue(t);
   return { value: n ?? 0, unit: "px" };
 }
@@ -171,6 +172,7 @@ export function textTruncationToStyle(mode, lines = 2) {
   }
   return {
     textOverflow: null,
+    whiteSpace: null,
     WebkitLineClamp: null,
     webkitLineClamp: null,
     WebkitBoxOrient: null,
@@ -235,11 +237,18 @@ export function parseTransformFull(style = {}) {
     rotY: 0,
     perspective: 0,
     origin: s.transformOrigin ?? "",
+    extra: "",
+    cssPerspective: s.perspective && !/\bperspective\(/i.test(t) ? s.perspective : null,
     hasAdvanced: false,
   };
   const numOf = (re, str = t) => {
     const m = re.exec(str);
     return m ? Number(m[1]) : undefined;
+  };
+  // Preserve any transform functions this structured UI doesn't model (e.g. translate(-50%, -50%), matrix(...), rotate3d(...)).
+  let rest = t;
+  const consume = (re) => {
+    rest = rest.replace(re, " ");
   };
   // Standalone CSS transform properties (`translate`, `scale`, `rotate`)
   if (s.translate && s.translate !== "none") {
@@ -262,44 +271,63 @@ export function parseTransformFull(style = {}) {
   }
 
   // transform() functions
-  const tr = /\btranslate\(\s*(-?[\d.]+)px(?:\s*,\s*(-?[\d.]+)px)?\s*\)/i.exec(t);
+  const trRe = /\btranslate\(\s*(-?[\d.]+)px(?:\s*,\s*(-?[\d.]+)px)?\s*\)/i;
+  const tr = trRe.exec(t);
   if (tr) {
     out.tx = round(Number(tr[1]), 1);
     out.ty = round(Number(tr[2] ?? 0), 1);
+    consume(trRe);
   }
-  const trx = numOf(/\btranslateX\(\s*(-?[\d.]+)px\s*\)/i);
-  const tryy = numOf(/\btranslateY\(\s*(-?[\d.]+)px\s*\)/i);
-  if (trx !== undefined) out.tx = round(trx, 1);
-  if (tryy !== undefined) out.ty = round(tryy, 1);
+  const trxRe = /\btranslateX\(\s*(-?[\d.]+)px\s*\)/i;
+  const tryRe = /\btranslateY\(\s*(-?[\d.]+)px\s*\)/i;
+  const trx = numOf(trxRe);
+  const tryy = numOf(tryRe);
+  if (trx !== undefined) (out.tx = round(trx, 1), consume(trxRe));
+  if (tryy !== undefined) (out.ty = round(tryy, 1), consume(tryRe));
 
-  const sc = /\bscale\(\s*(-?[\d.]+)(?:\s*,\s*(-?[\d.]+))?\s*\)/i.exec(t);
+  const scRe = /\bscale\(\s*(-?[\d.]+)(?:\s*,\s*(-?[\d.]+))?\s*\)/i;
+  const sc = scRe.exec(t);
   if (sc) {
     out.sx = round(Number(sc[1]), 3);
     out.sy = round(Number(sc[2] ?? sc[1]), 3);
+    consume(scRe);
   }
-  const scx = numOf(/\bscaleX\(\s*(-?[\d.]+)\s*\)/i);
-  const scy = numOf(/\bscaleY\(\s*(-?[\d.]+)\s*\)/i);
-  if (scx !== undefined) out.sx = round(scx, 3);
-  if (scy !== undefined) out.sy = round(scy, 3);
+  const scxRe = /\bscaleX\(\s*(-?[\d.]+)\s*\)/i;
+  const scyRe = /\bscaleY\(\s*(-?[\d.]+)\s*\)/i;
+  const scx = numOf(scxRe);
+  const scy = numOf(scyRe);
+  if (scx !== undefined) (out.sx = round(scx, 3), consume(scxRe));
+  if (scy !== undefined) (out.sy = round(scy, 3), consume(scyRe));
 
-  const sk = /\bskew\(\s*(-?[\d.]+)deg(?:\s*,\s*(-?[\d.]+)deg)?\s*\)/i.exec(t);
+  const skRe = /\bskew\(\s*(-?[\d.]+)deg(?:\s*,\s*(-?[\d.]+)deg)?\s*\)/i;
+  const sk = skRe.exec(t);
   if (sk) {
     out.skewX = round(Number(sk[1]), 1);
     out.skewY = round(Number(sk[2] ?? 0), 1);
+    consume(skRe);
   }
-  const skx = numOf(/\bskewX\(\s*(-?[\d.]+)deg\s*\)/i);
-  const sky = numOf(/\bskewY\(\s*(-?[\d.]+)deg\s*\)/i);
-  if (skx !== undefined) out.skewX = round(skx, 1);
-  if (sky !== undefined) out.skewY = round(sky, 1);
+  const skxRe = /\bskewX\(\s*(-?[\d.]+)deg\s*\)/i;
+  const skyRe = /\bskewY\(\s*(-?[\d.]+)deg\s*\)/i;
+  const skx = numOf(skxRe);
+  const sky = numOf(skyRe);
+  if (skx !== undefined) (out.skewX = round(skx, 1), consume(skxRe));
+  if (sky !== undefined) (out.skewY = round(sky, 1), consume(skyRe));
 
-  const rot = numOf(/\brotateZ?\(\s*(-?[\d.]+)deg\s*\)/i);
-  if (rot !== undefined) out.rot = round(rot, 1);
-  const rx = numOf(/\brotateX\(\s*(-?[\d.]+)deg\s*\)/i);
-  const ry = numOf(/\brotateY\(\s*(-?[\d.]+)deg\s*\)/i);
-  if (rx !== undefined) out.rotX = round(rx, 1);
-  if (ry !== undefined) out.rotY = round(ry, 1);
-  const persp = numOf(/\bperspective\(\s*(-?[\d.]+)px\s*\)/i) ?? (s.perspective ? pxValue(s.perspective) : undefined);
+  const rotRe = /\brotateZ?\(\s*(-?[\d.]+)deg\s*\)/i;
+  const rxRe = /\brotateX\(\s*(-?[\d.]+)deg\s*\)/i;
+  const ryRe = /\brotateY\(\s*(-?[\d.]+)deg\s*\)/i;
+  const perspRe = /\bperspective\(\s*(-?[\d.]+)px\s*\)/i;
+  const rot = numOf(rotRe);
+  if (rot !== undefined) (out.rot = round(rot, 1), consume(rotRe));
+  const rx = numOf(rxRe);
+  const ry = numOf(ryRe);
+  if (rx !== undefined) (out.rotX = round(rx, 1), consume(rxRe));
+  if (ry !== undefined) (out.rotY = round(ry, 1), consume(ryRe));
+  const fnPersp = numOf(perspRe);
+  if (fnPersp !== undefined) consume(perspRe);
+  const persp = fnPersp ?? (s.perspective ? pxValue(s.perspective) : undefined);
   if (persp !== undefined) out.perspective = round(Math.max(0, persp), 0);
+  out.extra = rest.replace(/\bnone\b/gi, "").replace(/\s+/g, " ").trim();
 
   out.hasAdvanced = Boolean(
     out.tx !== 0 ||
@@ -311,6 +339,7 @@ export function parseTransformFull(style = {}) {
       out.rotX !== 0 ||
       out.rotY !== 0 ||
       out.perspective > 0 ||
+      Boolean(out.extra) ||
       (out.origin && out.origin !== "center" && out.origin !== "50% 50%") ||
       s.translate ||
       s.scale ||
@@ -322,7 +351,8 @@ export function parseTransformFull(style = {}) {
 export function formatTransformFull(tf) {
   const parts = [];
   const p = round(Math.max(0, tf.perspective ?? 0), 0);
-  if (p > 0) parts.push(`perspective(${p}px)`);
+  const keepParentPersp = Boolean(tf.cssPerspective && p === (pxValue(tf.cssPerspective) ?? -1));
+  if (p > 0 && !keepParentPersp) parts.push(`perspective(${p}px)`);
   const tx = round(tf.tx ?? 0, 1);
   const ty = round(tf.ty ?? 0, 1);
   if (tx || ty) parts.push(`translate(${tx}px, ${ty}px)`);
@@ -341,6 +371,7 @@ export function formatTransformFull(tf) {
   if (sx === -1 && sy === 1) parts.push("scaleX(-1)");
   else if (sy === -1 && sx === 1) parts.push("scaleY(-1)");
   else if (sx !== 1 || sy !== 1) parts.push(sx === sy ? `scale(${sx})` : `scale(${sx}, ${sy})`);
+  if (tf.extra) parts.push(tf.extra);
 
   return {
     transform: parts.length ? parts.join(" ") : null,
@@ -348,7 +379,7 @@ export function formatTransformFull(tf) {
     translate: null,
     scale: null,
     rotate: null,
-    perspective: null,
+    ...(keepParentPersp ? {} : { perspective: null }),
   };
 }
 
@@ -369,9 +400,15 @@ export function parseClipPath(v) {
   const inset = /^inset\(\s*([^)]+)\s*\)$/i.exec(raw);
   if (inset) {
     const [boxStr, roundStr] = inset[1].split(/\bround\b/i);
-    const nums = expandBox(splitSpace(boxStr)).map((x) => parseFloat(x) || 0);
-    const r = roundStr ? parseFloat(roundStr.trim()) || 0 : 0;
-    return { kind: "inset", top: nums[0], right: nums[1], bottom: nums[2], left: nums[3], round: r, raw };
+    const toks = splitSpace(boxStr);
+    const pctOrZero = toks.length > 0 && toks.every((x) => /^(0|-?[\d.]+%)$/.test(x));
+    const roundOk = !roundStr || /^(0|[\d.]+px)$/.test(roundStr.trim());
+    if (pctOrZero && roundOk) {
+      const nums = expandBox(toks).map((x) => parseFloat(x) || 0);
+      const r = roundStr ? parseFloat(roundStr.trim()) || 0 : 0;
+      return { kind: "inset", top: nums[0], right: nums[1], bottom: nums[2], left: nums[3], round: r, raw };
+    }
+    return { kind: "custom", raw };
   }
   const circle = /^circle\(\s*([\d.]+)%(?:\s+at\s+([^)]+))?\s*\)$/i.exec(raw);
   if (circle) {

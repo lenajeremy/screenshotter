@@ -111,6 +111,12 @@ function serializeAccess(a: Awaited<ReturnType<typeof accessForBoard>>) {
 export interface LiveBoardLookup {
   now?: {
     currentBoard(boardId: string): { doc: Board; rev: number; name: string } | null;
+    replaceBoard?<T>(
+      boardId: string,
+      fn: (current: { doc: Board; rev: number; name: string } | null) => Promise<{ doc: Board; rev: number; reason?: string; result: T }>,
+    ): Promise<T>;
+    renameBoard?(boardId: string, name: string): Promise<void>;
+    closeBoard?(boardId: string, reason?: string): Promise<void>;
   };
 }
 
@@ -367,30 +373,36 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     if (!Array.isArray(given.pages) || typeof given.nodes !== "object" || !given.nodes) {
       throw new HttpError(400, "That isn't a board.");
     }
-    const saved = await loadBoardDoc(pool, access.board.id);
-    if (!saved) throw new HttpError(404, "There's no such board.");
-    const nextRev = saved.rev + 1;
-    const nextName = parsed.data.name || given.name || access.board.name;
-    const nextDoc: Board = {
-      ...saved.doc,
-      ...given,
-      id: access.board.id,
-      name: nextName,
-      pages: given.pages,
-      nodes: given.nodes,
-      tokens: given.tokens ?? saved.doc.tokens ?? [],
-      fonts: given.fonts ?? saved.doc.fonts ?? [],
-      shaders: given.shaders ?? saved.doc.shaders ?? [],
-      rev: nextRev,
-      updatedAt: new Date().toISOString(),
+    const givenPages = given.pages;
+    const givenNodes = given.nodes;
+    const doReplace = async (roomCur: { doc: Board; rev: number; name: string } | null) => {
+      const saved = roomCur ?? (await loadBoardDoc(pool, access.board.id));
+      if (!saved) throw new HttpError(404, "There's no such board.");
+      const nextRev = saved.rev + 1;
+      const nextName = parsed.data.name || given.name || saved.name || access.board.name;
+      const nextDoc: Board = {
+        ...saved.doc,
+        ...given,
+        id: access.board.id,
+        name: nextName,
+        pages: givenPages,
+        nodes: givenNodes,
+        tokens: given.tokens ?? saved.doc.tokens ?? [],
+        fonts: given.fonts ?? saved.doc.fonts ?? [],
+        shaders: given.shaders ?? saved.doc.shaders ?? [],
+        rev: nextRev,
+        updatedAt: new Date().toISOString(),
+      };
+      await pool.query(`update boards set name = $2, rev = $3, doc = $4, updated_at = now() where id = $1`, [
+        access.board.id,
+        nextName,
+        nextRev,
+        JSON.stringify(nextDoc),
+      ]);
+      return { doc: nextDoc, rev: nextRev, reason: "The board was updated.", result: { id: access.board.id, name: nextName, rev: nextRev } };
     };
-    await pool.query(`update boards set name = $2, rev = $3, doc = $4, updated_at = now() where id = $1`, [
-      access.board.id,
-      nextName,
-      nextRev,
-      JSON.stringify(nextDoc),
-    ]);
-    return c.json({ id: access.board.id, name: nextName, rev: nextRev });
+    const out = live?.now?.replaceBoard ? await live.now.replaceBoard(access.board.id, doReplace) : (await doReplace(null)).result;
+    return c.json(out);
   });
 
   // Delete a team: only its owner. Its boards go with it (and their comments, versions and changes),
@@ -401,6 +413,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const role = await member(u.id, team);
     if (role !== "owner") throw new HttpError(403, "Only the team's owner can delete it.");
     const boards = await pool.query<{ id: string }>(`select id from boards where team_id = $1`, [team]);
+    for (const row of boards.rows) await live?.now?.closeBoard?.(row.id, "This team was deleted.");
     // The sign-in library deletes the team (and checks the owner may), and the database the rest.
     await auth.api.deleteOrganization({ body: { organizationId: team }, headers: c.req.raw.headers });
     const filesGone = await files.forget(team).catch((e) => {
@@ -643,7 +656,8 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     if (!access.canEdit) throw new HttpError(403, "Only editors can rename this board.");
     const name = z.object({ name: z.string().trim().min(1).max(200) }).safeParse(await c.req.json().catch(() => ({})));
     if (!name.success) throw new HttpError(400, "A board needs a name.");
-    await pool.query(`update boards set name = $2, updated_at = now() where id = $1`, [access.board.id, name.data.name]);
+    await pool.query(`update boards set name = $2, doc = jsonb_set(doc, '{name}', to_jsonb($2::text)), updated_at = now() where id = $1`, [access.board.id, name.data.name]);
+    await live?.now?.renameBoard?.(access.board.id, name.data.name);
     return c.json({ id: access.board.id, name: name.data.name });
   });
 
@@ -659,6 +673,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     } else if (b.owner_id !== u.id) {
       throw new HttpError(403, "Only the board owner can delete this board.");
     }
+    await live?.now?.closeBoard?.(b.id, "This board was deleted.");
     await pool.query(`delete from boards where id = $1`, [b.id]);
     return c.json({ deleted: b.id });
   });
@@ -883,17 +898,20 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const vr = await pool.query(`select id, label, rev, doc from board_versions where board_id = $1 and id = $2`, [board.id, c.req.param("vid")]);
     if (!vr.rows[0]) throw new HttpError(404, "That version doesn't exist.");
     const snap = vr.rows[0].doc as Board;
-    const saved = await loadBoardDoc(pool, board.id);
-    if (!saved) throw new HttpError(404, "There's no such board.");
-    const backupId = newId(12);
-    await pool.query(
-      `insert into board_versions (id, board_id, rev, kind, label, by_user, by_name, doc) values ($1, $2, $3, 'restore', $4, $5, $6, $7)`,
-      [backupId, board.id, saved.rev, `Before restoring ${vr.rows[0].label || `v${vr.rows[0].rev}`}`, u.id, u.name || u.email, JSON.stringify(saved.doc)],
-    );
-    const nextRev = saved.rev + 1;
-    const nextDoc: Board = { ...saved.doc, pages: snap.pages, nodes: snap.nodes, tokens: snap.tokens ?? [], fonts: snap.fonts, shaders: snap.shaders, rev: nextRev, updatedAt: new Date().toISOString() };
-    await pool.query(`update boards set rev = $2, doc = $3, updated_at = now() where id = $1`, [board.id, nextRev, JSON.stringify(nextDoc)]);
-    return c.json({ board: nextDoc, rev: nextRev });
+    const doRestore = async (roomCur: { doc: Board; rev: number; name: string } | null) => {
+      const saved = roomCur ?? (await latestOf(board));
+      const backupId = newId(12);
+      await pool.query(
+        `insert into board_versions (id, board_id, rev, kind, label, by_user, by_name, doc) values ($1, $2, $3, 'restore', $4, $5, $6, $7)`,
+        [backupId, board.id, saved.rev, `Before restoring ${vr.rows[0].label || `v${vr.rows[0].rev}`}`, u.id, u.name || u.email, JSON.stringify(saved.doc)],
+      );
+      const nextRev = saved.rev + 1;
+      const nextDoc: Board = { ...saved.doc, pages: snap.pages, nodes: snap.nodes, tokens: snap.tokens ?? [], fonts: snap.fonts, shaders: snap.shaders, rev: nextRev, updatedAt: new Date().toISOString() };
+      await pool.query(`update boards set rev = $2, doc = $3, updated_at = now() where id = $1`, [board.id, nextRev, JSON.stringify(nextDoc)]);
+      return { doc: nextDoc, rev: nextRev, reason: "A version was restored.", result: { board: nextDoc, rev: nextRev } };
+    };
+    const out = live?.now?.replaceBoard ? await live.now.replaceBoard(board.id, doRestore) : (await doRestore(null)).result;
+    return c.json(out);
   });
 
   return app;

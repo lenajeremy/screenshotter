@@ -107,8 +107,9 @@ const naturalSize = (src) =>
 function clickTarget() {
   const s = B.sel.filter((id) => node(id));
   const one = s.length === 1 ? node(s[0]) : null;
-  if (one?.type === "frame" && !instanceRootOf(B.board, one.id)) return { into: one.id };
-  if (one?.parent && !instanceRootOf(B.board, one.parent)) return { into: one.parent };
+  if (one?.type === "frame" && !one.hidden && !one.locked && !instanceRootOf(B.board, one.id)) return { into: one.id };
+  const p = one?.parent ? node(one.parent) : null;
+  if (p && !p.hidden && !p.locked && !instanceRootOf(B.board, p.id)) return { into: p.id };
   return { into: null };
 }
 

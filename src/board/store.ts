@@ -795,7 +795,18 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
     const expanded = expand ? expandOps(current, ops) : ops;
     const anchored = attachAnchors(current, expanded);
     let { board, inverse } = applyOps(shallowForApply(current), anchored);
-    let applied: Op[] = anchored;
+    // Materialize `place: true` adds with the exact coordinates computed above so synced peers and
+    // the collaboration server never recompute a diverging freeSpot.
+    let applied: Op[] = anchored.map((op) => {
+      if (op.op !== "add" || !op.place || op.parent) return op;
+      const nodes: Record<string, BoardNode> = { ...op.nodes };
+      for (const nid of op.ids) {
+        const placed = board.nodes[nid];
+        if (placed && nodes[nid]) nodes[nid] = { ...nodes[nid], style: { ...placed.style } };
+      }
+      const { place: _drop, ...rest } = op;
+      return { ...rest, nodes };
+    });
     // Steps worked out elsewhere (the Studio's, its copies already followed) may predate a copy
     // someone else placed meanwhile: whatever they missed is put right here, in the same save.
     let repaired = false;
@@ -852,7 +863,11 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
 export function linkOnlineBoard(meta: SyncMeta, uploadedRev: number): boolean {
   if (!validBoardId(meta.boardId)) throw new Error("Unknown board");
   return withLock(meta.boardId, () => {
-    if (read(meta.boardId)?.rev !== uploadedRev) return false;
+    const cur = read(meta.boardId);
+    if (cur?.rev !== uploadedRev) return false;
+    // Align local disk rev to the server's initial rev so welcome snapshots and rev-polls never
+    // drop server updates when a heavily edited local board (e.g. rev=50) goes online at rev=1.
+    if (cur.rev !== meta.syncedRev) write({ ...cur, rev: meta.syncedRev });
     setSyncMeta(meta);
     return true;
   });

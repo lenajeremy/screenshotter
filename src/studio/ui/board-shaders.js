@@ -139,7 +139,7 @@ function ShaderTile({ a, name, code, title, style, picked, onPick }) {
   const ref = useRef();
   const handle = useRef(null);
   // Played only under the pointer, so it always plays then: it doesn't wait its turn behind the board's.
-  const data = (play) => ({ code, uniforms: shaderUniforms(code), time: 2, paused: !play, always: true });
+  const data = (play) => ({ code, uniforms: shaderUniforms(code), time: 2, paused: !play, always: true, fixedZoom: true });
   useEffect(() => {
     const h = BS.attach(ref.current, data(false));
     handle.current = h;
@@ -250,7 +250,7 @@ function ShaderSwatch({ code, uniforms, time }) {
   const ref = useRef();
   const handle = useRef(null);
   const resolved = Object.fromEntries(Object.entries(uniforms).map(([k, v]) => [k, typeof v === "string" ? resolveVars(v, B.board.tokens).trim() || v : v]));
-  const data = { code, uniforms: resolved, time, paused: true };
+  const data = { code, uniforms: resolved, time, paused: true, fixedZoom: true };
   const key = JSON.stringify(data);
   useEffect(() => {
     const h = BS.attach(ref.current, data);

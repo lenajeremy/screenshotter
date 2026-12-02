@@ -1777,30 +1777,40 @@
     }
   }
 
+  let glassOffscreenTimer = 0;
   function ensureGlassLiveTick() {
-    if (glassTickRaf || !glassHandles.size || typeof requestAnimationFrame !== "function") return;
+    if (glassTickRaf || glassOffscreenTimer || !glassHandles.size || typeof requestAnimationFrame !== "function") return;
     const tick = (now) => {
       glassTickRaf = 0;
-      let anyLive = false;
+      let anyVisible = false;
+      let anyHasShader = false;
       const list = [...glassHandles].filter((h) => h.el.isConnected).sort(compareDomOrder);
       if (now - lastLiveTick >= 32) {
         lastLiveTick = now;
         for (const h of list) {
           if (!h.hasLiveShader) continue;
+          anyHasShader = true;
           const r = h.el.getBoundingClientRect();
           const vis = r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < (G.innerWidth || 2000) && r.top < (G.innerHeight || 2000);
           if (vis) {
             h.markBackdropDirty();
             h.renderGlass(false);
-            anyLive = true;
-          } else {
-            anyLive = true;
+            anyVisible = true;
           }
         }
       } else {
-        anyLive = list.some((h) => h.hasLiveShader);
+        anyVisible = list.some((h) => h.hasLiveShader);
+        anyHasShader = anyVisible;
       }
-      if (anyLive && glassHandles.size) glassTickRaf = requestAnimationFrame(tick);
+      if (anyVisible && glassHandles.size) {
+        glassTickRaf = requestAnimationFrame(tick);
+      } else if (anyHasShader && glassHandles.size) {
+        // Off-screen glass over a live shader: pause 60fps RAF and check calmly until panned back into view.
+        glassOffscreenTimer = setTimeout(() => {
+          glassOffscreenTimer = 0;
+          ensureGlassLiveTick();
+        }, 400);
+      }
     };
     glassTickRaf = requestAnimationFrame(tick);
   }
@@ -2071,7 +2081,9 @@
         const nextTok = curOpts.tokenKey || "";
         if (prevPos !== nextPos || prevHint !== nextHint) backdropDirty = true;
         // O(1) fast path when nothing changed (e.g. canvas pan/zoom): zero DOM reads!
-        if (prevFx === nextEffects && nextHint && prevHint === nextHint && prevPos === nextPos && prevTok === nextTok && lastGeom && el.isConnected) {
+        // Also confirm any mounted overlay canvases weren't wiped by a text innerHTML update.
+        const overlaysIntact = (!glCanvas || glCanvas.isConnected) && (!specCanvas || specCanvas.isConnected);
+        if (prevFx === nextEffects && nextHint && prevHint === nextHint && prevPos === nextPos && prevTok === nextTok && lastGeom && el.isConnected && overlaysIntact) {
           applyCss();
           return;
         }

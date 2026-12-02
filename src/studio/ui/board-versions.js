@@ -1,7 +1,7 @@
 // Board Version History: named checkpoints, automatic idle & agent milestones,
 // read-only version preview, non-destructive restore, and duplicate as new board.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { B, CANVAS_ONLY, bset, openBoard, useBoard } from "./board-state.js";
+import { B, CANVAS_ONLY, bset, openBoard, reloadBoard, useBoard } from "./board-state.js";
 import { AgentLogo, logoFor } from "./agent-logos.js";
 import { html } from "./controls.js";
 import { Icon } from "./icons.js";
@@ -29,6 +29,7 @@ export function exitVersionPreview({ keepPanel = true } = {}) {
     versionPreview: null,
     ...(keepPanel ? {} : { historyOpen: false, historySaving: false }),
   });
+  void reloadBoard();
 }
 
 export function openVersionHistory({ save = false } = {}) {

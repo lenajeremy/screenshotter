@@ -301,6 +301,10 @@ export const SNAPSHOT = String.raw`(function (opts) {
           anc.style.setProperty("height", "auto", "important");
           anc.style.setProperty("max-height", "none", "important");
           var acs = getComputedStyle(anc);
+          if (acs.position === "fixed") {
+            anc.style.setProperty("position", "relative", "important");
+            anc.style.setProperty("inset", "auto", "important");
+          }
           if (acs.overflowY === "auto" || acs.overflowY === "scroll" || acs.overflowY === "hidden") anc.style.setProperty("overflow-y", "visible", "important");
         }
       }
@@ -327,7 +331,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
     "transform", "translate", "scale", "rotate", "transform-origin", "filter", "backdrop-filter", "mix-blend-mode", "isolation", "object-fit", "object-position", "aspect-ratio",
     "vertical-align", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset",
     "text-overflow", "clip-path", "mask-image", "-webkit-mask-image", "mask-size", "-webkit-mask-size", "mask-position", "-webkit-mask-position",
-    "mask-repeat", "-webkit-mask-repeat", "outline-width", "outline-style", "outline-color", "outline-offset", "-webkit-line-clamp", "-webkit-box-orient",
+    "mask-repeat", "-webkit-mask-repeat", "mask-mode", "-webkit-mask-mode", "mask-composite", "-webkit-mask-composite", "outline-width", "outline-style", "outline-color", "outline-offset", "-webkit-line-clamp", "-webkit-box-orient",
     "border-collapse", "border-spacing", "column-count", "visibility"];
   var SVG_PROPS = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-dasharray",
     "stroke-dashoffset", "stroke-miterlimit", "opacity", "stop-color", "stop-opacity", "font-family", "font-size", "font-weight", "text-anchor", "dominant-baseline", "visibility"];
@@ -340,7 +344,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
   document.documentElement.appendChild(frame);
   var fdoc = frame.contentDocument;
   fdoc.open();
-  fdoc.write("<!doctype html><html><head></head><body></body></html>");
+  fdoc.write("<!doctype html><html><head><style>*,*::before,*::after{box-sizing:border-box}img,video{display:block}</style></head><body></body></html>");
   fdoc.close();
   var defaults = {};
   function defaultsFor(tag) {
@@ -635,7 +639,8 @@ export const SNAPSHOT = String.raw`(function (opts) {
     var style = styleOf(null, cs, parentCs, tag);
     if (!words) {
       var w = px(cs.width), h = px(cs.height);
-      if (!(w > 0 && h > 0) && style["background-color"] === undefined && style["background-image"] === undefined && !style["border-top-width"]) return null;
+      var hasBorder = Boolean(style["border-top-width"] || style["border-right-width"] || style["border-bottom-width"] || style["border-left-width"]);
+      if (!(w > 0 && h > 0) && style["background-color"] === undefined && style["background-image"] === undefined && !hasBorder) return null;
       if (w > 0) style.width = cs.width;
       if (h > 0) style.height = cs.height;
       if (/^url\(/.test(content) && style["background-image"] === undefined) { style["background-image"] = content; style["background-size"] = "contain"; style["background-repeat"] = "no-repeat"; }
@@ -665,10 +670,22 @@ export const SNAPSHOT = String.raw`(function (opts) {
       var here = null;
       try { here = clone.querySelector("#" + CSS.escape(ref.slice(1))); } catch (e) {}
       if (!target || here) continue;
-      var g = document.createElementNS("http://www.w3.org/2000/svg", target.tagName.toLowerCase() === "symbol" ? "svg" : "g");
-      if (target.getAttribute("viewBox")) g.setAttribute("viewBox", target.getAttribute("viewBox"));
-      ["x", "y", "width", "height"].forEach(function (a) { if (uses[k].getAttribute(a)) g.setAttribute(a, uses[k].getAttribute(a)); });
-      g.innerHTML = target.innerHTML;
+      var ttag = target.tagName.toLowerCase();
+      var g = document.createElementNS("http://www.w3.org/2000/svg", ttag === "symbol" ? "svg" : "g");
+      if (ttag === "symbol") {
+        if (target.getAttribute("viewBox")) g.setAttribute("viewBox", target.getAttribute("viewBox"));
+        ["x", "y", "width", "height"].forEach(function (a) { if (uses[k].getAttribute(a)) g.setAttribute(a, uses[k].getAttribute(a)); });
+        g.innerHTML = target.innerHTML;
+      } else {
+        var ux = px(uses[k].getAttribute("x")), uy = px(uses[k].getAttribute("y"));
+        var ut = uses[k].getAttribute("transform") || "";
+        if (ux || uy) g.setAttribute("transform", (ut ? ut + " " : "") + "translate(" + ux + "," + uy + ")");
+        else if (ut) g.setAttribute("transform", ut);
+        var tClone = target.cloneNode(true);
+        tClone.removeAttribute("id");
+        g.appendChild(tClone);
+      }
+      if (uses[k].getAttribute("style")) g.setAttribute("style", uses[k].getAttribute("style"));
       uses[k].replaceWith(g);
     }
     var ecs = getComputedStyle(el);
@@ -822,7 +839,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
       }
     }
     if (node.tag === "div" || node.tag === "span" || node.tag === "a") {
-      var pushed = cs.position !== "static";
+      var pushed = cs.position !== "static" || cs.transform !== "none" || cs.filter !== "none" || (cs.backdropFilter && cs.backdropFilter !== "none") || (cs.perspective && cs.perspective !== "none");
       if (pushed) { var dr = docRect(el); positioned.push({ x: dr.x, y: dr.y, bt: px(cs.borderTopWidth), bl: px(cs.borderLeftWidth) }); }
       var before = pseudo(el, "::before", cs);
       if (before) node.children.push(before);
@@ -854,6 +871,7 @@ export const SNAPSHOT = String.raw`(function (opts) {
   if (!bg || bg === "rgba(0, 0, 0, 0)") bg = "rgb(255, 255, 255)";
   var rootStyle = styleOf(body, bcs, null, "div");
   ["margin-top", "margin-right", "margin-bottom", "margin-left", "width", "height", "min-height", "max-width", "position", "top", "left", "right", "bottom", "overflow-x", "overflow-y", "display", "transform"].forEach(function (k) { delete rootStyle[k]; });
+  if (bcs.display === "flex" || bcs.display === "grid") rootStyle.display = bcs.display;
   rootStyle["padding-top"] = r1(px(bcs.marginTop) + px(bcs.paddingTop)) + "px";
   rootStyle["padding-right"] = r1(px(bcs.marginRight) + px(bcs.paddingRight)) + "px";
   rootStyle["padding-bottom"] = r1(px(bcs.marginBottom) + px(bcs.paddingBottom)) + "px";

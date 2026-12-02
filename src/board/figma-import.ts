@@ -321,18 +321,23 @@ function textHtml(n: FigmaNode): string {
 }
 
 const VECTORS = new Set(["VECTOR", "BOOLEAN_OPERATION", "STAR", "LINE", "REGULAR_POLYGON", "POLYGON"]);
+const isFlex = (m?: string) => m === "HORIZONTAL" || m === "VERTICAL";
+function hasVector(n: FigmaNode): boolean {
+  if (VECTORS.has(n.type)) return true;
+  return visible(n.children).some(hasVector);
+}
 /** A group made only of drawn shapes (an icon, a logo): drawn by Figma as one SVG. */
 function onlyShapes(n: FigmaNode): boolean {
   const kids = visible(n.children);
   if (!kids.length) return false;
-  return kids.every((c) => VECTORS.has(c.type) || ((c.type === "GROUP" || c.type === "FRAME" || c.type === "INSTANCE" || c.type === "COMPONENT") && !visible(c.fills).some((p) => p.type === "IMAGE") && (onlyShapes(c) || !visible(c.children).length) && !c.layoutMode) || (["ELLIPSE", "RECTANGLE"].includes(c.type) && !visible(c.fills).some((p) => p.type === "IMAGE")));
+  return kids.every((c) => VECTORS.has(c.type) || ((c.type === "GROUP" || c.type === "FRAME" || c.type === "INSTANCE" || c.type === "COMPONENT") && !visible(c.fills).some((p) => p.type === "IMAGE") && (onlyShapes(c) || !visible(c.children).length) && !isFlex(c.layoutMode)) || (["ELLIPSE", "RECTANGLE"].includes(c.type) && !visible(c.fills).some((p) => p.type === "IMAGE")));
 }
 /** The nodes Figma should draw as SVG: vectors, and groups that are only shapes (small enough to be icons or logos). */
 export function svgNodes(root: FigmaNode, out: string[] = []): string[] {
   for (const c of visible(root.children)) {
     if (c.isMask) continue;
     const box = c.absoluteBoundingBox;
-    if (VECTORS.has(c.type) || (c.type !== "TEXT" && onlyShapes(c) && box && box.width <= 400 && box.height <= 400)) out.push(c.id);
+    if (VECTORS.has(c.type) || (c.type !== "TEXT" && onlyShapes(c) && hasVector(c) && box && box.width <= 400 && box.height <= 400)) out.push(c.id);
     else svgNodes(c, out);
   }
   return out;
@@ -344,7 +349,7 @@ export function nodeHtml(n: FigmaNode, parent: FigmaNode | null, ctx: Ctx): stri
   const box = n.absoluteBoundingBox;
   if (!box) return "";
   const st: Record<string, string> = {};
-  const inFlow = parent && parent.layoutMode && parent.layoutMode !== "NONE" && n.layoutPositioning !== "ABSOLUTE";
+  const inFlow = parent && isFlex(parent.layoutMode) && n.layoutPositioning !== "ABSOLUTE";
   const pbox = parent?.absoluteBoundingBox;
   // Where it sits: by its frame's auto layout, or placed by hand.
   if (parent && !inFlow && pbox) {
@@ -361,11 +366,11 @@ export function nodeHtml(n: FigmaNode, parent: FigmaNode | null, ctx: Ctx): stri
   if (sizeH === "FILL" && inFlow) {
     if (row) (st.flexGrow = "1"), (st.flexBasis = "0");
     else st.alignSelf = "stretch";
-  } else if (!(sizeH === "HUG" && n.layoutMode && n.layoutMode !== "NONE") && auto !== "WIDTH_AND_HEIGHT") st.width = px(box.width);
+  } else if (!(sizeH === "HUG" && isFlex(n.layoutMode)) && auto !== "WIDTH_AND_HEIGHT") st.width = px(box.width);
   if (sizeV === "FILL" && inFlow) {
     if (!row) (st.flexGrow = "1"), (st.flexBasis = "0");
     else st.alignSelf = "stretch";
-  } else if (!(sizeV === "HUG" && n.layoutMode && n.layoutMode !== "NONE") && !(isText && (auto === "HEIGHT" || auto === "WIDTH_AND_HEIGHT"))) st.height = px(box.height);
+  } else if (!(sizeV === "HUG" && isFlex(n.layoutMode)) && !(isText && (auto === "HEIGHT" || auto === "WIDTH_AND_HEIGHT"))) st.height = px(box.height);
   if (inFlow) st.flexShrink = "0";
   if (n.opacity !== undefined && n.opacity < 1) st.opacity = String(Math.round(n.opacity * 1000) / 1000);
   if (n.blendMode && BLEND[n.blendMode]) st.mixBlendMode = BLEND[n.blendMode];
@@ -392,7 +397,7 @@ export function nodeHtml(n: FigmaNode, parent: FigmaNode | null, ctx: Ctx): stri
       st.display = "flex";
       st.flexDirection = "column";
       st.justifyContent = v === "CENTER" ? "center" : "flex-end";
-      return `<div${name} style="${attr(css(st))}"><span>${textHtml(n)}</span></div>`;
+      return `<div${name} style="${attr(css({ margin: "0", ...st }))}"><span style="display:block;width:100%">${textHtml(n)}</span></div>`;
     }
     return `<p${name} style="${attr(css({ margin: "0", ...st }))}">${textHtml(n)}</p>`;
   }
@@ -404,17 +409,18 @@ export function nodeHtml(n: FigmaNode, parent: FigmaNode | null, ctx: Ctx): stri
   if (n.type === "ELLIPSE") st.borderRadius = "50%";
   if (n.clipsContent) st.overflow = "hidden";
   // Auto layout as flex.
-  if (n.layoutMode === "HORIZONTAL" || n.layoutMode === "VERTICAL") {
+  if (isFlex(n.layoutMode)) {
+    const horiz = n.layoutMode === "HORIZONTAL";
     st.display = "flex";
-    st.flexDirection = n.layoutMode === "HORIZONTAL" ? "row" : "column";
+    st.flexDirection = horiz ? "row" : "column";
     if (n.layoutWrap === "WRAP") {
       st.flexWrap = "wrap";
-      if (n.counterAxisSpacing) st.rowGap = px(n.counterAxisSpacing);
+      if (n.counterAxisSpacing) st[horiz ? "rowGap" : "columnGap"] = px(n.counterAxisSpacing);
     }
     if (n.primaryAxisAlignItems === "SPACE_BETWEEN") st.justifyContent = "space-between";
     else {
       if (n.primaryAxisAlignItems && n.primaryAxisAlignItems !== "MIN") st.justifyContent = ALIGN[n.primaryAxisAlignItems];
-      if (n.itemSpacing) st[n.layoutWrap === "WRAP" ? "columnGap" : "gap"] = px(n.itemSpacing);
+      if (n.itemSpacing) st[n.layoutWrap === "WRAP" ? (horiz ? "columnGap" : "rowGap") : "gap"] = px(n.itemSpacing);
     }
     st.alignItems = ALIGN[n.counterAxisAlignItems ?? "MIN"];
     const pad = [n.paddingTop, n.paddingRight, n.paddingBottom, n.paddingLeft].map((v) => v ?? 0);
@@ -423,7 +429,7 @@ export function nodeHtml(n: FigmaNode, parent: FigmaNode | null, ctx: Ctx): stri
   }
   const kids = visible(n.children);
   // Placed by hand inside: this frame is what they're placed against.
-  if (kids.some((c) => !(n.layoutMode && n.layoutMode !== "NONE") || c.layoutPositioning === "ABSOLUTE")) st.position ||= "relative";
+  if (kids.some((c) => !isFlex(n.layoutMode) || c.layoutPositioning === "ABSOLUTE")) st.position ||= "relative";
   const inner = kids.map((c) => nodeHtml(c, n, ctx)).join("");
   const glassFx = (visible(n.effects) as any[]).find((e) => e.type === "GLASS");
   const glassAttr = glassFx
@@ -463,8 +469,8 @@ function framesOf(doc: FigmaNode, node?: string): FigmaNode[] {
   if (node) {
     const hit = find(doc);
     if (!hit) throw new Error("That frame isn't in the file any more.");
-    // A page: its frames. A frame (or anything in one): itself.
-    return hit.type === "CANVAS" ? visible(hit.children).filter((c) => c.absoluteBoundingBox) : [hit];
+    // A page: its frames. A frame (or anything in one): itself (only if it has geometry).
+    return hit.type === "CANVAS" ? visible(hit.children).filter((c) => c.absoluteBoundingBox) : hit.absoluteBoundingBox ? [hit] : [];
   }
   const page = visible(doc.children)[0];
   return visible(page?.children).filter((c) => c.absoluteBoundingBox && ["FRAME", "COMPONENT", "COMPONENT_SET", "INSTANCE", "SECTION", "GROUP"].includes(c.type));
@@ -541,7 +547,7 @@ export async function importFigma(boardId: string | null | undefined, opts: { ur
   const docs = ids.map((i) => got.nodes[i]?.document).filter((d): d is FigmaNode => Boolean(d));
   if (!docs.length) throw new Error("That frame isn't in the file any more.");
   // A link to a page brings its frames; a link to a frame (or anything in one), that.
-  const frames = (node ? framesOf({ id: "root", name: "", type: "DOCUMENT", children: docs }, node) : docs).slice(0, MAX_FRAMES);
+  const frames = (node ? framesOf({ id: "root", name: "", type: "DOCUMENT", children: docs }, node) : docs).filter((f) => Boolean(f.absoluteBoundingBox)).slice(0, MAX_FRAMES);
   if (!frames.length) throw new Error("There are no frames there to bring in.");
   const warnings = new Set<string>();
   if (more) warnings.add(`The page has ${MAX_FRAMES + more} frames: the first ${MAX_FRAMES} came in. Link to a frame to bring in another.`);

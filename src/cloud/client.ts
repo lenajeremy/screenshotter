@@ -985,25 +985,55 @@ export async function uploadBoardLod(boardId: string, artboardId: string, tier: 
   });
 }
 
-async function uploadForTarget(target: AssetUploadTarget, src: string): Promise<string> {
-  if (typeof target === "string") return uploadTeamAsset(target, src);
-  if (target.teamId) return uploadTeamAsset(target.teamId, src);
-  return uploadBoardAsset(target.boardId, src);
+const TEAM_ASSET_RE = /^\/api\/assets\/([^/]+)\/([a-f0-9]{16,64})$/i;
+const BOARD_ASSET_RE = /^\/api\/boards\/([^/]+)\/assets\/([a-f0-9]{16,64})$/i;
+
+function isForeignCloudRef(target: AssetUploadTarget, src: string): boolean {
+  const targetTeam = typeof target === "string" ? target : target.teamId;
+  const targetBoard = typeof target === "string" ? null : target.boardId;
+  const tm = TEAM_ASSET_RE.exec(src);
+  if (tm) return !targetTeam || decodeURIComponent(tm[1]) !== targetTeam;
+  const bm = BOARD_ASSET_RE.exec(src);
+  if (bm) return Boolean(targetTeam) || !targetBoard || decodeURIComponent(bm[1]) !== targetBoard;
+  return false;
+}
+
+function isMovableRef(target: AssetUploadTarget, src: string, from?: Map<string, string>): boolean {
+  return isLocalRef(src) || Boolean(from?.has(src)) || isForeignCloudRef(target, src);
+}
+
+async function uploadForTarget(target: AssetUploadTarget, src: string, from?: Map<string, string>): Promise<string> {
+  let localSrc = from?.get(src) ?? src;
+  if (!isLocalRef(localSrc)) {
+    const tm = TEAM_ASSET_RE.exec(localSrc);
+    if (tm) {
+      const hit = await downloadTeamAsset(decodeURIComponent(tm[1]), tm[2]);
+      localSrc = hit.file;
+    } else {
+      const bm = BOARD_ASSET_RE.exec(localSrc);
+      if (bm) {
+        const hit = await downloadBoardAsset(decodeURIComponent(bm[1]), bm[2]);
+        localSrc = hit.file;
+      }
+    }
+  }
+  if (typeof target === "string") return uploadTeamAsset(target, localSrc);
+  if (target.teamId) return uploadTeamAsset(target.teamId, localSrc);
+  return uploadBoardAsset(target.boardId, localSrc);
 }
 
 /**
- * Collect every local file path referenced inside a node (or style/SVG) and upload it once. `from`
- * maps other online files (another board's or team's, as /api/... addresses) to their copies on this
- * Mac, so they're uploaded to the target too: a board moving into a team takes its pictures along.
+ * Collect every local file path (or foreign cloud asset from another team/board) referenced inside
+ * a node (or style/SVG) and upload it once to `target`.
  */
 async function rewriteNodeAssets(target: AssetUploadTarget, n: BoardNode, map: Map<string, string>, from?: Map<string, string>): Promise<BoardNode> {
   const out: BoardNode = { ...n, style: { ...n.style } };
-  const movable = (src: string) => isLocalRef(src) || Boolean(from?.has(src));
+  const movable = (src: string) => isMovableRef(target, src, from);
   const resolve = async (src: string) => {
     if (!movable(src)) return src;
     let url = map.get(src);
     if (!url) {
-      url = await uploadForTarget(target, from?.get(src) ?? src);
+      url = await uploadForTarget(target, src, from);
       map.set(src, url);
     }
     return url;
@@ -1031,9 +1061,34 @@ async function rewriteNodeAssets(target: AssetUploadTarget, n: BoardNode, map: M
   return out;
 }
 
-/** Upload every local picture/video/font referenced by a list of operations, returning rewritten ops. */
+/** Upload every local (or foreign cloud) picture/video/font referenced by a list of operations, returning rewritten ops. */
 export async function rewriteOpsAssets(target: AssetUploadTarget, ops: Op[]): Promise<Op[]> {
   const map = new Map<string, string>();
+  const movable = (src: string) => isMovableRef(target, src);
+  const resolve = async (src: string) => {
+    if (!movable(src)) return src;
+    let url = map.get(src);
+    if (!url) {
+      url = await uploadForTarget(target, src);
+      map.set(src, url);
+    }
+    return url;
+  };
+  const rewriteCss = async (v: string) => {
+    if (!v.includes("url(")) return v;
+    const refs: string[] = [];
+    mapCssUrls(v, (s) => (movable(s) && refs.push(s), s));
+    if (!refs.length) return v;
+    for (const r of refs) await resolve(r);
+    return mapCssUrls(v, (s) => map.get(s) ?? s);
+  };
+  const rewriteSvgStr = async (v: string) => {
+    const refs: string[] = [];
+    mapSvgImages(v, (s) => (movable(s) && refs.push(s), s));
+    if (!refs.length) return v;
+    for (const r of refs) await resolve(r);
+    return mapSvgImages(v, (s) => map.get(s) ?? s);
+  };
   const out: Op[] = [];
   for (const op of ops) {
     if (op.op === "add") {
@@ -1042,41 +1097,38 @@ export async function rewriteOpsAssets(target: AssetUploadTarget, ops: Op[]): Pr
       out.push({ ...op, nodes });
     } else if (op.op === "set") {
       let next = { ...op };
-      if (typeof next.src === "string" && isLocalRef(next.src)) next.src = await uploadForTarget(target, next.src);
-      if (typeof next.poster === "string" && isLocalRef(next.poster)) next.poster = await uploadForTarget(target, next.poster);
+      if (typeof next.src === "string" && movable(next.src)) next.src = await resolve(next.src);
+      if (typeof next.poster === "string" && movable(next.poster)) next.poster = await resolve(next.poster);
       if (next.style) {
         const style = { ...next.style };
         for (const [k, v] of Object.entries(style)) {
-          if (typeof v !== "string" || !v.includes("url(")) continue;
-          const refs: string[] = [];
-          mapCssUrls(v, (s) => (isLocalRef(s) && refs.push(s), s));
-          for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r));
-          if (refs.length) style[k] = mapCssUrls(v, (s) => map.get(s) ?? s);
+          if (typeof v === "string" && v.includes("url(")) style[k] = await rewriteCss(v);
         }
         next.style = style;
       }
       if (next.replaceStyle) {
         const style = { ...next.replaceStyle };
         for (const [k, v] of Object.entries(style)) {
-          if (typeof v !== "string" || !v.includes("url(")) continue;
-          const refs: string[] = [];
-          mapCssUrls(v, (s) => (isLocalRef(s) && refs.push(s), s));
-          for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r));
-          if (refs.length) style[k] = mapCssUrls(v, (s) => map.get(s) ?? s);
+          if (typeof v === "string" && v.includes("url(")) style[k] = await rewriteCss(v);
         }
         next.replaceStyle = style;
       }
-      if (typeof next.svg === "string") {
+      if (typeof next.svg === "string") next.svg = await rewriteSvgStr(next.svg);
+      if (typeof next.defs === "string") next.defs = await rewriteSvgStr(next.defs);
+      if (typeof next.text === "string" && next.text.includes("<image")) next.text = await rewriteSvgStr(next.text);
+      if (next.attrs) {
         const refs: string[] = [];
-        mapSvgImages(next.svg, (s) => (isLocalRef(s) && refs.push(s), s));
-        for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r));
-        if (refs.length) next.svg = mapSvgImages(next.svg, (s) => map.get(s) ?? s);
-      }
-      if (typeof next.defs === "string") {
-        const refs: string[] = [];
-        mapSvgImages(next.defs, (s) => (isLocalRef(s) && refs.push(s), s));
-        for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r));
-        if (refs.length) next.defs = mapSvgImages(next.defs, (s) => map.get(s) ?? s);
+        const attrs = { ...next.attrs };
+        for (const [ak, av] of Object.entries(attrs)) {
+          if (typeof av === "string" && /^(?:xlink:)?href$/i.test(ak) && movable(av)) refs.push(av);
+        }
+        if (refs.length) {
+          for (const r of refs) await resolve(r);
+          for (const [ak, av] of Object.entries(attrs)) {
+            if (typeof av === "string" && /^(?:xlink:)?href$/i.test(ak) && map.has(av)) attrs[ak] = map.get(av)!;
+          }
+          next.attrs = attrs;
+        }
       }
       out.push(next);
     } else if (op.op === "replace") {
@@ -1084,8 +1136,10 @@ export async function rewriteOpsAssets(target: AssetUploadTarget, ops: Op[]): Pr
       for (const [id, n] of Object.entries(op.nodes)) nodes[id] = await rewriteNodeAssets(target, n, map);
       out.push({ ...op, nodes });
     } else if (op.op === "font") {
-      const src = isLocalRef(op.font.src) ? await uploadForTarget(target, op.font.src) : op.font.src;
+      const src = movable(op.font.src) ? await resolve(op.font.src) : op.font.src;
       out.push({ ...op, font: { ...op.font, src } });
+    } else if (op.op === "token" && typeof op.value === "string" && op.value.includes("url(")) {
+      out.push({ ...op, value: await rewriteCss(op.value) });
     } else {
       out.push(op);
     }
@@ -1154,12 +1208,29 @@ export async function uploadLocalBoard(id: string): Promise<{ rev: number; owner
   const map = new Map<string, string>();
   for (let attempt = 0; attempt < 5; attempt++) {
     const local = getBoard(id);
+    const from = await ensureBoardTeamAssets(local);
+    for (const url of from.keys()) if (url.startsWith(`/api/boards/${id}/assets/`)) from.delete(url);
     const nodes: Record<string, BoardNode> = {};
-    for (const [nid, n] of Object.entries(local.nodes)) nodes[nid] = await rewriteNodeAssets(target, n, map);
-    const fonts = await Promise.all((local.fonts ?? []).map(async (f) => ({ ...f, src: isLocalRef(f.src) ? await uploadBoardAsset(id, f.src) : f.src })));
+    for (const [nid, n] of Object.entries(local.nodes)) nodes[nid] = await rewriteNodeAssets(target, n, map, from);
+    const fonts = await Promise.all(
+      (local.fonts ?? []).map(async (f) => ({
+        ...f,
+        src: isMovableRef(target, f.src, from) ? await uploadForTarget(target, f.src, from) : f.src,
+      })),
+    );
+    const tokens = await Promise.all(
+      (local.tokens ?? []).map(async (t) => {
+        if (typeof t.value !== "string" || !t.value.includes("url(")) return t;
+        const refs: string[] = [];
+        mapCssUrls(t.value, (s) => (isMovableRef(target, s, from) && refs.push(s), s));
+        if (!refs.length) return t;
+        for (const r of refs) if (!map.has(r)) map.set(r, await uploadForTarget(target, r, from));
+        return { ...t, value: mapCssUrls(t.value, (s) => map.get(s) ?? s) };
+      }),
+    );
     const saved = await cloudFetch<{ rev: number }>(`/api/boards/${encodeURIComponent(id)}/doc`, {
       method: "PUT",
-      body: { name: (local.name || "Untitled board").slice(0, 200), board: { pages: local.pages, nodes, tokens: local.tokens, fonts, shaders: local.shaders ?? [] } },
+      body: { name: (local.name || "Untitled board").slice(0, 200), board: { pages: local.pages, nodes, tokens, fonts, shaders: local.shaders ?? [] } },
       timeoutMs: 120_000,
     });
     const meta = { boardId: id, teamId: null, ownerId, scope: "personal" as const, serverUrl: serverUrl(), syncedRev: saved.rev };
@@ -1183,9 +1254,11 @@ export async function ensureBoardTeamAssets(board: Board): Promise<Map<string, s
     for (const v of Object.values(n.style)) scan(v);
     if (n.svg) scan(n.svg);
     if (n.defs) scan(n.defs);
+    if (n.text) scan(n.text);
     if (n.attrs) for (const v of Object.values(n.attrs)) scan(v);
   }
   for (const f of board.fonts ?? []) scan(f.src);
+  for (const t of board.tokens ?? []) scan(t.value);
   const resolved = new Map<string, string>();
   await Promise.all([
     ...[...teamFound].map(async (pair) => {

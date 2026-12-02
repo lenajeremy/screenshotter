@@ -178,9 +178,9 @@ onBoard(() => {
     B.vecEdit = null;
     return;
   }
-  const curD = n.tag === "path" ? String(n.attrs?.d ?? "") : null;
-  if (curD !== null && curD !== ve.lastD) {
-    ve.net = parseSvgToNetwork(curD);
+  const curD = n.tag === "path" ? String(n.attrs?.d ?? "") : networkToSvgPath(shapeToNetwork(n.tag, n.attrs ?? {}));
+  if (curD !== ve.lastD) {
+    ve.net = n.tag === "path" ? parseSvgToNetwork(curD) : shapeToNetwork(n.tag, n.attrs ?? {});
     ve.lastD = curD;
     // Prune stale selections
     const validV = new Set(ve.net.vertices.map((v) => v.id));
@@ -209,12 +209,12 @@ export function enterVectorEdit(targetId, { subTool = "move", createdByPen = fal
     svgId = n.id;
     // Single-piece SVG or parametric shape: split into editable vector layers first
     if (n.svg) {
-      const split = splitSvgOps(B.board, n.id);
-      if (!split.ops.length) {
+      const splitOps = splitSvgOps(B.board, n.id);
+      if (!splitOps.length) {
         toast({ kind: "info", title: "Nothing editable inside this vector", timeout: 3000 });
         return false;
       }
-      const ops = n.shape ? [{ op: "set", id: n.id, shape: null }, ...split.ops] : split.ops;
+      const ops = n.shape ? [{ op: "set", id: n.id, shape: null }, ...splitOps] : splitOps;
       if (commit(ops, { label: "Edit vector" }) === false) return false;
     }
     partId = findFirstEditablePart(svgId);
@@ -875,7 +875,8 @@ function handlePenDown(e, ve, tr, hit) {
         kind: "vec",
         autoPan: true,
         move: (ev) => {
-          const cur = tr.toLocal(ev.clientX, ev.clientY);
+          const curTr = vecTransform(ve) || tr;
+          const cur = curTr.toLocal(ev.clientX, ev.clientY);
           const p = ev.shiftKey ? snapAngle45(targetV.x, targetV.y, cur.x, cur.y) : cur;
           const dx = p.x - targetV.x;
           const dy = p.y - targetV.y;
@@ -943,7 +944,8 @@ function handlePenDown(e, ve, tr, hit) {
     kind: "vec",
     autoPan: true,
     move: (ev) => {
-      const cur = tr.toLocal(ev.clientX, ev.clientY);
+      const curTr = vecTransform(ve) || tr;
+      const cur = curTr.toLocal(ev.clientX, ev.clientY);
       // Holding Space slides the anchor itself while keeping current handles intact!
       if (bridge.isSpaceDown?.()) {
         vNew.x += cur.x - lastLocal.x;
@@ -996,7 +998,8 @@ function startVertexDrag(e, ve, tr, vertIds, primaryId) {
     kind: "vec",
     autoPan: true,
     move: (ev) => {
-      const cur = tr.toLocal(ev.clientX, ev.clientY);
+      const curTr = vecTransform(ve) || tr;
+      const cur = curTr.toLocal(ev.clientX, ev.clientY);
       let dx = cur.x - startLocal.x;
       let dy = cur.y - startLocal.y;
       if (ev.shiftKey) {
@@ -1006,7 +1009,7 @@ function startVertexDrag(e, ve, tr, vertIds, primaryId) {
       }
       let guides = [];
       if (!ev.metaKey && p0) {
-        const sn = snapPointToVertices(ve.net, p0.x + dx, p0.y + dy, exclude, tr.scale);
+        const sn = snapPointToVertices(ve.net, p0.x + dx, p0.y + dy, exclude, curTr.scale);
         dx = sn.x - p0.x;
         dy = sn.y - p0.y;
         guides = sn.guides;
@@ -1050,12 +1053,13 @@ function startHandleDrag(e, ve, tr, hit) {
     kind: "vec",
     autoPan: true,
     move: (ev) => {
-      const cur = tr.toLocal(ev.clientX, ev.clientY);
+      const curTr = vecTransform(ve) || tr;
+      const cur = curTr.toLocal(ev.clientX, ev.clientY);
       const p = ev.shiftKey ? snapAngle45(v.x, v.y, cur.x, cur.y) : cur;
       // Snap handle back to 0 when dragged right onto its anchor
       const d = dist(v.x, v.y, p.x, p.y);
-      const tx = d * tr.scale < 4 ? 0 : p.x - v.x;
-      const ty = d * tr.scale < 4 ? 0 : p.y - v.y;
+      const tx = d * curTr.scale < 4 ? 0 : p.x - v.x;
+      const ty = d * curTr.scale < 4 ? 0 : p.y - v.y;
       moveHandle(ve.net, hit.segId, hit.end, tx, ty, { breakMirror: ev.altKey });
       previewVectorNet(base, ve);
     },
@@ -1088,7 +1092,8 @@ function startBendDrag(e, ve, tr, segId, t) {
     kind: "vec",
     autoPan: true,
     move: (ev) => {
-      const cur = tr.toLocal(ev.clientX, ev.clientY);
+      const curTr = vecTransform(ve) || tr;
+      const cur = curTr.toLocal(ev.clientX, ev.clientY);
       bendSegment(ve.net, segId, t, cur.x, cur.y, baseSeg);
       previewVectorNet(base, ve);
     },
@@ -1114,22 +1119,23 @@ function startVectorMarquee(e, ve, tr) {
     ve.selSegs = new Set();
     notify();
   }
-  const cr = bridge.canvasEl.current.getBoundingClientRect();
-  const sx0 = e.clientX - cr.left;
-  const sy0 = e.clientY - cr.top;
+  const startLocal = tr.toLocal(e.clientX, e.clientY);
 
   bridge.drag(e, {
     threshold: 3,
     kind: "marquee",
     autoPan: true,
     move: (ev) => {
-      const sx1 = ev.clientX - cr.left;
-      const sy1 = ev.clientY - cr.top;
-      const r = { x: Math.min(sx0, sx1), y: Math.min(sy0, sy1), width: Math.abs(sx1 - sx0), height: Math.abs(sy1 - sy0) };
+      const curCr = bridge.canvasEl.current.getBoundingClientRect();
+      const curTr = vecTransform(ve) || tr;
+      const sp0 = curTr.toScreen(startLocal.x, startLocal.y);
+      const sx1 = ev.clientX - curCr.left;
+      const sy1 = ev.clientY - curCr.top;
+      const r = { x: Math.min(sp0.x, sx1), y: Math.min(sp0.y, sy1), width: Math.abs(sx1 - sp0.x), height: Math.abs(sy1 - sp0.y) };
       ve.marquee = r;
       const next = new Set(keep);
       for (const v of ve.net.vertices) {
-        const sp = tr.toScreen(v.x, v.y);
+        const sp = curTr.toScreen(v.x, v.y);
         if (sp.x >= r.x && sp.x <= r.x + r.width && sp.y >= r.y && sp.y <= r.y + r.height) next.add(v.id);
       }
       ve.selVerts = next;
@@ -1413,8 +1419,70 @@ function extractWorldPath(id) {
     const box = bridge.worldBox(id);
     if (!box || box.width <= 0 || box.height <= 0) return null;
     const cs = getComputedStyle(el);
-    const rx = Math.min(parseFloat(cs.borderTopLeftRadius) || 0, box.width / 2, box.height / 2);
-    const net = shapeToNetwork("rect", { x: String(box.x), y: String(box.y), width: String(box.width), height: String(box.height), rx: String(rx) });
+    const lw = el.offsetWidth || box.width;
+    const lh = el.offsetHeight || box.height;
+    const rx = Math.min(parseFloat(cs.borderTopLeftRadius) || 0, lw / 2, lh / 2);
+    // Build cumulative 2x2 linear transform from `.bd-world` down to `el` so rotated/flipped/scaled
+    // frames produce exact world-space outlines rather than axis-aligned bounding rectangles.
+    let mat = new DOMMatrix();
+    const chain = [];
+    let cur = el;
+    while (cur && !cur.classList?.contains("bd-world")) {
+      chain.push(cur);
+      cur = cur.parentElement;
+    }
+    chain.reverse();
+    for (const cEl of chain) {
+      const ccs = cEl === el ? cs : getComputedStyle(cEl);
+      if (ccs.rotate && ccs.rotate !== "none") {
+        const deg = parseFloat(ccs.rotate);
+        if (Number.isFinite(deg)) mat = mat.rotate(deg);
+      }
+      if (ccs.scale && ccs.scale !== "none") {
+        const parts = ccs.scale.trim().split(/\s+/).map(Number);
+        if (Number.isFinite(parts[0])) mat = mat.scale(parts[0], Number.isFinite(parts[1]) ? parts[1] : parts[0]);
+      }
+      if (ccs.transform && ccs.transform !== "none") {
+        try {
+          const t = new DOMMatrix(ccs.transform);
+          mat = mat.multiply(new DOMMatrix([t.a, t.b, t.c, t.d, 0, 0]));
+        } catch {}
+      }
+    }
+    const isId = Math.abs(mat.a - 1) < 1e-4 && Math.abs(mat.b) < 1e-4 && Math.abs(mat.c) < 1e-4 && Math.abs(mat.d - 1) < 1e-4;
+    let net;
+    if (isId) {
+      net = shapeToNetwork("rect", { x: String(box.x), y: String(box.y), width: String(box.width), height: String(box.height), rx: String(rx) });
+    } else {
+      const localNet = shapeToNetwork("rect", { x: "0", y: "0", width: String(lw), height: String(lh), rx: String(rx) });
+      const cx = box.x + box.width / 2;
+      const cy = box.y + box.height / 2;
+      const mapPt = (lx, ly) => {
+        const dx = lx - lw / 2;
+        const dy = ly - lh / 2;
+        return { x: cx + mat.a * dx + mat.c * dy, y: cy + mat.b * dx + mat.d * dy };
+      };
+      net = cloneNetwork(localNet);
+      const origVerts = new Map(localNet.vertices.map((v) => [v.id, v]));
+      for (const v of net.vertices) {
+        const w = mapPt(v.x, v.y);
+        v.x = w.x;
+        v.y = w.y;
+      }
+      const wVerts = new Map(net.vertices.map((v) => [v.id, v]));
+      for (const seg of net.segments) {
+        const oa = origVerts.get(seg.a), ob = origVerts.get(seg.b);
+        const wa = wVerts.get(seg.a), wb = wVerts.get(seg.b);
+        if (oa && wa && len(seg.ta.x, seg.ta.y) > 1e-4) {
+          const p1 = mapPt(oa.x + seg.ta.x, oa.y + seg.ta.y);
+          seg.ta = { x: p1.x - wa.x, y: p1.y - wa.y };
+        }
+        if (ob && wb && len(seg.tb.x, seg.tb.y) > 1e-4) {
+          const p2 = mapPt(ob.x + seg.tb.x, ob.y + seg.tb.y);
+          seg.tb = { x: p2.x - wb.x, y: p2.y - wb.y };
+        }
+      }
+    }
     const fill = n.style.backgroundColor || (cs.backgroundColor !== "rgba(0, 0, 0, 0)" ? cs.backgroundColor : "#d9d9de");
     const bw = parseFloat(cs.borderTopWidth) || 0;
     const stroke = bw > 0 ? n.style.borderColor || cs.borderTopColor : null;
@@ -1612,7 +1680,18 @@ export async function runBooleanSelection(op) {
     page,
     index: Number.isFinite(insertAt) ? insertAt : undefined,
   });
-  ops.push({ op: "delete", ids: ordered });
+  // Clean up any `<svg>` container whose entire child list is being consumed by this boolean op.
+  const delSet = new Set(ordered);
+  for (const id of ordered) {
+    const owner = node(id)?.type === "vector" ? svgOwnerOf(id) : null;
+    if (!owner || owner === targetParent || delSet.has(owner)) continue;
+    const ownerNode = node(owner);
+    if (ownerNode?.type === "svg" && (ownerNode.children ?? []).length && (ownerNode.children ?? []).every((c) => delSet.has(c))) {
+      delSet.add(owner);
+    }
+  }
+  const toDelete = [...delSet].filter((id) => !ancestors(B.board, id).some((a) => delSet.has(a)));
+  ops.push({ op: "delete", ids: toDelete });
 
   if (commit(ops, { label: BOOL_LABELS[op] ?? "Boolean" }) === false) return false;
   select(svgId);

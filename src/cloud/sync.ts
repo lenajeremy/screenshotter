@@ -89,9 +89,14 @@ interface LiveRoom {
   idleTimer?: NodeJS.Timeout;
   outboxTimer?: NodeJS.Timeout;
   pingTimer?: NodeJS.Timeout;
+  flushRetryTimer?: NodeJS.Timeout;
+  flushRetryAttempt: number;
   reconnectAttempt: number;
   closed: boolean;
   drainingOutbox: boolean;
+  needsResync: boolean;
+  /** Serializes async server WS message handling (especially resyncFromServer) so older snapshots never overwrite newer peer ops. */
+  msgQueue: Promise<void>;
 }
 
 const rooms = new Map<string, LiveRoom>();
@@ -227,10 +232,31 @@ function rebasePendingOntoBoard(
   return { board: cur, surviving };
 }
 
+/** Collect both pending.jsonl batches and any queued external MCP .outbox.jsonl entries into one ordered list. */
+function collectPendingAndOutbox(boardId: string, fallbackBaseRev: number): OutboundBatch[] {
+  const existingPending = readPendingSync(boardId);
+  const outboxEntries = drainSyncOutbox(boardId);
+  if (!outboxEntries.length) return existingPending.map((b) => ({ ...b, sent: false }));
+  const added: PendingSyncBatch[] = outboxEntries.map((e) => ({
+    id: newId(10),
+    ops: e.ops,
+    ...(e.agent ? { agent: e.agent } : {}),
+    baseRev: fallbackBaseRev,
+    hlc: nextHlc(),
+    createdAt: new Date().toISOString(),
+  }));
+  const combined = [...existingPending, ...added];
+  writePendingSync(boardId, combined);
+  return combined.map((b) => ({ ...b, sent: false }));
+}
+
 /** Open an online board (Personal or Team): fetch snapshot + comments, rebase any offline edits, and connect live. */
-export async function openCloudBoard(boardId: string, teamName?: string): Promise<{ board: Board; live: ReturnType<typeof roomState> }> {
+export async function openCloudBoard(
+  boardId: string,
+  teamName?: string,
+  opts?: { discardPending?: boolean },
+): Promise<{ board: Board; live: ReturnType<typeof roomState> }> {
   const existing = getSyncMeta(boardId);
-  const pending = readPendingSync(boardId);
   const base = serverUrl();
 
   try {
@@ -248,10 +274,19 @@ export async function openCloudBoard(boardId: string, teamName?: string): Promis
     });
 
     let displayBoard = serverBoard;
-    if (pending.length) {
-      const rebased = rebasePendingOntoBoard(serverBoard, pending, fetched.rev);
-      displayBoard = rebased.board;
-      writePendingSync(fetched.id, toPersisted(rebased.surviving));
+    let surviving: OutboundBatch[] = [];
+    if (opts?.discardPending) {
+      writePendingSync(fetched.id, []);
+      drainSyncOutbox(fetched.id);
+    } else {
+      // Collect pending + MCP outbox AFTER fetchCloudBoard so any edits made while fetching are preserved.
+      const pending = collectPendingAndOutbox(fetched.id, existing?.syncedRev ?? fetched.rev);
+      if (pending.length) {
+        const rebased = rebasePendingOntoBoard(serverBoard, pending, fetched.rev);
+        displayBoard = rebased.board;
+        surviving = rebased.surviving;
+        writePendingSync(fetched.id, toPersisted(surviving));
+      }
     }
     writeSyncedBoard(displayBoard);
     scheduleBoardThumb(fetched.id, 300);
@@ -262,10 +297,13 @@ export async function openCloudBoard(boardId: string, teamName?: string): Promis
       .catch(() => undefined);
 
     const room = ensureRoom(fetched.id, fetched.teamId ?? null, fetched.ownerId ?? null, name, fetched.role, fetched.rev, fetched.access, fetched.share);
-    // Sync room.outbound in case room was already alive in memory before openCloudBoard ran.
-    if (pending.length) {
-      room.outbound = readPendingSync(fetched.id).map((b) => ({ ...b, sent: false }));
-      flushOutbound(room);
+    room.syncedRev = fetched.rev;
+    if (opts?.discardPending) {
+      room.outbound = [];
+      room.needsResync = false;
+    } else if (surviving.length) {
+      room.outbound = surviving.map((b) => ({ ...b, sent: false }));
+      void flushOutbound(room);
     }
     return { board: displayBoard, live: roomState(room) };
   } catch (e) {
@@ -376,6 +414,7 @@ function ensureRoom(
       clearTimeout(had.idleTimer);
       had.idleTimer = undefined;
     }
+    if (!hasSubscribers(had)) scheduleIdleClose(had);
     return had;
   }
   const persisted = readPendingSync(boardId);
@@ -396,9 +435,12 @@ function ensureRoom(
     subscribers: new Set(),
     listeners: new Set(),
     outbound: persisted.map((b) => ({ ...b, sent: false })),
+    flushRetryAttempt: 0,
     reconnectAttempt: 0,
     closed: false,
     drainingOutbox: false,
+    needsResync: false,
+    msgQueue: Promise.resolve(),
   };
   rooms.set(boardId, room);
   ensureOutboxWatcher();
@@ -422,6 +464,7 @@ function ensureRoom(
   room.pingTimer.unref?.();
   void drainOutbox(room);
   void connectRoom(room);
+  if (!hasSubscribers(room)) scheduleIdleClose(room);
   return room;
 }
 
@@ -462,19 +505,34 @@ async function connectRoom(room: LiveRoom) {
       } catch {
         return;
       }
-      void handleServerMessage(room, msg);
+      room.msgQueue = room.msgQueue
+        .then(() => (room.closed ? undefined : handleServerMessage(room, msg)))
+        .catch(() => undefined);
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (ev) => {
       if (room.ws !== ws) return;
       room.ws = null;
       for (const b of room.outbound) b.sent = false;
-      if (!room.closed) scheduleReconnect(room);
+      if (room.closed) return;
+      // Permanent close codes: access revoked (4403), board deleted (4404), payload too large (1009).
+      if (ev.code === 4403 || ev.code === 4404 || ev.code === 1009) {
+        room.status = "offline";
+        emit(room, { t: "status", status: "offline", pendingCount: room.outbound.length, ...(ev.reason ? { reason: ev.reason } : {}) });
+        return;
+      }
+      scheduleReconnect(room);
     });
 
     ws.addEventListener("error", () => {});
-  } catch {
-    if (!room.closed) scheduleReconnect(room);
+  } catch (e) {
+    if (room.closed) return;
+    if (e instanceof CloudError && (e.status === 401 || e.status === 403 || e.status === 404)) {
+      room.status = "offline";
+      emit(room, { t: "status", status: "offline", pendingCount: room.outbound.length });
+      return;
+    }
+    scheduleReconnect(room);
   }
 }
 
@@ -575,22 +633,27 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
         room.syncedRev = msg.rev;
         setSyncMeta(syncMetaOf(room));
       }
-      // If the server resolved a concurrent conflict (rebased or reordered), converge local disk with winning ops.
-      if (Array.isArray(msg.ops) && msg.ops.length) {
-        try {
-          applyRemoteOpsToDisk(room.boardId, msg.ops, msg.rev ?? room.syncedRev);
-        } catch {}
-      }
+      // If the server rebased/dropped/reordered any ops in this batch (LWW or delete-wins), mark for
+      // authoritative convergence once all in-flight batches settle rather than blindly re-applying
+      // older ops over newer local edits.
+      if (msg.rebased) room.needsResync = true;
       emit(room, {
         t: "ack",
         id: msg.id,
         rev: msg.rev,
         ...(acked?.agent ? { agent: acked.agent } : {}),
         ...(msg.rebased ? { rebased: true } : {}),
-        ...(Array.isArray(msg.ops) ? { ops: msg.ops } : {}),
         pendingCount: room.outbound.length,
       });
-      void flushOutbound(room);
+      if (!room.outbound.length) {
+        if (room.needsResync) {
+          room.needsResync = false;
+          await resyncFromServer(room);
+        }
+        if (!hasSubscribers(room)) scheduleIdleClose(room);
+      } else {
+        void flushOutbound(room);
+      }
       break;
     }
     case "reject": {
@@ -650,11 +713,33 @@ async function resyncFromServer(room: LiveRoom, rejectReason?: string) {
     writeSyncedBoard(displayBoard);
     emit(room, { t: rejectReason ? "reject" : "sync", reason: rejectReason, rev: fetched.rev, board: displayBoard, pendingCount: room.outbound.length });
     if (room.outbound.length) void flushOutbound(room);
-  } catch {}
+  } catch {
+    // Resync fetch failed (transient network blip): close WS so reconnect heals cleanly from server.
+    if (room.ws && room.ws.readyState === WebSocket.OPEN) {
+      try {
+        room.ws.close(1012, "resync retry");
+      } catch {}
+    }
+  }
+}
+
+function scheduleFlushRetry(room: LiveRoom) {
+  if (room.closed || room.flushRetryTimer) return;
+  const delay = Math.min(30_000, 1000 * 2 ** Math.min(room.flushRetryAttempt, 5));
+  room.flushRetryAttempt += 1;
+  room.flushRetryTimer = setTimeout(() => {
+    room.flushRetryTimer = undefined;
+    void flushOutbound(room);
+  }, delay);
+  room.flushRetryTimer.unref?.();
 }
 
 async function flushOutbound(room: LiveRoom) {
   if (!room.ws || room.ws.readyState !== WebSocket.OPEN) return;
+  if (room.flushRetryTimer) {
+    clearTimeout(room.flushRetryTimer);
+    room.flushRetryTimer = undefined;
+  }
   // Strict FIFO: never let a later batch (e.g. moving an imported artboard) leapfrog an earlier
   // batch that is still uploading its assets.
   for (;;) {
@@ -665,9 +750,24 @@ async function flushOutbound(room: LiveRoom) {
       // Rewrite any local file references lazily right before sending (supports offline image pastes & imports).
       const rewritten = await rewriteOpsAssets({ teamId: room.teamId, boardId: room.boardId }, batch.ops);
       batch.ops = rewritten;
-    } catch {
-      // Still offline or asset upload failed temporarily — retry on next reconnect/flush.
+      room.flushRetryAttempt = 0;
+    } catch (e) {
       batch.uploading = false;
+      const permanent4xx = e instanceof CloudError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+      if (permanent4xx) {
+        // Unrecoverable client error (e.g. 403 view-only, 413 >25MB, 415 unsupported type): drop the
+        // wedged batch and resync so subsequent valid edits are never permanently deadlocked.
+        const idx = room.outbound.indexOf(batch);
+        if (idx >= 0) {
+          room.outbound.splice(idx, 1);
+          writePendingSync(room.boardId, toPersisted(room.outbound));
+        }
+        room.flushRetryAttempt = 0;
+        await resyncFromServer(room, e.message || "Couldn't upload a file for this change.");
+        continue;
+      }
+      // Transient offline / 5xx / 429 error — retry with exponential backoff so flush never stalls.
+      scheduleFlushRetry(room);
       return;
     }
     batch.uploading = false;
@@ -686,9 +786,31 @@ async function flushOutbound(room: LiveRoom) {
       );
     } catch {
       batch.sent = false;
+      scheduleFlushRetry(room);
       return;
     }
   }
+}
+
+const MAX_SYNC_BATCH_OPS = 2000;
+const MAX_SYNC_BATCH_BYTES = 10 * 1024 * 1024;
+
+function chunkSyncOps(ops: Op[]): Op[][] {
+  const chunks: Op[][] = [];
+  let cur: Op[] = [];
+  let curBytes = 0;
+  for (const op of ops) {
+    const est = Buffer.byteLength(JSON.stringify(op));
+    if (cur.length && (cur.length >= MAX_SYNC_BATCH_OPS || curBytes + est > MAX_SYNC_BATCH_BYTES)) {
+      chunks.push(cur);
+      cur = [];
+      curBytes = 0;
+    }
+    cur.push(op);
+    curBytes += est;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
 }
 
 /** Push operations made in Studio (or by a local MCP agent) durably to disk & live to the collaboration server. */
@@ -698,22 +820,26 @@ export async function pushSyncedOps(boardId: string, ops: Op[], agent?: string):
   const meta = getSyncMeta(boardId);
   if (!meta) return;
   const room = ensureSyncedRoom(boardId);
+  const nowIso = new Date().toISOString();
+  const baseRev = room ? room.syncedRev : meta.syncedRev;
 
   // Enqueue synchronously BEFORE any async asset upload so follow-up edits (e.g. dragging a
   // freshly imported site) can never overtake the batch that added the layers.
-  const batch: OutboundBatch = {
-    id: newId(10),
-    ops: clean,
-    ...(agent ? { agent } : {}),
-    baseRev: room ? room.syncedRev : meta.syncedRev,
-    hlc: nextHlc(),
-    createdAt: new Date().toISOString(),
-  };
-
-  // Persist durably BEFORE sending over the socket so edits survive disconnects & restarts.
-  appendPendingSync(boardId, toPersisted([batch])[0]);
+  // Split giant batches (e.g. large Figma/website imports) so no single WS frame exceeds MAX_OPS or maxPayload.
+  for (const piece of chunkSyncOps(clean)) {
+    const batch: OutboundBatch = {
+      id: newId(10),
+      ops: piece,
+      ...(agent ? { agent } : {}),
+      baseRev,
+      hlc: nextHlc(),
+      createdAt: nowIso,
+    };
+    // Persist durably BEFORE sending over the socket so edits survive disconnects & restarts.
+    appendPendingSync(boardId, toPersisted([batch])[0]);
+    if (room) room.outbound.push(batch);
+  }
   if (room) {
-    room.outbound.push(batch);
     emit(room, { t: "status", status: room.status, pendingCount: room.outbound.length });
     void flushOutbound(room);
   }
@@ -838,6 +964,25 @@ export function subscribeLive(boardId: string, res: http.ServerResponse): boolea
   return true;
 }
 
+/** Release a room gracefully when a UI tab closes: keeps it alive if another tab or in-flight outbound edit needs it. */
+export function releaseLiveRoomIfIdle(boardId: string): void {
+  const room = rooms.get(boardId);
+  if (!room || room.closed) return;
+  if (!hasSubscribers(room)) scheduleIdleClose(room);
+}
+
+/** Reconnect any open rooms that went offline (e.g. after signing back in or regaining auth). */
+export function reconnectOfflineRooms(): void {
+  if (!authToken()) return;
+  for (const room of rooms.values()) {
+    if (room.closed) continue;
+    if (!room.ws && room.status === "offline") {
+      room.reconnectAttempt = 0;
+      void connectRoom(room);
+    }
+  }
+}
+
 export function closeLiveRoom(boardId: string): void {
   const room = rooms.get(boardId);
   if (!room) return;
@@ -847,6 +992,7 @@ export function closeLiveRoom(boardId: string): void {
   if (room.idleTimer) clearTimeout(room.idleTimer);
   if (room.outboxTimer) clearInterval(room.outboxTimer);
   if (room.pingTimer) clearInterval(room.pingTimer);
+  if (room.flushRetryTimer) clearTimeout(room.flushRetryTimer);
   for (const res of room.subscribers) {
     try {
       res.end();

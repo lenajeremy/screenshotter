@@ -312,7 +312,8 @@ export function applyBoardOps(inputDoc, ops) {
         let structural = false;
         if (op.replaceStyle) {
           n.style = { ...op.replaceStyle };
-        } else if (op.style) {
+        }
+        if (op.style) {
           for (const [k, v] of Object.entries(op.style)) {
             if (v === null) delete n.style[k];
             else n.style[k] = String(v);
@@ -347,10 +348,17 @@ export function applyBoardOps(inputDoc, ops) {
           if (op.svg !== undefined) op.svg === null ? delete n.svg : (n.svg = op.svg);
           if (op.defs !== undefined) op.defs === null ? delete n.defs : (n.defs = op.defs);
           if (op.tag !== undefined) op.tag === null ? delete n.tag : (n.tag = op.tag);
+          if (op.mask !== undefined) op.mask === null ? delete n.mask : (n.mask = op.mask);
           if (op.attrs !== undefined) {
             n.attrs = n.attrs ?? {};
             for (const [k, v] of Object.entries(op.attrs)) v === null ? delete n.attrs[k] : (n.attrs[k] = v);
           }
+          structural = true;
+        }
+        if (op.shader !== undefined || op.effects !== undefined || op.video !== undefined) {
+          if (op.shader !== undefined) op.shader === null ? delete n.shader : (n.shader = op.shader);
+          if (op.effects !== undefined) op.effects === null ? delete n.effects : (n.effects = op.effects);
+          if (op.video !== undefined) op.video === null ? delete n.video : (n.video = op.video);
           structural = true;
         }
         const ab = rootArtboardOf(doc.nodes, n.id);
@@ -381,6 +389,7 @@ export function applyBoardOps(inputDoc, ops) {
         if (!n) return { ok: false };
         const oldAb = rootArtboardOf(doc.nodes, op.id);
         const wasRoot = !n.parent;
+        const prevPageId = wasRoot ? doc.pages.find((p) => p.children.includes(op.id))?.id : undefined;
         detachChild(op.id);
         const moved = mutNode(op.id);
         if (op.parent) {
@@ -395,7 +404,7 @@ export function applyBoardOps(inputDoc, ops) {
           if (newAb) dirtyArtboards.add(newAb);
           if (wasRoot) rebuildPage = true;
         } else {
-          const pg = pageById(op.page);
+          const pg = pageById(op.page ?? prevPageId);
           if (!pg) return { ok: false };
           const at = op.index != null ? Math.min(op.index, pg.children.length) : pg.children.length;
           pg.children.splice(at, 0, op.id);
@@ -416,11 +425,14 @@ export function applyBoardOps(inputDoc, ops) {
         leftChanged = true;
         break;
       }
-      case "deletePage":
+      case "deletePage": {
+        const gone = doc.pages.find((p) => p.id === op.id);
+        if (gone) for (const rootId of gone.children ?? []) deleteSubtree(rootId);
         doc.pages = doc.pages.filter((p) => p.id !== op.id);
         rebuildPage = true;
         leftChanged = true;
         break;
+      }
       case "movePage": {
         const idx = doc.pages.findIndex((p) => p.id === op.id);
         if (idx >= 0) {
@@ -448,6 +460,19 @@ export function applyBoardOps(inputDoc, ops) {
         else doc.fonts.push(op.font);
         headChanged = true;
         break;
+      case "shaderPreset": {
+        const list = (doc.shaders ?? []).slice();
+        const i = list.findIndex((s) => s.name === op.name);
+        if (op.code === null) {
+          if (i >= 0) list.splice(i, 1);
+        } else if (typeof op.code === "string") {
+          if (i >= 0) list[i] = { name: op.name, code: op.code };
+          else list.splice(Math.max(0, Math.min(list.length, op.index ?? list.length)), 0, { name: op.name, code: op.code });
+        }
+        doc.shaders = list;
+        rebuildPage = true;
+        break;
+      }
       case "rename":
         doc.name = op.name;
         nameChanged = true;
@@ -457,6 +482,8 @@ export function applyBoardOps(inputDoc, ops) {
         doc.pages = (op.pages ?? []).map((p) => ({ ...p, children: [...(p.children ?? [])] }));
         doc.nodes = { ...(op.nodes ?? {}) };
         doc.tokens = [...(op.tokens ?? [])];
+        if (Array.isArray(op.fonts)) doc.fonts = [...op.fonts];
+        if (Array.isArray(op.shaders)) doc.shaders = [...op.shaders];
         if (op.name) {
           doc.name = op.name;
           nameChanged = true;

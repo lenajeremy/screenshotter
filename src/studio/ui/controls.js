@@ -254,7 +254,8 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
   const [draft, setDraft] = useState(null);
   // Enter and Escape are done with the field before the blur they cause: that blur mustn't commit (again).
   const settled = useRef(false);
-  const shown = value === undefined || value === null ? "" : (value * scale).toFixed(digits).replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1");
+  const numVal = value === undefined || value === null ? NaN : Number(value);
+  const shown = !Number.isFinite(numVal) ? "" : (numVal * scale).toFixed(digits).replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1");
   const commit = (text) => {
     setDraft(null);
     if (text.trim() === "") return onChange(undefined);
@@ -265,8 +266,8 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
     if (ev.button !== 0) return;
     ev.preventDefault();
     const start = ev.clientX;
-    const was = value;
-    const v0 = value ?? 0;
+    const was = Number.isFinite(numVal) ? numVal : undefined;
+    const v0 = was ?? 0;
     let moved = false;
     document.body.classList.add("scrubbing");
     const end = () => document.body.classList.remove("scrubbing");

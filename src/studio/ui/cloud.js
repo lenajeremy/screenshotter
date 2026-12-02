@@ -6,7 +6,7 @@ import { Icon } from "./icons.js";
 import { Avatar, TeamMark } from "./avatars.js";
 import { openMenu } from "./menu.js";
 import { S, api, confirmDialog, fail, fileUrl, native, set, toast, useStore, when } from "./store.js";
-import { B, closeBoard, openTeamBoard, openTeamBoardResult } from "./board-state.js";
+import { B, closeBoard, dropTab, openTeamBoard, openTeamBoardResult } from "./board-state.js";
 import { refreshBoards } from "./board-library.js";
 
 export function openExternal(url) {
@@ -343,6 +343,7 @@ export function MoveToTeamModal({ Sheet }) {
     setBusy(true);
     try {
       const res = await api("/api/cloud/boards/move", { id: boardId, teamId: team.id, teamName: team.name });
+      if (boardId !== "scratchpad") dropTab(boardId);
       set({ modal: null, homeView: team.id });
       openTeamBoardResult(res);
       refreshBoards();

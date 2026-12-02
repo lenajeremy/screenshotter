@@ -91,6 +91,7 @@ interface Room {
   saveTimer?: NodeJS.Timeout;
   closeTimer?: NodeJS.Timeout;
   broken?: boolean;
+  replacing?: boolean;
 }
 
 const COLORS = ["#e5484d", "#f76b15", "#ffb224", "#46a758", "#12a594", "#0090ff", "#3e63dd", "#8e4ec6", "#d6409f", "#ab4aba"];
@@ -116,9 +117,10 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
 
   const load = (id: string) => traced("live board open", { "board.id": id }, (span) => loadRoom(id, span));
   async function loadRoom(id: string, span: Span): Promise<Room> {
-    const r = await pool.query(`select team_id, owner_id, rev, doc from boards where id = $1`, [id]);
+    const r = await pool.query(`select name, team_id, owner_id, rev, doc from boards where id = $1`, [id]);
     if (!r.rows[0]) throw new HttpError(404, "There's no such board.");
     let doc: Board = r.rows[0].doc;
+    const rowName: string = r.rows[0].name || doc.name;
     let rev: number = r.rows[0].rev;
     const later = await pool.query(`select rev, ops from board_changes where board_id = $1 and rev > $2 order by rev`, [id, rev]);
     span.setAttribute("board.changes_replayed", later.rows.length);
@@ -134,7 +136,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       id,
       teamId: r.rows[0].team_id ?? null,
       ownerId: r.rows[0].owner_id ?? null,
-      doc: { ...doc, rev },
+      doc: { ...doc, name: rowName || doc.name, rev },
       rev,
       savedRev: r.rows[0].rev,
       clients: new Set(),
@@ -167,7 +169,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
    * Postgres updates never stall live op broadcasts or incoming client joins.
    */
   function runSnapshot(room: Room): Promise<void> {
-    if (room.savedRev >= room.rev || room.broken) return Promise.resolve();
+    if (room.savedRev >= room.rev || room.broken || room.replacing) return Promise.resolve();
     if (room.snapshotInFlight) {
       room.snapshotDirty = true;
       return room.snapshotInFlight;
@@ -175,7 +177,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     const job = (async () => {
       do {
         room.snapshotDirty = false;
-        if (room.savedRev >= room.rev || room.broken) break;
+        if (room.savedRev >= room.rev || room.broken || room.replacing) break;
         const snapDoc = room.doc;
         const snapRev = room.rev;
         try {
@@ -193,7 +195,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
           console.error("[live] snapshot", e);
           break;
         }
-      } while (room.snapshotDirty && !room.broken && room.savedRev < room.rev);
+      } while (room.snapshotDirty && !room.broken && !room.replacing && room.savedRev < room.rev);
     })().finally(() => {
       if (room.snapshotInFlight === job) room.snapshotInFlight = null;
     });
@@ -237,6 +239,10 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
 
   function change(room: Room, c: Client, m: Extract<Up, { t: "ops" }>) {
     const id = String(m.id ?? "").slice(0, 100);
+    if (room.broken || room.replacing) {
+      measure.liveRejects.add(1, { reason: "replacing" });
+      return send(c, { t: "reject", id, rev: room.rev, reason: "This board is being restored; refreshing now." });
+    }
     if (!c.canEdit) {
       measure.liveRejects.add(1, { reason: "view_only" });
       return send(c, { t: "reject", id, rev: room.rev, reason: "You have view-only access to this board." });
@@ -275,7 +281,9 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     room.doc = { ...result.board, rev, updatedAt: new Date().toISOString() };
     const agent = (m.agent ?? c.peer.agent)?.slice(0, 80) || undefined;
     measure.liveChanges.add(1, { who: agent ? "agent" : "person" });
-    const ackOps = concurrent || result.rebased ? result.applied : undefined;
+    // Only echo rebased ops back when the server actually altered/dropped/reordered ops, never for
+    // clean pipelined batches whose ops the sender already applied locally.
+    const ackOps = result.rebased ? result.applied : undefined;
     rememberBatch(room, id, { rev, ...(result.rebased ? { rebased: true } : {}), ...(ackOps ? { ops: ackOps } : {}) });
     // Relay validated delta immediately to connected peers (sub-ms server hop; DB insert persists asynchronously).
     others(room, c, { t: "ops", rev, ops: result.applied, by: c.peer.id, ...(agent ? { agent } : {}) });
@@ -305,14 +313,33 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       });
   }
 
+  function scheduleRoomClose(room: Room) {
+    if (room.clients.size || room.closeTimer || room.broken) return;
+    room.closeTimer = setTimeout(() => {
+      room.closeTimer = undefined;
+      if (room.clients.size) return;
+      rooms.delete(room.id);
+      settledRooms.delete(room.id);
+      void room.changeQueue.then(() => runSnapshot(room)).catch((e) => console.error("[live] snapshot", e));
+    }, CLOSE_AFTER_MS);
+  }
+
   async function join(ws: WebSocket, user: Session["user"], boardId: string, canEdit: boolean, since: number | null, agent: string | undefined) {
+    let closedEarly = ws.readyState !== WebSocket.OPEN;
+    ws.once("close", () => {
+      closedEarly = true;
+    });
     let room: Room;
     const who = agent ? "agent" : "person";
     try {
       room = await open(boardId);
     } catch (e) {
       measure.liveJoins.add(1, { result: e instanceof HttpError && e.status === 404 ? "missing" : "failed", who });
-      ws.close(1011, "Couldn't open the board");
+      if (ws.readyState === WebSocket.OPEN) ws.close(1011, "Couldn't open the board");
+      return;
+    }
+    if (closedEarly || ws.readyState !== WebSocket.OPEN || room.broken) {
+      scheduleRoomClose(room);
       return;
     }
     measure.liveJoins.add(1, { result: "ok", who });
@@ -331,6 +358,10 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         );
         if (r.rows.length === room.rev - since) changes = r.rows.map((x) => ({ rev: x.rev, ops: x.ops, by: x.by, ...(x.agent ? { agent: x.agent } : {}) }));
       }
+    }
+    if (closedEarly || ws.readyState !== WebSocket.OPEN || room.broken) {
+      scheduleRoomClose(room);
+      return;
     }
     room.clients.add(c);
     send(c, { t: "welcome", board: room.id, rev: room.rev, canEdit, you: peer, peers: [...room.clients].filter((x) => x !== c).map((x) => x.peer), ...(changes !== undefined ? { changes } : { doc: room.doc }) });
@@ -354,13 +385,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     ws.on("close", () => {
       room.clients.delete(c);
       others(room, c, { t: "left", peer: peer.id });
-      if (!room.clients.size)
-        room.closeTimer = setTimeout(() => {
-          if (room.clients.size) return;
-          rooms.delete(room.id);
-          settledRooms.delete(room.id);
-          void room.changeQueue.then(() => runSnapshot(room)).catch((e) => console.error("[live] snapshot", e));
-        }, CLOSE_AFTER_MS);
+      scheduleRoomClose(room);
     });
   }
 
@@ -416,19 +441,32 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   const beat = setInterval(() => untraced(async () => {
     for (const p of rooms.values()) {
       const room = await p.catch(() => null);
-      if (!room) continue;
-      for (const c of room.clients) {
+      if (!room || room.broken) continue;
+      for (const c of [...room.clients]) {
+        if (c.ws.readyState !== WebSocket.OPEN) {
+          room.clients.delete(c);
+          others(room, c, { t: "left", peer: c.peer.id });
+          scheduleRoomClose(room);
+          continue;
+        }
         if (!c.alive) {
           c.ws.terminate();
           continue;
         }
         c.alive = false;
-        c.ws.ping();
+        try {
+          c.ws.ping();
+        } catch {
+          room.clients.delete(c);
+          others(room, c, { t: "left", peer: c.peer.id });
+          scheduleRoomClose(room);
+          continue;
+        }
         try {
           const acc = await accessForBoard(pool, c.peer.user.id, room.id);
           c.canEdit = acc.canEdit;
         } catch (e) {
-          if (e instanceof AccessError) c.ws.close(4403, "You no longer have access to this board.");
+          if (e instanceof AccessError && c.ws.readyState === WebSocket.OPEN) c.ws.close(4403, "You no longer have access to this board.");
         }
       }
     }
@@ -464,8 +502,76 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     /** Latest in-memory state of an active live room (avoids serving stale DB snapshots during the 2s debounce window). */
     currentBoard(boardId: string): { doc: Board; rev: number; name: string } | null {
       const room = settledRooms.get(boardId);
-      if (!room) return null;
+      if (!room || room.broken) return null;
       return { doc: room.doc, rev: room.rev, name: room.doc.name };
+    },
+    /**
+     * Atomically coordinate a whole-board replacement (version restore or `PUT /doc`) with any open
+     * live room so no in-flight snapshot or op can overwrite the replaced document, then prompt every
+     * connected peer to resync.
+     */
+    async replaceBoard<T>(
+      boardId: string,
+      fn: (current: { doc: Board; rev: number; name: string } | null) => Promise<{ doc: Board; rev: number; reason?: string; result: T }>,
+    ): Promise<T> {
+      const p = rooms.get(boardId);
+      const room = p ? await p.catch(() => null) : null;
+      if (!room || room.broken) {
+        const out = await fn(null);
+        return out.result;
+      }
+      if (room.saveTimer) {
+        clearTimeout(room.saveTimer);
+        room.saveTimer = undefined;
+      }
+      room.replacing = true;
+      room.snapshotDirty = false;
+      try {
+        await room.changeQueue.catch(() => undefined);
+        if (room.snapshotInFlight) await room.snapshotInFlight.catch(() => undefined);
+        const out = await fn({ doc: room.doc, rev: room.rev, name: room.doc.name });
+        room.doc = { ...out.doc, rev: out.rev };
+        room.rev = out.rev;
+        room.savedRev = out.rev;
+        room.snapshotDirty = false;
+        room.clocks.clear();
+        room.deletedNodes.clear();
+        room.seenBatchIds.clear();
+        others(room, null, { t: "resync", reason: out.reason ?? "The board was updated." });
+        return out.result;
+      } finally {
+        room.replacing = false;
+      }
+    },
+    /** Keep an open live room's document name in sync with HTTP `PATCH /boards/:id` renames. */
+    async renameBoard(boardId: string, name: string): Promise<void> {
+      const p = rooms.get(boardId);
+      const room = p ? await p.catch(() => null) : null;
+      if (!room || room.broken) return;
+      room.doc = { ...room.doc, name };
+    },
+    /** Tear down an active live room when a board (or its team) is deleted. */
+    async closeBoard(boardId: string, reason = "This board was deleted."): Promise<void> {
+      const p = rooms.get(boardId);
+      rooms.delete(boardId);
+      settledRooms.delete(boardId);
+      const room = p ? await p.catch(() => null) : null;
+      if (!room) return;
+      room.broken = true;
+      if (room.saveTimer) {
+        clearTimeout(room.saveTimer);
+        room.saveTimer = undefined;
+      }
+      if (room.closeTimer) {
+        clearTimeout(room.closeTimer);
+        room.closeTimer = undefined;
+      }
+      for (const c of [...room.clients]) {
+        try {
+          c.ws.close(4404, reason);
+        } catch {}
+      }
+      room.clients.clear();
     },
     /** Users currently viewing/editing this board live (used to skip redundant email digests). */
     activeUserIds(boardId: string): Set<string> {

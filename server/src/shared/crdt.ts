@@ -90,24 +90,73 @@ export function normalizeStamp(raw: { ts?: unknown; seq?: unknown; client?: unkn
  * lets the server preserve relative sibling order even when peers inserted/removed earlier siblings.
  */
 export function attachAnchors(board: Board, ops: Op[]): Op[] {
-  return ops.map((op) => {
-    if (op.op === "add" && op.index !== undefined && op.afterId === undefined) {
-      const list = op.parent
-        ? (board.nodes[op.parent]?.children ?? [])
-        : (board.pages.find((p) => p.id === (op.page ?? board.pages[0]?.id))?.children ?? []);
-      if (op.index <= 0) return { ...op, afterId: null };
-      if (op.index <= list.length) return { ...op, afterId: list[op.index - 1] ?? null };
-      return op;
+  const defaultPage = board.pages[0]?.id ?? "";
+  const lists = new Map<string, string[]>();
+  const loc = new Map<string, { parent: string | null; page?: string }>();
+
+  const listKey = (parent: string | null, page?: string) => (parent ? `n:${parent}` : `p:${page ?? defaultPage}`);
+  const getList = (parent: string | null, page?: string): string[] => {
+    const key = listKey(parent, page);
+    let arr = lists.get(key);
+    if (!arr) {
+      arr = parent
+        ? (board.nodes[parent]?.children ?? []).slice()
+        : (board.pages.find((p) => p.id === (page ?? defaultPage))?.children ?? []).slice();
+      lists.set(key, arr);
     }
-    if (op.op === "move" && op.index !== undefined && op.afterId === undefined) {
-      const n = board.nodes[op.id];
-      const pageId = op.parent ? undefined : op.page ?? board.pages.find((p) => p.children.includes(op.id))?.id ?? board.pages[0]?.id;
-      const rawList = op.parent
-        ? (board.nodes[op.parent]?.children ?? [])
-        : (board.pages.find((p) => p.id === pageId)?.children ?? []);
-      const siblings = rawList.filter((x) => x !== op.id);
-      if (op.index <= 0) return { ...op, afterId: null };
-      if (op.index <= siblings.length) return { ...op, afterId: siblings[op.index - 1] ?? null };
+    return arr;
+  };
+  const getLoc = (id: string): { parent: string | null; page?: string } | null => {
+    if (loc.has(id)) return loc.get(id)!;
+    const n = board.nodes[id];
+    if (!n) return null;
+    if (n.parent) return { parent: n.parent };
+    const pg = board.pages.find((p) => p.children.includes(id));
+    return { parent: null, page: pg?.id ?? defaultPage };
+  };
+  const detachFromShadow = (id: string) => {
+    const cur = getLoc(id);
+    if (!cur) return cur;
+    const arr = getList(cur.parent, cur.page);
+    const i = arr.indexOf(id);
+    if (i >= 0) arr.splice(i, 1);
+    return cur;
+  };
+
+  return ops.map((op) => {
+    if (op.op === "add") {
+      const pageId = op.parent ? undefined : op.page ?? defaultPage;
+      const list = getList(op.parent, pageId);
+      let nextOp: Extract<Op, { op: "add" }> = op;
+      if (op.index !== undefined && op.afterId === undefined) {
+        if (op.index <= 0) nextOp = { ...op, afterId: null };
+        else if (op.index <= list.length) nextOp = { ...op, afterId: list[op.index - 1] ?? null };
+      }
+      // Advance shadow sibling lists so subsequent ops in the same batch anchor accurately.
+      const at = op.index === undefined || op.index < 0 || op.index > list.length ? list.length : op.index;
+      list.splice(at, 0, ...op.ids);
+      for (const [nid, node] of Object.entries(op.nodes)) {
+        if (node.children) lists.set(`n:${nid}`, node.children.slice());
+        loc.set(nid, op.ids.includes(nid) ? { parent: op.parent, ...(pageId ? { page: pageId } : {}) } : { parent: node.parent });
+      }
+      return nextOp;
+    }
+    if (op.op === "move") {
+      const prev = detachFromShadow(op.id);
+      const pageId = op.parent ? undefined : op.page ?? prev?.page ?? defaultPage;
+      const siblings = getList(op.parent, pageId);
+      let nextOp: Extract<Op, { op: "move" }> = op;
+      if (op.index !== undefined && op.afterId === undefined) {
+        if (op.index <= 0) nextOp = { ...op, afterId: null };
+        else if (op.index <= siblings.length) nextOp = { ...op, afterId: siblings[op.index - 1] ?? null };
+      }
+      const at = op.index === undefined || op.index < 0 || op.index > siblings.length ? siblings.length : op.index;
+      siblings.splice(at, 0, op.id);
+      loc.set(op.id, { parent: op.parent, ...(pageId ? { page: pageId } : {}) });
+      return nextOp;
+    }
+    if (op.op === "delete") {
+      for (const id of op.ids) detachFromShadow(id);
       return op;
     }
     return op;
@@ -322,7 +371,7 @@ export function rebaseAndApplyOps(input: Board, ops: Op[], opts: RebaseOptions =
         const siblings = op.parent
           ? (board.nodes[op.parent]?.children ?? [])
           : (board.pages.find((p) => p.id === (page ?? board.pages[0]?.id))?.children ?? []);
-        const idxRes = resolveAnchorIndex(siblings, op.index, op.afterId);
+        const idxRes = resolveAnchorIndex(siblings, op.index, concurrent ? op.afterId : undefined);
         if (idxRes.adjusted) opModified = true;
 
         const nextOp: Extract<Op, { op: "add" }> = {
@@ -430,7 +479,7 @@ export function rebaseAndApplyOps(input: Board, ops: Op[], opts: RebaseOptions =
           ? (board.nodes[op.parent]?.children ?? [])
           : (board.pages.find((p) => p.id === targetPageId)?.children ?? []);
         const siblings = rawSiblings.filter((x) => x !== op.id);
-        const idxRes = resolveAnchorIndex(siblings, op.index, op.afterId);
+        const idxRes = resolveAnchorIndex(siblings, op.index, concurrent ? op.afterId : undefined);
         if (idxRes.adjusted) opModified = true;
 
         const nextOp: Extract<Op, { op: "move" }> = {

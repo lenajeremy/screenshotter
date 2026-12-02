@@ -332,9 +332,11 @@ export function preview(base, ops) {
 }
 
 export function undo() {
+  if (B.versionPreview) return;
   step(B.past, B.future, "inverse", "ops");
 }
 export function redo() {
+  if (B.versionPreview) return;
   step(B.future, B.past, "ops", "inverse");
 }
 function analyzeHistoryOps(opsToApply, opsOpposite, boardBefore) {
@@ -452,6 +454,7 @@ function keepSelection() {
 let queue = [];
 let sending = false;
 let mineUntil = 0;
+const TAB_ID = Math.random().toString(36).slice(2, 10);
 /** A save held back for a moment while a run of changes goes on. */
 let gathering = 0;
 const GATHER_MS = 120;
@@ -477,8 +480,8 @@ function send(ops, { gather = false } = {}) {
   flush();
 }
 
-/** What's still to be saved on the open board. */
-const pendingHere = () => queue.filter((q) => q.id === B.id).flatMap((q) => q.ops);
+/** What's still to be saved on the open board (only unsent entries when re-layering over fresh disk state). */
+const pendingHere = () => queue.filter((q) => q.id === B.id && !q.out).flatMap((q) => q.ops);
 
 /** Saves that didn't reach the engine (it's restarting, say) are tried again for about half a minute. */
 const RETRIES = [500, 1000, 2000, 4000, 8000, 15000];
@@ -487,7 +490,7 @@ const RETRIES = [500, 1000, 2000, 4000, 8000, 15000];
 async function postOps(body) {
   let res;
   try {
-    res = await fetch("/api/board/ops", { method: "POST", headers: { "x-screenshotter": "studio", "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    res = await fetch("/api/board/ops", { method: "POST", headers: { "x-screenshotter": "studio", "Content-Type": "application/json" }, body: JSON.stringify({ ...body, client: TAB_ID }) });
   } catch {
     throw Object.assign(new Error("Lost connection to the Screenshotter engine."), { retry: true });
   }
@@ -506,7 +509,7 @@ async function flush() {
     const r = await postOps({ id, ops, base: id === B.id ? B.board?.rev : undefined });
     queue.shift();
     if (id === B.id) {
-      if (r.stale) await reload({ quiet: true });
+      if (r.stale) await reload({ quiet: true, fromFlush: true });
       else if (B.board) B.board = { ...B.board, rev: r.rev, updatedAt: r.updatedAt };
       mineUntil = Date.now() + 400;
     }
@@ -523,7 +526,7 @@ async function flush() {
     // Start again from what's on disk rather than drift from it.
     if (id === B.id) {
       forget(lost.flatMap((q) => q.ops));
-      await reload({ quiet: true }).catch(() => undefined);
+      await reload({ quiet: true, fromFlush: true }).catch(() => undefined);
     }
   }
   sending = false;
@@ -568,10 +571,17 @@ export async function reloadBoard() {
 }
 
 /** Load the board from disk. An agent's change becomes a step you can undo. */
-async function reload({ quiet = false, agent = false } = {}) {
-  if (!B.id) return;
-  const fresh = await api(`/api/board?id=${encodeURIComponent(B.id)}`);
-  if (fresh.id !== B.id) return;
+async function reload({ quiet = false, agent = false, fromFlush = false } = {}) {
+  if (!B.id || B.versionPreview) return;
+  const targetId = B.id;
+  // Wait for any in-flight save to land before fetching disk state so we don't re-apply already-committed ops.
+  if (!fromFlush && sending) {
+    const end = Date.now() + 3000;
+    while (sending && B.id === targetId && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+  }
+  if (B.id !== targetId || B.versionPreview) return;
+  const fresh = await api(`/api/board?id=${encodeURIComponent(targetId)}`);
+  if (fresh.id !== B.id || B.versionPreview) return;
   delete fresh._team;
   // Changes not sent yet go on top of it.
   let board = fresh;
@@ -590,8 +600,8 @@ async function reload({ quiet = false, agent = false } = {}) {
   if (agent && B.board) {
     const before = B.board;
     B.past.push({
-      ops: [{ op: "replace", pages: board.pages, nodes: board.nodes, tokens: board.tokens, name: board.name, shaders: board.shaders ?? [] }],
-      inverse: [{ op: "replace", pages: before.pages, nodes: before.nodes, tokens: before.tokens, name: before.name, shaders: before.shaders ?? [] }],
+      ops: [{ op: "replace", pages: board.pages, nodes: board.nodes, tokens: board.tokens, name: board.name, shaders: board.shaders ?? [], fonts: board.fonts ?? [] }],
+      inverse: [{ op: "replace", pages: before.pages, nodes: before.nodes, tokens: before.tokens, name: before.name, shaders: before.shaders ?? [], fonts: before.fonts ?? [] }],
       label: "An agent's change",
     });
     if (B.past.length > HISTORY) B.past.shift();
@@ -647,8 +657,10 @@ function startPolling() {
       if (now - lastHiddenPoll < 2500) return;
       lastHiddenPoll = now;
     }
+    const polledId = B.id;
     try {
-      const r = await api(`/api/board/rev?id=${encodeURIComponent(B.id)}`);
+      const r = await api(`/api/board/rev?id=${encodeURIComponent(polledId)}`);
+      if (B.id !== polledId || B.versionPreview) return;
       const working = r.working ?? [];
       if (working.join() !== B.working.join()) bset({ working });
       // The agents' latest moves, for their cursors: redrawn only when one moves.
@@ -662,7 +674,7 @@ function startPolling() {
         B.talk = r.talk;
         loadComments();
       }
-      if (B.board && r.rev > B.board.rev && !saving()) await reload({ agent: r.by === "agent" });
+      if (B.board && r.rev !== B.board.rev && !saving()) await reload({ agent: r.by === "agent" });
     } catch {
       // The board was deleted, or the engine is restarting: try again next time.
     }
@@ -730,6 +742,19 @@ export function sendLivePresence(patch, { immediate = false } = {}) {
 function handleLiveMessage(boardId, m) {
   if (B.id !== boardId || !m) return;
   if (m.t === "local_ready") return;
+  if (m.t === "studio_ops") {
+    if (m.client === TAB_ID || !B.board || B.versionPreview || !Array.isArray(m.ops)) return;
+    if (typeof m.rev === "number" && m.rev <= B.board.rev) return;
+    try {
+      const res = applyOps(B.board, m.ops);
+      B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: m.updatedAt || new Date().toISOString() };
+      keepSelection();
+      notify();
+    } catch {
+      void reload({ quiet: true });
+    }
+    return;
+  }
   if (m.t === "mcp_ops") {
     if (Array.isArray(m.working) && m.working.join() !== B.working.join()) bset({ working: m.working });
     if (Array.isArray(m.presence)) {
@@ -774,7 +799,7 @@ function handleLiveMessage(boardId, m) {
       you: m.you ?? B.live?.you ?? null,
     };
     B.peers = Array.isArray(m.peers) ? m.peers : [];
-    if (m.board && !B.versionPreview && (!B.board || m.board.rev >= B.board.rev)) {
+    if (m.board && !B.versionPreview) {
       B.board = m.board;
       keepSelection();
       notify();
@@ -808,16 +833,7 @@ function handleLiveMessage(boardId, m) {
       B.live = { ...B.live, pendingCount: m.pendingCount };
       notify(["live"]);
     }
-    if (B.board && !B.versionPreview && Array.isArray(m.ops) && m.ops.length) {
-      try {
-        const res = applyOps(B.board, m.ops);
-        B.board = { ...res.board, rev: Math.max(B.board.rev, m.rev ?? B.board.rev), updatedAt: new Date().toISOString() };
-        keepSelection();
-        notify();
-      } catch {
-        reload({ quiet: true });
-      }
-    } else if (B.board && typeof m.rev === "number" && m.rev > B.board.rev) {
+    if (B.board && !B.versionPreview && typeof m.rev === "number" && m.rev > B.board.rev) {
       // An ack for an external agent batch when our canvas is still behind means we missed its live ops:
       // reload from disk rather than silently advancing B.board.rev past unapplied changes.
       if (m.agent) void reload({ agent: true });
@@ -940,6 +956,8 @@ function hydrateBoard(board, teamInfo) {
     sel: [],
     hover: null,
     editing: null,
+    vecEdit: null,
+    pencilDraft: null,
     renaming: null,
     past: [],
     future: [],
@@ -980,14 +998,19 @@ function hydrateBoard(board, teamInfo) {
 // ---------------------------------------------------------------------------------------------
 // Opening and closing
 
+let switching = 0;
+
 export async function openBoard(id) {
+  const mine = ++switching;
   try {
     const board = await api(`/api/board?id=${encodeURIComponent(id)}`);
+    if (mine !== switching) return;
     // From another board (a new tab): close that one first, without showing Home in between.
     if (B.id && B.id !== board.id) closeBoard({ keepScreen: true });
     hydrateBoard(board, board._team);
     if (!board._team) void bringOnline(board.id);
   } catch (e) {
+    if (mine !== switching) return;
     // A board that's gone (deleted, or its team left) leaves the tabs too.
     dropTab(id);
     fail(e, "Couldn't open the board");
@@ -996,14 +1019,20 @@ export async function openBoard(id) {
 
 export function openTeamBoardResult(res) {
   if (!res?.board) return;
+  ++switching;
+  if (B.id && B.id !== res.board.id) closeBoard({ keepScreen: true });
   hydrateBoard(res.board, res.live);
 }
 
 export async function openTeamBoard(id, teamName) {
+  const mine = ++switching;
   try {
     const res = await api("/api/cloud/boards/open", { id, teamName });
+    if (mine !== switching) return;
+    if (B.id && B.id !== res.board.id) closeBoard({ keepScreen: true });
     hydrateBoard(res.board, res.live);
   } catch (e) {
+    if (mine !== switching) return;
     fail(e, "Couldn't open the team board");
   }
 }
@@ -1012,7 +1041,6 @@ export async function openTeamBoard(id, teamName) {
  * Swap the open board for another. The next board is loaded first, then the two change places in one
  * step, so nothing (Home) shows in between. Only the latest of several quick switches wins.
  */
-let switching = 0;
 export async function switchBoard(id) {
   if (!B.id) return openBoard(id);
   const mine = ++switching;
@@ -1039,8 +1067,25 @@ export async function switchBoard(id) {
 async function bringOnline(id) {
   try {
     const res = await api("/api/cloud/boards/online", { id });
-    if (!res?.online || B.id !== id) return;
-    connectLive(id, res.live ?? { scope: "personal" });
+    if (!res?.online || B.id !== id || B.versionPreview) return;
+    const teamInfo = res.live ?? { scope: "personal" };
+    if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsBoardId === id) {
+      B.live = {
+        teamId: teamInfo?.teamId ?? "",
+        teamName: teamInfo?.teamName ?? "",
+        scope: teamInfo?.scope ?? (teamInfo?.teamId ? "team" : "personal"),
+        status: teamInfo?.status || "connecting",
+        pendingCount: teamInfo?.pendingCount ?? 0,
+        you: teamInfo?.you ?? null,
+      };
+      try {
+        liveWs.send(JSON.stringify({ t: "sync_attach" }));
+      } catch {
+        connectLive(id, teamInfo);
+      }
+    } else {
+      connectLive(id, teamInfo);
+    }
     await reload({ quiet: true });
     notify();
   } catch {
@@ -1049,6 +1094,7 @@ async function bringOnline(id) {
 }
 
 export function closeBoard({ toLibrary = true, keepScreen = false } = {}) {
+  if (!keepScreen) ++switching;
   const closingId = B.id;
   const wasLive = Boolean(B.live);
   clearTimeout(idleVerTimer);

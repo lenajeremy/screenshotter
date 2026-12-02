@@ -9,7 +9,7 @@ import { libraryFolder } from "../util/files.js";
 import { THIS_COMPUTER } from "../util/platform.js";
 import { freeSpot, htmlToNodes, newId, type BoardFont, type Op } from "./core.js";
 import { changeBoard, createBoard, getBoard } from "./store.js";
-import { forLatin, saveAsset } from "./web-import.js";
+import { forLatin, rangeCoversCodePoints, saveAsset } from "./web-import.js";
 import { readFigClipboard, readFigFile, type FigArchive } from "./fig-file.js";
 import { loadPathKit } from "./pathkit.js";
 import { copiedRoots, figDoc, newCtx, nodeHtml, placeOf, resolveTree, type FigDoc, type FNode } from "./fig-convert.js";
@@ -39,15 +39,32 @@ const FRAMES = new Set(["FRAME", "SECTION", "SYMBOL", "INSTANCE"]);
 async function googleFonts(d: FigDoc, used: Map<string, Set<string>>, warnings: Set<string>): Promise<BoardFont[]> {
   const out: BoardFont[] = [];
   const missing: string[] = [];
+  const nonAscii = new Set<number>();
+  for (const n of d.byId.values()) {
+    const chars = (n as { textData?: { characters?: string } }).textData?.characters;
+    if (!chars) continue;
+    for (const ch of chars) {
+      const cp = ch.codePointAt(0)!;
+      if (cp > 0x7f) nonAscii.add(cp);
+    }
+  }
+  const ua = { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" };
   for (const [family, variants] of used) {
     const tuples = [...variants]
       .map((v) => [v.endsWith("i") ? 1 : 0, parseInt(v)] as const)
       .sort((a, b) => a[0] - b[0] || a[1] - b[1])
       .map(([i, w]) => `${i},${w}`);
-    const url = `https://fonts.googleapis.com/css2?family=${encodeURIComponent(family).replace(/%20/g, "+")}:ital,wght@${[...new Set(tuples)].join(";")}&display=swap`;
+    const enc = encodeURIComponent(family).replace(/%20/g, "+");
+    const url = `https://fonts.googleapis.com/css2?family=${enc}:ital,wght@${[...new Set(tuples)].join(";")}&display=swap`;
     let cssText = "";
     try {
-      const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" } });
+      let r = await fetch(url, { headers: ua });
+      if (!r.ok && r.status === 400) {
+        const weights = [...new Set([...variants].map((v) => parseInt(v)).filter((w) => Number.isFinite(w)))].sort((a, b) => a - b);
+        if (weights.length) {
+          r = await fetch(`https://fonts.googleapis.com/css2?family=${enc}:wght@${weights.join(";")}&display=swap`, { headers: ua });
+        }
+      }
       if (!r.ok) {
         missing.push(family);
         continue;
@@ -61,7 +78,7 @@ async function googleFonts(d: FigDoc, used: Map<string, Set<string>>, warnings: 
       const block = m[1];
       const get = (k: string) => new RegExp(`${k}:\\s*([^;]+);`).exec(block)?.[1].trim();
       const range = get("unicode-range") ?? "";
-      if (!forLatin(range)) continue;
+      if (!forLatin(range) && !rangeCoversCodePoints(range, nonAscii)) continue;
       const src = /url\(([^)]+)\)/.exec(get("src") ?? "")?.[1];
       if (!src) continue;
       try {

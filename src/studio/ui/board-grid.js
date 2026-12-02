@@ -11,14 +11,14 @@ import { html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { openMenu } from "./menu.js";
 import { toast } from "./store.js";
-import { setFlex } from "./board.js";
+import { flexOps } from "./board.js";
 
 const sel = () => B.sel.filter((id) => node(id));
 const absolute = (n) => n?.style.position === "absolute" || n?.style.position === "fixed";
 const px = (v) => `${Math.round(v)}px`;
 const nulls = (keys) => Object.fromEntries(keys.map((k) => [k, null]));
 /** What a layer loses when it stops being placed by hand or by flex. */
-const UNPLACED = { position: null, left: null, top: null, right: null, bottom: null, flexGrow: null, flexShrink: null, flexBasis: null, flex: null, order: null };
+const UNPLACED = { position: null, left: null, top: null, right: null, bottom: null, inset: null, flexGrow: null, flexShrink: null, flexBasis: null, flex: null, order: null };
 
 /** How a frame lays out its layers: "free" (where they're put), "flex" or "grid". */
 export const layoutOf = (n) => (isGrid(n) ? "grid" : isFlex(n) ? "flex" : "free");
@@ -124,7 +124,7 @@ export function fromGridOps(id, to) {
     for (const c of kids) {
       const cb = boxes[c];
       if (!cb) continue;
-      ops.push({ op: "set", id: c, style: { ...clearKid, alignSelf: null, position: "absolute", left: px(cb.x - fb.x - bl), top: px(cb.y - fb.y - bt), width: px(cb.width), height: node(c).type === "text" ? node(c).style.height ?? null : px(cb.height) } });
+      ops.push({ op: "set", id: c, style: { ...clearKid, alignSelf: null, position: "absolute", left: px(cb.x - fb.x - bl), top: px(cb.y - fb.y - bt), right: null, bottom: null, inset: null, width: px(cb.width), height: node(c).type === "text" ? node(c).style.height ?? null : px(cb.height) } });
     }
     return ops;
   }
@@ -154,20 +154,14 @@ export function fromGridOps(id, to) {
 export function setLayout(ids, kind) {
   const frames = ids.filter((id) => node(id)?.type === "frame" && layoutOf(node(id)) !== kind);
   if (!frames.length) return;
-  // Free and flex swap as they always have.
-  if (kind !== "grid" && frames.every((id) => !isGrid(node(id)))) return frames.forEach((id) => setFlex(id, kind === "flex"));
   const ops = [];
   for (const id of frames) {
     const now = layoutOf(node(id));
-    const more = kind === "grid" ? toGridOps(id) : now === "grid" ? fromGridOps(id, kind) : null;
-    if (more === null && (kind === "grid" || now === "grid")) return;
-    if (more) ops.push(...more);
-    else if (now !== "grid") {
-      // Free ↔ flex among frames being made grids too: flex on, measured by the same rules.
-      ops.push({ op: "set", id, style: { display: kind === "flex" ? "flex" : null, flexDirection: kind === "flex" ? node(id).style.flexDirection ?? "column" : null } });
-    }
+    const more = kind === "grid" ? toGridOps(id) : now === "grid" ? fromGridOps(id, kind) : flexOps(id, kind === "flex");
+    if (more === null) return;
+    ops.push(...more);
   }
-  commit(ops, { label: kind === "grid" ? "Grid" : kind === "flex" ? "Add flex" : "Free layout" });
+  if (ops.length) commit(ops, { label: kind === "grid" ? "Grid" : kind === "flex" ? "Add flex" : "Free layout" });
 }
 
 /** ⇧G: the selected frame becomes a grid; anything else is wrapped in one. */
@@ -203,7 +197,11 @@ export function wrapInGrid() {
   if (plan.columns.some((t) => t.endsWith("px"))) style.justifyContent = "start";
   if (!flowing) {
     const pb = parent ? worldBox(parent) : { x: 0, y: 0 };
-    Object.assign(style, parent ? { position: "absolute" } : {}, { left: px(minX - pb.x), top: px(minY - pb.y) });
+    const pel = parent ? elOf(parent) : null;
+    const pcs = pel ? getComputedStyle(pel) : null;
+    const bl = pcs ? parseFloat(pcs.borderLeftWidth) || 0 : 0;
+    const bt = pcs ? parseFloat(pcs.borderTopWidth) || 0 : 0;
+    Object.assign(style, parent ? { position: "absolute" } : {}, { left: px(minX - pb.x - bl), top: px(minY - pb.y - bt) });
   }
   const ops = [{ op: "add", nodes: { [id]: { id, type: "frame", name: "Grid", parent, style, children: [] } }, ids: [id], parent, page: parent ? undefined : currentPage().id, index: sibs.indexOf(ordered[0]) }];
   [...plan.order, ...ordered.filter((x) => !plan.order.includes(x))].forEach((x, k) => {
@@ -238,6 +236,12 @@ function followTracks(id, axis, map, widen) {
     const p = parsePlacement(k.style[key]);
     if (typeof p.start !== "number" || p.start < 1) continue;
     const start = map(p.start);
+    // Preserve full-span `1 / -1` (or `N / -1`) placements instead of collapsing them to `span 1`.
+    if (p.end === -1) {
+      const next = placementCss({ start: start ?? p.start, end: -1 });
+      if (next !== k.style[key]) ops.push({ op: "set", id: c, style: { [key]: next } });
+      continue;
+    }
     let span = placementSpan(p);
     if (widen) span = widen(p.start, span);
     const next = placementCss({ start: start ?? p.start, span: Math.max(1, span) });
@@ -617,10 +621,19 @@ export const intoGridStyle = (s) => {
 // ---------------------------------------------------------------------------------------------
 // Dragging on a grid: a layer's edge across cells (its span), and the line between two tracks.
 
-function follow(e, kind, { move, up }) {
+function follow(e, kind, { move, up, cancel }) {
   const x0 = e.clientX;
   const y0 = e.clientY;
   let live = false;
+  let done = false;
+  const cleanup = () => {
+    removeEventListener("pointermove", onMove);
+    removeEventListener("pointerup", onUp);
+    removeEventListener("pointercancel", onCancel);
+    removeEventListener("blur", onCancel);
+    removeEventListener("keydown", onKey, true);
+    B.dragging = null;
+  };
   const onMove = (ev) => {
     if (!live && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 2) return;
     if (!live) B.dragging = kind;
@@ -628,14 +641,32 @@ function follow(e, kind, { move, up }) {
     move(ev);
   };
   const onUp = (ev) => {
-    removeEventListener("pointermove", onMove);
-    removeEventListener("pointerup", onUp);
-    B.dragging = null;
+    if (done) return;
+    done = true;
+    cleanup();
     up(ev, live);
     notify();
   };
+  const onCancel = (ev) => {
+    if (done) return;
+    done = true;
+    cleanup();
+    if (cancel) cancel(ev);
+    else up(ev, false);
+    notify();
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape" && live) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onCancel(ev);
+    }
+  };
   addEventListener("pointermove", onMove);
   addEventListener("pointerup", onUp);
+  addEventListener("pointercancel", onCancel);
+  addEventListener("blur", onCancel);
+  addEventListener("keydown", onKey, true);
 }
 
 /**
@@ -712,9 +743,16 @@ export function resizeInGrid(e, id, h) {
     },
     up: (ev, moved) => {
       bset({ drop: null });
-      if (!moved || !ops.length) return notify();
+      if (!moved || !ops.length) {
+        B.board = base;
+        return notify();
+      }
       B.board = base;
       commit(ops, { label: "Resize" });
+    },
+    cancel: () => {
+      bset({ drop: null });
+      B.board = base;
     },
   });
   return true;
@@ -752,9 +790,15 @@ function dragLine(e, gridId, axis, i) {
       preview(base, ops);
     },
     up: (ev, moved) => {
-      if (!moved || !ops.length) return notify();
+      if (!moved || !ops.length) {
+        B.board = base;
+        return notify();
+      }
       B.board = base;
       commit(ops, { label: "Resize track" });
+    },
+    cancel: () => {
+      B.board = base;
     },
   });
 }
