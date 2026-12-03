@@ -10,12 +10,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { newPage } from "../render/browser.js";
+import { newPage, scriptedDrawingReady, withBrowserLock } from "../render/browser.js";
+import { ensureBoardTeamAssets } from "../cloud/client.js";
 import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, nodeHtml, pxValue, rootOf, styleText, tokenCss, type Board } from "./core.js";
 import { loadMaskFonts, subtree } from "./core.js";
 
 // ---------------------------------------------------------------------------------------------
-// Shaders: a page showing shader layers carries the script that draws them (the Studio's own,
+// Shaders: a page showing shaders carries the script that draws them (the Studio's own,
 // src/studio/ui/board-shader-runtime.js) as its first script.
 
 let runtimeText: string | undefined;
@@ -29,16 +30,35 @@ export function shaderRuntime(): string {
 }
 
 /** Whether any shown layer in these is a shader. */
-const hasShaders = (board: Board, ids: string[]) => ids.some((id) => subtree(board, id).some((x) => board.nodes[x]?.type === "shader" && !board.nodes[x].hidden));
+const hasShaders = (board: Board, ids: string[]) => ids.some((id) => subtree(board, id).some((x) => board.nodes[x]?.shader && !board.nodes[x].hidden));
+
+let effectsRuntimeText: string | undefined;
+/** The optical/layer effects runtime's source, read once. */
+export function effectsRuntime(): string {
+  if (effectsRuntimeText !== undefined) return effectsRuntimeText;
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const file = [path.join(here, "..", "studio", "ui", "board-effects-runtime.js"), path.join(here, "..", "..", "src", "studio", "ui", "board-effects-runtime.js")].find((f) => existsSync(f));
+  effectsRuntimeText = file ? readFileSync(file, "utf8") : "";
+  return effectsRuntimeText;
+}
+
+const hasEffects = (board: Board, ids: string[]) => ids.some((id) => subtree(board, id).some((x) => board.nodes[x]?.effects?.some((e) => !e.disabled) && !board.nodes[x].hidden));
+
+/** The script that mounts optical/layer effects (Liquid Glass, Pattern refraction, Bloom, etc.). */
+export function effectsScript(board: Board, ids: string[]): string {
+  if (!hasEffects(board, ids) || !effectsRuntime()) return "";
+  return `<script data-board-effects>${effectsRuntime().replace(/<\/script/gi, "<\\/script")}\nBoardEffects.auto();</script>`;
+}
 
 /**
- * The script that draws a page's shader layers, or nothing when it has none: "live" plays them
+ * The script that draws a page's shaders, or nothing when it has none: "live" plays them
  * (Preview, a page copied out), "still" draws each once at its time (pictures of the board).
  */
 export function shaderScript(board: Board, ids: string[], mode: "live" | "still"): string {
-  if (!hasShaders(board, ids) || !shaderRuntime()) return "";
-  const start = JSON.stringify(mode === "still" ? { mode, badges: false } : { mode });
-  return `<script data-board-shaders>${shaderRuntime().replace(/<\/script/gi, "<\\/script")}\nBoardShaders.auto(${start});</script>`;
+  const sh = !hasShaders(board, ids) || !shaderRuntime()
+    ? ""
+    : `<script data-board-shaders>${shaderRuntime().replace(/<\/script/gi, "<\\/script")}\nBoardShaders.auto(${JSON.stringify(mode === "still" ? { mode, badges: false } : { mode })});</script>`;
+  return sh + effectsScript(board, ids);
 }
 
 /**
@@ -61,15 +81,19 @@ export interface Box {
   rows?: string;
 }
 
-const srcUrl = (src: string) => (/^(https?:|data:|blob:|file:)/i.test(src) ? src : pathToFileURL(src).href);
+const srcUrl = (src: string, teamAssets?: Map<string, string>) => {
+  const mapped = teamAssets?.get(src) ?? src;
+  return /^(https?:|data:|blob:|file:)/i.test(mapped) ? mapped : pathToFileURL(mapped).href;
+};
 
 /** A page of HTML with one artboard at the top left, as the canvas draws it. */
-export function artboardDocument(board: Board, rootId: string): string {
+export function artboardDocument(board: Board, rootId: string, teamAssets?: Map<string, string>): string {
+  const resolve = (s: string) => srcUrl(s, teamAssets);
   const links = fontLinks(fontFamilies(board, [rootId]), board.fonts)
     .map((href) => `<link rel="stylesheet" href="${href}">`)
     .join("");
-  const art = nodeHtml(board, rootId, { ids: true, src: srcUrl, still: true, code: true });
-  return `<!doctype html><html><head><meta charset="utf-8">${shaderScript(board, [rootId], "still")}${links}<style>${fontFaceCss(board, srcUrl)}${BOARD_CSS}html,body{margin:0;background:transparent}:root{${tokenCss(board)}}#bd-root{position:absolute;left:0;top:0}#bd-root>*{position:relative!important;left:auto!important;top:auto!important}</style></head><body><div id="bd-root">${art}</div></body></html>`;
+  const art = nodeHtml(board, rootId, { ids: true, src: resolve, still: true, code: true });
+  return `<!doctype html><html><head><meta charset="utf-8">${shaderScript(board, [rootId], "still")}${links}<style>${fontFaceCss(board, resolve)}${BOARD_CSS}html,body{margin:0;background:transparent}:root{${tokenCss(board)}}#bd-root{position:absolute;left:0;top:0}#bd-root>*{position:relative!important;left:auto!important;top:auto!important}</style></head><body><div id="bd-root">${art}</div></body></html>`;
 }
 
 /** What a layer takes from the layers around it, so a frame previewed by itself still looks as it does in place. */
@@ -107,7 +131,7 @@ export function previewDocument(board: Board, id: string, opts: { width?: number
     `max-width:100%;margin:0 auto;${styleText(inherit)}}#bd-frame>*{position:relative!important;left:auto!important;top:auto!important;max-width:100%${page ? ";width:100%!important;min-height:100vh" : ""}}`;
   // Videos that autoplay with sound start without it when the browser won't allow sound before a click.
   // Every second, while the tab shows: if the board changed, take the new frame from this same address.
-  const live = `<script>const play=()=>{for(const v of document.querySelectorAll("video[autoplay]"))v.play().catch(()=>{v.muted=true;v.play().catch(()=>{})})};play();let rev=${board.rev};setInterval(async()=>{if(document.hidden)return;try{const r=await(await fetch("/api/board/rev?id=${encodeURIComponent(board.id)}")).json();if(r.rev<=rev)return;rev=r.rev;const d=new DOMParser().parseFromString(await(await fetch(location.href,{cache:"no-store"})).text(),"text/html");const f=d.getElementById("bd-frame");if(!f){document.body.innerHTML=d.body.innerHTML;return}document.getElementById("bd-frame").replaceWith(f);document.getElementById("bd-css").textContent=d.getElementById("bd-css").textContent;document.title=d.title;play();shaders(d)}catch{}},1000);const shaders=(d)=>{if(window.BoardShaders)return BoardShaders.scan(document);const s=d.querySelector("script[data-board-shaders]");if(s){const n=document.createElement("script");n.textContent=s.textContent;document.head.appendChild(n)}}</script>`;
+  const live = `<script>const play=()=>{for(const v of document.querySelectorAll("video[autoplay]"))v.play().catch(()=>{v.muted=true;v.play().catch(()=>{})})};play();let rev=${board.rev};setInterval(async()=>{if(document.hidden)return;try{const r=await(await fetch("/api/board/rev?id=${encodeURIComponent(board.id)}")).json();if(r.rev<=rev)return;rev=r.rev;const d=new DOMParser().parseFromString(await(await fetch(location.href,{cache:"no-store"})).text(),"text/html");const f=d.getElementById("bd-frame");if(!f){document.body.innerHTML=d.body.innerHTML;return}document.getElementById("bd-frame").replaceWith(f);document.getElementById("bd-css").textContent=d.getElementById("bd-css").textContent;document.title=d.title;play();shaders(d);effects(d)}catch{}},1000);const shaders=(d)=>{if(window.BoardShaders)return BoardShaders.scan(document);const s=d.querySelector("script[data-board-shaders]");if(s){const n=document.createElement("script");n.textContent=s.textContent;document.head.appendChild(n)}};const effects=(d)=>{if(window.BoardEffects)return BoardEffects.scan(document);const s=d.querySelector("script[data-board-effects]");if(s){const n=document.createElement("script");n.textContent=s.textContent;document.head.appendChild(n)}}</script>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(n.name)} · ${esc(board.name)}</title>${shaderScript(board, [id], "live")}${links}<style id="bd-css">${css}</style></head><body><div id="bd-frame">${body}</div>${live}</body></html>`;
 }
 
@@ -125,60 +149,82 @@ interface Drawn {
 export async function drawArtboard(board: Board, rootId: string, ids: string[], opts: { scale?: number; maxEdge?: number; format?: "png" | "jpeg"; quality?: number; transparent?: boolean } = {}): Promise<Drawn> {
   const dir = await mkdtemp(path.join(tmpdir(), "screenshotter-board-"));
   const file = path.join(dir, "board.html");
+  const teamAssets = await ensureBoardTeamAssets(board).catch(() => new Map<string, string>());
   await maskFontsFor(board);
-  await writeFile(file, artboardDocument(board, rootId));
-  const page = await newPage();
+  await writeFile(file, artboardDocument(board, rootId, teamAssets));
   try {
-    await page.setViewport({ width: 1600, height: 1000, deviceScaleFactor: 1 });
-    await page.goto(pathToFileURL(file).href, { waitUntil: "load", timeout: 60_000 });
-    const settle = () =>
-      page.evaluate(async () => {
-        await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 6000))]);
-        await Promise.all(Array.from(document.images).map((img) => (img.complete ? Promise.resolve() : img.decode().catch(() => undefined))));
-      }).then(() => page.evaluate("window.BoardShaders ? BoardShaders.ready() : null"));
-    await settle();
-    const measure = () =>
-      page.evaluate(() => {
-        const out: Record<string, { x: number; y: number; width: number; height: number; columns?: string; rows?: string }> = {};
-        const root = document.querySelector("#bd-root > [data-id]") as HTMLElement | null;
-        const o = root?.getBoundingClientRect() ?? { left: 0, top: 0 };
-        for (const el of Array.from(document.querySelectorAll<HTMLElement>("[data-id]"))) {
-          const r = el.getBoundingClientRect();
-          out[el.dataset.id!] = { x: Math.round((r.left - o.left) * 100) / 100, y: Math.round((r.top - o.top) * 100) / 100, width: Math.round(r.width * 100) / 100, height: Math.round(r.height * 100) / 100 };
-          // A grid's tracks as drawn (px), for agents measuring one.
-          const cs = getComputedStyle(el);
-          if (/grid/.test(cs.display)) Object.assign(out[el.dataset.id!], { columns: cs.gridTemplateColumns, rows: cs.gridTemplateRows });
+    return await withBrowserLock(async () => {
+      const page = await newPage();
+      try {
+        await page.setViewport({ width: 1600, height: 1000, deviceScaleFactor: 1 });
+        await page.goto(pathToFileURL(file).href, { waitUntil: "load", timeout: 60_000 });
+        const settle = () =>
+          page
+            .evaluate(async () => {
+              await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 6000))]);
+              await Promise.all(
+                Array.from(document.images).map((img) =>
+                  Promise.race([
+                    (img.complete
+                      ? Promise.resolve()
+                      : new Promise<void>((res) => {
+                          img.addEventListener("load", () => res(), { once: true });
+                          img.addEventListener("error", () => res(), { once: true });
+                        })
+                    ).then(() => (img.decode ? img.decode().catch(() => undefined) : undefined)),
+                    new Promise<void>((res) => setTimeout(res, 4000)),
+                  ]),
+                ),
+              );
+            })
+            .then(() => scriptedDrawingReady(page));
+        await settle();
+        const measure = () =>
+          page.evaluate(() => {
+            const out: Record<string, { x: number; y: number; width: number; height: number; columns?: string; rows?: string }> = {};
+            const root = document.querySelector("#bd-root > [data-id]") as HTMLElement | null;
+            const o = root?.getBoundingClientRect() ?? { left: 0, top: 0 };
+            for (const el of Array.from(document.querySelectorAll<HTMLElement>("[data-id]"))) {
+              const r = el.getBoundingClientRect();
+              out[el.dataset.id!] = { x: Math.round((r.left - o.left) * 100) / 100, y: Math.round((r.top - o.top) * 100) / 100, width: Math.round(r.width * 100) / 100, height: Math.round(r.height * 100) / 100 };
+              // A grid's tracks as drawn (px), for agents measuring one.
+              const cs = getComputedStyle(el);
+              if (/grid/.test(cs.display)) Object.assign(out[el.dataset.id!], { columns: cs.gridTemplateColumns, rows: cs.gridTemplateRows });
+            }
+            return out;
+          });
+        let boxes = await measure();
+        const art = boxes[rootId] ?? { x: 0, y: 0, width: 1, height: 1 };
+        // Room for the whole artboard, drawn at the scale asked for.
+        let scale = opts.scale ?? 1;
+        if (opts.maxEdge) {
+          const longest = Math.max(1, ...ids.map((id) => Math.max(boxes[id]?.width ?? 0, boxes[id]?.height ?? 0)));
+          scale = Math.min(scale, opts.maxEdge / longest);
         }
-        return out;
-      });
-    let boxes = await measure();
-    const art = boxes[rootId] ?? { x: 0, y: 0, width: 1, height: 1 };
-    // Room for the whole artboard, drawn at the scale asked for.
-    let scale = opts.scale ?? 1;
-    if (opts.maxEdge) {
-      const longest = Math.max(1, ...ids.map((id) => Math.max(boxes[id]?.width ?? 0, boxes[id]?.height ?? 0)));
-      scale = Math.min(scale, opts.maxEdge / longest);
-    }
-    scale = Math.max(0.05, Math.min(4, scale));
-    await page.setViewport({ width: Math.max(1, Math.ceil(art.width)), height: Math.max(1, Math.ceil(art.height)), deviceScaleFactor: scale });
-    await settle();
-    boxes = await measure();
-    const images: Record<string, Buffer> = {};
-    for (const id of ids) {
-      const b = boxes[id];
-      if (!b || b.width < 0.5 || b.height < 0.5) continue;
-      const data = await page.screenshot({
-        type: opts.format ?? "png",
-        quality: opts.format === "jpeg" ? opts.quality ?? 90 : undefined,
-        clip: { x: b.x, y: b.y, width: b.width, height: b.height },
-        omitBackground: opts.transparent ?? true,
-        captureBeyondViewport: true,
-      });
-      images[id] = Buffer.from(data);
-    }
-    return { boxes, images };
+        scale = Math.max(0.05, Math.min(4, scale));
+        await page.setViewport({ width: Math.max(1, Math.ceil(art.width)), height: Math.max(1, Math.ceil(art.height)), deviceScaleFactor: scale });
+        await page.bringToFront().catch(() => undefined);
+        await settle();
+        boxes = await measure();
+        const images: Record<string, Buffer> = {};
+        for (const id of ids) {
+          const b = boxes[id];
+          if (!b || b.width < 0.5 || b.height < 0.5) continue;
+          const data = await page.screenshot({
+            type: opts.format ?? "png",
+            quality: opts.format === "jpeg" ? opts.quality ?? 90 : undefined,
+            clip: { x: b.x, y: b.y, width: b.width, height: b.height },
+            omitBackground: opts.transparent ?? true,
+            captureBeyondViewport: true,
+          });
+          images[id] = Buffer.from(data);
+        }
+        return { boxes, images };
+      } finally {
+        await page.close().catch(() => undefined);
+      }
+    });
   } finally {
-    await page.close().catch(() => undefined);
     await rm(dir, { recursive: true, force: true });
   }
 }

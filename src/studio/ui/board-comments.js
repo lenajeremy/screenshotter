@@ -1,8 +1,8 @@
-// Comments on a board: pins on the canvas, a thread by its pin, and the Comments tab. What the
-// person writes waits on the board (pending) until they send it all from the bar at the bottom:
-// then each agent gets one message with every comment for it, through Agentman (the Studio server
-// sends it), rather than one at a time while it works on the last. Their answers come back with
-// the board's polling, as their changes to the design do.
+// Comments on a board: pins on the canvas, a thread by its pin, and the Comments tab. A comment
+// posts at once; an agent it tags (one connected to Glassine now) gets it over the bridge, which
+// wakes it the way its harness allows (bridge-client.ts). Comments left pending are sent together
+// from the bar at the bottom, one message per agent. Answers come back with the board's polling,
+// as the agents' changes to the design do.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { defaultRecipients, plainText, rootOf, subtree } from "./board-core.js";
 import { B, bset, commentListeners, currentPage, loadComments, node } from "./board-state.js";
@@ -10,17 +10,44 @@ import { canvasEl, centerOn, screenBox, worldBox } from "./board-canvas.js";
 import { Switch, html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { openMenu } from "./menu.js";
-import { api, fail, toast } from "./store.js";
+import { S, api, fail, notifyDesktop, toast } from "./store.js";
+import { Avatar } from "./avatars.js";
+import { AgentLogo, logoFor } from "./agent-logos.js";
 
 // ---------------------------------------------------------------------------------------------
 // Who's who
 
-const agents = () => Object.values(B.comments.agents ?? {}).sort((a, b) => b.lastAt.localeCompare(a.lastAt));
-const agentName = (key, fallback) => B.comments.agents?.[key]?.name ?? live.others.find((o) => o.key === key)?.name ?? fallback ?? "An agent";
-const KINDS = { claude: "Claude", codex: "Codex", "cursor-cli": "Cursor", opencode: "OpenCode", kiro: "Kiro", antigravity: "Antigravity", muse: "Muse", agent: "Agent" };
+const agents = () => {
+  const sorted = Object.values(B.comments.agents ?? {}).sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+  // Built-in chats each register under chat:<id> with the same agent label (e.g. "Claude Code"):
+  // keep the most recent one per (kind, name) so pickers don't show indistinguishable duplicates.
+  const seenChat = new Set();
+  return sorted.filter((a) => {
+    if (!a.key?.startsWith("chat:")) return true;
+    const sig = `${a.kind ?? ""}:${(a.name ?? "").toLowerCase()}`;
+    if (seenChat.has(sig)) return false;
+    seenChat.add(sig);
+    return true;
+  });
+};
+const agentName = (key, fallback) =>
+  live.bridge?.find((o) => o.key === key)?.name ??
+  B.comments.agents?.[key]?.name ??
+  live.others.find((o) => o.key === key)?.name ??
+  fallback ??
+  "An agent";
+const KINDS = { claude: "Claude Code", codex: "Codex", opencode: "opencode", agy: "Antigravity", antigravity: "Antigravity", agent: "Agent" };
 const kindName = (k) => KINDS[k] ?? k;
-const authorOf = (m) => (m.by === "person" ? "You" : agentName(m.by, m.name));
-const initial = (m) => (m.by === "person" ? "Y" : (agentName(m.by, m.name).trim()[0] ?? "A").toUpperCase());
+const agentSubtitle = (a) => [a?.kindLabel || kindName(a?.kind), a?.folder].filter(Boolean).join(" · ");
+const isHuman = (m) => (m?.authorKind ? m.authorKind === "user" : m?.by === "person");
+const isMe = (m) => Boolean(m && (m.by === "person" || (S.cloud?.user?.id && m.authorUserId === S.cloud.user.id)));
+const authorOf = (m) => (isHuman(m) ? (isMe(m) ? "You" : m.authorName || m.name || "Reviewer") : agentName(m.by, m.authorName || m.name));
+const AgentMark = ({ a, s = 13 }) => html`<span class="bd-agent-ico"><${AgentLogo} id=${logoFor(a?.kind, a?.name, a?.key)} s=${s} /></span>`;
+/** Who wrote it: person's avatar, or the agent's mark. */
+const Face = ({ m }) =>
+  isHuman(m)
+    ? html`<${Avatar} user=${isMe(m) ? S.cloud?.user ?? { id: "you" } : { id: m.authorUserId || m.by, name: m.authorName || m.name, email: m.authorEmail, image: m.authorImage }} cls="av" />`
+    : html`<span class="av agent"><${AgentLogo} id=${logoFor(m.agentKind || live.bridge?.find((o) => o.key === m.by)?.kind || B.comments.agents?.[m.by]?.kind || m.by, agentName(m.by, m.authorName || m.name))} s=${11} /></span>`;
 
 export function ago(iso) {
   const s = (Date.now() - Date.parse(iso)) / 1000;
@@ -95,88 +122,109 @@ function markSeen(t) {
 }
 const unseen = (t) => {
   const last = t.messages[t.messages.length - 1];
-  return Boolean(last && last.by !== "person" && (seen[t.id] ?? 0) < t.messages.length);
+  return Boolean(last && !isMe(last) && (seen[t.id] ?? 0) < t.messages.length);
 };
-/** A message of the person's that didn't reach someone it was meant for. */
+/** A message that didn't reach a local agent it was dispatched to. */
 const notSent = (t) => t.messages.some((m) => Object.values(m.delivery ?? {}).some((d) => d.status === "failed" || (d.status === "sending" && stale(d))));
 const stale = (d) => Date.now() - Date.parse(d.at) > 45_000;
 
 let lastBoard = null;
-commentListeners.add((before, after) => {
+const notifiedMessages = new Set();
+commentListeners.add((before, after, meta = {}) => {
   if (B.id !== lastBoard) {
     lastBoard = B.id;
     loadSeen();
+  }
+  if (meta.initial) {
+    for (const t of after.threads) for (const m of t.messages) notifiedMessages.add(m.id);
     return;
   }
-  // An agent's new answer: say so, unless its thread is open.
   const had = new Set(before.threads.flatMap((t) => t.messages.map((m) => m.id)));
+  const focused = document.hasFocus() && document.visibilityState === "visible";
   for (const t of after.threads) {
-    if (B.thread === t.id) {
+    if (B.thread === t.id && focused) {
       markSeen(t);
+      for (const m of t.messages) notifiedMessages.add(m.id);
       continue;
     }
-    const m = t.messages.find((x) => !had.has(x.id) && x.by !== "person");
-    if (m) toast({ kind: "ok", icon: "comment", title: `${authorOf(m)} ${t.messages[0] === m ? "commented" : "replied"}`, text: plainWords(m.text).slice(0, 120), timeout: 8000, actions: [{ label: "Show", run: () => openThread(t.id) }] });
+    const m = t.messages.find((x) => !had.has(x.id) && !notifiedMessages.has(x.id) && !isMe(x));
+    if (m) {
+      notifiedMessages.add(m.id);
+      const title = `${authorOf(m)} ${t.messages[0] === m ? "commented" : "replied"}`;
+      const body = plainWords(m.text).slice(0, 120);
+      toast({ kind: "ok", icon: "comment", title, text: body, timeout: 7000, actions: [{ label: "Show", run: () => openThread(t.id) }] });
+      notifyDesktop({ title, body, action: { kind: "thread", id: t.id } });
+    }
   }
 });
 
 // ---------------------------------------------------------------------------------------------
-// What the agents are doing now (from Agentman), so a thread can show one at work on it
+// Board people (@human mentions) and YOUR OWN actively connected local agents (WS bridge ONLY)
 
-/** The board's agents' states (busy, idle, waiting_input), and Agentman's other agents, to tag. */
-const live = { states: {}, others: [], agentman: false, at: 0, board: null };
+const live = { states: {}, others: [], bridge: [], people: [], at: 0, board: null };
 async function loadLive() {
   if (!B.id) return;
   try {
-    const r = await api(`/api/board/agents?id=${encodeURIComponent(B.id)}`);
-    const changed = JSON.stringify([r.states, r.others]) !== JSON.stringify([live.states, live.others]);
-    Object.assign(live, r, { at: Date.now(), board: B.id });
+    const [r, p] = await Promise.all([
+      api(`/api/board/agents?id=${encodeURIComponent(B.id)}`),
+      api(`/api/board/people?id=${encodeURIComponent(B.id)}`).catch(() => ({ people: [] })),
+    ]);
+    const people = Array.isArray(p?.people) ? p.people : [];
+    const changed = JSON.stringify([r.states, r.bridge, people]) !== JSON.stringify([live.states, live.bridge, live.people]);
+    Object.assign(live, r, { people, at: Date.now(), board: B.id });
     if (changed) bset({});
-  } catch {
-    // The Studio server is gone or busy: try again next time.
-  }
+  } catch {}
+}
+
+/** Strictly YOUR OWN local agents that currently have an ACTIVE singleton WebSocket connection. */
+function ownActiveAgents() {
+  return Array.isArray(live.bridge) ? live.bridge : [];
+}
+
+/** Humans on this board who can be @mentioned (excluding yourself). */
+function taggablePeople() {
+  const meId = S.cloud?.user?.id;
+  return (live.people ?? []).filter((p) => p?.id && p.id !== meId);
 }
 
 /**
- * The agents a thread waits on: the person wrote last, and it reached them. Each with what it's
- * doing: at work on it, about to start, waiting for the person in Agentman, or nothing to show.
+ * Local agents this user dispatched a thread to that haven't answered yet.
  */
 function waitingOn(t) {
   if (t.resolved) return [];
-  // What's been said (not what the person hasn't sent yet).
   const said = t.messages.filter((m) => !m.pending);
-  // Each agent the person wrote to, if it hasn't answered since (another agent's answer doesn't count).
-  const keys = [...new Set(said.filter((m) => m.by === "person").flatMap((m) => m.to ?? []))];
+  const keys = [...new Set(said.filter(isHuman).flatMap((m) => m.to ?? []))];
   return keys
     .map((key) => {
       let ask = -1;
-      said.forEach((m, i) => m.by === "person" && m.to?.includes(key) && (ask = i));
-      if (ask < 0 || said.slice(ask + 1).some((m) => m.by === key)) return null;
+      said.forEach((m, i) => isHuman(m) && m.to?.includes(key) && (ask = i));
+      if (ask < 0 || said.slice(ask + 1).some((m) => !isHuman(m) && (m.by === key || m.agentKey === key))) return null;
       const d = said[ask].delivery?.[key];
       if (!d || (d.status !== "delivered" && d.status !== "queued")) return null;
       const age = Date.now() - Date.parse(d.at);
       const state = live.board === B.id ? live.states[key] : undefined;
       const doing =
-        state === "waiting_input" ? "asking"
-        : state === "busy" ? (d.status === "queued" ? "finishing" : "working")
-        : state === "idle" ? (age < 20_000 ? "working" : null)
-        : state === "ended" ? null
-        : age < 180_000 ? "working" : null;
+        state === "busy" ? (d.status === "queued" ? "finishing" : "working")
+        : state === "connected" || state === "listening" || state === "ready" ? (age < 45_000 ? "working" : null)
+        : age < 90_000 ? "working" : null;
       return doing ? { key, doing } : null;
     })
     .filter(Boolean);
 }
 const busyOn = (t) => waitingOn(t).some((w) => w.doing === "working" || w.doing === "finishing");
 
-/** Words with each @name of an agent marked, as the person typed it. */
+/** Words with each @name of a person or agent marked, as typed. */
 function withMentions(text) {
-  const names = [...new Set([...agents().map((a) => a.name), ...live.others.map((o) => o.name)])].filter(Boolean).sort((a, b) => b.length - a.length);
+  const personNames = new Set((live.people ?? []).map((p) => (p.name || "").toLowerCase()).filter(Boolean));
+  const agentNames = [...agents().map((a) => a.name), ...ownActiveAgents().map((o) => o.name)];
+  const names = [...new Set([...(live.people ?? []).map((p) => p.name), ...agentNames])].filter(Boolean).sort((a, b) => b.length - a.length);
   if (!names.length || !text.includes("@")) return text;
   const re = new RegExp(`@(${names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\w-])`, "gi");
   const out = [];
   let at = 0;
   for (const m of text.matchAll(re)) {
-    out.push(text.slice(at, m.index), html`<span class="bd-mention">@${m[1]}</span>`);
+    const isPerson = personNames.has(m[1].toLowerCase());
+    out.push(text.slice(at, m.index), html`<span class=${`bd-mention${isPerson ? " person" : ""}`}>@${m[1]}</span>`);
     at = m.index + m[0].length;
   }
   out.push(text.slice(at));
@@ -266,11 +314,22 @@ const plainWords = (text) =>
     .replace(/\s+/g, " ")
     .trim();
 
-/** The agents named with @ in some words (board agents first, then Agentman's others). */
+/** Strictly ACTIVELY CONNECTED local agents named with @ in some words. */
 function mentioned(text) {
-  const all = [...agents().map((a) => ({ key: a.key, name: a.name })), ...live.others];
+  const active = ownActiveAgents();
   const lower = text.toLowerCase();
-  return all.filter((a) => a.name && new RegExp(`(^|\\s)@${a.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(lower)).map((a) => a.key);
+  return active
+    .filter((a) => a.name && new RegExp(`(^|\\s)@${a.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(lower))
+    .map((a) => a.key);
+}
+
+/** Humans on this board named with @ in some words (returns their userIds). */
+function mentionedPeople(text) {
+  const people = taggablePeople();
+  const lower = text.toLowerCase();
+  return people
+    .filter((p) => p.name && new RegExp(`(^|\\s)@${p.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(lower))
+    .map((p) => p.id);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -347,23 +406,33 @@ async function post(body) {
 }
 
 /**
- * Keep a comment (or a reply) on the board, to go with the others when the person sends them. A
- * new one's card closes, so the next click comments somewhere else; a reply stays in its thread.
+ * Human-first comment posting: posts immediately to the board (and syncs online when synced).
+ * Supports @human mentions (`mentions`) and strictly active-connection-only local agent dispatch (`to`).
  */
-async function add(thread, text, to) {
+async function add(thread, text, to, mentions) {
   try {
+    const extra = { ...(to?.length ? { to } : {}), ...(mentions?.length ? { mentions } : {}) };
     if (thread) {
-      await post({ do: "reply", comment: thread.id, text, to, pending: true });
+      await post({ do: "reply", comment: thread.id, text, ...extra });
     } else {
       const d = B.draft;
       const anchor = d.rect ? { artboard: d.artboard, rect: d.rect, layers: d.layers } : { layer: d.layer, at: d.at };
-      await post({ do: "new", anchor, text, to, pending: true });
-      bset({ draft: null, thread: null });
+      const res = await post({ do: "new", anchor, text, ...extra });
+      bset({ draft: null, thread: res?.thread?.id ?? null });
     }
     return true;
   } catch (e) {
     fail(e, "Couldn't save the comment");
     return false;
+  }
+}
+
+async function dispatchThread(thread, agentKey) {
+  try {
+    await post({ do: "dispatch", threads: [thread.id], to: [agentKey] });
+    toast({ kind: "ok", icon: "comment", title: `Sent to ${agentName(agentKey)}`, text: "Its reply will appear in this thread." });
+  } catch (e) {
+    fail(e, "Couldn't send to agent");
   }
 }
 
@@ -456,7 +525,7 @@ const stop = (e) => e.stopPropagation();
 export function CommentLayer() {
   const b = B;
   const page = currentPage();
-  // While a thread waits on an agent (or the person is picking one), ask Agentman what it's doing.
+  // While a thread waits on an agent (or the person is picking one), ask which agents are connected and what they're doing.
   useEffect(() => {
     loadLive();
     const t = setInterval(() => {
@@ -554,28 +623,57 @@ function PendingPop({ list, close }) {
   </div>`;
 }
 
-/** Who gets the comments that don't tag anyone: the board's agents, and Agentman's others. */
+/** Who gets the comments that don't tag anyone: the board's agents, and the other connected ones. */
 function ToPop({ list, plan }) {
-  const here = agents();
-  const others = live.others;
-  const artboards = new Set(list.map(({ t }) => t.anchor.artboard));
+  const active = ownActiveAgents();
+  // Snapshot initial selection & agent order ONCE on open so toggling recipients never jumps rows
+  // out from under the pointer until the menu closes and reopens.
+  const orderRef = useRef(null);
+  if (!orderRef.current) {
+    const initialSel = new Set(plan.to);
+    orderRef.current = active
+      .slice()
+      .sort((a, b) => Number(initialSel.has(b.key)) - Number(initialSel.has(a.key)))
+      .map((a) => a.key);
+  }
+  const byKey = new Map(active.map((a) => [a.key, a]));
+  const ordered = [
+    ...orderRef.current.map((k) => byKey.get(k)).filter(Boolean),
+    ...active.filter((a) => !orderRef.current.includes(a.key)),
+  ];
+  const [focusIdx, setFocusIdx] = useState(0);
   const toggle = (key) => {
     const now = new Set(chosenTo(list));
     now.has(key) ? now.delete(key) : now.add(key);
     Object.assign(sendTo, { board: B.id, keys: [...now] });
     bset({});
   };
-  const row = (a, hint) => html`<button key=${a.key} role="menuitemcheckbox" aria-checked=${plan.to.includes(a.key)} class=${plan.to.includes(a.key) ? "on" : ""} onClick=${() => toggle(a.key)}>
+  const onKey = (e) => {
+    if (!ordered.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      setFocusIdx((i) => (i + 1) % ordered.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      setFocusIdx((i) => (i - 1 + ordered.length) % ordered.length);
+    } else if ((e.key === "Enter" || e.key === " ") && ordered[focusIdx]) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggle(ordered[focusIdx].key);
+    }
+  };
+  const row = (a, hint, i) => html`<button key=${a.key} role="menuitemcheckbox" aria-checked=${plan.to.includes(a.key)} class="${plan.to.includes(a.key) ? "on" : ""} ${i === focusIdx ? "kb-active" : ""}" onMouseEnter=${() => setFocusIdx(i)} onClick=${() => toggle(a.key)}>
     <span class="box">${plan.to.includes(a.key) && html`<${Icon} n="check" s=${11} w=${2.6} />`}</span>
-    <span class="av agent">${(a.name.trim()[0] ?? "A").toUpperCase()}</span>
-    <span class="nm">${a.name}</span><span class="k">${hint}</span>
+    <${AgentMark} a=${a} s=${13} />
+    <span class="bd-picker-info"><span class="nm">${a.name}</span><span class="k">${hint}</span></span>
   </button>`;
   const tagged = [...new Set(list.flatMap(({ m }) => m.to ?? []))];
-  return html`<div class="bd-sendbar-pop bd-picker" role="menu">
+  return html`<div class="bd-sendbar-pop bd-picker" role="menu" data-stable-picker="1" tabIndex=${-1} onKeyDown=${onKey}>
     ${plan.untagged
-      ? html`${here.map((a) => row(a, a.artboards.some((x) => artboards.has(x)) ? "worked here" : "on this board"))}
-        ${others.length > 0 && html`<p class="bd-picker-head">Other agents in Agentman</p>${others.map((o) => row(o, [kindName(o.kind), o.folder].filter(Boolean).join(" · ")))}`}
-        ${!here.length && !others.length && html`<p class="bd-sent">${live.agentman ? "No agents to send to. Start one in Agentman." : "No agent has worked on this board, and Agentman isn't running."}</p>`}`
+      ? html`${ordered.map((a, i) => row(a, agentSubtitle(a), i))}
+        ${!ordered.length && html`<p class="bd-sent">No agents with an active connection right now. Connect Claude Code, Codex, Antigravity, or opencode via MCP.</p>`}`
       : null}
     ${tagged.length > 0 && html`<p class="bd-sendbar-note">${plan.untagged ? "Comments that @ an agent go to it." : `Each comment goes to the agent it tags: ${tagged.map((k) => agentName(k)).join(", ")}.`}</p>`}
   </div>`;
@@ -602,31 +700,51 @@ function ThreadCard({ t, at }) {
   useLayoutEffect(() => {
     if (t) markSeen(t);
   }, [t?.messages.length]);
+  const askDispatch = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    void loadLive();
+    const list = ownActiveAgents();
+    if (!list.length) {
+      toast({ kind: "info", title: "No connected agents", text: "Only agents with an active connection can be tagged or dispatched to. Connect Claude Code, Codex, Antigravity, or opencode via MCP." });
+      return;
+    }
+    openMenu(
+      r.left,
+      r.bottom + 4,
+      list.map((a) => ({
+        label: `${a.name} (${agentSubtitle(a) || "live"})`,
+        icon: "spark",
+        run: () => dispatchThread(t, a.key),
+      })),
+    );
+  };
   const anchor = t?.anchor ?? B.draft;
   return html`<div class="bd-thread" ref=${ref} onPointerDown=${stop} onWheel=${stop} onDblClick=${stop} onContextMenu=${stop} role="dialog" aria-label="Comment">
     <header>
       <span class="t" title=${anchorLabel(anchor)}>${anchorLabel(anchor)}</span>
       ${t &&
-      html`${t.resolved
+      html`${!t.resolved && !allPending(t) && html`<button class="icon-btn sm" title="Send this comment to one of your local agents" onClick=${askDispatch}><${Icon} n="spark" s=${14} /></button>`}
+        ${t.resolved
           ? html`<button class="btn sm ghost bd-reopen" onClick=${() => resolve(t)}>Reopen</button>`
           : !allPending(t) && html`<button class="icon-btn sm" title="Resolve" onClick=${() => resolve(t)}><${Icon} n="check" s=${14} /></button>`}
         <button class="icon-btn sm" title="Delete" onClick=${(e) => askDelete(t, e)}><${Icon} n="trash" s=${14} /></button>`}
       <button class="icon-btn sm" title="Close (Esc)" onClick=${closeThread}><${Icon} n="x" s=${14} /></button>
     </header>
     ${t && html`<div class="bd-msgs">${inOrder(t).map((m) => html`<${Message} key=${m.id} t=${t} m=${m} />`)}${waitingOn(t).map((w) => html`<${Working} key=${w.key} w=${w} />`)}</div>`}
-    ${t?.resolved && html`<p class="bd-resolved">Resolved by ${t.resolved.by === "person" ? "you" : agentName(t.resolved.by)}, ${ago(t.resolved.at)}${ago(t.resolved.at) === "now" ? "" : " ago"}</p>`}
+    ${t?.resolved && html`<p class="bd-resolved">Resolved by ${t.resolved.by === "person" ? "you" : t.resolved.byName || agentName(t.resolved.by)}, ${ago(t.resolved.at)}${ago(t.resolved.at) === "now" ? "" : " ago"}</p>`}
     <${Composer} t=${t} anchor=${anchor} />
   </div>`;
 }
 
 /** An agent at work on the thread: its name, and three dots that keep time. */
 function Working({ w }) {
+  const a = B.comments.agents?.[w.key] ?? ownActiveAgents().find((o) => o.key === w.key);
   const name = agentName(w.key);
-  const say = { working: `${name} is working on it`, finishing: `${name} is finishing something else, then it's yours`, asking: `${name} is waiting for an answer in Agentman` }[w.doing];
+  const say = { working: `${name} is working on it`, finishing: `${name} is finishing something else, then it's yours` }[w.doing] || `${name} is working on it`;
   return html`<div class="bd-working-on ${w.doing}" aria-live="polite">
-    <span class="av agent">${(name.trim()[0] ?? "A").toUpperCase()}</span>
+    <${AgentMark} a=${a ?? { key: w.key, name }} s=${12} />
     <span class="t">${say}</span>
-    ${w.doing !== "asking" && html`<span class="bd-dots" aria-hidden="true"><i></i><i></i><i></i></span>`}
+    <span class="bd-dots" aria-hidden="true"><i></i><i></i><i></i></span>
   </div>`;
 }
 
@@ -634,7 +752,7 @@ function Message({ t, m }) {
   const [editing, setEditing] = useState(false);
   if (m.pending) {
     return html`<div class="bd-msg pending">
-      <div class="who"><span class="av">${initial(m)}</span><b>${authorOf(m)}</b><span class="bd-pending-tag">Not sent</span></div>
+      <div class="who"><${Face} m=${m} /><b>${authorOf(m)}</b><span class="bd-pending-tag">Not sent</span></div>
       ${editing ? html`<${EditPending} t=${t} m=${m} done=${() => setEditing(false)} />` : html`<div class="txt bd-md">${markdown(m.text)}</div>`}
       ${!editing &&
       html`<p class="bd-sent">
@@ -643,7 +761,7 @@ function Message({ t, m }) {
     </div>`;
   }
   return html`<div class="bd-msg">
-    <div class="who"><span class="av ${m.by === "person" ? "" : "agent"}">${initial(m)}</span><b>${authorOf(m)}</b><span class="when">${ago(m.createdAt)}</span></div>
+    <div class="who"><${Face} m=${m} /><b>${authorOf(m)}</b><span class="when">${ago(m.createdAt)}</span></div>
     <div class="txt bd-md">${markdown(m.text)}</div>
     ${(m.to ?? []).map((key) => html`<${DeliveryLine} key=${key} t=${t} m=${m} k=${key} />`)}
   </div>`;
@@ -694,32 +812,35 @@ function EditPending({ t, m, done }) {
   return html`<textarea ref=${ref} class="bd-edit-input" rows="1" value=${text} onInput=${(e) => setText(e.target.value)} onKeyDown=${onKey} onBlur=${save} aria-label="Change the comment"></textarea>`;
 }
 
-/** How sending a message to one agent went, in a few quiet words. */
+/** How sending a message to one of your local agents went, in a few quiet words. */
 function DeliveryLine({ t, m, k }) {
   const d = m.delivery?.[k] ?? { status: "sending", at: m.createdAt };
   const who = agentName(k);
   const again = html` · <button class="bd-link" onClick=${() => retry(t, m, k)}>Try again</button>`;
-  if (d.status === "delivered") return html`<p class="bd-sent" title=${d.guess ? "Agentman lists one agent in its folder; it's most likely this one" : "Agentman typed it into the agent's chat"}>Sent to ${who}${d.guess ? " (by its folder)" : ""}</p>`;
-  if (d.status === "queued") return html`<p class="bd-sent" title="It's a session Agentman can't type into while it works">Sent to ${who}: it gets it when its turn ends</p>`;
+  const app = S.opts?.appName ?? "Glassine";
+  if (d.status === "delivered") {
+    const via = { channel: `its ${app} channel`, wait: "board_wait_comments", task: "board_listen", codex: "Codex's queue", opencode: "opencode", cli: "local CLI" }[d.via] ?? "the bridge";
+    return html`<p class="bd-sent" title=${`Delivered to your local ${who} through ${via}`}>Sent to ${who}</p>`;
+  }
+  if (d.status === "queued") return html`<p class="bd-sent" title=${`${who} gets this the next time it uses ${app}. Claude Code gets comments right away once it has called board_listen; Codex and opencode get them by themselves.`}>Queued for ${who}: it gets this on its next ${app} step</p>`;
   if (d.status === "sending" && !stale(d)) return html`<p class="bd-sent">Sending to ${who}…</p>`;
   const why = d.status === "sending" ? "it didn't finish sending" : d.error || "something went wrong";
   return html`<p class="bd-sent failed"><i></i>Couldn't reach ${who}: ${why}${again}</p>`;
 }
 
 /**
- * The box to write in. A comment is just a comment; an agent tagged with @ gets it (through
- * Agentman) and answers. Nothing goes to anyone who isn't tagged.
+ * The box to write in. A comment is just a comment; an agent tagged with @ gets it (over the
+ * bridge) and answers. Nothing goes to anyone who isn't tagged.
  */
 function Composer({ t, anchor }) {
   const [text, setText] = useState("");
-  // Agents picked from the @ list, by name (so one Agentman lists but the board doesn't know yet still counts).
-  const picked = useRef({});
+  const pickedAgents = useRef({});
+  const pickedPeople = useRef({});
   const [picking, setPicking] = useState(null);
   const [active, setActive] = useState(0);
   const [busy, setBusy] = useState(false);
   const area = useRef();
   const caretAt = useRef(null);
-  // The words drawn again behind the box (its own are see-through), so a tag is green as it's typed.
   const mirror = useRef();
   useLayoutEffect(() => {
     const t = area.current;
@@ -731,7 +852,6 @@ function Composer({ t, anchor }) {
   useLayoutEffect(() => {
     const t = area.current;
     if (!t) return;
-    // The box grows with what's written (up to about seven lines, then it scrolls).
     t.style.height = "auto";
     t.style.height = `${Math.min(t.scrollHeight, 150)}px`;
     if (mirror.current) mirror.current.scrollTop = t.scrollTop;
@@ -744,44 +864,56 @@ function Composer({ t, anchor }) {
     area.current.setSelectionRange(caretAt.current, caretAt.current);
     caretAt.current = null;
   });
-  const all = [...agents().map((a) => ({ ...a, here: true })), ...live.others.map((o) => ({ ...o, artboards: [], here: false }))];
+  // Unified @ options: humans on this board + ONLY agents with an active WS connection.
+  const peopleOpts = taggablePeople().map((p) => ({ kindType: "person", key: p.id, name: p.name, email: p.email, image: p.image, role: p.role }));
+  const agentOpts = ownActiveAgents().map((a) => ({ kindType: "agent", ...a }));
+  const all = [...peopleOpts, ...agentOpts];
   const q = (picking?.q ?? "").toLowerCase();
-  const options = all.filter((a) => !q || a.name.toLowerCase().includes(q) || kindName(a.kind).toLowerCase().includes(q) || (a.folder ?? "").toLowerCase().includes(q));
-  // Agentman's other agents, for the picker (they can be tagged though they haven't worked here).
+  const options = all.filter((o) =>
+    !q
+      ? true
+      : o.kindType === "person"
+        ? (o.name ?? "").toLowerCase().includes(q) || (o.email ?? "").toLowerCase().includes(q)
+        : (o.name ?? "").toLowerCase().includes(q) || kindName(o.kind).toLowerCase().includes(q) || (o.folder ?? "").toLowerCase().includes(q),
+  );
   useEffect(() => {
     if (picking) loadLive();
   }, [Boolean(picking)]);
-  const pick = (a) => {
-    // The @name stays in the words, as it does in a chat.
+  const pick = (item) => {
     const before = text.slice(0, picking.at);
     const after = text.slice(picking.at + 1 + picking.q.length).replace(/^\s*/, "");
-    setText(`${before}@${a.name} ${after}`);
-    picked.current[a.name.toLowerCase()] = a.key;
-    // The caret goes after the name once the box has the new words (not a frame later: typing is quicker).
-    caretAt.current = before.length + a.name.length + 2;
+    setText(`${before}@${item.name} ${after}`);
+    if (item.kindType === "person") pickedPeople.current[item.name.toLowerCase()] = item.key;
+    else pickedAgents.current[item.name.toLowerCase()] = item.key;
+    caretAt.current = before.length + item.name.length + 2;
     setPicking(null);
     area.current?.focus();
   };
-  /** Who's tagged in the words: the board's agents and Agentman's by name, and any picked from the list. */
-  const tagged = (words) => {
+  const taggedAgents = (words) => {
+    const activeKeys = new Set(ownActiveAgents().map((a) => a.key));
     const lower = words.toLowerCase();
-    const fromList = Object.entries(picked.current).filter(([name]) => lower.includes(`@${name}`)).map(([, key]) => key);
-    return [...new Set([...mentioned(words), ...fromList])];
+    const fromList = Object.entries(pickedAgents.current)
+      .filter(([name, key]) => activeKeys.has(key) && lower.includes(`@${name}`))
+      .map(([, key]) => key);
+    return [...new Set([...mentioned(words), ...fromList])].filter((k) => activeKeys.has(k));
   };
-  /** Keep it with the other comments to send; with ⌘, send them all now. */
-  const go = async (andSend) => {
+  const taggedPeople = (words) => {
+    const lower = words.toLowerCase();
+    const fromList = Object.entries(pickedPeople.current)
+      .filter(([name]) => lower.includes(`@${name}`))
+      .map(([, id]) => id);
+    return [...new Set([...mentionedPeople(words), ...fromList])];
+  };
+  const go = async () => {
     const words = text.trim();
-    if (!words || busy) {
-      if (andSend && !words) sendAll();
-      return;
-    }
+    if (!words || busy) return;
     setBusy(true);
-    const ok = await add(t, words, tagged(words));
+    const ok = await add(t, words, taggedAgents(words), taggedPeople(words));
     setBusy(false);
     if (ok) {
       setText("");
-      picked.current = {};
-      if (andSend) sendAll();
+      pickedAgents.current = {};
+      pickedPeople.current = {};
     }
   };
   const onInput = (e) => {
@@ -789,14 +921,13 @@ function Composer({ t, anchor }) {
     setText(v);
     const caret = e.target.selectionStart ?? v.length;
     const m = /(^|\s)@([^\s@]*)$/.exec(v.slice(0, caret));
-    if (m && (all.length || live.agentman)) {
+    if (m) {
       setPicking({ at: caret - m[2].length - 1, q: m[2] });
       setActive(0);
     } else if (picking) setPicking(null);
   };
   const onKey = (e) => {
     e.stopPropagation();
-    // Enter that picks a Japanese, Chinese or Korean word belongs to the input method, not Send.
     if (e.isComposing || e.keyCode === 229) return;
     if (picking && options.length) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -814,31 +945,50 @@ function Composer({ t, anchor }) {
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      go(e.metaKey || e.ctrlKey);
+      go();
     }
   };
-  const asking = tagged(text);
+  const askingAgents = taggedAgents(text);
+  const askingPeople = taggedPeople(text);
+  const personName = (id) => (live.people ?? []).find((p) => p.id === id)?.name || "someone";
   return html`<div class="bd-compose">
     ${picking &&
     html`<div class="bd-picker" role="listbox">
       ${options.length
-        ? options.map((a, i) => html`${!a.here && (i === 0 || options[i - 1].here) && html`<p class="bd-picker-head">Other agents in Agentman</p>`}
-          <button key=${a.key} role="option" aria-selected=${i === active} class=${i === active ? "act" : ""} onPointerDown=${(e) => e.preventDefault()} onClick=${() => pick(a)}>
-            <span class="av agent">${(a.name.trim()[0] ?? "A").toUpperCase()}</span>
-            <span class="nm">${a.name}</span>
-            <span class="k">${a.here ? (anchor.artboard && a.artboards.includes(anchor.artboard) ? "worked here" : "on this board") : [kindName(a.kind), a.folder].filter(Boolean).join(" · ")}</span>
-          </button>`)
-        : html`<p class="bd-sent">${live.agentman ? "No agent called that." : "Agentman isn't running, so only this board's agents can be tagged."}</p>`}
+        ? options.map((item, i) => {
+            const prev = i > 0 ? options[i - 1] : null;
+            const head =
+              item.kindType === "person" && (!prev || prev.kindType !== "person")
+                ? html`<p class=${`bd-picker-head ${i > 0 ? "sep" : ""}`}>People</p>`
+                : item.kindType === "agent" && (!prev || prev.kindType !== "agent")
+                  ? html`<p class=${`bd-picker-head ${i > 0 ? "sep" : ""}`}>Connected agents</p>`
+                  : null;
+            return html`${head}
+              <button key=${`${item.kindType}:${item.key}`} role="option" aria-selected=${i === active} class=${i === active ? "act" : ""} onPointerDown=${(e) => e.preventDefault()} onClick=${() => pick(item)}>
+                ${item.kindType === "person"
+                  ? html`<${Avatar} user=${{ id: item.key, name: item.name, email: item.email, image: item.image }} cls="av" />`
+                  : html`<${AgentMark} a=${item} s=${13} />`}
+                <span class="bd-picker-info">
+                  <span class="nm">${item.name}</span>
+                  <span class="k">${item.kindType === "person" ? item.email || item.role : agentSubtitle(item) || "Live"}</span>
+                </span>
+              </button>`;
+          })
+        : html`<p class="bd-sent">No matching people or actively connected agents.</p>`}
     </div>`}
     <div class="bd-compose-box" onPointerDown=${(e) => e.target === e.currentTarget && (e.preventDefault(), area.current?.focus())}>
       <div class="bd-compose-field">
-        <textarea ref=${area} class="bd-compose-input" rows="1" placeholder=${t ? "Reply, or @ an agent" : "Add a comment, or @ an agent"} value=${text} onInput=${onInput} onKeyDown=${onKey}
+        <textarea ref=${area} class="bd-compose-input" rows="1" placeholder=${t ? "Reply, or @ a person or live agent" : "Add a comment, or @ a person or live agent"} value=${text} onInput=${onInput} onKeyDown=${onKey}
           onScroll=${(e) => mirror.current && (mirror.current.scrollTop = e.target.scrollTop)}></textarea>
         <div class="bd-compose-mirror" ref=${mirror} aria-hidden="true">${withMentions(text)}${"\u200b"}</div>
       </div>
-      ${asking.length > 0 && html`<div class="bd-compose-row"><span class="to" title=${`${asking.map((k) => agentName(k)).join(", ")} will get it when you send, and answer here`}>To ${asking.map((k) => agentName(k)).join(", ")}</span></div>`}
-      <button class="bd-send ${text.trim() ? "ready" : ""}" disabled=${!text.trim() || busy} onClick=${(e) => go(e.metaKey || e.ctrlKey)}
-        title=${`Add it to the comments to send (⏎) · Add it and send them all (⌘⏎) · ⇧⏎ for a new line`} aria-label=${t ? "Add reply" : "Add comment"}>
+      ${(askingAgents.length > 0 || askingPeople.length > 0) &&
+      html`<div class="bd-compose-row">
+        ${askingPeople.length > 0 && html`<span class="to">Mentioning ${askingPeople.map(personName).join(", ")}</span>`}
+        ${askingAgents.length > 0 && html`<span class="to" title=${`Dispatches over the live bridge to ${askingAgents.map((k) => agentName(k)).join(", ")}`}>To ${askingAgents.map((k) => agentName(k)).join(", ")}</span>`}
+      </div>`}
+      <button class="bd-send ${text.trim() ? "ready" : ""}" disabled=${!text.trim() || busy} onClick=${go}
+        title=${`Post comment (⏎) · ⇧⏎ for a new line`} aria-label=${t ? "Post reply" : "Post comment"}>
         ${busy ? html`<span class="spinner dark"></span>` : html`<${Icon} n="up" s=${14} w=${2.4} />`}
       </button>
     </div>
@@ -854,9 +1004,9 @@ export function CommentsPanel() {
   const threads = b.comments.threads.filter((t) => !t.resolved || b.showResolved).sort((x, y) => order(y).localeCompare(order(x)));
   const resolvedCount = b.comments.threads.filter((t) => t.resolved).length;
   const pageName = (id) => (b.board.pages.length > 1 ? b.board.pages.find((p) => p.id === id)?.name : null);
-  const list = agents();
+  const list = ownActiveAgents();
   return html`<div class="bd-comments">
-    <div class="bd-head"><h3>Comments</h3>${resolvedCount > 0 && html`<${Switch} checked=${b.showResolved} onChange=${(v) => bset({ showResolved: v })} label=${`Resolved (${resolvedCount})`} />`}</div>
+    <div class="bd-head"><h3>${(() => { const n = b.comments.threads.filter((t) => !t.resolved).length; return n ? `${n} open` : b.comments.threads.length ? "All resolved" : "On this board"; })()}</h3>${resolvedCount > 0 && html`<${Switch} checked=${b.showResolved} onChange=${(v) => bset({ showResolved: v })} label=${`Resolved (${resolvedCount})`} />`}</div>
     <div class="bd-crows">
       ${threads.length
         ? threads.map((t) => {
@@ -866,7 +1016,7 @@ export function CommentsPanel() {
             const busy = waitingOn(t).find((w) => w.doing === "working");
             const state = allPending(t) ? "Not sent yet" : t.resolved ? "Resolved" : hasPending(t) ? "Reply not sent yet" : notSent(t) ? "Not sent to everyone" : busy ? `${agentName(busy.key)} is working on it…` : unseen(t) ? `New from ${authorOf(last)}` : replies ? `${replies} repl${replies === 1 ? "y" : "ies"}` : "";
             return html`<button key=${t.id} class="bd-crow ${b.thread === t.id ? "on" : ""} ${t.resolved ? "done" : ""}" data-thread=${t.id} onClick=${() => openThread(t.id)}>
-              <span class="av ${first.by === "person" ? "" : "agent"}">${initial(first)}</span>
+              <${Face} m=${first} />
               <span class="body">
                 <span class="top"><b>${anchorLabel(t.anchor)}</b><span class="when">${ago(t.updatedAt)}</span></span>
                 <span class="txt">${plainWords(first.text)}</span>
@@ -874,17 +1024,70 @@ export function CommentsPanel() {
               </span>
             </button>`;
           })
-        : html`<p class="bd-hint">${b.comments.threads.length ? "Every comment is resolved." : "No comments yet. Press C, then click a layer or drag over part of an artboard. Your comments wait on the board until you send them all; then the agents that worked there get them as one list, through Agentman, and their answers show here."}</p>`}
+        : b.comments.threads.length
+          ? html`<p class="bd-hint">Every comment is resolved.</p>`
+          : html`<div class="bd-cnone">
+              <i><${Icon} n="comment" s=${18} /></i>
+              <b>No comments yet</b>
+              <span>Pin feedback on any layer for teammates, clients, or your connected agents.</span>
+              <button class="btn sm" onClick=${() => bset({ tool: "comment" })}>Add a comment<kbd>C</kbd></button>
+            </div>`}
     </div>
     ${list.length > 0 &&
     html`<div class="bd-cagents">
-      <div class="bd-head"><h3>Agents on this board</h3></div>
-      ${list.map((a) => html`<div key=${a.key} class="bd-cagent" title=${a.session ? `${a.session}${a.how === "folder" ? " (found by its folder)" : ""}` : "Agentman didn't know this agent when it worked here"}>
-        <span class="av agent">${(a.name.trim()[0] ?? "A").toUpperCase()}</span>
-        <span class="nm">${a.name}</span>
-        <span class="k">${kindName(a.kind)} · ${ago(a.lastAt)}</span>
-      </div>`)}
+      <div class="bd-head"><h3>Connected agents</h3></div>
+      ${list.map((a) => html`<${ConnectedAgentRow} key=${a.key} a=${a} />`)}
     </div>`}
+  </div>`;
+}
+
+/** One actively connected local agent in the footer, with inline rename for clean @mentions. */
+function ConnectedAgentRow({ a }) {
+  const [editing, setEditing] = useState(false);
+  const [val, setVal] = useState(a.name);
+  const inputRef = useRef();
+  useEffect(() => {
+    if (!editing) setVal(a.name);
+  }, [a.name, editing]);
+  useLayoutEffect(() => {
+    if (editing && inputRef.current) {
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [editing]);
+  const save = async () => {
+    const next = val.trim().replace(/^@+/, "");
+    setEditing(false);
+    if (!next || next === a.name) {
+      setVal(a.name);
+      return;
+    }
+    try {
+      await api("/api/bridge/rename", { connectionId: a.key, name: next, boardId: B.id });
+      await loadLive();
+    } catch (e) {
+      setVal(a.name);
+      fail(e, "Couldn't rename the agent");
+    }
+  };
+  const onKey = (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void save();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setEditing(false);
+      setVal(a.name);
+    }
+  };
+  return html`<div class="bd-cagent" title=${`${a.name} · ${agentSubtitle(a)} (${a.wakeMode})`}>
+    <${AgentMark} a=${a} s=${12} />
+    ${editing
+      ? html`<input ref=${inputRef} class="bd-cagent-edit" value=${val} maxLength=${48} onInput=${(e) => setVal(e.target.value)} onKeyDown=${onKey} onBlur=${save} aria-label="Rename connected agent" />`
+      : html`<span class="nm" onDblClick=${() => setEditing(true)} title="Double-click to rename">${a.name}</span>
+          <span class="k">${agentSubtitle(a)}</span>
+          <button class="icon-btn xs bd-cagent-ren" title="Rename agent" aria-label=${`Rename ${a.name}`} onClick=${() => setEditing(true)}><${Icon} n="pen" s=${11} /></button>`}
   </div>`;
 }
 

@@ -6,8 +6,12 @@ screenshots/
 app/.build/
 app/.swiftpm/
 build/
-site/downloads/
+site/downloads/*.dmg
+site/downloads/*.zip
+site/downloads/*.exe
+site/downloads/sources/
 site/demo/shots/
 .vercel
 .env
-.env
+.neon
+perf/

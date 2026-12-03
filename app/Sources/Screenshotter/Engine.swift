@@ -19,7 +19,7 @@ import Foundation
     private var logHandle: FileHandle?
 
     static var logURL: URL {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Screenshotter", isDirectory: true)
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/\(AppName.name)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("engine.log")
     }
@@ -34,7 +34,7 @@ import Foundation
         return bundled
     }
 
-    func start(outputFolder: String, apiKey: String?) {
+    func start(outputFolder: String) {
         stop()
         generation += 1
         let mine = generation
@@ -42,17 +42,17 @@ import Foundation
         Task.detached(priority: .userInitiated) {
             let env = ShellEnvironment.resolve()
             let node = NodeLocator.find(env: env)
-            await MainActor.run { self.launch(mine: mine, env: env, node: node, outputFolder: outputFolder, apiKey: apiKey) }
+            await MainActor.run { self.launch(mine: mine, env: env, node: node, outputFolder: outputFolder) }
         }
     }
 
-    private func launch(mine: Int, env shellEnv: [String: String], node: NodeLocator.Found?, outputFolder: String, apiKey: String?) {
+    private func launch(mine: Int, env shellEnv: [String: String], node: NodeLocator.Found?, outputFolder: String) {
         guard mine == generation else { return }
         guard let node else {
             return set(.failed("node"))
         }
         guard let root = Engine.engineRoot(env: shellEnv) else {
-            return set(.failed("Screenshotter's engine is missing from the app. Rebuild it with npm run app:build."))
+            return set(.failed("\(AppName.name)'s engine is missing from the app. Rebuild it with npm run app:build."))
         }
         self.node = node
         var env = shellEnv
@@ -62,11 +62,14 @@ import Foundation
             .joined(separator: ":")
         env["SCREENSHOTTER_OUTPUT_DIR"] = outputFolder
         env["SCREENSHOTTER_APP"] = "1"
-        // The app itself, which draws recordings' videos on the GPU for the engine's export.
-        if let me = Bundle.main.executablePath { env["SCREENSHOTTER_NATIVE"] = me }
-        if let apiKey, !apiKey.isEmpty { env["ANTHROPIC_API_KEY"] = apiKey }
+        env["SCREENSHOTTER_APP_NAME"] = AppName.name
+        env["SCREENSHOTTER_STUDIO_FILE"] = AppName.studioFile
         // Unsplash's access key, for photo search (Settings › Photos).
         if let unsplash = Keychain.load("unsplash") { env["UNSPLASH_ACCESS_KEY"] = unsplash }
+        // A Figma personal access token, for reading Figma files (Settings).
+        if let figma = Keychain.load("figma") { env["FIGMA_TOKEN"] = figma }
+        // Collaboration server session token, for teams and live team boards.
+        if let cloud = Keychain.load("cloud") { env["GLASSINE_AUTH_TOKEN"] = cloud }
         env.removeValue(forKey: "SCREENSHOTTER_STUDIO_PORT")
         environment = env
 
@@ -111,7 +114,7 @@ import Foundation
             try? await Task.sleep(nanoseconds: 45_000_000_000)
             guard let self, mine == self.generation, self.state == .starting else { return }
             self.stop()
-            self.set(.failed("The engine didn't start within 45 seconds. See ~/Library/Logs/Screenshotter/engine.log."))
+            self.set(.failed("The engine didn't start within 45 seconds. See ~/Library/Logs/\(AppName.name)/engine.log."))
         }
     }
 

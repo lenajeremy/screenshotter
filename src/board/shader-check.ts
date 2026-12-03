@@ -26,7 +26,7 @@ export async function compileShaders(codes: string[]): Promise<Map<string, Shade
       await page.setContent(`<!doctype html><html><head><script>${runtime.replace(/<\/script/gi, "<\\/script")}</script></head><body></body></html>`);
       // A string, not a function: nothing of this module's (or tsx's) goes into the page.
       const got = (await page.evaluate(`(${JSON.stringify(want)}).map((c) => BoardShaders.compile(c))`)) as Array<{ ok: boolean; errors: ShaderError[]; webgl: number }>;
-      if (got.some((g) => !g.webgl)) return { unavailable: "headless Chrome has no WebGL on this Mac" };
+      if (got.some((g) => !g.webgl)) return { unavailable: "headless Chrome has no WebGL on this computer" };
       if (known.size > 300) known.clear();
       want.forEach((c, i) => known.set(c, got[i].errors));
     } catch (e) {

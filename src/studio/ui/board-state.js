@@ -1,9 +1,22 @@
 // Boards in the Studio: the open board, what's selected, undo, and keeping in step with the board
 // on disk, which agents change too (their changes show up within a second, as steps you can undo).
-import { useEffect, useReducer } from "preact/hooks";
+import { useEffect, useReducer, useRef } from "preact/hooks";
 import { OpError, applyOps, expandOps, pxValue, rootOf } from "./board-core.js";
 import { shapeInBox } from "./shapes.js";
 import { S, api, fail, set, toast } from "./store.js";
+
+/** The left panel's width as last dragged, if it was. */
+function savedLeftWidth() {
+  try {
+    const w = Number(localStorage.getItem("board:left-w"));
+    return w >= LEFT_MIN && w <= LEFT_MAX ? w : null;
+  } catch {
+    return null;
+  }
+}
+/** How narrow and how wide the left panel can be dragged. */
+export const LEFT_MIN = 240;
+export const LEFT_MAX = 560;
 
 export const B = {
   id: null,
@@ -19,6 +32,16 @@ export const B = {
   view: { x: 80, y: 80, z: 0.5 },
   /** The text layer being typed in. */
   editing: null,
+  /** Active Figma-style Vector Edit Mode session, or null. */
+  vecEdit: null,
+  /** Active Pencil freehand stroke being drawn on the canvas, or null. */
+  pencilDraft: null,
+  /** Whether the Version History panel is open on the right. */
+  historyOpen: false,
+  /** When true, opens the "Save checkpoint" inline form inside Version History. */
+  historySaving: false,
+  /** Read-only snapshot being previewed ({ entry, liveBoard, livePage }), or null. */
+  versionPreview: null,
   renaming: null,
   past: [],
   future: [],
@@ -28,11 +51,21 @@ export const B = {
   working: [],
   leftOpen: true,
   rightOpen: true,
+  /** The width the left panel was dragged to (kept on this Mac), or null for the usual 248. */
+  leftW: savedLeftWidth(),
   /** An insertion line or a drop target while dragging. */
   drop: null,
   guides: [],
-  /** What's being dragged on the canvas: move, resize, scale, marquee, draw, pan. */
+  /** What's being dragged on the canvas: move, resize, scale, marquee, draw, pan, spacing. */
   dragging: null,
+  /** Active flex padding/gap handle being dragged on the canvas, or null. */
+  spacing: null,
+  /** Active corner-radius handle being dragged on the canvas, or null. */
+  radius: null,
+  /** Active Smart Selection gap/reorder drag state on the canvas, or null. */
+  smart: null,
+  /** Transient canvas highlight when hovering Margin / Padding / Border / Pin controls in the inspector. */
+  inspectHover: null,
   /** How much the selection is being scaled right now (the Scale tool), or null. */
   scaling: null,
   /** The point of the selection that stays put when the Scale panel scales it: [0, 0] its top left. */
@@ -45,6 +78,18 @@ export const B = {
   showResolved: false,
   /** Changes when the comments or the board's agents do (from the server's poll answer). */
   talk: "",
+  /** Live team sync state when this board belongs to a team, else null. */
+  live: null,
+  /** Live teammates currently in this team board room. */
+  peers: [],
+  /** Transiently true while arrow-key nudging so selection chrome fades out of the way. */
+  nudging: false,
+  /** Active on-canvas selection AI prompt ({ ids, anchor }) or null. */
+  aiPrompt: null,
+  /** Brief drop-settle confirmation highlight on a frame receiving reparented layers ({ id, at }). */
+  dropFlash: null,
+  /** Contextual cue when undo/redo modifies layers currently off-screen ({ kind, label, ids, pageId, pageName, at }). */
+  undoCue: null,
 };
 
 // Each component that draws from the board, and the keys of B it doesn't draw from (null: it
@@ -80,7 +125,75 @@ export function bset(patch) {
  * What (nearly) only the canvas draws from, changing many times a second as the pointer moves:
  * keys of B, and "words", the words picked in a text being typed in (for the inspector).
  */
-export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "words", "presence", "following"];
+export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt"];
+
+let dropFlashTimer = 0;
+/** Flash a brief ~240ms settle confirmation on a container frame that just received dropped layers. */
+export function flashDrop(id) {
+  if (!id || !B.board?.nodes[id]) return;
+  clearTimeout(dropFlashTimer);
+  B.dropFlash = { id, at: Date.now() };
+  notify(["dropFlash"]);
+  dropFlashTimer = setTimeout(() => {
+    dropFlashTimer = 0;
+    if (B.dropFlash) {
+      B.dropFlash = null;
+      notify(["dropFlash"]);
+    }
+  }, 260);
+}
+
+let undoCueTimer = 0;
+/** Show or clear a transient off-screen undo/redo cue pill with a Jump action. */
+export function setUndoCue(cue) {
+  clearTimeout(undoCueTimer);
+  undoCueTimer = 0;
+  B.undoCue = cue || null;
+  notify(["undoCue"]);
+  if (cue) {
+    undoCueTimer = setTimeout(() => {
+      undoCueTimer = 0;
+      if (B.undoCue === cue) {
+        B.undoCue = null;
+        notify(["undoCue"]);
+      }
+    }, 3800);
+  }
+}
+
+let historyStepHook = null;
+/** Register a canvas-level observer invoked before/after undo/redo steps with affected node IDs. */
+export function setHistoryStepHook(hook) {
+  historyStepHook = hook;
+}
+
+let nudgeHideTimer = 0;
+/** Briefly fade selection bounds & handles while arrow-key nudging (Figma-style pixel alignment). */
+export function pulseNudge() {
+  clearTimeout(nudgeHideTimer);
+  if (!B.nudging) {
+    B.nudging = true;
+    notify(["nudging"]);
+  }
+  nudgeHideTimer = setTimeout(() => {
+    nudgeHideTimer = 0;
+    if (B.nudging) {
+      B.nudging = false;
+      notify(["nudging"]);
+    }
+  }, 450);
+}
+
+/** Immediately restore selection chrome after arrow-key nudging (e.g. on pointer move). */
+export function clearNudge() {
+  if (!B.nudging && !nudgeHideTimer) return;
+  clearTimeout(nudgeHideTimer);
+  nudgeHideTimer = 0;
+  if (B.nudging) {
+    B.nudging = false;
+    notify(["nudging"]);
+  }
+}
 /**
  * Redraw the calling component whenever the board changes, except for changes to only the keys it
  * says it `ignore`s.
@@ -92,6 +205,17 @@ export function useBoard(ignore) {
     return () => listeners.delete(force);
   }, []);
   return B;
+}
+
+/** Redraw the calling component only when `pick(B)` gives something else (the zoom shown as a percentage, say). */
+export function useBoardPick(pick) {
+  const [, force] = useReducer((n) => n + 1, 0);
+  const fn = useRef(pick);
+  fn.current = pick;
+  const last = useRef();
+  last.current = pick(B);
+  useEffect(() => onBoard(() => fn.current(B) !== last.current && force()), []);
+  return last.current;
 }
 
 /** Call `fn` (at most once a frame) whenever the board changes, for code outside components. Returns how to stop. */
@@ -147,6 +271,10 @@ let lastAt = 0;
  */
 export function commit(ops, { key = null, label } = {}) {
   if (!B.board || !ops.length) return;
+  if (B.versionPreview) {
+    toast({ kind: "info", icon: "history", title: "Viewing an older version", text: "Restore this version or click Done to make changes.", timeout: 3200 });
+    return false;
+  }
   let res;
   try {
     // Shapes are drawn to their new size, and components' copies follow, in the same step.
@@ -169,12 +297,28 @@ export function commit(ops, { key = null, label } = {}) {
   lastAt = now;
   B.future = [];
   B.board = res.board;
+  if (B.undoCue) setUndoCue(null);
   keepSelection();
   notify();
   // A run of changes to one thing (a number scrubbed, a colour dragged) is saved a few times a
   // second, not at every step of the pointer.
   send(ops, { gather: Boolean(key) });
+  scheduleIdleAutoVersion();
   return true;
+}
+
+// Automatically capture an idle version snapshot 3 minutes after a burst of edits.
+let idleVerTimer = 0;
+function scheduleIdleAutoVersion() {
+  clearTimeout(idleVerTimer);
+  const bid = B.id;
+  if (!bid) return;
+  idleVerTimer = setTimeout(() => {
+    idleVerTimer = 0;
+    if (B.id === bid && !B.versionPreview && !saving()) {
+      api("/api/board/versions/auto", { id: bid, idle: true }).catch(() => undefined);
+    }
+  }, 3 * 60 * 1000);
 }
 
 /** Show a change without keeping it (a drag in progress): `commit` the final one from `base`. */
@@ -188,37 +332,115 @@ export function preview(base, ops) {
 }
 
 export function undo() {
+  if (B.versionPreview) return;
   step(B.past, B.future, "inverse", "ops");
 }
 export function redo() {
+  if (B.versionPreview) return;
   step(B.future, B.past, "ops", "inverse");
 }
-function step(from, to, use, other) {
-  const entry = from.pop();
-  if (!entry || !B.board) return;
-  try {
-    const res = applyOps(B.board, entry[use]);
-    B.board = res.board;
-    to.push(entry);
-    lastKey = null;
-    keepSelection();
-    notify();
-    send(entry[use]);
-  } catch (e) {
-    // The layers it was about have gone (an agent deleted them): that step can't be undone.
-    if (e instanceof OpError) {
-      toast({ kind: "err", title: "Couldn't undo that", text: "What it changed isn't on the board any more." });
-      notify();
-    } else throw e;
+function analyzeHistoryOps(opsToApply, opsOpposite, boardBefore) {
+  const moveIds = new Set();
+  const addIds = new Set();
+  const setIds = new Set();
+  const parents = new Set();
+  for (const op of opsToApply ?? []) {
+    if (!op || typeof op !== "object") continue;
+    if (op.op === "move") {
+      if (typeof op.id === "string") {
+        moveIds.add(op.id);
+        const prevP = boardBefore?.nodes[op.id]?.parent;
+        if (prevP) parents.add(prevP);
+      }
+      if (typeof op.parent === "string") parents.add(op.parent);
+    } else if (op.op === "add") {
+      if (Array.isArray(op.ids)) for (const x of op.ids) if (typeof x === "string") addIds.add(x);
+      if (typeof op.parent === "string") parents.add(op.parent);
+    } else if (op.op === "set") {
+      if (typeof op.id === "string") setIds.add(op.id);
+    }
   }
-  void other;
+  for (const op of opsOpposite ?? []) {
+    if (!op || typeof op !== "object") continue;
+    if ((op.op === "move" || op.op === "add") && typeof op.parent === "string") parents.add(op.parent);
+  }
+  const primary = moveIds.size || addIds.size ? new Set([...moveIds, ...addIds]) : setIds;
+  // Exclude primary nodes themselves from related parent context list.
+  for (const id of primary) parents.delete(id);
+  return {
+    primaryIds: [...primary],
+    relatedParentIds: [...parents],
+    hasMove: moveIds.size > 0,
+  };
+}
+
+function step(from, to, use, other) {
+  while (from.length) {
+    const entry = from.pop();
+    if (!entry || !B.board) return;
+    // Figma-style undoable selection: recover a dropped or changed selection with ⌘Z without touching the board.
+    if (entry.kind === "sel") {
+      const target = (use === "inverse" ? entry.before : entry.after).filter((id) => B.board.nodes[id]);
+      const sameSel = target.join() === B.sel.join();
+      const targetPage = entry.page && B.board.pages.some((p) => p.id === entry.page) ? entry.page : B.page;
+      if (sameSel && targetPage === B.page) continue;
+      to.push(entry);
+      if (targetPage !== B.page) B.page = targetPage;
+      select(target, { record: false });
+      return;
+    }
+    try {
+      const opsToApply = entry[use];
+      const opsOpposite = entry[other];
+      const info = analyzeHistoryOps(opsToApply, opsOpposite, B.board);
+      const beforeBoxes = historyStepHook?.before?.(info.primaryIds) ?? [];
+      const res = applyOps(B.board, opsToApply);
+      B.board = res.board;
+      to.push(entry);
+      lastKey = null;
+      keepSelection();
+      notify();
+      send(opsToApply);
+      const primaryIds = info.primaryIds.filter((id) => B.board.nodes[id]);
+      const parentSet = new Set(info.relatedParentIds);
+      if (info.hasMove) {
+        for (const id of primaryIds) {
+          const p = B.board.nodes[id]?.parent;
+          if (p) parentSet.add(p);
+        }
+      }
+      const relatedParentIds = [...parentSet].filter((id) => B.board.nodes[id] && !primaryIds.includes(id));
+      const sameParentIds = !info.hasMove && entry.label === "Move"
+        ? [...new Set(primaryIds.map((id) => B.board.nodes[id]?.parent).filter((p) => p && B.board.nodes[p] && !primaryIds.includes(p)))]
+        : [];
+      historyStepHook?.after?.({
+        kind: use === "inverse" ? "undo" : "redo",
+        label: entry.label || "edit",
+        primaryIds,
+        relatedParentIds,
+        sameParentIds,
+        beforeBoxes,
+        hasMove: info.hasMove || entry.label === "Move",
+      });
+    } catch (e) {
+      // The layers it was about have gone (an agent deleted them): that step can't be undone.
+      if (e instanceof OpError) {
+        toast({ kind: "err", title: "Couldn't undo that", text: "What it changed isn't on the board any more." });
+        notify();
+      } else throw e;
+    }
+    void other;
+    return;
+  }
 }
 
 function keepSelection() {
   const b = B.board;
   const sel = B.sel.filter((id) => b.nodes[id]);
   if (sel.length !== B.sel.length) B.sel = sel;
+  if (B.hover && !b.nodes[B.hover]) B.hover = null;
   if (B.editing && !b.nodes[B.editing]) B.editing = null;
+  if (B.vecEdit && (!b.nodes[B.vecEdit.id] || !b.nodes[B.vecEdit.svgId])) B.vecEdit = null;
   if (!b.pages.some((p) => p.id === B.page)) B.page = b.pages[0]?.id ?? null;
 }
 
@@ -232,6 +454,7 @@ function keepSelection() {
 let queue = [];
 let sending = false;
 let mineUntil = 0;
+const TAB_ID = Math.random().toString(36).slice(2, 10);
 /** A save held back for a moment while a run of changes goes on. */
 let gathering = 0;
 const GATHER_MS = 120;
@@ -257,8 +480,8 @@ function send(ops, { gather = false } = {}) {
   flush();
 }
 
-/** What's still to be saved on the open board. */
-const pendingHere = () => queue.filter((q) => q.id === B.id).flatMap((q) => q.ops);
+/** What's still to be saved on the open board (only unsent entries when re-layering over fresh disk state). */
+const pendingHere = () => queue.filter((q) => q.id === B.id && !q.out).flatMap((q) => q.ops);
 
 /** Saves that didn't reach the engine (it's restarting, say) are tried again for about half a minute. */
 const RETRIES = [500, 1000, 2000, 4000, 8000, 15000];
@@ -267,7 +490,7 @@ const RETRIES = [500, 1000, 2000, 4000, 8000, 15000];
 async function postOps(body) {
   let res;
   try {
-    res = await fetch("/api/board/ops", { method: "POST", headers: { "x-screenshotter": "studio", "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    res = await fetch("/api/board/ops", { method: "POST", headers: { "x-screenshotter": "studio", "Content-Type": "application/json" }, body: JSON.stringify({ ...body, client: TAB_ID }) });
   } catch {
     throw Object.assign(new Error("Lost connection to the Screenshotter engine."), { retry: true });
   }
@@ -286,7 +509,7 @@ async function flush() {
     const r = await postOps({ id, ops, base: id === B.id ? B.board?.rev : undefined });
     queue.shift();
     if (id === B.id) {
-      if (r.stale) await reload({ quiet: true });
+      if (r.stale) await reload({ quiet: true, fromFlush: true });
       else if (B.board) B.board = { ...B.board, rev: r.rev, updatedAt: r.updatedAt };
       mineUntil = Date.now() + 400;
     }
@@ -303,7 +526,7 @@ async function flush() {
     // Start again from what's on disk rather than drift from it.
     if (id === B.id) {
       forget(lost.flatMap((q) => q.ops));
-      await reload({ quiet: true }).catch(() => undefined);
+      await reload({ quiet: true, fromFlush: true }).catch(() => undefined);
     }
   }
   sending = false;
@@ -317,7 +540,7 @@ async function flush() {
  */
 function forget(ops) {
   const gone = new Set(ops);
-  B.past = B.past.filter((e) => !e.ops.some((o) => gone.has(o)) && !e.inverse.some((o) => gone.has(o)));
+  B.past = B.past.filter((e) => e.kind === "sel" || (!e.ops.some((o) => gone.has(o)) && !e.inverse.some((o) => gone.has(o))));
   B.future = [];
   lastKey = null;
 }
@@ -342,11 +565,24 @@ addEventListener("pagehide", () => {
   queue = queue.filter((q) => q.out);
 });
 
+/** Refresh the currently open board from disk without tearing down its live socket or undo stack. */
+export async function reloadBoard() {
+  await reload({ quiet: true });
+}
+
 /** Load the board from disk. An agent's change becomes a step you can undo. */
-async function reload({ quiet = false, agent = false } = {}) {
-  if (!B.id) return;
-  const fresh = await api(`/api/board?id=${encodeURIComponent(B.id)}`);
-  if (fresh.id !== B.id) return;
+async function reload({ quiet = false, agent = false, fromFlush = false } = {}) {
+  if (!B.id || B.versionPreview) return;
+  const targetId = B.id;
+  // Wait for any in-flight save to land before fetching disk state so we don't re-apply already-committed ops.
+  if (!fromFlush && sending) {
+    const end = Date.now() + 3000;
+    while (sending && B.id === targetId && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+  }
+  if (B.id !== targetId || B.versionPreview) return;
+  const fresh = await api(`/api/board?id=${encodeURIComponent(targetId)}`);
+  if (fresh.id !== B.id || B.versionPreview) return;
+  delete fresh._team;
   // Changes not sent yet go on top of it.
   let board = fresh;
   const pending = pendingHere();
@@ -364,8 +600,8 @@ async function reload({ quiet = false, agent = false } = {}) {
   if (agent && B.board) {
     const before = B.board;
     B.past.push({
-      ops: [{ op: "replace", pages: board.pages, nodes: board.nodes, tokens: board.tokens, name: board.name, shaders: board.shaders ?? [] }],
-      inverse: [{ op: "replace", pages: before.pages, nodes: before.nodes, tokens: before.tokens, name: before.name, shaders: before.shaders ?? [] }],
+      ops: [{ op: "replace", pages: board.pages, nodes: board.nodes, tokens: board.tokens, name: board.name, shaders: board.shaders ?? [], fonts: board.fonts ?? [] }],
+      inverse: [{ op: "replace", pages: before.pages, nodes: before.nodes, tokens: before.tokens, name: before.name, shaders: before.shaders ?? [], fonts: before.fonts ?? [] }],
       label: "An agent's change",
     });
     if (B.past.length > HISTORY) B.past.shift();
@@ -378,37 +614,58 @@ async function reload({ quiet = false, agent = false } = {}) {
   if (!quiet && agent) set({});
 }
 
-/** Told (before, after) whenever the comments are loaded again. */
+/** Told (before, after, { initial }) whenever the comments are loaded again. */
 export const commentListeners = new Set();
 
+let commentReq = 0;
+let commentsLoadedFor = null;
 /** The board's comments and agents, which change apart from the design: the person's, or an agent's answer. */
 export async function loadComments() {
   const id = B.id;
   if (!id) return;
+  const seq = ++commentReq;
   try {
     const c = await api(`/api/board/comments?id=${encodeURIComponent(id)}`);
-    if (id !== B.id) return;
+    if (id !== B.id || seq !== commentReq) return;
     const before = B.comments;
+    const initial = commentsLoadedFor !== id;
+    commentsLoadedFor = id;
     const thread = B.thread && !c.threads.some((t) => t.id === B.thread) ? null : B.thread;
     bset({ comments: { rev: c.rev, threads: c.threads ?? [], agents: c.agents ?? {} }, thread });
-    for (const l of commentListeners) l(before, B.comments);
+    for (const l of commentListeners) l(before, B.comments, { initial });
   } catch {
     // The board went, or the engine is restarting: the next poll tries again.
   }
 }
 
 let poll = 0;
+let lastHiddenPoll = 0;
+let lastWsFallbackPoll = 0;
 function startPolling() {
   clearInterval(poll);
   poll = setInterval(async () => {
-    if (!B.id || document.visibilityState !== "visible" || saving() || Date.now() < mineUntil) return;
+    if (!B.id || saving() || B.versionPreview || Date.now() < mineUntil) return;
+    const now = Date.now();
+    // When /studio-live WS is active, relax /api/board/rev to a 3s calm safety net (comments & non-bridge scripts).
+    if (liveWsOpen && document.visibilityState === "visible") {
+      if (now - lastWsFallbackPoll < 3000) return;
+      lastWsFallbackPoll = now;
+    }
+    // When the window is in the background, still poll calmly every ~2.5s so comment replies
+    // and agent updates trigger native desktop notifications.
+    if (document.visibilityState !== "visible") {
+      if (now - lastHiddenPoll < 2500) return;
+      lastHiddenPoll = now;
+    }
+    const polledId = B.id;
     try {
-      const r = await api(`/api/board/rev?id=${encodeURIComponent(B.id)}`);
+      const r = await api(`/api/board/rev?id=${encodeURIComponent(polledId)}`);
+      if (B.id !== polledId || B.versionPreview) return;
       const working = r.working ?? [];
       if (working.join() !== B.working.join()) bset({ working });
       // The agents' latest moves, for their cursors: redrawn only when one moves.
       const presence = r.presence ?? [];
-      const moved = presence.map((p) => `${p.key}@${p.at}`).join();
+      const moved = presence.map((p) => `${p.key}@${p.at}:${p.state ?? ''}`).join();
       if (moved !== B.presenceAt) {
         B.presenceAt = moved;
         bset({ presence });
@@ -417,7 +674,7 @@ function startPolling() {
         B.talk = r.talk;
         loadComments();
       }
-      if (B.board && r.rev > B.board.rev && !saving()) await reload({ agent: r.by === "agent" });
+      if (B.board && r.rev !== B.board.rev && !saving()) await reload({ agent: r.by === "agent" });
     } catch {
       // The board was deleted, or the engine is restarting: try again next time.
     }
@@ -425,41 +682,443 @@ function startPolling() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Local bidirectional WebSocket (/studio-live): carries zero-HTTP 60fps presence, cloud live
+// sync events, AND instant local MCP agent op deltas (for both synced and local-only boards).
+
+let liveWs = null;
+let liveWsOpen = false;
+let liveWsBoardId = null;
+let liveReconnectTimer = 0;
+let liveReconnectAttempt = 0;
+let presenceDraft = {};
+let presenceTimer = 0;
+
+function stopLiveStream() {
+  liveWsBoardId = null;
+  liveWsOpen = false;
+  clearTimeout(liveReconnectTimer);
+  liveReconnectTimer = 0;
+  liveReconnectAttempt = 0;
+  if (liveWs) {
+    try {
+      liveWs.close();
+    } catch {}
+    liveWs = null;
+  }
+  clearTimeout(presenceTimer);
+  presenceTimer = 0;
+  presenceDraft = {};
+}
+
+/** Send our live cursor, selection or page to teammates on the open synced board (zero-HTTP over WS). */
+export function sendLivePresence(patch, { immediate = false } = {}) {
+  if (!B.id || !B.live) return;
+  presenceDraft = { ...presenceDraft, ...patch };
+  const fire = () => {
+    presenceTimer = 0;
+    if (!B.id || !B.live) return;
+    const p = { ...presenceDraft, page: B.page, selection: B.sel };
+    if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsBoardId === B.id) {
+      try {
+        liveWs.send(JSON.stringify({ t: "presence", p }));
+        return;
+      } catch {}
+    }
+    fetch("/api/cloud/live/presence", {
+      method: "POST",
+      headers: { "x-screenshotter": "studio", "Content-Type": "application/json" },
+      body: JSON.stringify({ id: B.id, p }),
+    }).catch(() => undefined);
+  };
+  if (immediate) {
+    clearTimeout(presenceTimer);
+    fire();
+  } else if (!presenceTimer) {
+    // 33ms (~30fps) smooth cursor push over local WS without creating any HTTP requests.
+    presenceTimer = setTimeout(fire, liveWsOpen ? 33 : 55);
+  }
+}
+
+function handleLiveMessage(boardId, m) {
+  if (B.id !== boardId || !m) return;
+  if (m.t === "local_ready") return;
+  if (m.t === "studio_ops") {
+    if (m.client === TAB_ID || !B.board || B.versionPreview || !Array.isArray(m.ops)) return;
+    if (typeof m.rev === "number" && m.rev <= B.board.rev) return;
+    try {
+      const res = applyOps(B.board, m.ops);
+      B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: m.updatedAt || new Date().toISOString() };
+      keepSelection();
+      notify();
+    } catch {
+      void reload({ quiet: true });
+    }
+    return;
+  }
+  if (m.t === "mcp_ops") {
+    if (Array.isArray(m.working) && m.working.join() !== B.working.join()) bset({ working: m.working });
+    if (Array.isArray(m.presence)) {
+      const moved = m.presence.map((p) => `${p.key}@${p.at}:${p.state ?? ""}`).join();
+      if (moved !== B.presenceAt) {
+        B.presenceAt = moved;
+        bset({ presence: m.presence });
+      }
+    }
+    if (m.onlyWorking || !B.board || B.versionPreview || !Array.isArray(m.ops)) return;
+    if (typeof m.rev === "number" && m.rev <= B.board.rev) return;
+    const designOps = m.ops.filter((o) => o && o.op !== "working" && o.op !== "agent");
+    if (!designOps.length) return;
+    try {
+      const res = applyOps(B.board, designOps);
+      B.past.push({
+        ops: designOps,
+        inverse: res.inverse,
+        label: m.agent ? `${m.agent}'s change` : "An agent's change",
+      });
+      if (B.past.length > HISTORY) B.past.shift();
+      B.future = [];
+      lastKey = null;
+      B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: new Date().toISOString() };
+      keepSelection();
+      notify();
+      set({});
+    } catch {
+      reload({ agent: true });
+    }
+    return;
+  }
+  if (m.t === "state" || m.t === "welcome") {
+    B.live = {
+      teamId: m.teamId ?? B.live?.teamId ?? "",
+      teamName: m.teamName || B.live?.teamName || "",
+      scope: m.scope || B.live?.scope || (m.teamId ? "team" : "personal"),
+      access: m.access ?? B.live?.access,
+      share: m.share ?? B.live?.share,
+      status: m.status || "connected",
+      pendingCount: typeof m.pendingCount === "number" ? m.pendingCount : B.live?.pendingCount ?? 0,
+      you: m.you ?? B.live?.you ?? null,
+    };
+    B.peers = Array.isArray(m.peers) ? m.peers : [];
+    if (m.board && !B.versionPreview) {
+      B.board = m.board;
+      keepSelection();
+      notify();
+    } else {
+      notify(["live", "peers"]);
+    }
+    if (m.status === "connected" || m.t === "welcome") sendLivePresence({ page: B.page, selection: B.sel }, { immediate: true });
+  } else if (m.t === "comments") {
+    loadComments();
+  } else if (m.t === "status") {
+    if (B.live) {
+      B.live = {
+        ...B.live,
+        status: m.status ?? B.live.status,
+        ...(typeof m.pendingCount === "number" ? { pendingCount: m.pendingCount } : {}),
+      };
+    }
+    notify(["live"]);
+  } else if (m.t === "ops") {
+    if (!B.board || B.versionPreview || !Array.isArray(m.ops)) return;
+    try {
+      const res = applyOps(B.board, m.ops);
+      B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: m.updatedAt || new Date().toISOString() };
+      keepSelection();
+      notify();
+    } catch {
+      reload({ quiet: true });
+    }
+  } else if (m.t === "ack") {
+    if (B.live && typeof m.pendingCount === "number") {
+      B.live = { ...B.live, pendingCount: m.pendingCount };
+      notify(["live"]);
+    }
+    if (B.board && !B.versionPreview && typeof m.rev === "number" && m.rev > B.board.rev) {
+      // An ack for an external agent batch when our canvas is still behind means we missed its live ops:
+      // reload from disk rather than silently advancing B.board.rev past unapplied changes.
+      if (m.agent) void reload({ agent: true });
+      else B.board = { ...B.board, rev: m.rev };
+    }
+  } else if (m.t === "reject" || m.t === "sync") {
+    if (B.live && typeof m.pendingCount === "number") B.live = { ...B.live, pendingCount: m.pendingCount };
+    if (m.board && !B.versionPreview) {
+      B.board = m.board;
+      B.future = [];
+      keepSelection();
+      notify();
+    }
+    if (m.t === "reject") toast({ kind: "info", title: "Board updated", text: m.reason || "A change conflicted with a teammate's edit.", timeout: 6000 });
+  } else if (m.t === "joined" && m.peer) {
+    B.peers = [...B.peers.filter((p) => p.id !== m.peer.id), m.peer];
+    notify(["peers"]);
+  } else if (m.t === "left" && m.peer) {
+    B.peers = B.peers.filter((p) => p.id !== m.peer);
+    if (B.following === `peer:${m.peer}`) B.following = null;
+    notify(["peers", "following"]);
+  } else if (m.t === "presence" && m.peer && m.p) {
+    B.peers = B.peers.map((p) => (p.id === m.peer ? { ...p, presence: m.p } : p));
+    notify(["peers"]);
+  }
+}
+
+function openStudioSocket(boardId) {
+  if (B.id !== boardId || liveWsBoardId !== boardId) return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const sock = new WebSocket(`${proto}//${location.host}/studio-live?board=${encodeURIComponent(boardId)}`);
+  liveWs = sock;
+  sock.onopen = () => {
+    if (liveWs !== sock || B.id !== boardId) return;
+    liveWsOpen = true;
+    liveReconnectAttempt = 0;
+  };
+  sock.onmessage = (ev) => {
+    if (liveWs !== sock || B.id !== boardId) return;
+    let m;
+    try {
+      m = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    handleLiveMessage(boardId, m);
+  };
+  sock.onclose = () => {
+    if (liveWs !== sock) return;
+    liveWs = null;
+    liveWsOpen = false;
+    if (B.id === boardId && liveWsBoardId === boardId) {
+      if (B.live) {
+        B.live = { ...B.live, status: "reconnecting" };
+        notify(["live"]);
+      }
+      const delay = Math.min(5000, 500 * 2 ** Math.min(liveReconnectAttempt++, 3));
+      liveReconnectTimer = setTimeout(() => {
+        liveReconnectTimer = 0;
+        openStudioSocket(boardId);
+      }, delay);
+    }
+  };
+  sock.onerror = () => {};
+}
+
+function connectLive(boardId, teamInfo) {
+  stopLiveStream();
+  liveWsBoardId = boardId;
+  if (teamInfo) {
+    B.live = {
+      teamId: teamInfo?.teamId ?? "",
+      teamName: teamInfo?.teamName ?? "",
+      scope: teamInfo?.scope ?? (teamInfo?.teamId ? "team" : "personal"),
+      status: teamInfo?.status || "connecting",
+      pendingCount: teamInfo?.pendingCount ?? 0,
+      you: teamInfo?.you ?? null,
+    };
+  } else {
+    B.live = null;
+  }
+  B.peers = [];
+  openStudioSocket(boardId);
+}
+
+/** The boards open as tabs along the top, in the order they were opened; remembered between launches. */
+function saveTabs(tabs) {
+  set({ tabs });
+  try {
+    localStorage.setItem("board:tabs", JSON.stringify(tabs));
+  } catch {}
+}
+export function noteTab(id, name) {
+  const tabs = S.tabs ?? [];
+  const i = tabs.findIndex((t) => t.id === id);
+  if (i >= 0 && tabs[i].name === name) return;
+  saveTabs(i < 0 ? [...tabs, { id, name }] : tabs.map((t, j) => (j === i ? { id, name } : t)));
+}
+export function dropTab(id) {
+  saveTabs((S.tabs ?? []).filter((t) => t.id !== id));
+}
+export function restoreTabs() {
+  try {
+    const tabs = JSON.parse(localStorage.getItem("board:tabs") ?? "[]");
+    if (Array.isArray(tabs)) set({ tabs: tabs.filter((t) => t && typeof t.id === "string").map((t) => ({ id: t.id, name: String(t.name ?? "Board") })) });
+  } catch {}
+}
+
+function hydrateBoard(board, teamInfo) {
+  const id = board.id;
+  noteTab(id, board.name);
+  const remembered = rememberedView(id);
+  const clean = { ...board };
+  const team = teamInfo || clean._team || null;
+  delete clean._team;
+  Object.assign(B, {
+    id,
+    board: clean,
+    page: remembered?.page && clean.pages.some((p) => p.id === remembered.page) ? remembered.page : clean.pages[0]?.id,
+    sel: [],
+    hover: null,
+    editing: null,
+    vecEdit: null,
+    pencilDraft: null,
+    renaming: null,
+    past: [],
+    future: [],
+    tool: "move",
+    working: [],
+    drop: null,
+    guides: [],
+    open: new Set(),
+    comments: { rev: 0, threads: [], agents: clean.agents ?? {} },
+    thread: null,
+    draft: null,
+    talk: "",
+    presence: [],
+    presenceAt: "",
+    peers: [],
+    live: null,
+    following: null,
+    historyOpen: false,
+    historySaving: false,
+    versionPreview: null,
+    nudging: false,
+    aiPrompt: null,
+  });
+  if (remembered?.view) B.view = remembered.view;
+  else B.view = { ...B.view, fitPending: true };
+  set({ boardId: id });
+  try {
+    localStorage.setItem("board:last", id);
+  } catch {}
+  commentsLoadedFor = null;
+  startPolling();
+  loadComments();
+  // Always open /studio-live so both synced boards (cloud WS + 60fps presence) and local boards (instant MCP push) stream live.
+  connectLive(id, team);
+  notify();
+}
+
+// ---------------------------------------------------------------------------------------------
 // Opening and closing
 
+let switching = 0;
+
 export async function openBoard(id) {
+  const mine = ++switching;
   try {
     const board = await api(`/api/board?id=${encodeURIComponent(id)}`);
-    const remembered = rememberedView(id);
-    Object.assign(B, { id, board, page: remembered?.page && board.pages.some((p) => p.id === remembered.page) ? remembered.page : board.pages[0]?.id, sel: [], hover: null, editing: null, renaming: null, past: [], future: [], tool: "move", working: [], drop: null, guides: [], open: new Set(), comments: { rev: 0, threads: [], agents: board.agents ?? {} }, thread: null, draft: null, talk: "", presence: [], presenceAt: "", following: null });
-    if (remembered?.view) B.view = remembered.view;
-    else B.view = { ...B.view, fitPending: true };
-    set({ boardId: id, scenesPage: false, scenesOpen: false });
-    try {
-      localStorage.setItem("board:last", id);
-    } catch {}
-    startPolling();
-    loadComments();
-    notify();
+    if (mine !== switching) return;
+    // From another board (a new tab): close that one first, without showing Home in between.
+    if (B.id && B.id !== board.id) closeBoard({ keepScreen: true });
+    hydrateBoard(board, board._team);
+    if (!board._team) void bringOnline(board.id);
   } catch (e) {
+    if (mine !== switching) return;
+    // A board that's gone (deleted, or its team left) leaves the tabs too.
+    dropTab(id);
     fail(e, "Couldn't open the board");
   }
 }
 
-export function closeBoard({ toLibrary = true } = {}) {
+export function openTeamBoardResult(res) {
+  if (!res?.board) return;
+  ++switching;
+  if (B.id && B.id !== res.board.id) closeBoard({ keepScreen: true });
+  hydrateBoard(res.board, res.live);
+}
+
+export async function openTeamBoard(id, teamName) {
+  const mine = ++switching;
+  try {
+    const res = await api("/api/cloud/boards/open", { id, teamName });
+    if (mine !== switching) return;
+    if (B.id && B.id !== res.board.id) closeBoard({ keepScreen: true });
+    hydrateBoard(res.board, res.live);
+  } catch (e) {
+    if (mine !== switching) return;
+    fail(e, "Couldn't open the team board");
+  }
+}
+
+/**
+ * Swap the open board for another. The next board is loaded first, then the two change places in one
+ * step, so nothing (Home) shows in between. Only the latest of several quick switches wins.
+ */
+export async function switchBoard(id) {
+  if (!B.id) return openBoard(id);
+  const mine = ++switching;
+  let board;
+  try {
+    board = await api(`/api/board?id=${encodeURIComponent(id)}`);
+  } catch (e) {
+    if (mine !== switching) return;
+    dropTab(id);
+    fail(e, "Couldn't open the board");
+    return;
+  }
+  if (mine !== switching) return;
+  closeBoard({ keepScreen: true });
+  hydrateBoard(board, board._team);
+  if (!board._team) void bringOnline(board.id);
+}
+
+/**
+ * A board that's only on this Mac (an agent made it) goes online when you open it, under the same id,
+ * so the agent carries on and its changes sync. The board stays as it is on screen: it just turns
+ * live, keeping your selection, history and view. Signed out or offline, it stays on this Mac.
+ */
+async function bringOnline(id) {
+  try {
+    const res = await api("/api/cloud/boards/online", { id });
+    if (!res?.online || B.id !== id || B.versionPreview) return;
+    const teamInfo = res.live ?? { scope: "personal" };
+    if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsBoardId === id) {
+      B.live = {
+        teamId: teamInfo?.teamId ?? "",
+        teamName: teamInfo?.teamName ?? "",
+        scope: teamInfo?.scope ?? (teamInfo?.teamId ? "team" : "personal"),
+        status: teamInfo?.status || "connecting",
+        pendingCount: teamInfo?.pendingCount ?? 0,
+        you: teamInfo?.you ?? null,
+      };
+      try {
+        liveWs.send(JSON.stringify({ t: "sync_attach" }));
+      } catch {
+        connectLive(id, teamInfo);
+      }
+    } else {
+      connectLive(id, teamInfo);
+    }
+    await reload({ quiet: true });
+    notify();
+  } catch {
+    // It tries again the next time it's opened.
+  }
+}
+
+export function closeBoard({ toLibrary = true, keepScreen = false } = {}) {
+  if (!keepScreen) ++switching;
+  const closingId = B.id;
+  const wasLive = Boolean(B.live);
+  clearTimeout(idleVerTimer);
+  idleVerTimer = 0;
+  if (closingId && !B.versionPreview) api("/api/board/versions/auto", { id: closingId, idle: true }).catch(() => undefined);
   rememberView();
   clearInterval(poll);
-  Object.assign(B, { id: null, board: null, sel: [], editing: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} } });
+  stopLiveStream();
+  if (closingId && wasLive) api("/api/cloud/boards/close", { id: closingId }).catch(() => undefined);
+  Object.assign(B, { id: null, board: null, sel: [], editing: null, vecEdit: null, pencilDraft: null, historyOpen: false, historySaving: false, versionPreview: null, nudging: false, aiPrompt: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
+  // keepScreen: another board takes its place straight away (switchBoard), so Home never shows.
+  if (keepScreen) return;
   try {
     localStorage.removeItem("board:last");
   } catch {}
-  set({ boardId: null, ...(toLibrary ? { scenesPage: true, libraryShelf: "boards" } : {}) });
+  set({ boardId: null });
 }
 
 export async function newBoard(name) {
   try {
     const b = await api("/api/board/new", { name });
     await openBoard(b.id);
+    // A new board starts with the agent's chat open: that's the quickest way to something on it.
+    if (B.id === b.id) bset({ rightTab: "agent" });
     return b;
   } catch (e) {
     fail(e, "Couldn't make a board");
@@ -485,13 +1144,43 @@ addEventListener("pagehide", rememberView);
 // ---------------------------------------------------------------------------------------------
 // Selection helpers
 
-export function select(ids, { add = false, toggle = false } = {}) {
+const MAX_SEL_UNDO = 40;
+let lastSelUndoAt = 0;
+
+/** Push a single selection checkpoint onto undo history (used by marquee & select). */
+export function recordSelectionUndo(before, after, page = B.page) {
+  if (!B.board || !before.length || before.join() === after.join()) return;
+  const now = Date.now();
+  const top = B.past[B.past.length - 1];
+  if (top?.kind === "sel" && before.length === 1 && after.length === 1 && top.before.length === 1 && now - lastSelUndoAt < 350) {
+    top.after = after.slice();
+  } else {
+    B.past.push({ kind: "sel", before: before.slice(), after: after.slice(), page });
+    let selCount = 0;
+    for (const e of B.past) if (e.kind === "sel") selCount++;
+    while (selCount > MAX_SEL_UNDO) {
+      const idx = B.past.findIndex((e) => e.kind === "sel");
+      if (idx < 0) break;
+      B.past.splice(idx, 1);
+      selCount--;
+    }
+    if (B.past.length > HISTORY + MAX_SEL_UNDO) B.past.shift();
+  }
+  lastSelUndoAt = now;
+}
+
+export function select(ids, { add = false, toggle = false, record = true } = {}) {
+  const prev = B.sel.slice();
   let sel = Array.isArray(ids) ? ids : ids ? [ids] : [];
   if (toggle) {
     const now = new Set(B.sel);
     for (const id of sel) now.has(id) ? now.delete(id) : now.add(id);
     sel = [...now];
   } else if (add) sel = [...new Set([...B.sel, ...sel])];
+
+  // Record meaningful selection changes in undo history so a misclick never destroys a careful selection.
+  if (record) recordSelectionUndo(prev, sel, B.page);
+
   // Show where a selected layer is in the list.
   const open = new Set(B.open);
   for (const id of sel) {
@@ -501,7 +1190,10 @@ export function select(ids, { add = false, toggle = false } = {}) {
       n = node(n.parent);
     }
   }
-  bset({ sel, editing: B.editing && sel.includes(B.editing) ? B.editing : null, open });
+  const keepVec = B.vecEdit && (sel.includes(B.vecEdit.id) || sel.includes(B.vecEdit.svgId));
+  const keepAi = B.aiPrompt && sel.length > 0 && B.aiPrompt.ids.join() === sel.join();
+  bset({ sel, editing: B.editing && sel.includes(B.editing) ? B.editing : null, vecEdit: keepVec ? B.vecEdit : null, aiPrompt: keepAi ? B.aiPrompt : null, open });
+  if (B.live) sendLivePresence({ selection: sel, page: B.page }, { immediate: true });
 }
 
 /** The artboards the selection is on (or all of the page's when nothing is selected). */

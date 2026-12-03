@@ -2,20 +2,28 @@
 // layers on the left, the canvas in the middle, the layer's CSS (in words) on the right.
 import { Component } from "preact";
 import { looksLikeUrl, openImportWebsite } from "./web-import.js";
-import { useEffect, useRef, useState } from "preact/hooks";
-import { ancestors, canHold, cloneTree, componentOps, copyTree, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, resetOps, rootOf, siblingsOf, splitSvgOps, subtree, uncomponentOps } from "./board-core.js";
-import { maskGroupOps, maskOps, maskRuns } from "./board-core.js";
-import { B, CANVAS_ONLY, bset, closeBoard, commit, currentPage, node, redo, select, selectedArtboards, undo, useBoard } from "./board-state.js";
+import { openGenerateImage } from "./image-gen.js";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, combineAsVariantsOps, componentOps, componentSetOf, copyTree, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, uncomponentOps, uncomponentSetOps } from "./board-core.js";
+import { maskGroupOps, maskOps, maskRuns, parseVariantName } from "./board-core.js";
+import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, undo, useBoard, useBoardPick } from "./board-state.js";
 import { BoardCanvas, canvasEl, elOf, finishText, fit, placeNew, placeOf, shiftSteps, toWorld, worldBox, zoomBy, zoomTo } from "./board-canvas.js";
 import { Inspector } from "./board-inspector.js";
+import { AgentDot, AgentPanel, boardOpened } from "./board-agent.js";
+import { TabBar } from "./tabs.js";
+import { SharePopover } from "./share.js";
 import { AssetsPanel } from "./board-assets.js";
 import { CommentsPanel, closeThread, openCount } from "./board-comments.js";
 import { Popover, Seg, html } from "./controls.js";
 import { pageHtml } from "./board-shaders.js";
 import { Icon } from "./icons.js";
+import { Avatar, TeamMark } from "./avatars.js";
 import { openMenu } from "./menu.js";
 import { gridShortcut, intoGridStyle, setLayout, wrapInGrid } from "./board-grid.js";
-import { S, api, fail, native, toast } from "./store.js";
+import { VectorDock, canBooleanSelection, convertFrameToPath, enterVectorEdit, isVectorEditable, runBooleanSelection, vecDeleteSelection, vecOnKey } from "./board-vector.js";
+import { VersionHistoryPanel, VersionPreviewBanner, exitVersionPreview, openVersionHistory, toggleVersionHistory } from "./board-versions.js";
+import { S, api, fail, native, set, toast, useStore } from "./store.js";
+import { FILE_MANAGER, IS_WIN } from "./platform.js";
 
 const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
 
@@ -28,81 +36,479 @@ export function BoardApp() {
   const b = useBoard(CANVAS_ONLY);
   useEffect(() => {
     addEventListener("keydown", onKey);
+    addEventListener("keyup", onKeyUp);
+    addEventListener("pointerdown", onSpringPointerDown, true);
+    addEventListener("pointerup", onSpringPointerUp, true);
+    addEventListener("blur", clearSpringTool);
     addEventListener("copy", onCopy);
     addEventListener("cut", onCut);
     addEventListener("paste", onPaste);
     return () => {
+      clearSpringTool();
       removeEventListener("keydown", onKey);
+      removeEventListener("keyup", onKeyUp);
+      removeEventListener("pointerdown", onSpringPointerDown, true);
+      removeEventListener("pointerup", onSpringPointerUp, true);
+      removeEventListener("blur", clearSpringTool);
       removeEventListener("copy", onCopy);
       removeEventListener("cut", onCut);
       removeEventListener("paste", onPaste);
     };
   }, []);
+  // The board's chats with agents, when it opens.
+  useEffect(() => {
+    if (b.id) boardOpened(b.id);
+  }, [b.id]);
   if (!b.board) return html`<div class="bd-app"><div class="boot"><div class="boot-mark"></div></div></div>`;
-  return html`<div class="bd-app ${b.leftOpen ? "" : "left-closed"} ${b.rightOpen ? "" : "right-closed"}">
+  const chat = b.rightTab === "agent" || b.rightTab === "comments" ? b.rightTab : null;
+  return html`<div class="bd-app ${b.leftOpen ? "" : "left-closed"} ${b.rightOpen ? "" : "right-closed"}" style=${{ "--bd-left-w": b.leftW ? b.leftW + "px" : null, "--bd-right-w": savedWidth("right"), "--bd-chat-w": savedWidth("chat") }}>
     <${BoardTopbar} />
     ${b.leftOpen && html`<aside class="panel bd-left">
+      <${BoardHead} />
       <div class="bd-left-tabs" role="tablist">
-        ${[["layers", "Layers"], ["assets", "Assets"], ["comments", "Comments"]].map(([id, label]) => html`<button role="tab" data-tab=${id} aria-selected=${(b.leftTab ?? "layers") === id} class=${(b.leftTab ?? "layers") === id ? "on" : ""} onClick=${() => bset({ leftTab: id })}>${label}${id === "comments" && openCount() > 0 && html`<span class="n">${openCount()}</span>`}</button>`)}
+        ${[["layers", "File"], ["assets", "Assets"]].map(([id, label]) => html`<button role="tab" data-tab=${id} aria-selected=${(b.leftTab ?? "layers") === id} class=${(b.leftTab ?? "layers") === id ? "on" : ""} onClick=${() => bset({ leftTab: id })}>${label}</button>`)}
       </div>
-      ${(b.leftTab ?? "layers") === "assets" ? html`<${AssetsPanel} />` : b.leftTab === "comments" ? html`<${CommentsPanel} />` : html`<${PagesList} /><${LayersList} />`}
+      ${b.leftTab === "assets" ? html`<${AssetsPanel} />` : html`<${PagesList} /><${LayersList} />`}
     </aside>`}
-    <main class="bd-stage"><${BoardCanvas} /></main>
-    ${b.rightOpen && html`<aside class="panel bd-right"><${Inspector} /></aside>`}
+    ${b.leftOpen && html`<${LeftResizer} />`}
+    <main class="bd-stage"><${BoardCanvas} /><${VersionPreviewBanner} /><${ToolDock} /></main>
+    ${chat && html`<aside class="panel bd-chat-col">
+      <${EdgeResizer} name="chat" min=${264} max=${560} />
+      <div class="bd-chat-bar">
+        <div class="bd-left-tabs bd-chat-tabs" role="tablist">
+          ${[["agent", "Agent"], ["comments", "Comments"]].map(([id, label]) => html`<button role="tab" data-tab=${id} aria-selected=${chat === id} class=${chat === id ? "on" : ""} onClick=${() => bset({ rightTab: id })}>${label}${id === "agent" ? html`<${AgentDot} />` : openCount() > 0 && html`<span class="n">${openCount()}</span>`}</button>`)}
+        </div>
+        <button class="icon-btn sm" title="Close" onClick=${() => bset({ rightTab: "design" })}><${Icon} n="x" s=${14} /></button>
+      </div>
+      ${chat === "comments" ? html`<${CommentsPanel} />` : html`<${AgentPanel} />`}
+    </aside>`}
+    ${b.rightOpen && html`<aside class="panel bd-right">
+      <${EdgeResizer} name="right" min=${232} max=${480} />
+      ${b.historyOpen
+        ? html`<${VersionHistoryPanel} />`
+        : html`<${RightHead} />${b.designView === "code" ? html`<${CodePanel} />` : html`<${Inspector} />`}`}
+    </aside>`}
   </div>`;
 }
 
-const TOOLS = [
-  { id: "move", icon: "pointer", label: "Move", key: "V" },
-  { id: "scale", icon: "scale", label: "Scale: handles scale everything inside, type and spacing too", key: "K" },
-  { id: "frame", icon: "frame", label: "Frame", key: "F" },
-  { id: "rect", icon: "square", label: "Rectangle", key: "R" },
-  { id: "text", icon: "text", label: "Text", key: "T" },
-  { id: "image", icon: "image", label: "Image or video", key: "⇧⌘K" },
-  { id: "comment", icon: "comment", label: "Comment", key: "C" },
-  { id: "hand", icon: "hand", label: "Pan", key: "H or Space" },
+const savedWidth = (name) => {
+  try {
+    const w = Number(localStorage.getItem(`board:${name}W`));
+    return w >= 224 && w <= 640 ? `${w}px` : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The left edge of a panel on the right (the Design panel, the chat): drag it wider or narrower; double-click for the usual width. */
+function EdgeResizer({ name, min, max }) {
+  const [custom, setCustom] = useState(() => Boolean(savedWidth(name)));
+  const reset = (ev) => {
+    ev.currentTarget.closest(".bd-app").style.removeProperty(`--bd-${name}-w`);
+    setCustom(false);
+    try {
+      localStorage.removeItem(`board:${name}W`);
+    } catch {}
+  };
+  const down = (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    const app = ev.currentTarget.closest(".bd-app");
+    const w0 = ev.currentTarget.parentElement.offsetWidth;
+    // The canvas keeps at least 340px.
+    const most = Math.max(min, Math.min(max, w0 + app.querySelector(".bd-stage").offsetWidth - 340));
+    const x0 = ev.clientX;
+    let w = w0;
+    app.classList.add("resizing");
+    const move = (e) => {
+      w = Math.round(Math.min(most, Math.max(min, w0 - (e.clientX - x0))));
+      app.style.setProperty(`--bd-${name}-w`, `${w}px`);
+    };
+    const up = () => {
+      removeEventListener("pointermove", move);
+      removeEventListener("pointerup", up);
+      app.classList.remove("resizing");
+      if (w !== w0) {
+        setCustom(true);
+        try {
+          localStorage.setItem(`board:${name}W`, String(w));
+        } catch {}
+      }
+    };
+    addEventListener("pointermove", move);
+    addEventListener("pointerup", up);
+  };
+  return html`<div class="bd-edge" data-resized=${custom ? "1" : "0"} title=${custom ? "Drag to resize · Double-click to reset" : "Drag to resize"} onPointerDown=${down} onDblClick=${reset}></div>`;
+}
+
+/** The left panel's edge: drag it wider for deep layers or long names; double-click for the usual width. */
+function LeftResizer() {
+  const custom = useBoardPick((b) => b.leftW != null);
+  const down = (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    const app = ev.currentTarget.closest(".bd-app");
+    const w0 = app.querySelector(".bd-left").offsetWidth;
+    // The canvas keeps at least 340px.
+    const max = Math.max(LEFT_MIN, Math.min(LEFT_MAX, w0 + app.querySelector(".bd-stage").offsetWidth - 340));
+    const x0 = ev.clientX;
+    let w = w0;
+    app.classList.add("resizing");
+    const move = (e) => {
+      w = Math.round(Math.min(max, Math.max(LEFT_MIN, w0 + e.clientX - x0)));
+      app.style.setProperty("--bd-left-w", w + "px");
+    };
+    const up = () => {
+      removeEventListener("pointermove", move);
+      removeEventListener("pointerup", up);
+      app.classList.remove("resizing");
+      if (w !== w0) keepLeftWidth(w);
+    };
+    addEventListener("pointermove", move);
+    addEventListener("pointerup", up);
+  };
+  return html`<div class="bd-resizer" data-resized=${custom ? "1" : "0"} title=${custom ? "Drag to resize · Double-click to reset" : "Drag to resize"} onPointerDown=${down} onDblClick=${() => keepLeftWidth(null)}></div>`;
+}
+
+function keepLeftWidth(w) {
+  bset({ leftW: w === LEFT_MIN ? null : w });
+  try {
+    w && w !== LEFT_MIN ? localStorage.setItem("board:left-w", String(w)) : localStorage.removeItem("board:left-w");
+  } catch {}
+}
+
+const TOOL_GROUPS = [
+  {
+    id: "pointer",
+    items: [
+      { id: "move", icon: "pointer", label: "Move", key: "V" },
+      { id: "scale", icon: "scale", label: "Scale", key: "K" },
+    ],
+  },
+  { id: "frame", items: [{ id: "frame", icon: "frame", label: "Frame", key: "F" }] },
+  {
+    id: "shape",
+    items: [
+      { id: "rect", icon: "square", label: "Rectangle", key: "R" },
+      { id: "ellipse", icon: "ellipse", label: "Ellipse", key: "O" },
+      { id: "line", icon: "line", label: "Line", key: "L" },
+      { id: "arrow", icon: "arrow", label: "Arrow", key: "⇧L" },
+      { id: "star", icon: "star", label: "Star", key: "" },
+    ],
+  },
+  {
+    id: "draw",
+    items: [
+      { id: "pen", icon: "penNib", label: "Pen", key: "P" },
+      { id: "pencil", icon: "pencil", label: "Pencil", key: "⇧P" },
+    ],
+  },
+  { id: "text", items: [{ id: "text", icon: "text", label: "Text", key: "T" }] },
+  {
+    id: "media",
+    items: [
+      { id: "generate", icon: "wand", label: "Generate image", key: "⇧⌘P", run: () => openGenerateImage({ board: B.id }) },
+      { id: "image", icon: "image", label: "Image or video", key: "⇧⌘K", run: () => pickImages() },
+    ],
+  },
+  { id: "comment", items: [{ id: "comment", icon: "comment", label: "Comment", key: "C" }] },
+  { id: "hand", items: [{ id: "hand", icon: "hand", label: "Hand", key: "H" }] },
 ];
 
+const BOOL_ITEMS = [
+  { id: "union", icon: "boolUnion", label: "Union", key: "⌥⇧U" },
+  { id: "subtract", icon: "boolSubtract", label: "Subtract", key: "⌥⇧S" },
+  { id: "intersect", icon: "boolIntersect", label: "Intersect", key: "⌥⇧I" },
+  { id: "exclude", icon: "boolExclude", label: "Exclude", key: "⌥⇧E" },
+];
+
+const DOCK_HINTS = {
+  pen: { tag: "Pen", text: "Click for sharp points · Drag for smooth curves · Esc to exit" },
+  pencil: { tag: "Pencil", text: "Drag to sketch smoothly · Hold ⇧ for straight line · Double-click path to edit" },
+  ellipse: { tag: "Ellipse", text: "Drag to draw · Hold ⇧ for circle · ⌥ from centre" },
+  line: { tag: "Line", text: "Drag to draw · Hold ⇧ to snap 45° · Double-click to edit points" },
+  arrow: { tag: "Arrow", text: "Drag to draw · Hold ⇧ to snap 45° · Double-click to edit points" },
+  star: { tag: "Star", text: "Drag to draw · Hold ⇧ to lock proportion · Double-click to edit points" },
+};
+
+/** The zoom, as a percentage: redrawn when that number changes, not at every frame of a pan. */
+function ZoomLabel() {
+  return useBoardPick((b) => {
+    const pct = b.view.z * 100;
+    return pct < 1 ? `${Math.round(pct * 10) / 10}%` : `${Math.round(pct)}%`;
+  });
+}
+
+/** Stateful sidebar toggle icon whose inner pane animates open/collapsed via GPU-friendly transform. */
+function SidebarIcon({ side = "left", open = true }) {
+  const isRight = side === "right";
+  const shift = open ? 0 : isRight ? 2.2 : -2.2;
+  return html`<svg class="sb-ico ${open ? "sb-open" : "sb-closed"} ${isRight ? "sb-right" : "sb-left"}" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="1.75" y="2.5" width="12.5" height="11" rx="2.2" stroke="currentColor" stroke-width="1.4" />
+    <rect
+      class="sb-ico-pane"
+      x=${isRight ? 10 : 2.5}
+      y="3.2"
+      width="3.5"
+      height="9.6"
+      rx="0.9"
+      fill="currentColor"
+      style=${{
+        transformOrigin: isRight ? "13.5px 8px" : "2.5px 8px",
+        transform: `scaleX(${open ? 1 : 0.25})`,
+        opacity: open ? 0.3 : 0.06,
+      }}
+    />
+    <line
+      class="sb-ico-rule"
+      x1=${isRight ? 10 : 6}
+      y1="2.9"
+      x2=${isRight ? 10 : 6}
+      y2="13.1"
+      stroke="currentColor"
+      stroke-width="1.3"
+      stroke-linecap="round"
+      style=${{ transform: `translateX(${shift}px)` }}
+    />
+  </svg>`;
+}
+
 function BoardTopbar() {
-  // It shows the zoom, so it follows the view (not the pointer).
-  const b = useBoard(["hover", "guides", "drop", "words"]);
+  const b = useBoard(CANVAS_ONLY);
+  return html`<${TabBar} name=${b.board.name} right=${html`<div class="hstack" data-nodrag>
+      ${b.working.length > 0 && html`<span class="bd-agent-pill" title="An agent is changing this board: you'll see each change as it lands"><i></i>Agent at work</span>`}
+      <button class="icon-btn" title="Undo (⌘Z)" disabled=${!b.past.length || Boolean(b.versionPreview)} onClick=${undo}><${Icon} n="undo" s=${16} /></button>
+      <button class="icon-btn" title="Redo (⇧⌘Z)" disabled=${!b.future.length || Boolean(b.versionPreview)} onClick=${redo}><${Icon} n="redo" s=${16} /></button>
+      <button class="icon-btn ${b.historyOpen ? "on" : ""}" data-history-btn="1" title="Version history (⌥⌘H)" aria-pressed=${b.historyOpen} onClick=${toggleVersionHistory}><${Icon} n="history" s=${16} /></button>
+      <span class="topbar-sep"></span>
+      <button class="icon-btn ${b.leftOpen ? "on" : ""}" data-sidebar-toggle="left" title=${b.leftOpen ? "Hide pages & layers (⌥⌘S)" : "Show pages & layers (⌥⌘S)"} aria-pressed=${b.leftOpen} onClick=${() => bset({ leftOpen: !B.leftOpen })}><${SidebarIcon} side="left" open=${b.leftOpen} /></button>
+      <button class="icon-btn ${b.rightOpen ? "on" : ""}" data-sidebar-toggle="right" title=${b.rightOpen ? "Hide design panel (⌥⌘I)" : "Show design panel (⌥⌘I)"} aria-pressed=${b.rightOpen} onClick=${() => bset({ rightOpen: !B.rightOpen })}><${SidebarIcon} side="right" open=${b.rightOpen} /></button>
+    </div>`} />`;
+}
+
+/** The left panel's head: the board's name (click to rename) and the team it's in. */
+function BoardHead() {
+  const b = useBoard(CANVAS_ONLY);
+  const isTeam = Boolean(b.live?.teamId);
+  const pendingCount = b.live?.pendingCount ?? 0;
+  const liveLabel =
+    b.live?.status === "connected"
+      ? pendingCount > 0
+        ? `Syncing ${pendingCount}…`
+        : isTeam
+          ? b.live.teamName || "Team"
+          : "Online"
+      : b.live?.status === "reconnecting"
+        ? pendingCount > 0
+          ? `Reconnecting · ${pendingCount}`
+          : "Reconnecting…"
+        : b.live?.status === "offline"
+          ? pendingCount > 0
+            ? `Offline · ${pendingCount} saved`
+            : "Offline"
+          : "Connecting…";
+  const liveTitle =
+    pendingCount > 0
+      ? `${pendingCount} ${pendingCount === 1 ? "change" : "changes"} saved locally · will sync automatically`
+      : isTeam
+        ? "Team board · click for members and invites"
+        : "Online personal board · synced live";
+  return html`<div class="bd-file-head">
+    <input class="scene-name" value=${b.board.name} spellcheck=${false} title="Rename this board"
+      onKeyDown=${(e) => {
+        e.stopPropagation();
+        // Escape puts the name back before leaving the field, so nothing is renamed.
+        if (e.key === "Escape") e.target.value = B.board.name;
+        if (e.key === "Enter" || e.key === "Escape") e.target.blur();
+      }}
+      onChange=${(e) => {
+        const name = e.target.value.trim();
+        if (name && name !== B.board.name) commit([{ op: "rename", name }], { label: "Rename" });
+        else e.target.value = B.board.name;
+      }} />
+    ${b.live
+      ? isTeam
+        ? html`<button class="bd-team-pill ${b.live.status}" title=${liveTitle} onClick=${() => set({ modal: { kind: "teamMembers", teamId: b.live.teamId } })}><i></i>${liveLabel}</button>`
+        : html`<span class="bd-team-pill ${b.live.status}" title=${liveTitle}><i></i>${liveLabel}</span>`
+      : html`<span class="bd-head-sub">${b.id === "scratchpad" ? "A page for each try" : "My boards"}</span>`}
+  </div>`;
+}
+
+/** Contextual pill when undo/redo affects layers outside the visible viewport or on another page. */
+function UndoCue() {
+  const cue = useBoardPick((b) => b.undoCue);
+  if (!cue) return null;
+  const verb = cue.kind === "redo" ? "Redid" : "Undid";
+  const jump = () => {
+    const targetIds = cue.ids.filter((id) => B.board?.nodes[id]);
+    const fitIds = (cue.jumpIds?.length ? cue.jumpIds : cue.ids).filter((id) => B.board?.nodes[id]);
+    const extraBoxes = cue.extraBoxes ?? [];
+    const targetPage = cue.pageId && B.board?.pages.some((p) => p.id === cue.pageId) ? cue.pageId : null;
+    setUndoCue(null);
+    if (targetPage && targetPage !== B.page) {
+      bset({ page: targetPage, sel: targetIds });
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          fit(fitIds, { extraBoxes, maxZoom: 2 });
+          if (targetIds[0]) setTimeout(() => flashDrop(targetIds[0]), 220);
+        }),
+      );
+      return;
+    }
+    if (fitIds.length || extraBoxes.length) {
+      fit(fitIds, { extraBoxes, maxZoom: 2 });
+      if (targetIds.length) select(targetIds, { record: false });
+      if (targetIds[0]) setTimeout(() => flashDrop(targetIds[0]), 220);
+    }
+  };
+  return html`<div class="bd-undo-cue" role="status" aria-live="polite" data-undo-cue=${cue.kind}>
+    <span class="bd-undo-cue-ico"><${Icon} n=${cue.kind === "redo" ? "redo" : "undo"} s=${13} /></span>
+    <span class="bd-undo-cue-txt"><b>${verb}</b>${cue.label ? ` ${cue.label}` : ""}</span>
+    <span class="bd-undo-cue-where">${cue.pageName ? `on ${cue.pageName}` : "off-screen"}</span>
+    <button type="button" class="bd-undo-cue-jump" onClick=${jump}>Jump</button>
+    <button type="button" class="bd-undo-cue-x" title="Dismiss" aria-label="Dismiss" onClick=${() => setUndoCue(null)}><${Icon} n="x" s=${11} /></button>
+  </div>`;
+}
+
+/** The tools, floating at the bottom of the canvas (Figma-style grouped submenus + contextual actions). */
+function ToolDock() {
+  const b = useBoard(CANVAS_ONLY);
+  const [openGroup, setOpenGroup] = useState(null);
+  const [remembered, setRemembered] = useState({ pointer: "move", shape: "rect", draw: "pen", media: "generate", bool: "union" });
+  const dockRef = useRef(null);
+
+  // Sync group memory whenever tool switches via keyboard shortcut (K, O, L, ⇧L, P, ⇧P)
+  useEffect(() => {
+    for (const g of TOOL_GROUPS) {
+      if (g.items.length > 1 && g.items.some((it) => it.id === b.tool)) {
+        setRemembered((r) => (r[g.id] === b.tool ? r : { ...r, [g.id]: b.tool }));
+      }
+    }
+  }, [b.tool]);
+
+  // Close open submenu on outside click or Escape
+  useEffect(() => {
+    if (!openGroup) return;
+    const onDown = (e) => {
+      if (!dockRef.current?.contains(e.target)) setOpenGroup(null);
+    };
+    const onEsc = (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpenGroup(null);
+      }
+    };
+    addEventListener("pointerdown", onDown, true);
+    addEventListener("keydown", onEsc, true);
+    return () => {
+      removeEventListener("pointerdown", onDown, true);
+      removeEventListener("keydown", onEsc, true);
+    };
+  }, [openGroup]);
+
+  if (b.versionPreview) return null;
+  if (b.vecEdit) return html`<${VectorDock} />`;
+
+  const agentOpen = b.rightTab === "agent" || b.rightTab === "comments";
+  const singleVec = b.tool === "move" && b.sel.length === 1 && isVectorEditable(b.sel[0]) ? b.sel[0] : null;
+  const canBool = b.tool === "move" && canBooleanSelection(b.sel);
+  const hint = DOCK_HINTS[b.tool] ?? null;
+
+  const activate = (groupId, item) => {
+    setOpenGroup(null);
+    if (groupId) setRemembered((r) => ({ ...r, [groupId]: item.id }));
+    if (item.run) item.run();
+    else bset({ tool: item.id });
+  };
+
+  const activeBool = BOOL_ITEMS.find((x) => x.id === remembered.bool) ?? BOOL_ITEMS[0];
+
+  return html`<div class="bd-dock" ref=${dockRef}>
+    <${UndoCue} />
+    ${hint && html`<div class="bd-dock-hint" role="status" aria-live="polite">
+      <span class="bd-hint-tag">${hint.tag}</span>
+      <span class="bd-hint-txt">${hint.text}</span>
+    </div>`}
+    <div class="bd-tools" role="toolbar" aria-label="Tools">
+      ${TOOL_GROUPS.map((g) => {
+        if (g.items.length === 1) {
+          const t = g.items[0];
+          return html`<button key=${g.id} class="icon-btn bd-tbtn ${b.tool === t.id ? "on" : ""}" data-tool=${t.id} title=${`${t.label} (${t.key})`} aria-pressed=${b.tool === t.id}
+            onClick=${() => activate(null, t)}><${Icon} n=${t.icon} s=${19} w=${1.45} /></button>`;
+        }
+        const cur = g.items.find((it) => it.id === b.tool) ?? g.items.find((it) => it.id === remembered[g.id]) ?? g.items[0];
+        const isActive = g.items.some((it) => it.id === b.tool);
+        const isOpen = openGroup === g.id;
+        return html`<div key=${g.id} class="bd-tgroup ${isActive ? "on" : ""} ${isOpen ? "open" : ""}" data-group=${g.id}
+            onContextMenu=${(e) => (e.preventDefault(), setOpenGroup(isOpen ? null : g.id))}>
+          <button class="icon-btn bd-tbtn ${isActive ? "on" : ""}" data-tool=${cur.id} title=${cur.key ? `${cur.label} (${cur.key})` : cur.label} aria-pressed=${isActive}
+            onClick=${() => activate(g.id, cur)}><${Icon} n=${cur.icon} s=${19} w=${1.45} /></button>
+          <button class="bd-tchev ${isOpen ? "open" : ""}" data-group-toggle=${g.id} title=${`More ${g.id} tools`} aria-label=${`More ${g.id} tools`} aria-expanded=${isOpen}
+            onClick=${(e) => (e.stopPropagation(), setOpenGroup(isOpen ? null : g.id))}><${Icon} n="down" s=${10} w=${2.1} /></button>
+          ${isOpen && html`<div class="bd-tmenu" role="menu">
+            ${g.items.map((it) => {
+              const checked = it.id === cur.id;
+              return html`<button key=${it.id} role="menuitem" class="bd-tmenu-item ${checked ? "on" : ""}" data-menu-tool=${it.id}
+                onClick=${() => activate(g.id, it)}>
+                <span class="bd-tm-chk">${checked ? html`<${Icon} n="check" s=${12} w=${2.2} />` : null}</span>
+                <${Icon} n=${it.icon} s=${15} w=${1.6} />
+                <span class="bd-tm-lbl">${it.label}</span>
+                ${it.key && html`<kbd>${it.key}</kbd>`}
+              </button>`;
+            })}
+          </div>`}
+        </div>`;
+      })}
+      ${singleVec && html`<span class="bd-dock-sep"></span>
+        <button class="bd-dock-ctx" data-dock-edit-vec="1" title="Edit vector points & Bezier handles (Enter)" onClick=${() => enterVectorEdit(singleVec)}>
+          <${Icon} n="penNib" s=${14} w=${1.6} /><span>Edit path</span>
+        </button>`}
+      ${canBool && html`<span class="bd-dock-sep"></span>
+        <div class="bd-tgroup ${openGroup === "bool" ? "open" : ""}" data-group="bool">
+          <button class="icon-btn bd-tbtn" data-dock-bool=${activeBool.id} title=${`${activeBool.label} (${activeBool.key})`}
+            onClick=${() => runBooleanSelection(activeBool.id)}><${Icon} n=${activeBool.icon} s=${18} w=${1.5} /></button>
+          <button class="bd-tchev ${openGroup === "bool" ? "open" : ""}" data-group-toggle="bool" title="Boolean operations" aria-label="Boolean operations" aria-expanded=${openGroup === "bool"}
+            onClick=${(e) => (e.stopPropagation(), setOpenGroup(openGroup === "bool" ? null : "bool"))}><${Icon} n="down" s=${10} w=${2.1} /></button>
+          ${openGroup === "bool" && html`<div class="bd-tmenu" role="menu">
+            ${BOOL_ITEMS.map((it) => html`<button key=${it.id} role="menuitem" class="bd-tmenu-item ${it.id === activeBool.id ? "on" : ""}" data-menu-bool=${it.id}
+              onClick=${() => (setOpenGroup(null), setRemembered((r) => ({ ...r, bool: it.id })), runBooleanSelection(it.id))}>
+              <span class="bd-tm-chk">${it.id === activeBool.id ? html`<${Icon} n="check" s=${12} w=${2.2} />` : null}</span>
+              <${Icon} n=${it.icon} s=${15} w=${1.6} />
+              <span class="bd-tm-lbl">${it.label}</span>
+              <kbd>${it.key}</kbd>
+            </button>`)}
+          </div>`}
+        </div>`}
+      <span class="bd-dock-sep"></span>
+      <button class="icon-btn bd-tbtn bd-agent-toggle ${agentOpen ? "on" : ""}" title="Chat with an agent" aria-pressed=${agentOpen} onClick=${() => bset({ rightTab: agentOpen ? "design" : "agent" })}><${Icon} n="spark" s=${19} w=${1.45} /><${AgentDot} /></button>
+    </div>
+  </div>`;
+}
+
+/** The right panel's head: who it's shared with, Preview and Export, then the zoom. */
+function RightHead() {
+  const b = useBoard(CANVAS_ONLY);
+  const s = useStore();
   const exportBtn = useRef();
   const zoomBtn = useRef();
   const [exporting, setExporting] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
-  return html`<header class="topbar bd-topbar" data-drag>
-    <div class="brand">
-      <div class="brand-mark"></div>
-      <button class="btn ghost sm bd-back" data-nodrag title="Back to My designs" onClick=${() => closeBoard()}><${Icon} n="left" s=${14} />My designs</button>
-      <span class="crumb-sep" aria-hidden="true">/</span>
-      <input class="scene-name" data-nodrag value=${b.board.name} spellcheck=${false} title="Rename this board"
-        onKeyDown=${(e) => {
-          e.stopPropagation();
-          // Escape puts the name back before leaving the field, so nothing is renamed.
-          if (e.key === "Escape") e.target.value = B.board.name;
-          if (e.key === "Enter" || e.key === "Escape") e.target.blur();
-        }}
-        onChange=${(e) => {
-          const name = e.target.value.trim();
-          if (name && name !== B.board.name) commit([{ op: "rename", name }], { label: "Rename" });
-          else e.target.value = B.board.name;
-        }} />
+  const shareBtn = useRef();
+  const [sharing, setSharing] = useState(false);
+  return html`<div class="bd-right-head">
+    <div class="bd-right-row">
+      <${PeopleHere} />
+      <span class="spacer"></span>
+      <button class="icon-btn bd-preview" disabled=${!currentPage()?.children.length} title=${`Preview ${node(previewTarget())?.name ?? "the frame"} in your browser (⌥⌘P)`} onClick=${() => previewFrame()}><${Icon} n="play" s=${15} /></button>
+      <button class="btn sm bd-export" ref=${exportBtn} disabled=${!currentPage()?.children.length} onClick=${() => setExporting(!exporting)}>Export</button>
+      ${b.id !== "scratchpad" && s.cloud?.signedIn && html`<button class="btn primary sm bd-share" ref=${shareBtn} onClick=${() => setSharing(!sharing)}>Share</button>`}
     </div>
-    <div class="topbar-center bd-tools" data-nodrag role="toolbar" aria-label="Tools">
-      ${TOOLS.map((t) => html`<button class="icon-btn ${b.tool === t.id ? "on" : ""}" title=${`${t.label} (${t.key})`} aria-pressed=${b.tool === t.id}
-          onClick=${() => (t.id === "image" ? pickImages() : bset({ tool: t.id }))}><${Icon} n=${t.icon} s=${16} /></button>`)}
-    </div>
-    <span class="spacer"></span>
-    <div class="hstack" data-nodrag>
-      ${b.working.length > 0 && html`<span class="bd-agent-pill" title="An agent is changing this board: you'll see each change as it lands"><i></i>Agent at work</span>`}
-      <button class="icon-btn" title="Undo (⌘Z)" disabled=${!b.past.length} onClick=${undo}><${Icon} n="undo" s=${16} /></button>
-      <button class="icon-btn" title="Redo (⇧⌘Z)" disabled=${!b.future.length} onClick=${redo}><${Icon} n="redo" s=${16} /></button>
-      <button class="btn ghost sm bd-zoom" ref=${zoomBtn} title="Zoom" onClick=${() => setZoomOpen(!zoomOpen)}>${Math.round(b.view.z * 100)}%<${Icon} n="down" s=${12} /></button>
-      <button class="btn ghost sm bd-preview" disabled=${!currentPage()?.children.length} title=${`Preview ${node(previewTarget())?.name ?? "the frame"} in your browser (⌥⌘P)`} onClick=${() => previewFrame()}><${Icon} n="play" s=${13} />Preview</button>
-      <button class="btn primary" ref=${exportBtn} disabled=${!currentPage()?.children.length} onClick=${() => setExporting(!exporting)}><${Icon} n="export" s=${15} w=${2} />Export</button>
-      <span class="topbar-sep"></span>
-      <button class="icon-btn ${b.leftOpen ? "on" : ""}" title="Pages and layers (⌥⌘S)" onClick=${() => bset({ leftOpen: !B.leftOpen })}><${Icon} n="sidebar" s=${16} /></button>
-      <button class="icon-btn ${b.rightOpen ? "on" : ""}" title="Design (⌥⌘I)" onClick=${() => bset({ rightOpen: !B.rightOpen })}><${Icon} n="sidebarR" s=${16} /></button>
+    <div class="bd-right-row">
+      <div class="bd-left-tabs bd-design-tabs" role="tablist">
+        ${[["design", "Design"], ["code", "Code"]].map(([id, label]) => html`<button role="tab" data-tab=${id} aria-selected=${(b.designView ?? "design") === id} class=${(b.designView ?? "design") === id ? "on" : ""} onClick=${() => bset({ designView: id })}>${label}</button>`)}
+      </div>
+      <span class="spacer"></span>
+      <button class="btn ghost sm bd-zoom" ref=${zoomBtn} title="Zoom" onClick=${() => setZoomOpen(!zoomOpen)}><${ZoomLabel} /><${Icon} n="down" s=${12} /></button>
     </div>
     ${zoomOpen && html`<${Popover} anchor=${zoomBtn.current} onClose=${() => setZoomOpen(false)} width=${210} align="end">
       <div class="bd-menu">
@@ -116,7 +522,43 @@ function BoardTopbar() {
       </div>
     <//>`}
     ${exporting && html`<${ExportPopover} anchor=${exportBtn.current} onClose=${() => setExporting(false)} />`}
-  </header>`;
+    ${sharing && html`<${SharePopover} anchor=${shareBtn.current} onClose=${() => setSharing(false)} />`}
+  </div>`;
+}
+
+/** The selection as HTML with its styles inline: what a developer, or an agent, would be handed. */
+function CodePanel() {
+  const b = useBoard(CANVAS_ONLY);
+  const [copied, setCopied] = useState(false);
+  const ids = b.sel.filter((id) => node(id));
+  if (!ids.length)
+    return html`<div class="bd-code-empty"><${Icon} n="code" s=${20} /><b>Select a layer</b><span>Its HTML and CSS show here, ready to copy.</span></div>`;
+  let text = "";
+  try {
+    text = pageHtml(B.board, ids);
+  } catch {
+    text = "";
+  }
+  const copy = () => navigator.clipboard.writeText(text).then(() => (setCopied(true), setTimeout(() => setCopied(false), 1400))).catch((e) => fail(e, "Couldn't copy"));
+  return html`<div class="bd-codeview">
+    <div class="bd-codeview-head"><span>${ids.length === 1 ? node(ids[0]).name : `${ids.length} layers`}</span><button class="btn sm" onClick=${copy}><${Icon} n=${copied ? "check" : "copy"} s=${13} />${copied ? "Copied" : "Copy"}</button></div>
+    <pre class="bd-codeview-text" tabindex="0">${text.length > 60000 ? `${text.slice(0, 60000)}\n…` : text}</pre>
+  </div>`;
+}
+
+/** You, and whoever else is in the board right now. */
+function PeopleHere() {
+  const b = useBoard(["view", "hover", "guides", "drop", "words"]);
+  const s = useStore();
+  const me = s.cloud?.user;
+  const face = (u, key, title, ring) =>
+    html`<${Avatar} key=${key} user=${u} cls="bd-face" title=${title} style=${ring ? { "--ring": ring } : null} />`;
+  if (!me && !b.peers?.length) return null;
+  return html`<div class="bd-faces">
+    ${me && face(me, "me", `${me.name || me.email} (you)`)}
+    ${(b.peers ?? []).slice(0, (b.peers?.length ?? 0) > 2 ? 1 : 2).map((p) => face(p.user, p.id, p.agent ? `${p.user?.name ?? "A teammate"}'s ${p.agent}` : (p.user?.name ?? "A teammate"), p.color))}
+    ${(b.peers?.length ?? 0) > 2 && html`<span class="bd-face more" title=${b.peers.slice(1).map((p) => p.user?.name ?? "A teammate").join(", ")}>+${b.peers.length - 1}</span>`}
+  </div>`;
 }
 
 function ExportPopover({ anchor, onClose }) {
@@ -134,7 +576,7 @@ function ExportPopover({ anchor, onClose }) {
     try {
       const r = await api("/api/board/export", { id: B.id, nodes: ids, scale, format });
       onClose();
-      toast({ kind: "ok", icon: "export", title: `Exported ${r.files.length} image${r.files.length === 1 ? "" : "s"}`, text: r.files[0]?.split("/").slice(-2).join("/"), timeout: 9000, actions: [{ label: "Show in Finder", run: () => api("/api/reveal", { path: r.files[0] }).catch(fail) }] });
+      toast({ kind: "ok", icon: "export", title: `Exported ${r.files.length} image${r.files.length === 1 ? "" : "s"}`, text: r.files[0]?.split(/[\\/]/).slice(-2).join("/"), timeout: 9000, actions: [{ label: `Show in ${FILE_MANAGER}`, run: () => api("/api/reveal", { path: r.files[0] }).catch(fail) }] });
     } catch (e) {
       fail(e, "Couldn't export");
     } finally {
@@ -148,7 +590,6 @@ function ExportPopover({ anchor, onClose }) {
       <div class="row"><label>Format</label><${Seg} value=${format} options=${[{ value: "png", label: "PNG" }, { value: "jpeg", label: "JPEG" }]} onChange=${setFormat} /></div>
       <button class="btn primary block" disabled=${busy || !ids.length} onClick=${run}>${busy ? html`<span class="spinner"></span>Exporting…` : "Export"}</button>
       <button class="btn ghost block sm" onClick=${() => (copyHtml(ids), onClose())}><${Icon} n="code" s=${13} />Copy as HTML</button>
-      <button class="btn ghost block sm" title="Make a Screenshotter design with this artboard as the screen in a device frame" onClick=${() => (onClose(), artboardToDesign(B.sel.length ? undefined : ids))}><${Icon} n="phone" s=${13} />Put in a device frame</button>
     </div>
   <//>`;
 }
@@ -156,13 +597,27 @@ function ExportPopover({ anchor, onClose }) {
 // =============================================================================================
 // Pages
 
+function openExportPopover() {
+  if (!B.rightOpen) bset({ rightOpen: true });
+  const click = () => document.querySelector(".bd-export")?.click();
+  if (document.querySelector(".bd-export")) click();
+  else requestAnimationFrame(click);
+}
+
+function switchPage(pageId) {
+  if (B.editing) finishText(B.editing, elOf(B.editing));
+  bset({ page: pageId, sel: [], hover: null, editing: null, vecEdit: null, view: { ...B.view, fitPending: true } });
+  if (B.live) sendLivePresence({ page: pageId, selection: [] }, { immediate: true });
+}
+
 function PagesList() {
   const b = useBoard(CANVAS_ONLY);
   const [renaming, setRenaming] = useState(null);
   const add = () => {
+    if (B.editing) finishText(B.editing, elOf(B.editing));
     const id = newId();
     commit([{ op: "addPage", page: { id, name: `Page ${B.board.pages.length + 1}`, children: [] } }], { label: "Add page" });
-    bset({ page: id, sel: [] });
+    bset({ page: id, sel: [], editing: null, vecEdit: null });
     setRenaming(id);
   };
   const menu = (e, p) => {
@@ -174,7 +629,7 @@ function PagesList() {
   };
   return html`<section class="bd-pages">
     <div class="bd-head"><h3>Pages</h3><button class="icon-btn sm" title="Add a page" onClick=${add}><${Icon} n="plus" s=${14} /></button></div>
-    ${b.board.pages.map((p) => html`<div key=${p.id} class="bd-page ${p.id === (b.page ?? b.board.pages[0].id) ? "on" : ""}" onClick=${() => p.id !== B.page && bset({ page: p.id, sel: [], hover: null, view: { ...B.view, fitPending: true } })} onDblClick=${() => setRenaming(p.id)} onContextMenu=${(e) => menu(e, p)}>
+    ${b.board.pages.map((p) => html`<div key=${p.id} class="bd-page ${p.id === (b.page ?? b.board.pages[0].id) ? "on" : ""}" onClick=${() => p.id !== B.page && switchPage(p.id)} onDblClick=${() => setRenaming(p.id)} onContextMenu=${(e) => menu(e, p)}>
         <${Icon} n="page" s=${14} />
         ${renaming === p.id
           ? html`<${NameInput} value=${p.name} onDone=${(v) => (setRenaming(null), v && v !== p.name && commit([{ op: "setPage", id: p.id, name: v }], { label: "Rename page" }))} />`
@@ -212,12 +667,13 @@ function NameInput({ value, onDone }) {
 
 export function layerIcon(n, b = B.board) {
   if (n.mask) return "mask";
+  if (n.isComponentSet) return "componentSet";
   if (n.isComponent) return "component";
   if (n.instanceOf) return "instance";
   if (n.type === "text") return "text";
   if (n.type === "image") return "image";
   if (n.type === "video") return "video";
-  if (n.type === "shader") return "shader";
+  if (n.shader && !n.children?.length) return "shader";
   if (n.type === "svg") return "vector";
   if (n.type === "vector") return { g: "layers", rect: "square", circle: "ellipse", ellipse: "ellipse", line: "line", polyline: "line", polygon: "triangle", path: "pen", text: "text", image: "image" }[n.tag] ?? "vector";
   if (!n.parent) return "frame";
@@ -229,36 +685,133 @@ export function layerIcon(n, b = B.board) {
 
 function LayersList() {
   // Its rows show the layer under the pointer and where a dragged one would go, not the view.
-  const b = useBoard(["view", "guides", "words"]);
+  const b = useBoard(["view", "guides", "words", "presence", "peers", "following"]);
   const page = currentPage();
   const ref = useRef();
+  const [room, setRoom] = useState(236);
+  const [scroll, setScroll] = useState({ top: 0, h: 600 });
   const rows = [];
   const picked = new Set(b.sel);
-  const walk = (id, depth, masked) => {
+  const flashId = b.dropFlash?.id ?? null;
+  let deepest = 0;
+  const walk = (id, depth, masked, inside) => {
     const n = b.board.nodes[id];
     if (!n) return;
-    rows.push({ id, depth, n, on: picked.has(id), open: b.open.has(id), hovered: b.hover === id, renaming: b.renaming === id, masked });
+    const on = picked.has(id);
+    rows.push({ id, depth, n, on, under: inside && !on, open: b.open.has(id), hovered: b.hover === id, renaming: b.renaming === id, masked, dropSettled: flashId === id });
+    if (depth > deepest) deepest = depth;
     if (!n.children?.length || !b.open.has(id)) return;
     const marks = maskMarks(b.board, n);
-    for (const c of n.children) walk(c, depth + 1, marks?.get(c));
+    for (const c of n.children) walk(c, depth + 1, marks?.get(c), inside || on);
   };
   for (const id of page?.children ?? []) walk(id, 0);
-  // Keep the selected layer in sight.
+  // A selected layer and the layers inside it are lit as one block, and the block's corners are
+  // the rounded ones: "t" where a block starts, "b" where it ends.
+  const lit = (r) => Boolean(r && (r.on || r.under));
+  for (let i = 0; i < rows.length; i++) rows[i].cap = lit(rows[i]) ? (lit(rows[i - 1]) ? "" : "t") + (lit(rows[i + 1]) ? "" : "b") : "";
+  lastLayerOrder = rows.map((r) => r.id);
+  const { step, width } = indentFor(deepest, room);
+  const ROW_H = 24;
+  const virtual = rows.length > 150;
+  const firstIdx = virtual ? Math.max(0, Math.floor(scroll.top / ROW_H) - 16) : 0;
+  const lastIdx = virtual ? Math.min(rows.length, Math.ceil((scroll.top + scroll.h) / ROW_H) + 16) : rows.length;
+  const visibleRows = virtual ? rows.slice(firstIdx, lastIdx) : rows;
+  // The room the rows have, as the panel is dragged wider or narrower.
   useEffect(() => {
-    const el = ref.current?.querySelector(".bd-row.on");
-    el?.scrollIntoView?.({ block: "nearest" });
+    const list = ref.current?.querySelector(".bd-rows");
+    if (!list) return;
+    const sync = () => setScroll((s) => (s.top === list.scrollTop && s.h === list.clientHeight ? s : { top: list.scrollTop, h: list.clientHeight || 600 }));
+    list.addEventListener("scroll", sync, { passive: true });
+    let ro;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        setRoom(list.clientWidth - 12);
+        sync();
+      });
+      ro.observe(list);
+    }
+    return () => {
+      list.removeEventListener("scroll", sync);
+      ro?.disconnect();
+    };
+  }, []);
+  // Keep the selected layer in sight, however deep it is.
+  useLayoutEffect(() => {
+    const list = ref.current?.querySelector(".bd-rows");
+    if (!list) return;
+    const row = list.querySelector(".bd-row.on");
+    if (row) return reveal(list, row);
+    if (virtual && b.sel.length) {
+      const idx = rows.findIndex((r) => r.on);
+      if (idx >= 0) {
+        const target = Math.max(0, idx * ROW_H - list.clientHeight / 2 + ROW_H / 2);
+        list.scrollTop = target;
+        setScroll({ top: target, h: list.clientHeight || 600 });
+      }
+    }
   }, [b.sel.join()]);
+  // A group just opened brings its first layer into sight.
+  useLayoutEffect(() => {
+    if (!revealNext) return;
+    const list = ref.current?.querySelector(".bd-rows");
+    const row = list?.querySelector(`.bd-row[data-lid="${revealNext}"]`);
+    revealNext = null;
+    if (row) reveal(list, row, { vertical: false });
+  });
   return html`<section class="bd-layers" ref=${ref}>
     <div class="bd-head"><h3>Layers</h3></div>
-    <div class="bd-rows" onPointerDown=${layerDown}>
-      ${rows.length ? rows.map((r) => html`<${Row} key=${r.id} ...${r} />`) : html`<p class="bd-hint">Layers you draw, paste or an agent writes appear here.</p>`}
-      ${b.drop?.layer && html`<div class="bd-row-drop ${b.drop.layer.inside ? "inside" : ""}" style=${{ top: b.drop.layer.y + "px", left: b.drop.layer.x + "px" }}></div>`}
+    <div class="bd-rows" style=${{ "--step": step + "px", "--row-w": width + "px" }} onPointerDown=${layerDown}>
+      ${rows.length
+        ? virtual
+          ? html`<div style=${{ paddingTop: `${firstIdx * ROW_H}px`, paddingBottom: `${Math.max(0, (rows.length - lastIdx) * ROW_H)}px` }}>
+              ${visibleRows.map((r) => html`<${Row} key=${r.id} ...${r} />`)}
+            </div>`
+          : visibleRows.map((r) => html`<${Row} key=${r.id} ...${r} />`)
+        : html`<p class="bd-hint">Layers you draw, paste or an agent writes appear here.</p>`}
+      ${b.drop?.layer && html`<div class="bd-row-drop ${b.drop.layer.inside ? "inside" : ""}" style=${{ top: b.drop.layer.y + "px", left: b.drop.layer.x + "px", width: b.drop.layer.w + "px" }}></div>`}
     </div>
   </section>`;
 }
 
-/** How far each level of the layer list steps in: the chevron (16) and the gap after it (4). */
+/** How far each level of the layer list steps in at most: the chevron (16) and the gap after it (4), so a layer's chevron sits under its parent's icon. */
 const INDENT = 20;
+/** How little a level may step in when the layers go deep, and still read as a level. */
+const INDENT_MIN = 12;
+/** A row's own parts: its left edge (6), the chevron and its gap (20), the icon and its gap (22), and its right edge (4). */
+const ROW_PARTS = 52;
+/** The least room a layer's name keeps, however deep the layer is. */
+const NAME_ROOM = 96;
+
+/**
+ * How far each level steps in, and how wide every row is. Levels step in by a full 20px while the
+ * deepest open layer still has room for its name; deeper than that they step in by less, down to
+ * 12px, and past that the rows grow wider than the panel and the list scrolls sideways (following
+ * the selection), so no name is ever squeezed out.
+ */
+function indentFor(deepest, room) {
+  const step = deepest ? Math.max(INDENT_MIN, Math.min(INDENT, Math.floor((room - ROW_PARTS - NAME_ROOM) / deepest))) : INDENT;
+  return { step, width: ROW_PARTS + deepest * step + NAME_ROOM };
+}
+
+/** A layer whose group was just opened, to bring into sight once it's listed. */
+let revealNext = null;
+
+/** Scroll the layer list just enough to show a row's chevron, icon and name (and, sideways, a little of its parent's). */
+function reveal(list, row, { vertical = true } = {}) {
+  if (vertical) {
+    const top = row.offsetTop;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (top + row.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = top + row.offsetHeight - list.clientHeight;
+  }
+  const step = parseFloat(getComputedStyle(list).getPropertyValue("--step")) || INDENT;
+  const start = row.offsetLeft + (parseFloat(getComputedStyle(row).paddingLeft) || 6);
+  const from = Math.max(0, start - step - 6);
+  // The chevron, the icon and their gaps (42), then the name.
+  const to = Math.min(list.scrollWidth, start + 42 + NAME_ROOM);
+  const x = list.scrollLeft;
+  if (to - from > list.clientWidth || from < x) list.scrollLeft = from;
+  else if (to > x + list.clientWidth) list.scrollLeft = to - list.clientWidth;
+}
 
 /**
  * A row redraws only when what it shows changed: its layer (every change gives a layer a new
@@ -268,23 +821,30 @@ const INDENT = 20;
 class Row extends Component {
   shouldComponentUpdate(next) {
     const p = this.props;
-    return next.n !== p.n || next.depth !== p.depth || next.on !== p.on || next.open !== p.open || next.hovered !== p.hovered || next.renaming !== p.renaming || next.masked !== p.masked;
+    return next.n !== p.n || next.depth !== p.depth || next.on !== p.on || next.open !== p.open || next.hovered !== p.hovered || next.renaming !== p.renaming || next.masked !== p.masked || next.under !== p.under || next.cap !== p.cap || next.dropSettled !== p.dropSettled;
   }
   render(props) {
     return LayerRow(props);
   }
 }
 
-function LayerRow({ id, depth, n, on, open, hovered, renaming, masked }) {
+function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, cap, dropSettled }) {
   const toggle = (e) => {
     e.stopPropagation();
     const o = new Set(B.open);
-    o.has(id) ? o.delete(id) : o.add(id);
+    if (o.has(id)) o.delete(id);
+    else {
+      o.add(id);
+      revealNext = n.children?.[0] ?? null;
+    }
     bset({ open: o });
   };
-  const name = n.type === "text" && /^Text$|^Text \d+$/.test(n.name) ? plainText(n.text).slice(0, 40) || n.name : n.name;
+  // A variant shows its values ("Primary · Medium"): the property names are the set's, said once in the inspector.
+  const values = n.isComponent && n.parent && B.board.nodes[n.parent]?.isComponentSet ? Object.values(parseVariantName(n.name)) : [];
+  const name = values.length ? values.join(" · ") : n.type === "text" && /^Text$|^Text \d+$/.test(n.name) ? plainText(n.text).slice(0, 40) || n.name : n.name;
+  const isComp = Boolean(n.isComponentSet || n.isComponent || n.instanceOf);
   // Each level steps in by the chevron and its gap, so a layer's chevron sits under its parent's icon.
-  return html`<div class="bd-row ${on ? "on" : ""} ${hovered ? "hover" : ""} ${n.hidden ? "hidden" : ""} ${!n.parent ? "root" : ""} ${n.hidden || n.locked ? "kept" : ""}" data-lid=${id} style=${{ paddingLeft: 6 + depth * INDENT + "px" }}
+  return html`<div class="bd-row ${on ? "on" : ""} ${under ? "under" : ""} ${cap ? `cap-${cap}` : ""} ${hovered ? "hover" : ""} ${dropSettled ? "drop-settled" : ""} ${n.hidden ? "hidden" : ""} ${!n.parent ? "root" : ""} ${isComp ? "comp" : ""} ${n.hidden || n.locked ? "kept" : ""}" data-lid=${id} style=${{ "--d": depth }}
       onPointerEnter=${() => bset({ hover: id })} onPointerLeave=${() => B.hover === id && bset({ hover: null })}
       onDblClick=${(e) => (e.stopPropagation(), bset({ renaming: id }))}
       onContextMenu=${(e) => {
@@ -292,12 +852,12 @@ function LayerRow({ id, depth, n, on, open, hovered, renaming, masked }) {
         if (!B.sel.includes(id)) select(id);
         openLayerMenu(e.clientX, e.clientY);
       }}>
-    ${masked && html`<${MaskMark} kind=${masked} x=${2 + depth * INDENT} />`}
+    ${masked && html`<${MaskMark} kind=${masked} />`}
     ${n.children?.length ? html`<button class="tw ${open ? "open" : ""}" onPointerDown=${(e) => e.stopPropagation()} onClick=${toggle} aria-label=${open ? "Close" : "Open"}><${Icon} n="right" s=${11} w=${2} /></button>` : html`<span class="tw"></span>`}
     <span class="ico"><${Icon} n=${layerIcon(n)} s=${14} /></span>
     ${renaming
       ? html`<${NameInput} value=${n.name} onDone=${(v) => (bset({ renaming: null }), v && v !== n.name && commit([{ op: "set", id, name: v }], { label: "Rename" }))} />`
-      : html`<span class="nm">${name}</span>`}
+      : html`<span class="nm" title=${values.length ? n.name : undefined}>${name}</span>`}
     <span class="acts">
       <button class="icon-btn sm ${n.locked ? "keep" : ""}" title=${n.locked ? "Unlock (⇧⌘L)" : "Lock (⇧⌘L)"} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), commit([{ op: "set", id, locked: n.locked ? null : true }], { label: n.locked ? "Unlock" : "Lock" }))}><${Icon} n=${n.locked ? "lock" : "unlock"} s=${12} /></button>
       <button class="icon-btn sm ${n.hidden ? "keep" : ""}" title=${n.hidden ? "Show (⇧⌘H)" : "Hide (⇧⌘H)"} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), commit([{ op: "set", id, hidden: n.hidden ? null : true }], { label: n.hidden ? "Show" : "Hide" }))}><${Icon} n=${n.hidden ? "eyeOff" : "eye"} s=${12} /></button>
@@ -306,6 +866,8 @@ function LayerRow({ id, depth, n, on, open, hovered, renaming, masked }) {
 }
 
 /** Click a row to select it (⇧ for a range, ⌘ to add); drag it to move the layer. */
+let lastLayerOrder = [];
+
 function layerDown(e) {
   const row = e.target.closest?.(".bd-row");
   if (!row || e.button !== 0) return;
@@ -318,10 +880,11 @@ function layerDown(e) {
   const id = row.dataset.lid;
   if (e.metaKey || e.ctrlKey) select(id, { toggle: true });
   else if (e.shiftKey && B.sel.length) {
-    const ids = [...document.querySelectorAll(".bd-rows .bd-row")].map((r) => r.dataset.lid);
+    const ids = lastLayerOrder.length ? lastLayerOrder : [...document.querySelectorAll(".bd-rows .bd-row")].map((r) => r.dataset.lid);
     const a = ids.indexOf(B.sel[B.sel.length - 1]);
     const z = ids.indexOf(id);
-    select(ids.slice(Math.min(a, z), Math.max(a, z) + 1));
+    if (a >= 0 && z >= 0) select(ids.slice(Math.min(a, z), Math.max(a, z) + 1));
+    else select(id);
   } else if (!B.sel.includes(id)) select(id);
   const list = row.closest(".bd-rows");
   const x0 = e.clientX;
@@ -332,7 +895,10 @@ function layerDown(e) {
     if (!live && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
     live = true;
     const over = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.(".bd-row");
-    if (!over || over.dataset.lid === id || ancestors(B.board, over.dataset.lid).includes(id)) return bset({ drop: null });
+    if (!over || over.dataset.lid === id || ancestors(B.board, over.dataset.lid).includes(id)) {
+      target = null;
+      return bset({ drop: null });
+    }
     const r = over.getBoundingClientRect();
     const lr = list.getBoundingClientRect();
     const oid = over.dataset.lid;
@@ -342,7 +908,8 @@ function layerDown(e) {
     const inside = holds && f > 0.28 && f < 0.72;
     const before = !inside && f <= 0.5;
     target = inside ? { parent: oid, index: (on.children ?? []).length } : { ref: oid, after: !before };
-    bset({ drop: { layer: { y: (inside ? r.top + r.height / 2 : before ? r.top : r.bottom) - lr.top + list.scrollTop, x: (parseFloat(over.style.paddingLeft) || 6) + (inside ? 18 : 0), inside } } });
+    const x = over.offsetLeft + (parseFloat(getComputedStyle(over).paddingLeft) || 6) + (inside ? 18 : 0);
+    bset({ drop: { layer: { y: (inside ? r.top + r.height / 2 : before ? r.top : r.bottom) - lr.top + list.scrollTop, x, w: over.offsetLeft + over.offsetWidth - 2 - x, inside } } });
   };
   const up = () => {
     removeEventListener("pointermove", move);
@@ -366,6 +933,7 @@ function layerDown(e) {
     const wrong = ids.find((x) => !canHold(parent ? node(parent) : null, node(x)));
     if (wrong) return toast({ kind: "info", title: node(wrong).type === "vector" ? "Parts of a vector stay in a vector" : "That goes in a frame", text: node(wrong).type === "vector" ? "Move them within their vector, or into a group in it." : "Only a vector's parts go inside a vector layer.", timeout: 3200 });
     const pageId = parent ? undefined : currentPage().id;
+    const changedParent = Boolean(parent && ids.some((x) => (node(x)?.parent ?? null) !== parent));
     for (const [k, x] of ids.entries()) {
       ops.push({ op: "move", id: x, parent, page: pageId, index: index + k });
       // Leaving a frame for the page: it keeps its place on the board.
@@ -374,7 +942,7 @@ function layerDown(e) {
         if (wb) ops.push({ op: "set", id: x, style: { position: null, left: `${Math.round(wb.x)}px`, top: `${Math.round(wb.y)}px` } });
       } else if (parent && !node(x).parent) ops.push({ op: "set", id: x, style: { left: null, top: null } });
     }
-    commit(ops, { label: "Move" });
+    if (commit(ops, { label: "Move" }) !== false && changedParent) flashDrop(parent);
   };
   addEventListener("pointermove", move);
   addEventListener("pointerup", up);
@@ -392,7 +960,7 @@ const outermost = () => {
 
 export function startTextEdit(id) {
   if (node(id)?.type !== "text" || node(id)?.locked) return;
-  bset({ editing: id, sel: [id], tool: "move" });
+  bset({ editing: id, sel: [id] });
 }
 
 export function deleteSelection() {
@@ -408,9 +976,21 @@ export function duplicateSelection() {
   if (!ids.length) return;
   const ops = [];
   const made = [];
-  for (const id of ids) {
+  const addedByParent = new Map();
+  let simBoard = B.board;
+  // Process siblings in index order so each inserted copy shifts later indices predictably.
+  const ordered = ids.slice().sort((a, b) => siblingsOf(B.board, a).indexOf(a) - siblingsOf(B.board, b).indexOf(b));
+  for (const id of ordered) {
     const n = node(id);
-    // A component's duplicate is a copy of it, which follows it.
+    // Duplicating a variant inside a component set creates a fresh variant right beside it (as Figma does).
+    if (n.isComponent && n.parent && node(n.parent)?.isComponentSet) {
+      const added = addVariantOps(simBoard, id);
+      ops.push(...added.ops);
+      simBoard = applyOps(simBoard, added.ops).board;
+      made.push(added.variantId);
+      continue;
+    }
+    // A component's (or component set's) duplicate is a copy of it, which follows it.
     const clone = copyTree(B.board, id, n.parent);
     const c = clone.nodes[clone.id];
     // A copy of a layer pinned to a grid cell takes the next free one, not the same.
@@ -423,13 +1003,16 @@ export function duplicateSelection() {
       c.style.left = `${Math.round((pxValue(n.style.left) ?? 0) + 16)}px`;
       c.style.top = `${Math.round((pxValue(n.style.top) ?? 0) + 16)}px`;
     }
-    if (!n.isComponent) c.name = n.name;
+    if (!n.isComponent && !n.isComponentSet) c.name = n.name;
     const sibs = siblingsOf(B.board, id);
-    ops.push({ op: "add", nodes: clone.nodes, ids: [clone.id], parent: n.parent, page: n.parent ? undefined : currentPage().id, index: sibs.indexOf(id) + 1 + made.filter((m) => node(m)?.parent === n.parent).length });
+    const parentKey = n.parent ?? "__page__";
+    const prior = addedByParent.get(parentKey) ?? 0;
+    ops.push({ op: "add", nodes: clone.nodes, ids: [clone.id], parent: n.parent, page: n.parent ? undefined : currentPage().id, index: sibs.indexOf(id) + 1 + prior });
+    addedByParent.set(parentKey, prior + 1);
     made.push(clone.id);
   }
   commit(ops, { label: "Duplicate" });
-  select(made);
+  select(made, { record: false });
 }
 
 /** Put the selected layers (side by side in one frame) into a new frame: a flex one unless `free`. */
@@ -457,16 +1040,20 @@ export function wrapSelection({ free = false } = {}) {
   const flowing = parent && inFlow(B.board, ordered[0]);
   const style = free ? { position: "relative", width: `${Math.round(maxX - minX)}px`, height: `${Math.round(maxY - minY)}px` } : { display: "flex", flexDirection: row ? "row" : "column", ...(gap ? { gap: `${gap}px` } : {}) };
   if (!flowing) {
-    // Where it goes on its parent (or the page): where the layers were.
+    // Where it goes on its parent (or the page): where the layers were (inside any parent border).
     const pb = parent ? worldBox(parent) : { x: 0, y: 0 };
-    Object.assign(style, parent ? { position: "absolute" } : {}, { left: `${Math.round(minX - pb.x)}px`, top: `${Math.round(minY - pb.y)}px` });
+    const pel = parent ? elOf(parent) : null;
+    const pcs = pel ? getComputedStyle(pel) : null;
+    const bl = pcs ? parseFloat(pcs.borderLeftWidth) || 0 : 0;
+    const bt = pcs ? parseFloat(pcs.borderTopWidth) || 0 : 0;
+    Object.assign(style, parent ? { position: "absolute" } : {}, { left: `${Math.round(minX - pb.x - bl)}px`, top: `${Math.round(minY - pb.y - bt)}px` });
   }
   const ops = [{ op: "add", nodes: { [id]: { id, type: "frame", name: free ? "Group" : "Frame", parent, style, children: [] } }, ids: [id], parent, page: parent ? undefined : currentPage().id, index: sibs.indexOf(ordered[0]) }];
   ordered.forEach((x, k) => {
     ops.push({ op: "move", id: x, parent: id, index: k });
     const b = all[k] ?? { x: minX, y: minY };
-    if (free) ops.push({ op: "set", id: x, style: { position: "absolute", left: `${Math.round(b.x - minX)}px`, top: `${Math.round(b.y - minY)}px` } });
-    else ops.push({ op: "set", id: x, style: { position: null, left: null, top: null } });
+    if (free) ops.push({ op: "set", id: x, style: { position: "absolute", left: `${Math.round(b.x - minX)}px`, top: `${Math.round(b.y - minY)}px`, right: null, bottom: null } });
+    else ops.push({ op: "set", id: x, style: { position: null, left: null, top: null, right: null, bottom: null, gridColumn: null, gridRow: null, gridArea: null } });
   });
   commit(ops, { label: "Wrap in frame" });
   select(id);
@@ -522,10 +1109,28 @@ export function ungroupSelection() {
     let at = sibs.indexOf(id);
     const flowing = n.parent && (isFlex(node(n.parent)) || isGrid(node(n.parent)));
     const pb = n.parent ? worldBox(n.parent) : { x: 0, y: 0 };
+    const pel = n.parent ? elOf(n.parent) : null;
+    const pcs = pel ? getComputedStyle(pel) : null;
+    const bl = pcs ? parseFloat(pcs.borderLeftWidth) || 0 : 0;
+    const bt = pcs ? parseFloat(pcs.borderTopWidth) || 0 : 0;
+    const wasFlow = isFlex(n) || isGrid(n);
     for (const c of n.children) {
       const cb = worldBox(c);
       ops.push({ op: "move", id: c, parent: n.parent, page: n.parent ? undefined : currentPage().id, index: at++ });
-      if (!flowing && cb) ops.push({ op: "set", id: c, style: { ...(n.parent ? { position: "absolute" } : { position: null }), left: `${Math.round(cb.x - pb.x)}px`, top: `${Math.round(cb.y - pb.y)}px` } });
+      if (!flowing && cb) {
+        ops.push({
+          op: "set",
+          id: c,
+          style: {
+            ...(n.parent ? { position: "absolute" } : { position: null }),
+            left: `${Math.round(cb.x - pb.x - bl)}px`,
+            top: `${Math.round(cb.y - pb.y - bt)}px`,
+            right: null,
+            bottom: null,
+            ...(wasFlow ? { flexGrow: null, flexBasis: null, flex: null, alignSelf: null, gridColumn: null, gridRow: null, gridArea: null } : {}),
+          },
+        });
+      }
       freed.push(c);
     }
     ops.push({ op: "delete", ids: [id] });
@@ -553,61 +1158,175 @@ export function flattenVector(id) {
   }
 }
 
-/** Lay a frame's layers out by hand (each where it is now) or with flex. */
-export function setFlex(id, on) {
+/** Ops to lay one frame out by hand (`on = false`) or with flex (`on = true`), or null when a hidden frame can't be measured. */
+export function flexOps(id, on) {
   const n = node(id);
-  if (!n || n.type !== "frame") return;
+  if (!n || n.type !== "frame") return [];
   if (on) {
-    const ops = [{ op: "set", id, style: { display: "flex", flexDirection: n.style.flexDirection ?? "column" } }];
-    for (const c of n.children ?? []) ops.push({ op: "set", id: c, style: { position: null, left: null, top: null, right: null, bottom: null } });
-    return commit(ops, { label: "Add flex" });
+    const fb = worldBox(id);
+    const el = elOf(id);
+    const kids = (n.children ?? []).filter((c) => node(c));
+    const drawn = fb && el ? kids.filter((c) => !node(c).hidden).map((c) => ({ id: c, b: worldBox(c) })).filter((o) => o.b) : [];
+    const style = { display: "flex", flexDirection: n.style.flexDirection ?? "column" };
+    const ops = [];
+    if (drawn.length && fb && el) {
+      const minX = Math.min(...drawn.map((o) => o.b.x));
+      const minY = Math.min(...drawn.map((o) => o.b.y));
+      const maxX = Math.max(...drawn.map((o) => o.b.x + o.b.width));
+      const maxY = Math.max(...drawn.map((o) => o.b.y + o.b.height));
+      const maxW = Math.max(...drawn.map((o) => o.b.width));
+      const maxH = Math.max(...drawn.map((o) => o.b.height));
+      const row = drawn.length > 1 ? maxX - minX - maxW > maxY - minY - maxH : !(n.style.flexDirection ?? "column").startsWith("column");
+      style.flexDirection = row ? "row" : "column";
+      const ordered = drawn.slice().sort((a, b) => (row ? a.b.x - b.b.x || a.b.y - b.b.y : a.b.y - b.b.y || a.b.x - b.b.x));
+      const gaps = ordered
+        .slice(1)
+        .map((o, i) => (row ? o.b.x - (ordered[i].b.x + ordered[i].b.width) : o.b.y - (ordered[i].b.y + ordered[i].b.height)))
+        .filter((g) => g >= 0);
+      const gap = gaps.length ? Math.round(gaps.reduce((a, g) => a + g, 0) / gaps.length) : 0;
+      if (gap > 0 && !n.style.gap) style.gap = `${gap}px`;
+      // Infer padding when children sit inside the frame's inner border box and frame has no padding yet.
+      const cs = getComputedStyle(el);
+      const px = (v) => parseFloat(v) || 0;
+      const inL = fb.x + px(cs.borderLeftWidth);
+      const inT = fb.y + px(cs.borderTopWidth);
+      const inR = fb.x + fb.width - px(cs.borderRightWidth);
+      const inB = fb.y + fb.height - px(cs.borderBottomWidth);
+      const hasPad = n.style.padding || n.style.paddingTop || n.style.paddingRight || n.style.paddingBottom || n.style.paddingLeft;
+      if (!hasPad) {
+        const pt = Math.round(minY - inT);
+        const pr = Math.round(inR - maxX);
+        const pb = Math.round(inB - maxY);
+        const pl = Math.round(minX - inL);
+        if (pt >= 0 && pr >= 0 && pb >= 0 && pl >= 0 && (pt > 0 || pr > 0 || pb > 0 || pl > 0)) {
+          if (pt === pr && pr === pb && pb === pl) style.padding = `${pt}px`;
+          else if (pt === pb && pl === pr) style.padding = `${pt}px ${pl}px`;
+          else Object.assign(style, { paddingTop: `${pt}px`, paddingRight: `${pr}px`, paddingBottom: `${pb}px`, paddingLeft: `${pl}px` });
+        }
+      }
+      // Infer cross-axis alignment if 2+ children share centres or trailing edges.
+      if (ordered.length > 1 && !n.style.alignItems) {
+        const starts = ordered.map((o) => (row ? o.b.y : o.b.x));
+        const mids = ordered.map((o) => (row ? o.b.y + o.b.height / 2 : o.b.x + o.b.width / 2));
+        const ends = ordered.map((o) => (row ? o.b.y + o.b.height : o.b.x + o.b.width));
+        const spread = (arr) => Math.max(...arr) - Math.min(...arr);
+        if (spread(starts) <= 4) style.alignItems = "flex-start";
+        else if (spread(mids) <= 4) style.alignItems = "center";
+        else if (spread(ends) <= 4) style.alignItems = "flex-end";
+      }
+      // Reorder children in reading order along the inferred flex axis.
+      const orderIds = [...ordered.map((o) => o.id), ...kids.filter((c) => !ordered.some((o) => o.id === c))];
+      const curOrder = kids.slice();
+      orderIds.forEach((cid, k) => {
+        if (curOrder[k] === cid) return;
+        curOrder.splice(curOrder.indexOf(cid), 1);
+        curOrder.splice(k, 0, cid);
+        ops.push({ op: "move", id: cid, parent: id, index: k });
+      });
+    }
+    ops.unshift({ op: "set", id, style });
+    for (const c of kids) ops.push({ op: "set", id: c, style: { position: null, inset: null, left: null, top: null, right: null, bottom: null } });
+    return ops;
   }
   const fb = worldBox(id);
   const el = elOf(id);
   // A hidden frame isn't drawn, so there's nowhere to measure its layers from.
-  if (!fb || !el) return toast({ kind: "info", title: "Show the frame first", text: "Its layers are placed where they're drawn, and a hidden frame isn't drawn." });
+  if (!fb || !el) {
+    toast({ kind: "info", title: "Show the frame first", text: "Its layers are placed where they're drawn, and a hidden frame isn't drawn." });
+    return null;
+  }
   const cs = getComputedStyle(el);
   const ops = [{ op: "set", id, style: { display: null, flexDirection: null, flexWrap: null, gap: null, rowGap: null, columnGap: null, justifyContent: null, alignItems: null, position: n.style.position ?? (n.parent ? "relative" : null), width: `${Math.round(fb.width)}px`, height: `${Math.round(fb.height)}px` } }];
   for (const c of n.children ?? []) {
     const cb = worldBox(c);
     if (!cb) continue;
-    ops.push({ op: "set", id: c, style: { position: "absolute", left: `${Math.round(cb.x - fb.x - (parseFloat(cs.borderLeftWidth) || 0))}px`, top: `${Math.round(cb.y - fb.y - (parseFloat(cs.borderTopWidth) || 0))}px`, width: `${Math.round(cb.width)}px`, height: node(c).type === "text" ? node(c).style.height ?? null : `${Math.round(cb.height)}px`, flexGrow: null, flexBasis: null, alignSelf: null } });
+    ops.push({ op: "set", id: c, style: { position: "absolute", inset: null, left: `${Math.round(cb.x - fb.x - (parseFloat(cs.borderLeftWidth) || 0))}px`, top: `${Math.round(cb.y - fb.y - (parseFloat(cs.borderTopWidth) || 0))}px`, right: null, bottom: null, width: `${Math.round(cb.width)}px`, height: node(c).type === "text" ? node(c).style.height ?? null : `${Math.round(cb.height)}px`, flexGrow: null, flexBasis: null, alignSelf: null } });
   }
-  commit(ops, { label: "Remove flex" });
+  return ops;
+}
+
+/** Lay a frame's layers out by hand (each where it is now) or with flex (inferring direction, order, gap, padding & alignment, as Figma's ⇧A does). */
+export function setFlex(id, on) {
+  const ops = flexOps(id, on);
+  if (ops?.length) commit(ops, { label: on ? "Add flex" : "Remove flex" });
 }
 
 /**
  * Line layers up: several by the box they make together, one by its frame. Only layers placed by
  * hand move; a frame's flex layout places the rest.
  */
+/**
+ * Contextual alignment:
+ * - One layer -> align inside its parent frame.
+ * - Multiple layers across different parent frames (e.g. a title selected inside each of 3 cards) ->
+ *   align each layer within its own parent frame (or each multi-child cluster within its parent)
+ *   instead of dragging every layer across the canvas onto one global edge.
+ * - Multiple siblings in the same parent (or top-level artboards) -> align to their shared bounding box.
+ */
 export function alignSelection(edge) {
   const ids = outermost().filter((id) => !inFlow(B.board, id) && !node(id).locked);
   if (!ids.length) return;
   const boxes = Object.fromEntries(ids.map((id) => [id, worldBox(id)]).filter(([, b]) => b));
-  let ref;
-  if (ids.length === 1) {
-    const p = node(ids[0]).parent;
-    if (!p) return;
+  const validIds = Object.keys(boxes);
+  if (!validIds.length) return;
+
+  const innerBoxOf = (p) => {
     const pb = worldBox(p);
-    const cs = getComputedStyle(elOf(p));
+    if (!pb) return null;
+    const el = elOf(p);
+    if (!el) return pb;
+    const cs = getComputedStyle(el);
     const bl = parseFloat(cs.borderLeftWidth) || 0;
     const bt = parseFloat(cs.borderTopWidth) || 0;
-    ref = { x: pb.x + bl, y: pb.y + bt, width: pb.width - bl - (parseFloat(cs.borderRightWidth) || 0), height: pb.height - bt - (parseFloat(cs.borderBottomWidth) || 0) };
-  } else {
-    const all = Object.values(boxes);
+    return {
+      x: pb.x + bl,
+      y: pb.y + bt,
+      width: pb.width - bl - (parseFloat(cs.borderRightWidth) || 0),
+      height: pb.height - bt - (parseFloat(cs.borderBottomWidth) || 0),
+    };
+  };
+
+  const alignGroup = (groupIds, ref, ops) => {
+    if (!ref) return;
+    for (const id of groupIds) {
+      const b = boxes[id];
+      const dx = edge === "left" ? ref.x - b.x : edge === "right" ? ref.x + ref.width - b.x - b.width : edge === "hcenter" ? ref.x + ref.width / 2 - b.x - b.width / 2 : 0;
+      const dy = edge === "top" ? ref.y - b.y : edge === "bottom" ? ref.y + ref.height - b.y - b.height : edge === "vcenter" ? ref.y + ref.height / 2 - b.y - b.height / 2 : 0;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+      ops.push(...shiftSteps([id], dx, dy));
+    }
+  };
+
+  const unionBox = (groupIds) => {
+    const all = groupIds.map((id) => boxes[id]);
     const x = Math.min(...all.map((b) => b.x));
     const y = Math.min(...all.map((b) => b.y));
-    ref = { x, y, width: Math.max(...all.map((b) => b.x + b.width)) - x, height: Math.max(...all.map((b) => b.y + b.height)) - y };
+    return { x, y, width: Math.max(...all.map((b) => b.x + b.width)) - x, height: Math.max(...all.map((b) => b.y + b.height)) - y };
+  };
+
+  const byParent = new Map();
+  for (const id of validIds) {
+    const p = node(id)?.parent ?? null;
+    if (!byParent.has(p)) byParent.set(p, []);
+    byParent.get(p).push(id);
   }
+
   const ops = [];
-  for (const id of Object.keys(boxes)) {
-    const b = boxes[id];
-    const dx = edge === "left" ? ref.x - b.x : edge === "right" ? ref.x + ref.width - b.x - b.width : edge === "hcenter" ? ref.x + ref.width / 2 - b.x - b.width / 2 : 0;
-    const dy = edge === "top" ? ref.y - b.y : edge === "bottom" ? ref.y + ref.height - b.y - b.height : edge === "vcenter" ? ref.y + ref.height / 2 - b.y - b.height / 2 : 0;
-    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
-    ops.push(...shiftSteps([id], dx, dy));
+  if (validIds.length === 1) {
+    const p = node(validIds[0]).parent;
+    if (!p) return;
+    alignGroup(validIds, innerBoxOf(p), ops);
+  } else if (byParent.size > 1 && ![...byParent.keys()].includes(null)) {
+    // Multi-parent selection (e.g. one title selected inside each of several cards):
+    // align each parent's selection independently against its parent frame (or sibling group).
+    for (const [p, groupIds] of byParent) {
+      const ref = groupIds.length === 1 ? innerBoxOf(p) : unionBox(groupIds);
+      alignGroup(groupIds, ref, ops);
+    }
+  } else {
+    alignGroup(validIds, unionBox(validIds), ops);
   }
-  commit(ops, { label: "Align" });
+  if (ops.length) commit(ops, { label: "Align" });
 }
 
 /** Even gaps between three or more layers, across or down. */
@@ -631,6 +1350,92 @@ export function distributeSelection(axis) {
   commit(ops, { label: "Distribute" });
 }
 
+/** Parse rotation (deg) and horizontal/vertical flips from a layer's CSS transform. */
+export function transformOf(n) {
+  const t = n?.style?.transform ?? "";
+  const rot = /rotate\((-?[\d.]+)deg\)/.exec(t);
+  const deg = rot ? Number(rot[1]) : 0;
+  const sc = /scale\((-?[\d.]+)(?:\s*,\s*(-?[\d.]+))?\)/.exec(t);
+  const sx = /scaleX\((-?[\d.]+)\)/.exec(t);
+  const sy = /scaleY\((-?[\d.]+)\)/.exec(t);
+  const flipX = sx ? Number(sx[1]) < 0 : sc ? Number(sc[1]) < 0 : false;
+  const flipY = sy ? Number(sy[1]) < 0 : sc ? Number(sc[2] ?? sc[1]) < 0 : false;
+  return { deg, flipX, flipY };
+}
+
+/** Serialize rotation and flips back to CSS transform (null when identity). */
+export function formatTransform({ deg = 0, flipX = false, flipY = false }) {
+  const parts = [];
+  const d = Math.round(deg * 10) / 10;
+  if (d) parts.push(`rotate(${d}deg)`);
+  if (flipX) parts.push("scaleX(-1)");
+  if (flipY) parts.push("scaleY(-1)");
+  return parts.length ? parts.join(" ") : null;
+}
+
+/** Update rotation or horizontal/vertical flip inside a CSS transform while preserving other transform functions. */
+function patchTransformStr(raw, { addDeg = 0, toggleFlipX = false, toggleFlipY = false }) {
+  let t = (raw ?? "").trim();
+  if (t === "none") t = "";
+  if (addDeg) {
+    const rotRe = /\brotate\(\s*(-?[\d.]+)deg\s*\)/;
+    const m = rotRe.exec(t);
+    const prev = m ? Number(m[1]) || 0 : 0;
+    const next = Math.round((((prev + addDeg) % 360) + 360) % 360 * 10) / 10;
+    if (m) t = t.replace(rotRe, next ? `rotate(${next}deg)` : "");
+    else if (next) t = `rotate(${next}deg)${t ? ` ${t}` : ""}`;
+  }
+  const toggleAxis = (axis) => {
+    const fn = axis === "x" ? "scaleX" : "scaleY";
+    const axisRe = new RegExp(`\\b${fn}\\(\\s*(-?[\\d.]+)\\s*\\)`);
+    const am = axisRe.exec(t);
+    if (am) {
+      const v = -(Number(am[1]) || 1);
+      t = t.replace(axisRe, Math.abs(v - 1) < 1e-4 ? "" : `${fn}(${v})`);
+      return;
+    }
+    const scRe = /\bscale\(\s*(-?[\d.]+)(?:\s*,\s*(-?[\d.]+))?\s*\)/;
+    const sm = scRe.exec(t);
+    if (sm) {
+      let sx = Number(sm[1]) || 1;
+      let sy = sm[2] !== undefined ? Number(sm[2]) || 1 : sx;
+      if (axis === "x") sx = -sx;
+      else sy = -sy;
+      t = t.replace(scRe, Math.abs(sx - 1) < 1e-4 && Math.abs(sy - 1) < 1e-4 ? "" : sx === sy ? `scale(${sx})` : `scale(${sx}, ${sy})`);
+      return;
+    }
+    t = `${t ? `${t} ` : ""}${fn}(-1)`;
+  };
+  if (toggleFlipX) toggleAxis("x");
+  if (toggleFlipY) toggleAxis("y");
+  const clean = t.replace(/\s+/g, " ").trim();
+  return clean || null;
+}
+
+/** Rotate the selected layer(s) 90° clockwise, preserving any flips and other CSS transforms. */
+export function rotateBy90(list = sel()) {
+  const ids = list.filter((id) => node(id) && !node(id).locked && node(id).type !== "vector");
+  if (!ids.length) return;
+  commit(
+    ids.map((id) => ({ op: "set", id, style: { transform: patchTransformStr(node(id)?.style?.transform, { addDeg: 90 }) } })),
+    { label: "Rotate 90°" },
+  );
+}
+
+/** Mirror the selected layer(s) horizontally ("x") or vertically ("y"), preserving rotation and other CSS transforms. */
+export function flipSelection(axis, list = sel()) {
+  const ids = list.filter((id) => node(id) && !node(id).locked && node(id).type !== "vector");
+  if (!ids.length) return;
+  commit(
+    ids.map((id) => ({
+      op: "set",
+      id,
+      style: { transform: patchTransformStr(node(id)?.style?.transform, axis === "x" ? { toggleFlipX: true } : { toggleFlipY: true }) },
+    })),
+    { label: axis === "x" ? "Flip horizontal" : "Flip vertical" },
+  );
+}
+
 /** Whether the selection can be lined up (layers placed by hand, not by a flex layout). */
 export const canAlign = () => {
   const ids = outermost().filter((id) => !inFlow(B.board, id));
@@ -638,17 +1443,67 @@ export const canAlign = () => {
 };
 
 function restack(where) {
-  const ids = outermost();
+  const ids = outermost().filter((id) => !node(id)?.locked);
   if (!ids.length) return;
-  const ops = [];
+  const byParent = new Map();
   for (const id of ids) {
-    const n = node(id);
-    const sibs = siblingsOf(B.board, id);
-    const i = sibs.indexOf(id);
-    const to = where === "front" ? sibs.length - 1 : where === "back" ? 0 : where === "forward" ? Math.min(sibs.length - 1, i + 1) : Math.max(0, i - 1);
-    if (to !== i) ops.push({ op: "move", id, parent: n.parent, page: n.parent ? undefined : currentPage().id, index: to });
+    const p = node(id).parent ?? null;
+    if (!byParent.has(p)) byParent.set(p, []);
+    byParent.get(p).push(id);
   }
-  commit(ops, { label: "Reorder" });
+  const ops = [];
+  for (const [parent, group] of byParent) {
+    const sibs = siblingsOf(B.board, group[0]).slice();
+    const page = parent ? undefined : currentPage().id;
+    const sorted = group.slice().sort((a, b) => sibs.indexOf(a) - sibs.indexOf(b));
+    if (where === "front") {
+      // Ascending order moved to the top preserves relative z-order among selected layers.
+      for (const id of sorted) {
+        const i = sibs.indexOf(id);
+        const to = sibs.length - 1;
+        if (i !== to) {
+          sibs.splice(i, 1);
+          sibs.splice(to, 0, id);
+          ops.push({ op: "move", id, parent, page, index: to });
+        }
+      }
+    } else if (where === "back") {
+      // Descending order moved to index 0 preserves relative z-order among selected layers.
+      for (const id of sorted.slice().reverse()) {
+        const i = sibs.indexOf(id);
+        if (i !== 0) {
+          sibs.splice(i, 1);
+          sibs.splice(0, 0, id);
+          ops.push({ op: "move", id, parent, page, index: 0 });
+        }
+      }
+    } else if (where === "forward") {
+      let ceiling = sibs.length - 1;
+      for (const id of sorted.slice().reverse()) {
+        const i = sibs.indexOf(id);
+        const to = Math.min(ceiling, i + 1);
+        if (to !== i) {
+          sibs.splice(i, 1);
+          sibs.splice(to, 0, id);
+          ops.push({ op: "move", id, parent, page, index: to });
+        }
+        ceiling = to - 1;
+      }
+    } else {
+      let floor = 0;
+      for (const id of sorted) {
+        const i = sibs.indexOf(id);
+        const to = Math.max(floor, i - 1);
+        if (to !== i) {
+          sibs.splice(i, 1);
+          sibs.splice(to, 0, id);
+          ops.push({ op: "move", id, parent, page, index: to });
+        }
+        floor = to + 1;
+      }
+    }
+  }
+  if (ops.length) commit(ops, { label: "Reorder" });
 }
 
 const toggleAll = (key) => {
@@ -659,8 +1514,35 @@ const toggleAll = (key) => {
 };
 
 function nudge(dx, dy) {
-  const ids = sel().filter((id) => !inFlow(B.board, id) && !node(id).locked);
+  const s = sel().filter((id) => !node(id).locked);
+  if (!s.length) return;
+  // In a flex layout, arrow keys along the layout's axis reorder the layer (as in Figma's Auto Layout).
+  if (s.length === 1 && inFlow(B.board, s[0])) {
+    const id = s[0];
+    const p = node(id)?.parent;
+    const pn = p ? node(p) : null;
+    if (pn && isFlex(pn)) {
+      const dir = pn.style.flexDirection ?? "row";
+      const col = dir.startsWith("column");
+      const rev = dir.endsWith("-reverse");
+      const delta = col ? Math.sign(dy) : Math.sign(dx);
+      if (delta !== 0) {
+        const step = rev ? -delta : delta;
+        const all = pn.children ?? [];
+        const flow = all.filter((c) => !node(c)?.hidden && inFlow(B.board, c));
+        const fi = flow.indexOf(id);
+        const ni = fi + step;
+        if (fi >= 0 && ni >= 0 && ni < flow.length) {
+          const targetIndex = all.indexOf(flow[ni]);
+          commit([{ op: "move", id, parent: p, index: targetIndex }], { label: "Reorder" });
+        }
+        return;
+      }
+    }
+  }
+  const ids = s.filter((id) => !inFlow(B.board, id));
   if (!ids.length) return;
+  pulseNudge();
   commit(shiftSteps(ids, dx, dy), { key: `nudge:${ids.join()}`, label: "Move" });
 }
 
@@ -671,26 +1553,37 @@ function selectAll() {
 }
 
 function selectParent() {
-  if (B.editing) return bset({ editing: null });
+  if (B.editing) {
+    const el = elOf(B.editing);
+    if (el) finishText(B.editing, el);
+    else bset({ editing: null });
+    return;
+  }
   if (B.tool !== "move") return bset({ tool: "move" });
   const s = sel();
   if (!s.length) return;
-  const p = node(s[0]).parent;
-  select(p ? [p] : []);
+  const parents = [...new Set(s.map((id) => node(id)?.parent).filter((p) => p && node(p)))];
+  select(parents);
 }
 
 function selectChildren() {
   const s = sel();
-  if (s.length !== 1) return;
-  const n = node(s[0]);
-  if (n.type === "text") return startTextEdit(n.id);
-  if (n.children?.length) select(n.children.filter((c) => !node(c).hidden));
+  if (!s.length) return;
+  if (s.length === 1 && node(s[0])?.type === "text") return startTextEdit(s[0]);
+  const kids = [];
+  for (const id of s) {
+    const n = node(id);
+    if (!n?.children?.length) continue;
+    for (const c of n.children) if (node(c) && !node(c).hidden && !node(c).locked) kids.push(c);
+  }
+  if (kids.length) select(kids);
 }
 
 function selectNextSibling(back) {
   const s = sel();
   if (s.length !== 1) return;
-  const sibs = siblingsOf(B.board, s[0]);
+  const sibs = siblingsOf(B.board, s[0]).filter((id) => id === s[0] || (node(id) && !node(id).hidden));
+  if (sibs.length < 2) return;
   const i = sibs.indexOf(s[0]);
   select(sibs[(i + (back ? -1 : 1) + sibs.length) % sibs.length]);
 }
@@ -706,13 +1599,15 @@ function copySelection() {
   const nodes = {};
   for (const id of ids) for (const x of subtree(B.board, id)) nodes[x] = structuredClone(node(x));
   const token = newId(8);
-  clip = { token, ids, nodes, boxes: Object.fromEntries(ids.map((id) => [id, worldBox(id)])) };
+  const parents = [...new Set(ids.map((id) => node(id)?.parent ?? null))];
+  const sourceParent = parents.length === 1 ? parents[0] : undefined;
+  clip = { token, ids, nodes, sourceParent, boxes: Object.fromEntries(ids.map((id) => [id, worldBox(id)])) };
   return { token, html: ids.map((id) => nodeHtml(B.board, id)).join("\n") };
 }
 
 /** The frame Preview opens: the selected frame (or the frame round a selected text or picture), else the page's first artboard. */
 function previewTarget() {
-  const leaf = (n) => ["text", "image", "video", "svg", "vector", "shader"].includes(n.type);
+  const leaf = (n) => ["text", "image", "video", "svg", "vector"].includes(n.type);
   let id = B.sel[0];
   while (id && node(id) && leaf(node(id))) id = node(id).parent;
   if (id && node(id)) return id;
@@ -764,7 +1659,7 @@ function onCut(e) {
  */
 function pasteTarget(kind = "frame") {
   const s = sel();
-  const fits = (x) => canHold(x, { type: kind });
+  const fits = (x) => (!x || (!x.hidden && !x.locked && !x.isComponentSet && !instanceRootOf(B.board, x.id))) && canHold(x, { type: kind });
   if (s.length === 1) {
     const n = node(s[0]);
     if (fits(n) && !(clip?.ids ?? []).includes(n.id)) return { into: n.id };
@@ -781,6 +1676,8 @@ function onPaste(e) {
   const htmlText = e.clipboardData?.getData("text/html") ?? "";
   const plain = e.clipboardData?.getData("text/plain") ?? "";
   e.preventDefault();
+  // Frames copied in Figma: onto this board, as layers.
+  if (/\(figma\)/.test(htmlText)) return import("./imports.js").then((m) => m.pasteFigma(htmlText, { board: B.id }));
   if (files.length && !htmlText) return addImages(files, pasteTarget());
   const mark = /<!--board:([a-z0-9]+)-->/.exec(htmlText);
   if (mark && clip?.token === mark[1]) return pasteLayers(clip);
@@ -810,9 +1707,9 @@ function pasteLayers(from) {
   const made = [];
   const nodes = {};
   for (const id of from.ids) {
-    // A component pasted on its own board is a copy of it; links to another board's components are let go.
+    // A component (or component set) pasted on its own board is a copy of it; links to another board's components are let go.
     const live = B.board.nodes[id];
-    const c = live?.isComponent ? copyTree(B.board, id, null) : cloneTree(fake, id, null);
+    const c = live?.isComponent || live?.isComponentSet ? copyTree(B.board, id, null) : cloneTree(fake, id, null);
     for (const n of Object.values(c.nodes)) {
       if ((n.master && !B.board.nodes[n.master]) || (n.instanceOf && !B.board.nodes[n.instanceOf]?.isComponent)) {
         delete n.master;
@@ -820,6 +1717,9 @@ function pasteLayers(from) {
         delete n.overrides;
       }
       if (n.isComponent) delete n.isComponent;
+      if (n.isComponentSet) delete n.isComponentSet;
+      if (n.variantProps) delete n.variantProps;
+      if (n.variantOrder) delete n.variantOrder;
     }
     // A layer copied out of a component's copy pastes as an ordinary layer: it no longer follows the
     // component (a whole copy inside it still does).
@@ -838,55 +1738,124 @@ function pasteLayers(from) {
     made.push(c.id);
   }
   if (!t.into) {
-    // On the page: beside where they were copied from, else in the middle of the view.
+    // Smart Page Paste: paste beside the source when it's visible in the current viewport,
+    // otherwise center cleanly right where the user is looking (zoomed in or panned away).
     const c = canvasEl.current.getBoundingClientRect();
-    const mid = toWorld(c.left + c.width / 2, c.top + c.height / 2);
+    const z = Math.max(0.05, B.view.z);
+    const tl = toWorld(c.left, c.top);
+    const vp = { x: tl.x, y: tl.y, width: c.width / z, height: c.height / z };
+    const mid = { x: vp.x + vp.width / 2, y: vp.y + vp.height / 2 };
+    const srcBoxes = from.ids.map((oid) => from.boxes?.[oid]).filter(Boolean);
+    let useViewportCenter = !srcBoxes.length;
+    let srcUnion = null;
+    if (srcBoxes.length) {
+      const ux = Math.min(...srcBoxes.map((b) => b.x));
+      const uy = Math.min(...srcBoxes.map((b) => b.y));
+      const uw = Math.max(...srcBoxes.map((b) => b.x + b.width)) - ux;
+      const uh = Math.max(...srcBoxes.map((b) => b.y + b.height)) - uy;
+      srcUnion = { x: ux, y: uy, width: Math.max(1, uw), height: Math.max(1, uh) };
+      const px = ux + 40;
+      const py = uy + 40;
+      const ox = Math.max(0, Math.min(px + uw, vp.x + vp.width) - Math.max(px, vp.x));
+      const oy = Math.max(0, Math.min(py + uh, vp.y + vp.height) - Math.max(py, vp.y));
+      const visRatio = (ox * oy) / (srcUnion.width * srcUnion.height);
+      // If the offset copy would land mostly off-screen, place it in the center of the user's view.
+      if (visRatio < 0.25) useViewportCenter = true;
+    }
     made.forEach((id, k) => {
-      const b = from.boxes[from.ids[k]];
+      const b = from.boxes?.[from.ids[k]];
       const s = nodes[id].style;
       delete s.position;
-      s.left = `${Math.round(b ? b.x + 40 : mid.x - 160 + k * 40)}px`;
-      s.top = `${Math.round(b ? b.y + 40 : mid.y - 120 + k * 40)}px`;
+      if (!useViewportCenter && b) {
+        s.left = `${Math.round(b.x + 40)}px`;
+        s.top = `${Math.round(b.y + 40)}px`;
+      } else if (srcUnion && b) {
+        s.left = `${Math.round(mid.x - srcUnion.width / 2 + (b.x - srcUnion.x))}px`;
+        s.top = `${Math.round(mid.y - srcUnion.height / 2 + (b.y - srcUnion.y))}px`;
+      } else {
+        const w = pxValue(s.width) ?? 320;
+        const h = pxValue(s.height) ?? 240;
+        s.left = `${Math.round(mid.x - w / 2 + k * 40)}px`;
+        s.top = `${Math.round(mid.y - h / 2 + k * 40)}px`;
+      }
     });
     commit([{ op: "add", nodes, ids: made, parent: null, page: currentPage().id }], { label: "Paste" });
   } else {
     const f = node(t.into);
-    for (const id of made) {
+    const handLaid = (f.children ?? []).length > 0 && (f.children ?? []).every((c) => { const cn = node(c); return !cn || cn.style.position === "absolute" || cn.style.position === "fixed"; });
+    const fb = worldBox(t.into);
+    const fw = pxValue(f.style.width) ?? fb?.width ?? 0;
+    const fh = pxValue(f.style.height) ?? fb?.height ?? 0;
+    const crossFrame = from.sourceParent !== undefined && from.sourceParent !== t.into;
+    for (let k = 0; k < made.length; k++) {
+      const id = made[k];
       const s = nodes[id].style;
       nodes[id].parent = t.into;
       if (vec) continue;
-      if (isGrid(f)) intoGridStyle(s);
-      else if (isFlex(f)) {
+      if (isGrid(f) && !handLaid) intoGridStyle(s);
+      else if (isFlex(f) && !handLaid) {
         delete s.left;
         delete s.top;
         if (s.position === "absolute") delete s.position;
-      } else if (!s.position) {
-        s.position = "absolute";
-        s.left ??= "16px";
-        s.top ??= "16px";
+      } else {
+        const srcBox = from.boxes?.[from.ids[k]];
+        const lw = pxValue(s.width) ?? srcBox?.width ?? 120;
+        const lh = pxValue(s.height) ?? srcBox?.height ?? 40;
+        if (!s.position) {
+          s.position = "absolute";
+          s.left ??= fw > 0 ? `${Math.max(0, Math.round((fw - lw) / 2))}px` : "16px";
+          s.top ??= fh > 0 ? `${Math.max(0, Math.round((fh - lh) / 2))}px` : "16px";
+        } else if (crossFrame && fw > 0 && fh > 0) {
+          // Figma rule: preserve (x, y) across frames ONLY if the pasted layer remains visibly in-bounds;
+          // if pasting into a smaller frame would put it off-edge/invisible, center it cleanly.
+          const lx = pxValue(s.left) ?? 0;
+          const ly = pxValue(s.top) ?? 0;
+          const ox = Math.max(0, Math.min(lx + lw, fw) - Math.max(lx, 0));
+          const oy = Math.max(0, Math.min(ly + lh, fh) - Math.max(ly, 0));
+          const inBoundsRatio = lw > 0 && lh > 0 ? (ox * oy) / (lw * lh) : 0;
+          if (inBoundsRatio < 0.25 || lx > fw - 8 || ly > fh - 8 || lx + lw < 8 || ly + lh < 8) {
+            s.left = `${Math.round((fw - lw) / 2)}px`;
+            s.top = `${Math.round((fh - lh) / 2)}px`;
+          }
+        } else if (t.after && pxValue(s.left) !== undefined && pxValue(s.top) !== undefined) {
+          const nx = Math.round(pxValue(s.left) + 16);
+          const ny = Math.round(pxValue(s.top) + 16);
+          // Clamp same-frame paste nudge inside bounds if nudging would push it out of sight.
+          s.left = `${fw > 0 && nx > fw - 12 ? Math.max(0, Math.round((fw - lw) / 2)) : nx}px`;
+          s.top = `${fh > 0 && ny > fh - 12 ? Math.max(0, Math.round((fh - lh) / 2)) : ny}px`;
+        }
       }
     }
     const index = t.after ? (f.children ?? []).indexOf(t.after) + 1 : undefined;
-    commit([{ op: "add", nodes, ids: made, parent: t.into, index }], { label: "Paste" });
+    const pasteOps = [];
+    if (!vec && !(isGrid(f) && !handLaid) && !(isFlex(f) && !handLaid) && !f.style.position) {
+      pasteOps.push({ op: "set", id: t.into, style: { position: "relative" } });
+    }
+    pasteOps.push({ op: "add", nodes, ids: made, parent: t.into, index });
+    commit(pasteOps, { label: "Paste" });
   }
-  select(made);
+  select(made, { record: false });
 }
 
 let styleClip = null;
+const SKIP_STYLE_KEYS = ["left", "top", "right", "bottom", "position"];
 function copyStyles() {
   const s = sel();
   if (s.length !== 1) return;
-  const { left, top, position, ...style } = node(s[0]).style;
+  const { left, top, right, bottom, position, ...style } = node(s[0]).style;
   void left;
   void top;
+  void right;
+  void bottom;
   void position;
   styleClip = style;
   toast({ kind: "ok", icon: "copy", title: "Copied the styles", timeout: 1600 });
 }
 function pasteStyles() {
   if (!styleClip) return;
-  const s = sel();
-  commit(s.map((id) => ({ op: "set", id, style: Object.fromEntries([...Object.keys(node(id).style).filter((k) => !["left", "top", "position"].includes(k)).map((k) => [k, null]), ...Object.entries(styleClip)]) })), { label: "Paste styles" });
+  const s = sel().filter((id) => !node(id)?.locked);
+  if (!s.length) return;
+  commit(s.map((id) => ({ op: "set", id, style: Object.fromEntries([...Object.keys(node(id).style).filter((k) => !SKIP_STYLE_KEYS.includes(k)).map((k) => [k, null]), ...Object.entries(styleClip)]) })), { label: "Paste styles" });
 }
 
 // =============================================================================================
@@ -897,7 +1866,7 @@ export const isVideoFile = (f) => /^video\/(mp4|quicktime|webm|x-m4v)$/.test(f.t
 export const isMedia = (f) => /^image\//.test(f.type) || /\.(png|jpe?g|webp|gif|svg)$/i.test(f.name ?? "") || isVideoFile(f);
 export const MEDIA_ACCEPT = "image/png,image/jpeg,image/webp,image/gif,image/svg+xml,video/mp4,video/quicktime,video/webm,.mp4,.m4v,.mov,.webm";
 
-function pickImages() {
+export function pickImages() {
   const input = document.createElement("input");
   input.type = "file";
   input.accept = MEDIA_ACCEPT;
@@ -962,20 +1931,6 @@ function placeMedia(uploaded, { at, into, after, ev } = {}) {
 // From a board to a design: an artboard drawn at 3× becomes the screen in a device frame, ready to
 // be an App Store screenshot.
 
-export async function artboardToDesign(ids = selectedArtboards()) {
-  const roots = ids.filter((id) => node(id) && !node(id).parent).slice(0, 3);
-  if (!roots.length) return toast({ kind: "info", title: "Pick an artboard first", timeout: 2400 });
-  try {
-    const r = await api("/api/board/export", { id: B.id, nodes: roots, scale: 3, format: "png" });
-    const { addDevice, newScene } = await import("./actions.js");
-    closeBoard({ toLibrary: false });
-    await newScene();
-    for (const f of r.files) await addDevice(f);
-  } catch (e) {
-    fail(e, "Couldn't make a design from it");
-  }
-}
-
 // =============================================================================================
 // Components
 
@@ -991,26 +1946,32 @@ export function makeComponent() {
   }
 }
 
-/** A copy of a component: into the selected frame, else beside the component (or in the view). */
+/** A copy of a component (or component set): into the selected frame, else beside the component (or in the view). */
 export function placeCopy(main, { into } = {}) {
   const m = node(main);
-  if (!m?.isComponent) return;
+  if (!m?.isComponent && !m?.isComponentSet) return;
+  const setId = componentSetOf(B.board, main);
   const target = into !== undefined ? into : (() => {
     const s = sel();
     const one = s.length === 1 ? node(s[0]) : null;
-    if (one && one.type === "frame" && one.id !== main && !ancestors(B.board, one.id).includes(main) && !instanceRootOf(B.board, one.id)) return one.id;
+    if (one && one.type === "frame" && !one.isComponentSet && one.id !== main && one.id !== setId && !ancestors(B.board, one.id).includes(main) && (!setId || !ancestors(B.board, one.id).includes(setId)) && !instanceRootOf(B.board, one.id)) return one.id;
     return undefined;
   })();
   let parent;
   let index;
   if (target) parent = target;
-  else if (m.parent && rootOf(B.board, main) && currentPage().children.includes(rootOf(B.board, main))) {
+  else if (!m.isComponentSet && !(m.parent && node(m.parent)?.isComponentSet) && m.parent && rootOf(B.board, main) && currentPage().children.includes(rootOf(B.board, main))) {
     parent = m.parent;
     index = siblingsOf(B.board, main).indexOf(main) + 1;
   } else parent = null;
-  const t = instanceTree(B.board, main, parent);
+  let t;
+  try {
+    t = instanceTree(B.board, main, parent);
+  } catch (e) {
+    return toast({ kind: "info", title: "Couldn't place a copy", text: e.message, timeout: 5000 });
+  }
   if (!parent) {
-    const spot = m.parent ? (() => {
+    const spot = m.parent && !m.isComponentSet ? (() => {
       const c = canvasEl.current.getBoundingClientRect();
       const p = toWorld(c.left + c.width / 2, c.top + c.height / 2);
       return { left: p.x, top: p.y };
@@ -1021,8 +1982,9 @@ export function placeCopy(main, { into } = {}) {
 }
 
 export function goToComponent(id) {
+  const n = node(id);
   const r = instanceRootOf(B.board, id);
-  const main = r && node(node(r).instanceOf);
+  const main = r ? node(node(r).instanceOf) : n?.isComponent && n.parent && node(n.parent)?.isComponentSet ? node(n.parent) : null;
   if (!main) return;
   const page = B.board.pages.find((p) => p.children.includes(rootOf(B.board, main.id)));
   if (page && page.id !== B.page) bset({ page: page.id });
@@ -1032,8 +1994,121 @@ export function goToComponent(id) {
 
 export const resetCopy = (id) => commit(resetOps(B.board, id), { label: "Reset" });
 export const detachCopy = (id) => commit(detachOps(B.board, instanceRootOf(B.board, id) ?? id), { label: "Detach" });
-export const stopComponent = (id) => commit(uncomponentOps(B.board, id), { label: "No longer a component" });
-export const selectCopies = (main) => select(instancesOf(B.board, main));
+export const stopComponent = (id) => commit(uncomponentOps(B.board, id), { label: node(id)?.isComponentSet ? "Dissolve component set" : "No longer a component" });
+export const dissolveComponentSet = (setId) => commit(uncomponentSetOps(B.board, setId), { label: "Dissolve component set" });
+export const selectCopies = (main) => select(node(main)?.isComponentSet ? instancesOfSet(B.board, main) : instancesOf(B.board, main));
+
+/** Add a variant to a component or component set (promotes standalone components into a set automatically). */
+export function addVariant(id, props) {
+  try {
+    const made = addVariantOps(B.board, id, props);
+    if (commit(made.ops, { label: "Add variant" }) !== false) {
+      const open = new Set(B.open);
+      open.add(made.setId);
+      bset({ open });
+      select(made.variantId);
+    }
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't add variant", text: e.message, timeout: 5000 });
+  }
+}
+
+/** Whether a selection of 2+ layers can be combined into a Component Set. */
+export function canCombineAsVariants(ids = outermost()) {
+  if (ids.length < 2) return false;
+  return ids.every((id) => {
+    const n = node(id);
+    return Boolean(n && n.type === "frame" && !n.isComponentSet && !instanceRootOf(B.board, id));
+  });
+}
+
+/** Combine 2+ selected frames or components into a Component Set. */
+export function combineAsVariants(ids = outermost(), name) {
+  try {
+    const made = combineAsVariantsOps(B.board, ids, name);
+    if (commit(made.ops, { label: "Combine as variants" }) !== false) {
+      const open = new Set(B.open);
+      open.add(made.setId);
+      bset({ open });
+      select(made.setId);
+    }
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't combine as variants", text: e.message, timeout: 5000 });
+  }
+}
+
+/** Swap one or more instances to target variant IDs while preserving overrides. */
+export function swapVariant(instanceId, targetVariantId) {
+  try {
+    const ops = swapVariantOps(B.board, instanceId, targetVariantId);
+    if (ops.length) commit(ops, { label: "Change variant" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't change variant", text: e.message, timeout: 5000 });
+  }
+}
+
+/** Batch-swap multiple instances (e.g. changing Size across 5 selected Button instances in one undo step). */
+export function swapVariantsBatch(pairs) {
+  try {
+    const ops = [];
+    let sim = B.board;
+    for (const [instId, targetId] of pairs) {
+      const step = swapVariantOps(sim, instId, targetId);
+      if (step.length) {
+        ops.push(...step);
+        sim = applyOps(sim, step).board;
+      }
+    }
+    if (ops.length) commit(ops, { label: "Change variant" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't change variant", text: e.message, timeout: 5000 });
+  }
+}
+
+export function addVariantProperty(setId, propName, defaultValue = "Default") {
+  try {
+    const ops = addVariantPropertyOps(B.board, setId, propName, defaultValue);
+    if (ops.length) commit(ops, { label: "Add variant property" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't add property", text: e.message, timeout: 5000 });
+  }
+}
+
+export function renameVariantProperty(setId, oldName, newName) {
+  try {
+    const ops = renameVariantPropertyOps(B.board, setId, oldName, newName);
+    if (ops.length) commit(ops, { label: "Rename property" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't rename property", text: e.message, timeout: 5000 });
+  }
+}
+
+export function deleteVariantProperty(setId, propName) {
+  try {
+    const ops = deleteVariantPropertyOps(B.board, setId, propName);
+    if (ops.length) commit(ops, { label: "Remove property" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't remove property", text: e.message, timeout: 5000 });
+  }
+}
+
+export function renameVariantValue(setId, propName, oldVal, newVal) {
+  try {
+    const ops = renameVariantValueOps(B.board, setId, propName, oldVal, newVal);
+    if (ops.length) commit(ops, { label: "Rename variant value" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't rename value", text: e.message, timeout: 5000 });
+  }
+}
+
+export function setVariantProps(variantId, patch) {
+  try {
+    const ops = setVariantPropsOps(B.board, variantId, patch);
+    if (ops.length) commit(ops, { label: "Edit variant" });
+  } catch (e) {
+    toast({ kind: "info", title: "Couldn't update variant", text: e.message, timeout: 5000 });
+  }
+}
 
 const hasOverrides = (id) => subtree(B.board, id).some((x) => node(x)?.overrides?.length);
 
@@ -1055,9 +2130,9 @@ function maskMarks(board, n) {
 }
 
 /** The line in the layer list joining a mask to the layers it masks. */
-function MaskMark({ kind, x }) {
+function MaskMark({ kind }) {
   const [where, off] = kind.split(" ");
-  return html`<i class="bd-mask-mark ${where} ${off ?? ""}" style=${{ left: x + "px" }} aria-hidden="true"></i>`;
+  return html`<i class="bd-mask-mark ${where} ${off ?? ""}" aria-hidden="true"></i>`;
 }
 
 /** Layers' boxes in their frames as drawn (left and top from the frame's inside edge), for placing masks by. */
@@ -1132,16 +2207,16 @@ export function toggleMask() {
 // =============================================================================================
 // The layer menu
 
+function layerStackItems(stack) {
+  return stack.slice(0, 16).map((id) => {
+    const n = node(id);
+    return { label: n.name, icon: layerIcon(n), disabled: n.locked, run: () => select(id), hover: (on) => bset({ hover: on ? id : null }) };
+  });
+}
+
 /** Every layer under the pointer, deepest first, to pick one however deep it is. */
 function selectLayerMenu(x, y, stack) {
-  openMenu(
-    x,
-    y,
-    stack.slice(0, 16).map((id) => {
-      const n = node(id);
-      return { label: n.name, icon: layerIcon(n), disabled: n.locked, run: () => select(id), hover: (on) => bset({ hover: on ? id : null }) };
-    }),
-  );
+  openMenu(x, y, layerStackItems(stack));
 }
 
 /** ⌘\ (or ⌘|): both side panels away for room on the canvas, or both back. */
@@ -1157,11 +2232,39 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
   const any = s.length > 0;
   const vectors = any && s.every((id) => node(id).type === "vector");
   openMenu(x, y, [
-    stack.length > 1 && { label: "Select layer…", icon: "layers", run: () => setTimeout(() => selectLayerMenu(x, y, stack)) },
+    stack.length > 1 && { label: "Select layer…", icon: "layers", children: layerStackItems(stack), run: () => setTimeout(() => selectLayerMenu(x, y, stack)) },
     stack.length > 1 && "-",
     any && { label: "Copy", icon: "copy", kbd: "⌘C", run: () => document.execCommand("copy") },
-    { label: "Paste", icon: "paste", kbd: "⌘V", run: () => navigator.clipboard?.readText?.().then((t) => t && onPaste({ preventDefault() {}, clipboardData: { files: [], getData: (k) => (k === "text/plain" ? t : "") } })).catch(() => toast({ kind: "info", title: "Press ⌘V to paste", timeout: 2400 })) },
+    {
+      label: "Paste",
+      icon: "paste",
+      kbd: "⌘V",
+      run: async () => {
+        try {
+          let htmlText = "";
+          let plain = "";
+          if (navigator.clipboard?.read) {
+            const items = await navigator.clipboard.read();
+            for (const item of items) {
+              if (!htmlText && item.types.includes("text/html")) htmlText = await (await item.getType("text/html")).text();
+              if (!plain && item.types.includes("text/plain")) plain = await (await item.getType("text/plain")).text();
+            }
+          } else if (navigator.clipboard?.readText) {
+            plain = await navigator.clipboard.readText();
+          }
+          if (htmlText || plain) {
+            onPaste({ preventDefault() {}, clipboardData: { files: [], getData: (k) => (k === "text/html" ? htmlText : k === "text/plain" ? plain : "") } });
+          } else {
+            toast({ kind: "info", title: "Press ⌘V to paste", timeout: 2400 });
+          }
+        } catch {
+          toast({ kind: "info", title: "Press ⌘V to paste", timeout: 2400 });
+        }
+      },
+    },
     !any && { label: "Import a website…", icon: "globe", run: () => openImportWebsite({ board: B.id }) },
+    !any && { label: "Generate image…", icon: "wand", kbd: "⇧⌘P", run: () => openGenerateImage({ board: B.id }) },
+    one?.type === "image" && one.src && { label: "Edit image with AI…", icon: "wand", run: () => openGenerateImage({ board: B.id, targetId: one.id, mode: "edit", referencePath: one.src, referenceName: one.name }) },
     any && { label: "Duplicate", icon: "duplicate", kbd: "⌘D", run: duplicateSelection },
     any && { label: "Copy as HTML", icon: "code", run: () => copyHtml(outermost()) },
     any && { label: "Preview in browser", icon: "play", kbd: "⌥⌘P", run: () => previewFrame() },
@@ -1176,24 +2279,43 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     (frame || one?.tag === "g") && one.children?.length && { label: "Ungroup", icon: "layers", kbd: "⇧⌘G", run: ungroupSelection },
     one?.type === "svg" && one.svg && { label: "Split into layers", icon: "layers", run: () => splitVector(one.id) },
     one?.type === "svg" && !one.svg && { label: "Make one piece", icon: "vector", run: () => flattenVector(one.id) },
+    one && isVectorEditable(one.id) && { label: "Edit vector", icon: "penNib", kbd: "↵", run: () => enterVectorEdit(one.id) },
+    frame && !(one.children?.length) && { label: "Convert to path", icon: "vector", run: () => convertFrameToPath(one.id) },
+    canBooleanSelection(s) && "-",
+    canBooleanSelection(s) && { label: "Union selection", icon: "boolUnion", kbd: "⌥⇧U", run: () => runBooleanSelection("union") },
+    canBooleanSelection(s) && { label: "Subtract selection", icon: "boolSubtract", kbd: "⌥⇧S", run: () => runBooleanSelection("subtract") },
+    canBooleanSelection(s) && { label: "Intersect selection", icon: "boolIntersect", kbd: "⌥⇧I", run: () => runBooleanSelection("intersect") },
+    canBooleanSelection(s) && { label: "Exclude selection", icon: "boolExclude", kbd: "⌥⇧E", run: () => runBooleanSelection("exclude") },
     frame && (isFlex(one) ? { label: "Remove flex", icon: "freeLayout", kbd: "⌥⇧A", run: () => setFlex(one.id, false) } : { label: "Add flex", icon: "flexCol", kbd: "⇧A", run: () => (isGrid(one) ? setLayout([one.id], "flex") : setFlex(one.id, true)) }),
     frame && (isGrid(one) ? { label: "Remove grid", icon: "freeLayout", kbd: "⌥⇧G", run: () => setLayout([one.id], "free") } : { label: "Make a grid", icon: "grid", kbd: "⇧G", run: () => setLayout([one.id], "grid") }),
     any && "-",
-    frame && !one.isComponent && !instanceRootOf(B.board, one.id) && { label: "Make a component", icon: "component", kbd: "⌥⌘K", run: makeComponent },
-    one?.isComponent && { label: "Place a copy", icon: "instance", run: () => placeCopy(one.id) },
+    frame && !one.isComponent && !one.isComponentSet && !instanceRootOf(B.board, one.id) && { label: "Make a component", icon: "component", kbd: "⌥⌘K", run: makeComponent },
+    canCombineAsVariants(s) && { label: "Combine as variants", icon: "componentSet", run: () => combineAsVariants(s) },
+    (one?.isComponent || one?.isComponentSet) && { label: "Add variant", icon: "plus", run: () => addVariant(one.id) },
+    (one?.isComponent || one?.isComponentSet) && { label: "Place a copy", icon: "instance", run: () => placeCopy(one.id) },
     one?.isComponent && instancesOf(B.board, one.id).length > 0 && { label: `Select its ${instancesOf(B.board, one.id).length} cop${instancesOf(B.board, one.id).length === 1 ? "y" : "ies"}`, icon: "instance", run: () => selectCopies(one.id) },
+    one?.isComponentSet && instancesOfSet(B.board, one.id).length > 0 && { label: `Select all ${instancesOfSet(B.board, one.id).length} cop${instancesOfSet(B.board, one.id).length === 1 ? "y" : "ies"}`, icon: "instance", run: () => selectCopies(one.id) },
     one && instanceRootOf(B.board, one.id) && { label: "Go to the component", icon: "component", run: () => goToComponent(one.id) },
+    one?.isComponent && one.parent && node(one.parent)?.isComponentSet && { label: "Go to component set", icon: "componentSet", run: () => select(one.parent) },
     one && hasOverrides(one.id) && { label: "Reset to the component", icon: "refresh", run: () => resetCopy(one.id) },
     one && instanceRootOf(B.board, one.id) && { label: "Detach the copy", icon: "x", kbd: "⌥⌘B", run: () => detachCopy(one.id) },
+    one?.isComponentSet && { label: "Dissolve component set", icon: "x", run: () => dissolveComponentSet(one.id) },
     one?.isComponent && { label: "Stop being a component", icon: "x", run: () => stopComponent(one.id) },
     any && "-",
-    any && { label: "Bring to front", icon: "front", kbd: "]", run: () => restack("front") },
-    any && { label: "Send to back", icon: "back", kbd: "[", run: () => restack("back") },
+    any && {
+      label: "Arrange",
+      icon: "front",
+      children: [
+        { label: "Bring to front", icon: "front", kbd: "]", run: () => restack("front") },
+        { label: "Bring forward", icon: "front", kbd: "⌘]", run: () => restack("forward") },
+        { label: "Send backward", icon: "back", kbd: "⌘[", run: () => restack("backward") },
+        { label: "Send to back", icon: "back", kbd: "[", run: () => restack("back") },
+      ],
+    },
     any && { label: s.every((id) => node(id).hidden) ? "Show" : "Hide", icon: "eye", kbd: "⇧⌘H", run: () => toggleAll("hidden") },
     any && { label: s.every((id) => node(id).locked) ? "Unlock" : "Lock", icon: "lock", kbd: "⇧⌘L", run: () => toggleAll("locked") },
     any && "-",
-    any && { label: "Export…", icon: "export", run: () => document.querySelector(".bd-topbar .btn.primary")?.click() },
-    any && !vectors && { label: "Put in a device frame", icon: "phone", run: () => artboardToDesign() },
+    any && { label: "Export…", icon: "export", run: openExportPopover },
     any && { label: "Delete", icon: "trash", kbd: "⌫", danger: true, run: deleteSelection },
   ]);
 }
@@ -1201,18 +2323,58 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
 // =============================================================================================
 // Keys
 
-const TOOL_KEYS = { v: "move", k: "scale", f: "frame", r: "rect", t: "text", c: "comment", h: "hand" };
+const TOOL_KEYS = { v: "move", k: "scale", f: "frame", r: "rect", o: "ellipse", l: "line", p: "pen", t: "text", c: "comment", h: "hand" };
+// Tap H / K to stay on Hand / Scale; hold (>220ms or drag) and release to snap back to the previous tool.
+const SPRING_TOOLS = { h: "hand", k: "scale" };
+const SPRING_HOLD_MS = 220;
+let springTool = null; // { key, tool, prev, downAt, acted, deferred }
+
+function clearSpringTool() {
+  springTool = null;
+}
+function onSpringPointerDown() {
+  if (springTool) springTool.acted = true;
+}
+function onSpringPointerUp() {
+  if (springTool?.deferred) {
+    const { tool, prev } = springTool;
+    springTool = null;
+    if (B.tool === tool) bset({ tool: prev });
+  }
+}
+function onKeyUp(e) {
+  if (!springTool) return;
+  const k = e.key.toLowerCase();
+  if (k !== springTool.key) return;
+  const held = performance.now() - springTool.downAt;
+  const { tool, prev, acted } = springTool;
+  if (held >= SPRING_HOLD_MS || acted) {
+    if (B.dragging) {
+      springTool.deferred = true;
+      return;
+    }
+    springTool = null;
+    if (B.tool === tool) bset({ tool: prev });
+  } else {
+    springTool = null;
+  }
+}
 
 function onKey(e) {
   if (!S.boardId || S.modal || S.menu) return;
   const m = e.metaKey || e.ctrlKey;
   const k = e.key.toLowerCase();
   if (typingNow()) return;
+  if (B.vecEdit && vecOnKey(e)) return;
   const take = () => {
     e.preventDefault();
     e.stopPropagation();
   };
-  if (e.ctrlKey && e.metaKey && (k === "m" || e.code === "KeyM")) return take(), toggleMask();
+  // ⌃⌘M on a Mac; Ctrl+Alt+M on Windows, where ⌘ is the Windows key (and Win+M hides every window).
+  if (((e.ctrlKey && e.metaKey) || (IS_WIN && e.ctrlKey && e.altKey && !e.shiftKey)) && (k === "m" || e.code === "KeyM")) return take(), toggleMask();
+  if (m && !e.shiftKey && k === "enter" && B.sel.length && !B.versionPreview) {
+    return take(), bset({ aiPrompt: { ids: B.sel.slice(), openedAt: Date.now() } });
+  }
   if (m && !e.shiftKey && k === "z") return take(), undo();
   if (m && ((e.shiftKey && k === "z") || k === "y")) return take(), redo();
   if (m && k === "d") return take(), duplicateSelection();
@@ -1225,6 +2387,9 @@ function onKey(e) {
   if (m && e.shiftKey && k === "h") return take(), toggleAll("hidden");
   if (m && e.shiftKey && k === "l") return take(), toggleAll("locked");
   if (m && e.shiftKey && k === "k") return take(), pickImages();
+  if (m && e.shiftKey && k === "p") return take(), openGenerateImage({ board: B.id });
+  if (m && e.shiftKey && !e.altKey && (k === "s" || e.code === "KeyS")) return take(), openVersionHistory({ save: true });
+  if (m && e.altKey && (k === "h" || e.code === "KeyH")) return take(), toggleVersionHistory();
   if (m && !e.altKey && (k === "\\" || k === "|" || e.code === "Backslash")) return take(), togglePanels();
   if (m && e.altKey && (k === "p" || e.code === "KeyP")) return take(), previewFrame();
   if (m && e.altKey && (k === "c" || e.code === "KeyC")) return take(), copyStyles();
@@ -1234,7 +2399,7 @@ function onKey(e) {
   if (m && (k === "=" || k === "+")) return take(), zoomBy(1.25, undefined, { animate: true });
   if (m && k === "-") return take(), zoomBy(0.8, undefined, { animate: true });
   if (m && (k === "0" || e.code === "Digit0")) return take(), fit();
-  if (m && k === "e") return take(), document.querySelector(".bd-topbar .btn.primary")?.click();
+  if (m && k === "e") return take(), openExportPopover();
   if (m && k === "]") return take(), restack("forward");
   if (m && k === "[") return take(), restack("backward");
   if (m) return;
@@ -1244,6 +2409,12 @@ function onKey(e) {
     if (edge) return take(), alignSelection(edge);
   }
   if (e.altKey && e.shiftKey && (e.code === "KeyH" || e.code === "KeyV")) return take(), distributeSelection(e.code === "KeyH" ? "x" : "y");
+  if (e.altKey && e.shiftKey && canBooleanSelection(B.sel)) {
+    const bop = { KeyU: "union", KeyS: "subtract", KeyI: "intersect", KeyE: "exclude" }[e.code];
+    if (bop) return take(), runBooleanSelection(bop);
+  }
+  if (e.shiftKey && !e.altKey && (k === "p" || e.code === "KeyP")) return take(), bset({ tool: "pencil" });
+  if (e.shiftKey && !e.altKey && (k === "l" || e.code === "KeyL")) return take(), bset({ tool: "arrow" });
   if (e.shiftKey && e.code === "Digit0") return take(), zoomTo(1, undefined, { animate: true });
   if (e.shiftKey && e.code === "Digit1") return take(), fit();
   if (e.shiftKey && e.code === "Digit2") return take(), fit(B.sel);
@@ -1256,14 +2427,32 @@ function onKey(e) {
   // ⇧G makes a grid (of the frame, or round the selection); ⌥⇧G lays a grid's layers out by hand.
   if (e.shiftKey && !e.altKey && (k === "g" || e.code === "KeyG")) return take(), gridShortcut();
   if (e.shiftKey && e.altKey && e.code === "KeyG") return take(), B.sel.length === 1 && isGrid(node(B.sel[0])) && setLayout(B.sel.slice(0, 1), "free");
+  if (e.shiftKey && !e.altKey && (k === "h" || e.code === "KeyH")) return take(), flipSelection("x");
+  if (e.shiftKey && !e.altKey && (k === "v" || e.code === "KeyV")) return take(), flipSelection("y");
   if (k === "]") return take(), restack("front");
   if (k === "[") return take(), restack("back");
-  if (TOOL_KEYS[k] && !e.altKey) return take(), bset({ tool: TOOL_KEYS[k] });
+  if (SPRING_TOOLS[k] && !e.altKey && !e.shiftKey) {
+    take();
+    if (e.repeat) return;
+    const targetTool = SPRING_TOOLS[k];
+    if (B.tool !== targetTool) {
+      springTool = { key: k, tool: targetTool, prev: B.tool, downAt: performance.now(), acted: false, deferred: false };
+      bset({ tool: targetTool });
+    }
+    return;
+  }
+  if (TOOL_KEYS[k] && !e.altKey) return take(), clearSpringTool(), bset({ tool: TOOL_KEYS[k] });
   if (k === "backspace" || k === "delete") return take(), deleteSelection();
+  if (k === "escape" && B.aiPrompt) return take(), bset({ aiPrompt: null });
+  if (k === "escape" && B.versionPreview) return take(), exitVersionPreview();
   if (k === "escape" && (B.thread || B.draft)) return take(), closeThread();
-  if (k === "escape" && B.tool === "comment") return take(), bset({ tool: "move", hover: null });
-  if (k === "escape") return take(), selectParent();
-  if (k === "enter") return take(), selectChildren();
+  if (k === "escape" && ["comment", "pen", "pencil", "ellipse", "line", "arrow", "star"].includes(B.tool)) return take(), bset({ tool: "move", hover: null });
+  if (k === "escape") return take(), !B.dragging && selectParent();
+  if (k === "enter") {
+    take();
+    if (!e.shiftKey && B.sel.length === 1 && isVectorEditable(B.sel[0])) return enterVectorEdit(B.sel[0]);
+    return e.shiftKey ? selectParent() : selectChildren();
+  }
   if (k === "tab") return take(), selectNextSibling(e.shiftKey);
   const step = e.shiftKey ? 10 : 1;
   if (k === "arrowleft") return take(), nudge(-step, 0);
@@ -1282,14 +2471,15 @@ export function boardCommand(name) {
     fit: () => fit(),
     actual: () => zoomTo(1, undefined, { animate: true }),
     duplicate: () => !typingNow() && duplicateSelection(),
-    delete: () => !typingNow() && deleteSelection(),
+    delete: () => !typingNow() && (B.vecEdit ? vecDeleteSelection() : deleteSelection()),
     mask: () => !typingNow() && toggleMask(),
-    exportImage: () => document.querySelector(".bd-topbar .btn.primary")?.click(),
+    exportImage: () => openExportPopover(),
     toggleLeft: () => bset({ leftOpen: !B.leftOpen }),
     // ⌘\ (the app's menu calls it Focus Mode): both side panels away, or back.
     focus: togglePanels,
     toggleRight: () => bset({ rightOpen: !B.rightOpen }),
-    save: () => toast({ kind: "ok", icon: "check", title: "Boards save themselves", text: "Every change is on disk as you make it.", timeout: 2400 }),
+    generateImage: () => openGenerateImage({ board: B.id }),
+    save: () => toast({ kind: "ok", icon: "check", title: "Boards save themselves", text: "Press ⇧⌘S anytime to save a named version checkpoint.", timeout: 2800 }),
   }[name];
   if (run) {
     run();

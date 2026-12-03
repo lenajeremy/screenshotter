@@ -24,6 +24,11 @@ export function ensureDir(dir: string): string {
   return dir;
 }
 
+/** A layer's or board's name as a file name every system takes (Windows refuses * ? " < > | and a trailing dot). */
+export function fileNameOf(name: string): string {
+  return name.replace(/[/:\\*?"<>|\x00-\x1f]/g, "-").replace(/[. ]+$/, "") || "Untitled";
+}
+
 export function slug(input: string): string {
   return (
     input
@@ -98,3 +103,10 @@ export function cacheDir(sub: string): string {
   const base = process.env.SCREENSHOTTER_CACHE_DIR ?? path.join(homedir(), ".cache", "screenshotter");
   return ensureDir(path.join(base, sub));
 }
+
+// The library's folder: the Studio's own output folder. The MCP server points this at the Studio's.
+let library: () => string = outputRoot;
+export function useLibrary(folder: () => string) {
+  library = folder;
+}
+export const libraryFolder = () => library();

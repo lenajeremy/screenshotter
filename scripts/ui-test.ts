@@ -1,22 +1,25 @@
 /**
- * The Studio as people use it, in Chromium and in WebKit (the engine of the Mac app's web view):
- * adding and dragging pictures, colour, accent marks, the store page icon, deleting pictures,
- * designs without a screenshot, exports, templates, devices carrying on across screens and moving
- * through a set. Each check watches
- * for page errors and failed requests too. It starts its own Studio on a free port with a
- * throwaway library, so it never touches yours.
+ * The Studio as people use it, in Chromium (the Electron desktop app's engine), with optional WebKit
+ * (Safari): adding and dragging pictures, colour, accent marks, the store page icon, deleting
+ * pictures, designs without a screenshot, exports, templates, devices carrying on across screens
+ * and moving through a set. Each check watches for page errors and failed requests too. It starts
+ * its own Studio on a free port with a throwaway library, so it never touches yours.
  *
- *   npm run test:ui                       both engines
- *   npm run test:ui -- webkit             one engine (chromium or webkit)
+ *   npm run test:ui                       Chromium (default)
+ *   npm run test:ui -- webkit             WebKit (Safari)
+ *   npm run test:ui -- chromium webkit    both engines
  *
- * Needs Playwright's browsers once: npx playwright install chromium webkit
+ * Needs Playwright's browser once: npx playwright install chromium
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium, webkit, type Browser, type Page } from "playwright";
 // Tests never ask the Keychain (macOS would ask the person to allow it).
 process.env.SCREENSHOTTER_NO_KEYCHAIN = "1";
+// The checks drive the Studio itself, not the sign-in screen.
+process.env.SCREENSHOTTER_NO_ACCOUNT = "1";
 
 // A library of its own, set before the Studio's modules read where the library is.
 const tmp = mkdtempSync(path.join(os.tmpdir(), "screenshotter-ui-"));
@@ -27,20 +30,10 @@ process.env.SCREENSHOTTER_STUDIO_FILE = path.join(tmp, "studio.json");
 process.env.SCREENSHOTTER_SEEN_FILE = path.join(tmp, "seen.json");
 process.env.SCREENSHOTTER_STYLE_FILE = path.join(tmp, "style.json");
 process.env.SCREENSHOTTER_OUTPUT_DIR = LIB;
-// Comments go to agents through Agentman: here, a stand-in, never the person's real one.
-const AM_SOCKET = path.join(tmp, "am.sock");
-process.env.SCREENSHOTTER_AGENTMAN_SOCKET = AM_SOCKET;
-const AGENT = "claude:ui-test-agent";
-const { fakeAgentman } = await import("./fake-agentman.js");
-const agentman = await fakeAgentman(AM_SOCKET, [
-  { id: AGENT, kind: "claude", name: "Design agent", cwd: tmp, state: "idle", inject: "tmux" },
-  { id: "codex:helper", kind: "codex", name: "Helper", cwd: "/tmp/helper-app", state: "idle", inject: "tmux" },
-]);
 
 const { startStudio } = await import("../src/studio/server.js");
 const { encodePng } = await import("../src/util/png.js");
 const { decodePng, pixelAt } = await import("../src/util/png.js");
-const { renderHtml } = await import("../src/render/mockup.js");
 const { closeBrowser } = await import("../src/render/browser.js");
 const boards = await import("../src/board/store.js");
 const boardCore = await import("../src/board/core.js");
@@ -69,10 +62,7 @@ const flat = (file: string, w: number, h: number, [r, g, b]: number[]) => {
 
 /** The library as each engine's run starts: a phone screenshot, an iPad one and two pictures. */
 async function fixtures() {
-  if (!existsSync(shot)) {
-    const rows = Array.from({ length: 8 }, (_, i) => `<div style="height:52px;margin:0 16px 8px;border-radius:14px;background:#fff;display:flex;align-items:center;padding:0 14px">Row ${i + 1}</div>`).join("");
-    await renderHtml(`<!doctype html><body style="margin:0;width:402px;height:874px;background:#f2f2f7;font:17px -apple-system"><div style="height:120px"></div>${rows}</body>`, shot, 402, 874, { scale: 3, format: "png", transparent: false, outWidth: 1206, outHeight: 2622 });
-  }
+  if (!existsSync(shot)) flat(shot, 1206, 2622, [242, 242, 247]);
   if (!existsSync(ipad)) flat(ipad, 2064, 2752, [230, 240, 250]);
   flat(unused, 400, 400, [20, 120, 220]);
   flat(used, 400, 400, [220, 60, 90]);
@@ -81,6 +71,61 @@ async function fixtures() {
 
 const server = await startStudio(0, false);
 const BASE = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/`;
+
+// Agents: Glassine's own MCP server, run as an agent runs it and connected to this Studio over the
+// bridge, the only way comments reach agents. "Design agent" is a Claude Code that can't be woken
+// (comments wait for its next Glassine step); "Helper" is a Codex, woken with `codex queue` (a
+// stand-in that keeps what it's asked).
+const codexCalls = path.join(tmp, "codex-calls.jsonl");
+const fakeCodex = path.join(tmp, "fake-codex");
+writeFileSync(fakeCodex, `#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(codexCalls)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nprocess.stdout.write("Queued message m1 for thread ui-thread.\\n");\n`);
+chmodSync(fakeCodex, 0o755);
+const codexAsked = () => (existsSync(codexCalls) ? readFileSync(codexCalls, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as string[]) : []);
+mkdirSync(path.join(tmp, "claude-home"), { recursive: true });
+
+function testAgent(name: string, client: string, meta: Record<string, unknown> = {}) {
+  const proc = spawn(process.execPath, [path.resolve("dist/index.js")], {
+    env: { ...process.env, SCREENSHOTTER_OUTPUT_DIR: LIB, CLAUDE_CONFIG_DIR: path.join(tmp, "claude-home"), GLASSINE_CODEX_BIN: fakeCodex },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  let seq = 1;
+  let buf = "";
+  const waiting = new Map<number, (r: any) => void>();
+  proc.stdout.setEncoding("utf8");
+  proc.stdout.on("data", (chunk: string) => {
+    buf += chunk;
+    for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      try {
+        const m = JSON.parse(line);
+        if (typeof m.id === "number") waiting.get(m.id)?.(m.result ?? { error: m.error });
+      } catch {}
+    }
+  });
+  const request = (method: string, params: Record<string, unknown> = {}) =>
+    new Promise<any>((resolve) => {
+      const id = seq++;
+      waiting.set(id, resolve);
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  /** A tool's words, all of them (a tool's own answer, then anything Glassine handed over with it). */
+  const call = async (tool: string, args: Record<string, unknown> = {}) => {
+    const r = await request("tools/call", { name: tool, arguments: args, _meta: meta });
+    return (r?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+  };
+  const ready = (async () => {
+    await request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: client, version: "1.0.0" } });
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    const c = JSON.parse(await call("board_connect", { name }));
+    return c.connectionId as string;
+  })();
+  return { name, ready, call, kill: () => proc.kill() };
+}
+const designAgent = testAgent("Design agent", "claude-code");
+const helper = testAgent("Helper", "codex-mcp-client", { threadId: "ui-thread" });
+const AGENT = await designAgent.ready;
+const HELPER = await helper.ready;
 
 type Check = (page: Page) => Promise<string>;
 const S = <T, A>(page: Page, fn: (arg: A) => T | Promise<T>, arg?: A) => page.evaluate(fn as never, arg) as Promise<T>;
@@ -128,7 +173,7 @@ const themeAudit = async (page: Page) => {
   await page.evaluate("globalThis.__name = globalThis.__name || ((f) => f)");
   return S(page, () => {
     const theme = document.documentElement.dataset.theme;
-    const DESIGN = ".artboard, .bd-world, .bd-card .art, .sp-thumb, .sp-mini, .shot, .look, .image-tile, .scene-thumb, .tl-clip, .clip-frames, .bezel-set, .sticker-grid, .recipe-img, .set-template, .frame-opt, .shape-prev, .work-shot, .stp-shot, .bd-asset, .bd-swatch, .chip-color, .swatch, .cp-sv, .cp-hue, .cp-presets, .tint, .bd-tints, iframe, video, canvas, img, svg";
+    const DESIGN = ".artboard, .demo-ab, .bd-world, .bd-card .art, .sp-thumb, .sp-mini, .shot, .look, .image-tile, .scene-thumb, .tl-clip, .clip-frames, .bezel-set, .sticker-grid, .recipe-img, .set-template, .frame-opt, .shape-prev, .work-shot, .stp-shot, .bd-asset, .bd-swatch, .chip-color, .swatch, .cp-sv, .cp-hue, .cp-presets, .tint, .bd-tints, iframe, video, canvas, img, svg";
     const rgba = (c: string): number[] | null => {
       const m = /rgba?\(([^)]+)\)/.exec(c);
       if (!m) return null;
@@ -211,89 +256,33 @@ const themeAudit = async (page: Page) => {
 };
 
 /** Every screen of the app, one at a time, for the theme check: each a name and how to get there. */
+const store = async (page: Page, patch: Record<string, unknown>) => S(page, async (p: Record<string, unknown>) => (await import("/ui/store.js" as string)).set(p), patch);
 const SCREENS: Array<[string, (page: Page) => Promise<unknown>]> = [
-  ["welcome", (page) => setDesign(page, { shots: null, groups: null, sceneId: null, scene: { devices: [], background: "meadow-motion" }, starting: false })],
-  ["start-picker", (page) => setDesign(page, { shots: null, groups: null, sceneId: null, scene: phone(), starting: true })],
-  ["confirm", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ starting: false, modal: { kind: "confirm", title: "Delete this design?", text: "It goes to the Bin, with its screenshots.", confirm: "Delete", danger: true } }))],
-  ["editor", (page) => setDesign(page, { modal: null, shots: null, groups: null, sceneId: null, sceneName: "Theme check", scene: phone({ headline: "Say what it **does**" }), leftTab: "captures", leftOpen: true, rightOpen: true, selected: null })],
-  ["editor-device", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ selected: "device-1" }))],
-  ["editor-caption", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ selected: "caption" }))],
-  ["colour-picker", async (page) => {
-    await page.locator(".panel.right .color-btn").first().click();
-    await page.waitForTimeout(200);
-  }],
-  ["dropdown", async (page) => {
-    await page.keyboard.press("Escape");
-    await page.locator(".panel.right .dd-btn").first().click();
-    await page.waitForTimeout(200);
-  }],
-  ["designs-tab", async (page) => {
-    await page.keyboard.press("Escape");
-    await S(page, async () => (await import("/ui/store.js" as string)).set({ leftTab: "designs", selected: null }));
-  }],
-  ["json", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ jsonOpen: true }))],
-  ["backgrounds-tab", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ jsonOpen: false, leftTab: "backgrounds" }))],
-  ["elements-tab", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ leftTab: "elements" }))],
-  ["images-tab", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ leftTab: "images" }))],
-  ["export", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ exportOpen: true }))],
-  ["timeline", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ exportOpen: false, timelineOpen: true }))],
-  ["ask-ai", (page) => S(page, async () => {
-    const st = await import("/ui/store.js" as string);
-    st.set({ timelineOpen: false, ai: { ...st.S.ai, open: true, docked: true, thread: [{ role: "user", text: "Make the headline bigger" }, { role: "assistant", text: "Done: the headline is **bigger** now." }] } });
-  })],
-  ["ask-ai-floating", (page) => S(page, async () => {
-    const st = await import("/ui/store.js" as string);
-    st.set({ ai: { ...st.S.ai, docked: false } });
-  })],
+  ["home", (page) => store(page, { modal: null })],
+  ["confirm", (page) => store(page, { modal: { kind: "confirm", title: "Delete this board?", text: "The board and every artboard on it are removed.", confirm: "Delete", danger: true } })],
   ["menu", (page) => S(page, async () => {
     const st = await import("/ui/store.js" as string);
-    st.set({ ai: { ...st.S.ai, open: false, docked: true } });
+    st.set({ modal: null });
     (await import("/ui/menu.js" as string)).openMenu(400, 300, [{ label: "Duplicate", icon: "duplicate", kbd: "⌘D", run: () => undefined }, "-", { label: "Delete", icon: "trash", danger: true, run: () => undefined }]);
   })],
   ["toasts", (page) => S(page, async () => {
     const st = await import("/ui/store.js" as string);
     st.set({ menu: null });
-    st.toast({ kind: "ok", title: "Exported 3 screenshots", text: "In Pictures/Screenshotter", timeout: 0 });
+    st.toast({ kind: "ok", title: "Exported 3 images", text: "In the library's exports", timeout: 0 });
     st.toast({ kind: "err", title: "Couldn't export", text: "The disk is full", timeout: 0 });
   })],
-  ["settings", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ toasts: [], modal: { kind: "settings" } }))],
-  ["settings-ai", (page) => S(page, async () => {
-    // The sheet takes its tab as it opens.
-    const st = await import("/ui/store.js" as string);
-    st.set({ modal: null });
-    await new Promise((r) => setTimeout(r, 50));
-    st.set({ modal: { kind: "settings", tab: "ai" } });
-  })],
-  ["settings-devices", (page) => S(page, async () => {
-    // The sheet takes its tab as it opens.
-    const st = await import("/ui/store.js" as string);
-    st.set({ modal: null });
-    await new Promise((r) => setTimeout(r, 50));
-    st.set({ modal: { kind: "settings", tab: "art" } });
-  })],
-  ["settings-photos", (page) => S(page, async () => {
-    // The sheet takes its tab as it opens.
-    const st = await import("/ui/store.js" as string);
-    st.set({ modal: null });
-    await new Promise((r) => setTimeout(r, 50));
-    st.set({ modal: { kind: "settings", tab: "photos" } });
-  })],
+  ...(["general", "agents", "keys", "shortcuts"] as const).map((tab): [string, (page: Page) => Promise<unknown>] => [
+    `settings-${tab}`,
+    (page) => S(page, async (t: string) => {
+      // The sheet takes its tab as it opens.
+      const st = await import("/ui/store.js" as string);
+      st.set({ toasts: [], modal: null });
+      await new Promise((r) => setTimeout(r, 50));
+      st.set({ modal: { kind: "settings", tab: t } });
+    }, tab),
+  ]),
   ["import-website", (page) => S(page, async () => (await import("/ui/web-import.js" as string)).openImportWebsite({ url: "example.com" }))],
-  ["help", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ modal: { kind: "help" } }))],
-  ["whats-new", (page) => S(page, async () => (await import("/ui/app.js" as string)).openWhatsNew(true))],
-  ["store-page", (page) => S(page, async () => (await import("/ui/store.js" as string)).set({ modal: { kind: "storePage" } }))],
-  ["my-designs", (page) => S(page, async () => {
-    const st = await import("/ui/store.js" as string);
-    st.set({ modal: null, libraryShelf: "designs" });
-    (await import("/ui/scenes.js" as string)).openScenesPage();
-  })],
-  ["boards-library", (page) => S(page, async () => {
-    const st = await import("/ui/store.js" as string);
-    st.set({ scenesPage: false });
-    await new Promise((r) => setTimeout(r, 100));
-    st.set({ libraryShelf: "boards" });
-    (await import("/ui/scenes.js" as string)).openScenesPage();
-  })],
+  ["import-figma", (page) => S(page, async () => (await import("/ui/imports.js" as string)).openImportFigma({ url: "https://www.figma.com/design/abc/Landing" }))],
 ];
 
 /** A board with one phone artboard (a column of three rows and a button), open on the page. */
@@ -324,6 +313,9 @@ async function openGridBoard(page: Page) {
   const byName = (name: string) => Object.values(boards.getBoard(b.id).nodes).find((n) => n.name === name)!.id;
   return { id: b.id, byName };
 }
+/** An artboard laid out by hand holding a flex column (a stretched title, a flex box with a layer and words in it, a footer) and a loose layer. */
+const DRAG_STAGE = `<div data-name="Stage" style="position:relative;width:800px;height:600px;background:#ffffff"><div data-name="Column" style="position:absolute;left:40px;top:40px;width:320px;display:flex;flex-direction:column;gap:12px;padding:16px;background:#eeeeee"><div data-name="Title" style="height:40px;background:#ff9999"></div><div data-name="Box" style="display:flex;align-items:center;gap:8px;padding:8px;height:60px;background:#99ccff"><div data-name="Inner" style="width:40px;height:40px;background:#003366"></div><p data-name="Words" style="margin:0;font-size:14px">Some words</p></div><div data-name="Footer" style="height:30px;background:#99cc99"></div></div><div data-name="Loose" style="position:absolute;left:500px;top:300px;width:80px;height:50px;background:#ffcc33"></div></div>`;
+
 /** A board with one artboard written from `html`, open on the page; `byName` finds a layer's id. */
 async function openMaskBoard(page: Page, htmlText: string) {
   const b = boards.createBoard("Mask test board", "studio");
@@ -409,16 +401,16 @@ async function drawsDuring(page: Page, names: string[], act: () => Promise<unkno
 
 /** The shader runtime's frame-time budget: high, so a software GPU (Chromium's here) never trips the guard; tiny, to trip it. */
 const shaderBudget = (page: Page, ms: number) => page.evaluate(`globalThis.BoardShaders && BoardShaders.configure({ budget: ${ms} })`);
-/** How many frames each shader layer on the canvas has drawn, by layer id. */
+/** How many frames each shader on the canvas has drawn, by layer id. */
 const layerFrames = (page: Page, ids: string[]) =>
   S(page, (ids: string[]) => {
     const out: Record<string, number> = {};
     for (const l of (globalThis as unknown as { BoardShaders: { stats(): { layers: Array<{ layer: string | null; frames: number }> } } }).BoardShaders.stats().layers) if (l.layer && ids.includes(l.layer)) out[l.layer] = l.frames;
     return out;
   }, ids);
-/** The size a shader layer's canvas is drawn at, in pixels. */
+/** The size a frame's shader canvas is drawn at, in pixels. */
 const canvasSize = (page: Page, id: string) => S(page, (id: string) => ({ width: (document.querySelector(`canvas[data-layer="${id}"]`) as HTMLCanvasElement).width, height: (document.querySelector(`canvas[data-layer="${id}"]`) as HTMLCanvasElement).height }), id);
-/** A few of a shader layer's pixels, as text to compare. */
+/** A few of a frame's shader pixels, as text to compare. */
 const canvasPixels = (page: Page, id: string) =>
   S(page, (id: string) => {
     const c = document.querySelector(`canvas[data-layer="${id}"]`) as HTMLCanvasElement;
@@ -498,27 +490,6 @@ const CHECKS: Record<string, Check> = {
     const rects = Object.values(boards.getBoard(t.id).nodes).filter((n) => /^Rectangle/.test(n.name)).length;
     const msg = await toasts(page);
     return rects === 1 ? "ok" : `no rectangle drawn (sel ${st.sel}); toasts: ${msg.slice(0, 160)}`;
-  },
-  // From the 0.14 review of the board editor.
-  async "board review: opening a design from My designs while a board is open shows the design"(page) {
-    await setDesign(page, { shots: null, groups: null, sceneId: null, sceneName: "Design to open", scene: phone({ headline: "Design to open" }) });
-    await S(page, async () => (await import("/ui/store.js" as string)).saveSceneNow());
-    await page.waitForTimeout(500);
-    const sid = await S(page, async () => (await import("/ui/store.js" as string)).S.sceneId);
-    // A second design on screen, so opening the first isn't a no-op.
-    await setDesign(page, { shots: null, groups: null, sceneId: null, sceneName: "Other", scene: phone({ headline: "Other" }) });
-    await openTestBoard(page);
-    await page.keyboard.press("Meta+Shift+o");
-    await page.waitForTimeout(1500);
-    const onLib = await S(page, async () => (await import("/ui/store.js" as string)).S.scenesPage);
-    const card = page.locator(`[data-scene="${sid}"], .sp-card:has-text("Design to open")`).first();
-    const found = await card.count();
-    if (found) await card.click();
-    else await S(page, async (id: string) => (await import("/ui/actions.js" as string)).openScene(id), sid);
-    await page.waitForTimeout(1200);
-    const st = await S(page, async () => { const s = (await import("/ui/store.js" as string)).S; return { boardId: Boolean(s.boardId), scenesPage: s.scenesPage, sceneId: s.sceneId, headline: s.scene?.headline }; });
-    const boardShown = await S(page, () => Boolean(document.querySelector(".bd-app")));
-    return !boardShown ? "ok" : `library open: ${onLib}, card clicked: ${found > 0}; after opening design ${sid}: the board is on screen (${JSON.stringify(st)})`;
   },
   // From the 0.14 review of the board editor.
   async "board review: a layer copied out of a component's copy and pasted on the page no longer follows the component"(page) {
@@ -630,6 +601,842 @@ const CHECKS: Record<string, Check> = {
     if (picked !== "List") return `a click picked ${picked}, not the layer on the artboard (List)`;
     return spill || labels ? `${spill} controls run out of the panel, ${labels} labels overlap their values` : "ok";
   },
+  async "on a board, padding and corners show each side when the sides differ, and two fields (or one) when they match"(page) {
+    const t = await openTestBoard(page);
+    const list = t.byName("List");
+    const fields = () => S(page, () => ({ pads: [...document.querySelectorAll(".bd-pads .num, .bd-pads input")].length, four: document.querySelector(".bd-pads")?.classList.contains("four"), radius: document.querySelector(".bd-radius")?.classList.contains("four"),
+      values: [...document.querySelectorAll(".bd-pads input")].map((i) => (i as HTMLInputElement).value) }));
+    boards.changeBoard(t.id, [{ op: "set", id: list, style: { ...boards.getBoard(t.id).nodes[list].style, padding: "0px 0px 18px 0px", borderRadius: "12px" } }], "agent");
+    await page.waitForTimeout(1200);
+    await sel(page, [list]);
+    await page.waitForTimeout(300);
+    const uneven = await fields();
+    if (!uneven.four) return `uneven padding shows ${JSON.stringify(uneven)}`;
+    if (!uneven.values.includes("18")) return `the bottom padding isn't shown: ${uneven.values.join(",")}`;
+    await picture(page, "padding-each-side");
+    boards.changeBoard(t.id, [{ op: "set", id: list, style: { ...boards.getBoard(t.id).nodes[list].style, padding: "10px 16px", borderRadius: "4px 4px 12px 12px" } }], "agent");
+    await page.waitForTimeout(1200);
+    await sel(page, [t.byName("Phone")]);
+    await page.waitForTimeout(200);
+    await sel(page, [list]);
+    await page.waitForTimeout(300);
+    const even = await fields();
+    if (even.four) return "even padding still shows each side";
+    if (!even.radius) return "corners that differ don't show each corner";
+    await picture(page, "padding-two-fields");
+    return "ok";
+  },
+  async "selection: each click goes one layer further in, past wrappers and through handles; a drag, a click that ends typing and an icon stay put"(page) {
+    const t = await openMaskBoard(page, `<div data-name="Page" style="position:relative;width:800px;height:600px;background:#ffffff"><div data-name="Wrap" style="width:800px;height:600px"><div data-name="Main" style="position:relative;width:800px;height:580px"><div data-name="Card" style="position:absolute;left:60px;top:60px;width:360px;display:flex;flex-direction:column;gap:16px;padding:20px;border-radius:16px;background:#eeeeee"><div data-name="Heading" style="height:40px;background:#ffcc99"></div><div data-name="Row" style="display:flex;align-items:center;gap:12px;padding:16px;background:#ffffff"><div data-name="Round" style="display:flex;align-items:center;justify-content:center;width:56px;height:56px;border-radius:28px;background:#003366"><svg data-name="Icon" width="20" height="20" viewBox="0 0 20 20"><path d="M1 1h18v18H1z" fill="#ffffff"/></svg></div><p data-name="Label" style="margin:0;font-size:14px">Some words</p></div></div></div></div></div>`);
+    const st = () => S(page, async () => { const m = await import("/ui/board-state.js" as string); const nodes = m.B.board.nodes; return { sel: m.B.sel.map((id: string) => nodes[id]?.name).join(), hover: m.B.hover ? nodes[m.B.hover]?.name : null, points: Boolean(m.B.vecEdit) }; });
+    // On the icon's corner, which is also where the round button's corner-radius dot goes once the button is selected.
+    const round = await boxOf(page, t.byName("Round"));
+    const x = round.x + (round.width * 20) / 56;
+    const y = round.y + (round.height * 20) / 56;
+    const clicks = async (n: number, wait: number, quick = false) => {
+      const seen: string[] = [];
+      for (let i = 1; i <= n; i++) {
+        await page.mouse.move(x, y);
+        await page.waitForTimeout(40);
+        const { hover, sel: was } = await st();
+        await page.mouse.down({ clickCount: quick ? i : 1 });
+        await page.mouse.up({ clickCount: quick ? i : 1 });
+        await page.waitForTimeout(wait);
+        const now = await st();
+        seen.push(now.sel + (now.points ? " (points)" : "") + (!quick && i === 2 && hover !== now.sel ? ` (the pointer had shown ${hover} over ${was})` : ""));
+      }
+      return seen.join(" > ");
+    };
+    const slow = await clicks(5, 380);
+    await picture(page, "click-reaches-icon");
+    await sel(page, []);
+    const quick = await clicks(4, 70, true);
+    // Only a double-click on the icon itself goes into its points.
+    await page.waitForTimeout(400);
+    await page.mouse.dblclick(round.x + round.width / 2, round.y + round.height / 2);
+    await page.waitForTimeout(300);
+    const points = (await st()).points;
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    // A field being typed in: the click on the canvas ends that, and the next one goes in.
+    await sel(page, [t.byName("Card")]);
+    await page.waitForTimeout(200);
+    await page.locator(".bd-right input").first().focus();
+    const typed = await clicks(2, 380);
+    // A drag that starts over what's inside moves what's selected.
+    await sel(page, [t.byName("Card")]);
+    await page.waitForTimeout(200);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(x + i * 8, y + i * 4);
+    await page.mouse.up();
+    await page.waitForTimeout(500);
+    const dragged = { sel: (await st()).sel, left: parseFloat(styleOf(t, t.byName("Card")).left ?? "0"), row: nodeOf(t, t.byName("Row")).parent === t.byName("Card") };
+    boards.deleteBoard(t.id);
+    if (slow !== "Card > Row > Round > Icon > Icon") return `one click at a time: ${slow}`;
+    if (quick !== "Card > Row > Round > Icon") return `quick clicks: ${quick}`;
+    if (!points) return "a double-click on the icon didn't go into its points";
+    if (typed !== "Card > Row") return `a click that ends typing, then another: ${typed}`;
+    return dragged.sel === "Card" && dragged.left > 70 && dragged.row ? "ok" : `dragging the selected card from inside it: ${JSON.stringify(dragged)}`;
+  },
+  async "selection: a double-click is two clicks, two layers in; on words it goes straight into them"(page) {
+    const t = await openMaskBoard(page, DRAG_STAGE);
+    const inner = await boxOf(page, t.byName("Inner"));
+    const names = () => S(page, async () => { const m = await import("/ui/board-state.js" as string); return { sel: m.B.sel.map((id: string) => m.B.board.nodes[id].name).join(), editing: Boolean(m.B.editing) }; });
+    await page.mouse.click(inner.x + 20, inner.y + 20);
+    const first = (await names()).sel;
+    await page.mouse.dblclick(inner.x + 20, inner.y + 20);
+    await page.waitForTimeout(250);
+    const second = (await names()).sel;
+    await page.mouse.dblclick(inner.x + 20, inner.y + 20);
+    await page.waitForTimeout(250);
+    const third = (await names()).sel;
+    await sel(page, []);
+    const words = await boxOf(page, t.byName("Words"));
+    await page.mouse.dblclick(words.x + 6, words.y + words.height / 2);
+    await page.waitForTimeout(300);
+    const w = await names();
+    await page.keyboard.press("Escape");
+    boards.deleteBoard(t.id);
+    return first === "Column" && second === "Inner" && third === "Inner" && w.sel === "Words" && w.editing ? "ok" : `click: ${first}, then ${second}, then ${third}; on the words: ${w.sel} (typing: ${w.editing})`;
+  },
+  async "dragging: out of a flex frame onto its artboard, into a frame inside the same flex frame, off the artboard, and a loose layer into the flow"(page) {
+    const drag = async (from: { x: number; y: number }, to: { x: number; y: number }, rest = 0) => {
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      for (let k = 1; k <= 12; k++) await page.mouse.move(from.x + ((to.x - from.x) * k) / 12, from.y + ((to.y - from.y) * k) / 12);
+      if (rest) {
+        await page.waitForTimeout(rest);
+        await page.mouse.move(to.x + 1, to.y + 1);
+      }
+      await page.waitForTimeout(100);
+      await page.mouse.up();
+      await page.waitForTimeout(600);
+    };
+    const mid = (b: { x: number; y: number; width: number; height: number }) => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
+    const t = await openMaskBoard(page, DRAG_STAGE);
+    const stage = t.byName("Stage");
+    const column = t.byName("Column");
+    const box = t.byName("Box");
+    const title = t.byName("Title");
+    const footer = t.byName("Footer");
+    const loose = t.byName("Loose");
+    // Room around the artboard to drop things off it.
+    await S(page, async () => { const m = await import("/ui/board-state.js" as string); m.bset({ view: { ...m.B.view, z: m.B.view.z * 0.6 } }); });
+    await page.waitForTimeout(400);
+    const sb = await boxOf(page, stage);
+    const canvas = (await page.locator(".bd-canvas").boundingBox())!;
+    const k = sb.width / 800;
+    // 1. The title (as wide as the column, by stretching) out onto open artboard space: same size, where dropped.
+    await sel(page, [title]);
+    await page.waitForTimeout(200);
+    const tb = await boxOf(page, title);
+    await drag({ x: tb.x + 20, y: tb.y + 10 }, { x: sb.x + 470 * k, y: sb.y + 480 * k });
+    const t1 = nodeOf(t, title);
+    const out = t1.parent === stage && t1.style.position === "absolute" && t1.style.width === "288px" && Math.abs(parseFloat(t1.style.left!) - (470 - 20 / k)) <= 3 && Math.abs(parseFloat(t1.style.top!) - (480 - 10 / k)) <= 3;
+    // 2. The footer onto the box beside it in the same column, resting there a moment: into the box.
+    await sel(page, [footer]);
+    await page.waitForTimeout(200);
+    const fb = await boxOf(page, footer);
+    await drag({ x: fb.x + 30, y: fb.y + fb.height / 2 }, mid(await boxOf(page, box)), 600);
+    // It filled the column's width; in the box (a row) it fills along the row, so it still shows.
+    const footerDrawn = await boxOf(page, footer);
+    const nested = nodeOf(t, footer).parent === box && footerDrawn.width > 20;
+    // 3. The loose layer off the artboard: a layer of its own on the page, the same size.
+    const lb = await boxOf(page, loose);
+    await sel(page, [loose]);
+    await page.waitForTimeout(200);
+    await drag(mid(lb), { x: Math.min(sb.x + sb.width + 80, canvas.x + canvas.width - 30), y: lb.y + lb.height / 2 });
+    const l1 = nodeOf(t, loose);
+    const onPage = l1.parent === null && boards.getBoard(t.id).pages[0].children.includes(loose) && l1.style.width === "80px" && !l1.style.position;
+    // 4. Back from the page into the column's flow, between its layers: it joins the flow.
+    const lb2 = await boxOf(page, loose);
+    const cb = await boxOf(page, column);
+    const bx = await boxOf(page, box);
+    await sel(page, [loose]);
+    await page.waitForTimeout(200);
+    await drag(mid(lb2), { x: cb.x + cb.width / 2, y: bx.y - 3 });
+    const l2 = nodeOf(t, loose);
+    const joined = l2.parent === column && !l2.style.position && !l2.style.left && childNames(t, column).startsWith("Loose");
+    const drawn = await boxOf(page, loose);
+    await picture(page, "drag-into-flow");
+    const name = (id: string | null) => (id ? boards.getBoard(t.id).nodes[id]?.name : "the page");
+    const verdict = !out
+      ? `out onto the artboard: in ${name(t1.parent)}, ${JSON.stringify({ position: t1.style.position, width: t1.style.width, left: t1.style.left, top: t1.style.top })}`
+      : !nested
+        ? `the footer went into ${name(nodeOf(t, footer).parent)}, not the box beside it`
+        : !onPage
+          ? `off the artboard: in ${name(l1.parent)}, width ${l1.style.width}, position ${l1.style.position}`
+          : !joined
+            ? `into the flow: in ${name(l2.parent)}, position ${l2.style.position}, order ${childNames(t, column)}`
+            : Math.abs(drawn.width - 80 * k) <= 2
+              ? "ok"
+              : `it joined the flow ${drawn.width / k}px wide`;
+    boards.deleteBoard(t.id);
+    return verdict;
+  },
+  async "spacing: a selected flex frame shows its padding and gaps on the canvas, and dragging them changes them"(page) {
+    const t = await openMaskBoard(page, DRAG_STAGE);
+    const column = t.byName("Column");
+    await sel(page, [column]);
+    await page.waitForTimeout(400);
+    const handles = await S(page, () => [...document.querySelectorAll(".bd-space-h")].map((h) => (h as HTMLElement).dataset.space));
+    const pads = handles.filter((h) => h!.startsWith("pad-")).sort().join();
+    const gaps = handles.filter((h) => h === "gap").length;
+    const k = (await boxOf(page, t.byName("Stage"))).width / 800;
+    const pull = async (sel: string, dx: number, dy: number, mod?: string) => {
+      const h = (await page.locator(sel).first().boundingBox())!;
+      await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+      if (mod) await page.keyboard.down(mod);
+      await page.mouse.down();
+      await page.mouse.move(h.x + h.width / 2 + dx / 2, h.y + h.height / 2 + dy / 2);
+      await page.mouse.move(h.x + h.width / 2 + dx, h.y + h.height / 2 + dy);
+      await page.waitForTimeout(80);
+      const shown = await S(page, () => document.querySelector(".bd-space.on .bd-space-v")?.textContent ?? "");
+      await page.mouse.up();
+      if (mod) await page.keyboard.up(mod);
+      await page.waitForTimeout(400);
+      return shown;
+    };
+    // Hovered: its space shaded and its size shown.
+    const g = (await page.locator('.bd-space-h[data-space="gap"]').first().boundingBox())!;
+    await page.mouse.move(g.x + g.width / 2, g.y + g.height / 2);
+    await page.waitForTimeout(250);
+    await picture(page, "spacing-gap-hover");
+    const shownGap = await pull('.bd-space-h[data-space="gap"]', 0, 8 * k);
+    const gap = styleOf(t, column).gap;
+    const shownPad = await pull('.bd-space-h[data-space="pad-top"]', 0, 10 * k, "Alt");
+    const st = styleOf(t, column);
+    boards.deleteBoard(t.id);
+    if (pads !== "pad-bottom,pad-left,pad-right,pad-top" || gaps !== 2) return `handles: ${handles.join()}`;
+    if (gap !== "20px" || shownGap !== "20") return `the gap after dragging: ${gap} (shown ${shownGap})`;
+    return st.paddingTop === "26px" && st.paddingBottom === "26px" && st.paddingLeft === "16px" && shownPad === "26" ? "ok" : `padding after an ⌥-drag of the top: ${st.paddingTop} ${st.paddingRight} ${st.paddingBottom} ${st.paddingLeft} (shown ${shownPad})`;
+  },
+  async "selection: Paper-style hover children, parent scope, uncle clicks, empty artboard deselect, Shift+Enter, and ⌥ alignment offsets"(page) {
+    const t = await openMaskBoard(page, DRAG_STAGE);
+    const stage = t.byName("Stage");
+    const column = t.byName("Column");
+    const title = t.byName("Title");
+    const inner = t.byName("Inner");
+    const loose = t.byName("Loose");
+    const state = () => S(page, async () => {
+      const m = await import("/ui/board-state.js" as string);
+      return {
+        sel: m.B.sel.map((id: string) => m.B.board.nodes[id]?.name ?? null).join(","),
+        hover: m.B.hover ? m.B.board.nodes[m.B.hover]?.name ?? null : null,
+        hoverKids: document.querySelectorAll(".bd-hover-child").length,
+        parentScopes: document.querySelectorAll(".bd-parent-scope").length,
+        pins: document.querySelectorAll(".bd-cpin").length,
+        measures: document.querySelectorAll(".bd-measure").length,
+        measureExts: document.querySelectorAll(".bd-measure-ext").length,
+      };
+    });
+    // 1. Idle hover over a nested layer highlights its outermost container AND shows dashed outlines for its direct children.
+    const ib = await boxOf(page, inner);
+    await page.mouse.move(ib.x + ib.width / 2, ib.y + ib.height / 2, { steps: 3 });
+    await page.waitForTimeout(160);
+    const sHover = await state();
+    await picture(page, "paper-hover-children");
+    // 2. Hovering empty background inside a populated artboard highlights the artboard so it can be clicked or dragged from anywhere.
+    const sb = await boxOf(page, stage);
+    await page.mouse.move(sb.x + sb.width - 30, sb.y + sb.height - 30);
+    await page.waitForTimeout(120);
+    const sBgHover = await state();
+    // 3. Click Column (shows parent pin lines), dblclick into Box (shows dashed parent scope on Column), dblclick into Inner (shows dashed parent scope on Box).
+    await page.mouse.click(ib.x + ib.width / 2, ib.y + ib.height / 2);
+    await page.waitForTimeout(150);
+    const sCol = await state();
+    await page.mouse.dblclick(ib.x + ib.width / 2, ib.y + ib.height / 2);
+    await page.waitForTimeout(150);
+    await page.mouse.dblclick(ib.x + ib.width / 2, ib.y + ib.height / 2);
+    await page.waitForTimeout(150);
+    const sInner = await state();
+    await picture(page, "paper-nested-scope");
+    // 4. Ancestor-scope picking: while Inner (inside Box inside Column) is selected, hovering & clicking uncle Title picks Title directly (never kicking back out to Column).
+    const tb = await boxOf(page, title);
+    await page.mouse.move(tb.x + tb.width / 2, tb.y + tb.height / 2, { steps: 3 });
+    await page.waitForTimeout(150);
+    const sUncleHover = await state();
+    await page.mouse.click(tb.x + tb.width / 2, tb.y + tb.height / 2);
+    await page.waitForTimeout(150);
+    const sUncleClick = await state();
+    // 5. Keyboard hierarchy navigation: Shift+Enter steps up to parent Column; Enter enters its children; clicking artboard background selects Stage; clicking empty canvas deselects.
+    await page.keyboard.press("Shift+Enter");
+    await page.waitForTimeout(150);
+    const sUp = await state();
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(150);
+    const sDown = await state();
+    await page.mouse.click(sb.x + sb.width - 30, sb.y + sb.height - 30);
+    await page.waitForTimeout(150);
+    const sStageClick = await state();
+    await page.mouse.click(Math.max(12, sb.x - 40), Math.max(80, sb.y + 40));
+    await page.waitForTimeout(150);
+    const sEmptyClick = await state();
+    // 6. ⌥ measurement between side-by-side siblings shows distance AND dashed alignment extension lines.
+    await sel(page, [column]);
+    await page.waitForTimeout(150);
+    const lb = await boxOf(page, loose);
+    await page.keyboard.down("Alt");
+    await page.mouse.move(lb.x + lb.width / 2, lb.y + lb.height / 2, { steps: 3 });
+    await page.waitForTimeout(180);
+    const sAlt = await state();
+    await picture(page, "paper-alt-measure");
+    await page.keyboard.up("Alt");
+    boards.deleteBoard(t.id);
+    if (sHover.hover !== "Column" || sHover.hoverKids !== 3) return `hover over Inner: ${JSON.stringify(sHover)}`;
+    if (sBgHover.hover !== "Stage") return `artboard background hover: ${sBgHover.hover}`;
+    if (sCol.sel !== "Column" || sCol.pins < 2) return `Column selected pins: ${JSON.stringify(sCol)}`;
+    if (sInner.sel !== "Inner" || sInner.parentScopes !== 1) return `Inner selected scope: ${JSON.stringify(sInner)}`;
+    if (sUncleHover.hover !== "Title" || sUncleClick.sel !== "Title") return `uncle hover/click: ${JSON.stringify({ sUncleHover, sUncleClick })}`;
+    if (sUp.sel !== "Column" || sDown.sel !== "Title,Box,Footer") return `Shift+Enter / Enter: ${JSON.stringify({ sUp, sDown })}`;
+    if (sStageClick.sel !== "Stage") return `artboard background click did not select Stage: ${sStageClick.sel}`;
+    if (sEmptyClick.sel !== "") return `empty canvas click left selected: ${sEmptyClick.sel}`;
+    if (sAlt.measures < 2 || sAlt.measureExts < 1) return `⌥ measurement: ${JSON.stringify(sAlt)}`;
+    return "ok";
+  },
+  async "dragging: bounded snap guides with dots, equal spacing, unclipped overlay ghost, drop tag, Escape cancel, and multi-layer grid drop"(page) {
+    const t = await openMaskBoard(page, DRAG_STAGE);
+    const stage = t.byName("Stage");
+    const column = t.byName("Column");
+    const box = t.byName("Box");
+    const inner = t.byName("Inner");
+    const loose = t.byName("Loose");
+    const sb = await boxOf(page, stage);
+    const cb = await boxOf(page, column);
+    const lb = await boxOf(page, loose);
+    // 1. Drag Loose up so its top aligns with Column's top: bounded horizontal guide (< canvas width), anchor dots, and live distance pill; Escape cancels cleanly.
+    await sel(page, [loose]);
+    await page.waitForTimeout(150);
+    const startX = lb.x + lb.width / 2;
+    const startY = lb.y + lb.height / 2;
+    const alignY = startY + (cb.y - lb.y);
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(startX, startY + ((alignY - startY) * i) / 8);
+    await page.waitForTimeout(120);
+    const snapInfo = await S(page, () => {
+      const cw = document.querySelector(".bd-canvas")!.getBoundingClientRect().width;
+      const ys = [...document.querySelectorAll(".bd-guide.y")].map((g) => g.getBoundingClientRect().width);
+      return {
+        guides: ys.length,
+        bounded: ys.length > 0 && ys.every((w) => w < cw - 40),
+        pts: document.querySelectorAll(".bd-guide-pt").length,
+        dists: document.querySelectorAll(".bd-snap-dist").length,
+      };
+    });
+    await picture(page, "paper-drag-snap");
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+    const afterEsc = styleOf(t, loose);
+    // 2. Drag Inner out of Box (clipped with overflow:hidden) over Column: unclipped overlay ghost + drop-target tag + gap-centered drop line.
+    boards.changeBoard(t.id, [{ op: "set", id: box, style: { overflow: "hidden" } }], "studio");
+    await page.waitForTimeout(250);
+    await sel(page, [inner]);
+    await page.waitForTimeout(150);
+    const ib = await boxOf(page, inner);
+    const titleBox = await boxOf(page, t.byName("Title"));
+    await page.mouse.move(ib.x + ib.width / 2, ib.y + ib.height / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) {
+      await page.mouse.move(
+        ib.x + ib.width / 2 + ((titleBox.x + titleBox.width / 2 - (ib.x + ib.width / 2)) * i) / 8,
+        ib.y + ib.height / 2 + ((titleBox.y + titleBox.height + 2 - (ib.y + ib.height / 2)) * i) / 8,
+      );
+    }
+    await page.waitForTimeout(120);
+    const ghostInfo = await S(page, () => ({
+      ghosts: document.querySelectorAll(".bd-ghost").length,
+      dropInto: document.querySelectorAll(".bd-drop-into").length,
+      dropTag: document.querySelector(".bd-drop-tag")?.textContent ?? "",
+      dropLine: document.querySelectorAll(".bd-drop-line").length,
+    }));
+    await picture(page, "paper-drag-ghost");
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    boards.deleteBoard(t.id);
+    // 3. Equal spacing snap on 3 free siblings.
+    const eq = await openMaskBoard(
+      page,
+      `<div data-name="Eq" style="position:relative;width:700px;height:300px;background:#fff"><div data-name="A" style="position:absolute;left:40px;top:80px;width:80px;height:80px;background:#ddd"></div><div data-name="B" style="position:absolute;left:180px;top:80px;width:80px;height:80px;background:#ddd"></div><div data-name="C" style="position:absolute;left:420px;top:80px;width:80px;height:80px;background:#4c8dff"></div></div>`,
+    );
+    const eqC = eq.byName("C");
+    const eqB = await boxOf(page, eq.byName("B"));
+    const eqCBox = await boxOf(page, eqC);
+    const k = (await boxOf(page, eq.byName("Eq"))).width / 700;
+    // Gap between A (40..120) and B (180..260) is 60px -> C equal-spaced sits at left=320px (drag dx = -98px, within snap of -100px).
+    await sel(page, [eqC]);
+    await page.waitForTimeout(150);
+    await page.mouse.move(eqCBox.x + eqCBox.width / 2, eqCBox.y + eqCBox.height / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(eqCBox.x + eqCBox.width / 2 - (98 * k * i) / 8, eqCBox.y + eqCBox.height / 2);
+    await page.waitForTimeout(100);
+    const eqDists = await S(page, () => [...document.querySelectorAll(".bd-snap-dist span")].map((s) => s.textContent));
+    await page.mouse.up();
+    await page.waitForTimeout(400);
+    const eqLeft = styleOf(eq, eqC).left;
+    boards.deleteBoard(eq.id);
+    // 4. Multi-layer drag into a grid frame.
+    const gm = await openMaskBoard(
+      page,
+      `<div data-name="Desk" style="position:relative;width:760px;height:400px;background:#fff"><div data-name="Grid" style="position:absolute;left:40px;top:40px;width:360px;height:280px;display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:12px;background:#f4f4f5"><div data-name="Cell1" style="height:80px;background:#ccc"></div></div><div data-name="P1" style="position:absolute;left:480px;top:60px;width:80px;height:60px;background:#f87171"></div><div data-name="P2" style="position:absolute;left:480px;top:150px;width:80px;height:60px;background:#60a5fa"></div></div>`,
+    );
+    const gridId = gm.byName("Grid");
+    const p1 = gm.byName("P1");
+    const p2 = gm.byName("P2");
+    await sel(page, [p1, p2]);
+    await page.waitForTimeout(150);
+    const p1b = await boxOf(page, p1);
+    const gb = await boxOf(page, gridId);
+    await page.mouse.move(p1b.x + p1b.width / 2, p1b.y + p1b.height / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 10; i++) {
+      await page.mouse.move(p1b.x + p1b.width / 2 + ((gb.x + gb.width / 2 - (p1b.x + p1b.width / 2)) * i) / 10, p1b.y + p1b.height / 2 + ((gb.y + gb.height / 2 - (p1b.y + p1b.height / 2)) * i) / 10);
+    }
+    await page.waitForTimeout(100);
+    await page.mouse.up();
+    await page.waitForTimeout(500);
+    const gridParents = [nodeOf(gm, p1).parent === gridId, nodeOf(gm, p2).parent === gridId];
+    boards.deleteBoard(gm.id);
+    if (!snapInfo.guides || !snapInfo.bounded || snapInfo.pts < 2 || snapInfo.dists < 1) return `bounded snap guides: ${JSON.stringify(snapInfo)}`;
+    if (afterEsc.left !== "500px" || afterEsc.top !== "300px") return `Escape didn't cancel drag: ${afterEsc.left}, ${afterEsc.top}`;
+    if (ghostInfo.ghosts !== 1 || ghostInfo.dropInto !== 1 || ghostInfo.dropTag !== "Column" || ghostInfo.dropLine !== 1) return `overlay ghost/drop: ${JSON.stringify(ghostInfo)}`;
+    if (eqLeft !== "320px" || eqDists.filter((d) => d === "60").length < 2) return `equal spacing: left=${eqLeft}, dists=${JSON.stringify(eqDists)}`;
+    if (!gridParents.every(Boolean)) return `multi-layer grid drop: ${JSON.stringify(gridParents)}`;
+    return "ok";
+  },
+  async "figma: frame draw auto-adopts enclosed layers, Shift+A infers flex, arrow keys reorder in flex, and double-click handle hugs/fits"(page) {
+    const t = await openMaskBoard(
+      page,
+      `<div data-name="Board" style="position:relative;width:760px;height:420px;background:#ffffff">
+        <div data-name="CardA" style="position:absolute;left:80px;top:120px;width:100px;height:100px;background:#ef4444;border-radius:8px"></div>
+        <div data-name="CardB" style="position:absolute;left:220px;top:120px;width:100px;height:100px;background:#3b82f6;border-radius:8px"></div>
+        <div data-name="CardC" style="position:absolute;left:360px;top:120px;width:100px;height:100px;background:#10b981;border-radius:8px"></div>
+      </div>`,
+    );
+    const boardId = t.byName("Board");
+    const aId = t.byName("CardA");
+    const bId = t.byName("CardB");
+    const cId = t.byName("CardC");
+    const bb = await boxOf(page, boardId);
+    const k = bb.width / 760;
+    // 1. Draw Frame enclosing CardA and CardB completely, overlapping CardC only ~60%: ONLY CardA & CardB should preview + adopt!
+    await page.keyboard.press("f");
+    await page.waitForTimeout(100);
+    const fx0 = bb.x + 50 * k;
+    const fy0 = bb.y + 90 * k;
+    const fx1Partial = bb.x + 420 * k; // covers A (80..180) and B (220..320), only 60px of C (360..460)
+    const fy1 = bb.y + 250 * k;
+    await page.mouse.move(fx0, fy0);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(fx0 + ((fx1Partial - fx0) * i) / 8, fy0 + ((fy1 - fy0) * i) / 8);
+    await page.waitForTimeout(100);
+    const previewInfo = await S(page, () => ({
+      willWrap: document.querySelectorAll(".bd-will-wrap").length,
+      label: document.querySelector(".bd-draw-size")?.textContent ?? "",
+    }));
+    await picture(page, "figma-frame-wrap-preview");
+    await page.mouse.up();
+    await page.waitForTimeout(400);
+    const partialFrameId = await S(page, async () => (await import("/ui/board-state.js" as string)).B.sel[0] ?? null);
+    const frameToolStuck = await S(page, async () => (await import("/ui/board-state.js" as string)).B.tool);
+    const partialParents = { a: nodeOf(t, aId).parent === partialFrameId, b: nodeOf(t, bId).parent === partialFrameId, c: nodeOf(t, cId).parent === boardId };
+    // Check visual coordinates preserved inside new frame (CardA was at left=80, frame at left=50 -> CardA left ≈ 30px).
+    const aLocalLeft = parseFloat(styleOf(t, aId).left ?? "0");
+    // 2. Undo, then draw Frame enclosing ALL 3 cards WITHOUT re-selecting Frame tool (verifying sticky tools!).
+    await page.keyboard.press("Meta+z");
+    await page.waitForTimeout(400);
+    const fx1All = bb.x + 490 * k; // 460 + 30 = 490
+    await page.mouse.move(fx0, fy0);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(fx0 + ((fx1All - fx0) * i) / 8, fy0 + ((fy1 - fy0) * i) / 8);
+    await page.waitForTimeout(80);
+    await page.mouse.up();
+    await page.waitForTimeout(400);
+    const fullFrameId = await S(page, async () => (await import("/ui/board-state.js" as string)).B.sel[0] ?? null);
+    // Press Escape to return from Frame tool back to Move tool before resizing.
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+    // 3. Double-click bottom-right resize handle on this FREE frame -> Resize to Fit children tightly (width ≈ 380, height ≈ 100)!
+    const seHandle = (await page.locator('.bd-handle[data-handle="se"]').boundingBox())!;
+    await page.mouse.dblclick(seHandle.x + seHandle.width / 2, seHandle.y + seHandle.height / 2);
+    await page.waitForTimeout(400);
+    const fitStyle = styleOf(t, fullFrameId!);
+    // Undo Resize to Fit so frame still has ~30px padding around all 3 cards before Shift+A!
+    await page.keyboard.press("Meta+z");
+    await page.waitForTimeout(400);
+    // 4. Press Shift+A -> infers flexDirection: row, gap: 40px, padding ≈ 30px, reading order A,B,C!
+    await page.keyboard.press("Shift+A");
+    await page.waitForTimeout(400);
+    const flexStyle = styleOf(t, fullFrameId!);
+    const flexOrderBefore = (nodeOf(t, fullFrameId!).children ?? []).map((cid) => nodeOf(t, cid).name).join(",");
+    // 5. Double-click east handle on the FLEX frame -> Hug contents (clears fixed width)!
+    const eHandle = (await page.locator('.bd-handle[data-handle="e"]').boundingBox())!;
+    await page.mouse.dblclick(eHandle.x + eHandle.width / 2, eHandle.y + eHandle.height / 2);
+    await page.waitForTimeout(400);
+    const huggedWidth = styleOf(t, fullFrameId!).width ?? null;
+    // 6. Select CardA inside the flex row, press ArrowRight -> reorders to CardB,CardA,CardC!
+    await sel(page, [aId]);
+    await page.waitForTimeout(150);
+    await page.keyboard.press("ArrowRight");
+    await page.waitForTimeout(400);
+    const flexOrderAfter = (nodeOf(t, fullFrameId!).children ?? []).map((cid) => nodeOf(t, cid).name).join(",");
+    boards.deleteBoard(t.id);
+    if (frameToolStuck !== "frame") return `Frame tool didn't stay active after drawing: ${frameToolStuck}`;
+    if (previewInfo.willWrap !== 2 || !previewInfo.label.includes("2 layers")) return `wrap preview: ${JSON.stringify(previewInfo)}`;
+    if (!partialParents.a || !partialParents.b || !partialParents.c) return `partial wrap parents: ${JSON.stringify(partialParents)}`;
+    if (Math.abs(aLocalLeft - 30) > 2) return `adopted child local left=${aLocalLeft} (expected ~30)`;
+    if (Math.abs(parseFloat(fitStyle.width ?? "0") - 380) > 4 || Math.abs(parseFloat(fitStyle.height ?? "0") - 100) > 4) return `free frame dblclick fit: ${fitStyle.width} × ${fitStyle.height}`;
+    if (flexStyle.display !== "flex" || flexStyle.flexDirection !== "row" || flexStyle.gap !== "40px") return `Shift+A flex infer: ${JSON.stringify(flexStyle)}`;
+    if (!flexStyle.padding && !flexStyle.paddingTop) return `Shift+A didn't infer padding: ${JSON.stringify(flexStyle)}`;
+    if (huggedWidth !== null) return `flex dblclick east handle didn't hug width: ${huggedWidth}`;
+    if (flexOrderBefore !== "CardA,CardB,CardC" || flexOrderAfter !== "CardB,CardA,CardC") return `arrow reorder in flex: ${flexOrderBefore} -> ${flexOrderAfter}`;
+    return "ok";
+  },
+  async "figma: Option-drag duplicates, Space skips auto-nesting & shifts draw, corner radius handles, Smart Selection gap & reorder, and Cmd-marquee"(page) {
+    const t = await openMaskBoard(
+      page,
+      `<div data-name="Stage" style="position:relative;width:760px;height:440px;background:#ffffff">
+        <div data-name="S1" style="position:absolute;left:40px;top:40px;width:90px;height:90px;background:#6366f1"></div>
+        <div data-name="S2" style="position:absolute;left:160px;top:40px;width:90px;height:90px;background:#8b5cf6"></div>
+        <div data-name="S3" style="position:absolute;left:280px;top:40px;width:90px;height:90px;background:#ec4899"></div>
+        <div data-name="Target" style="position:absolute;left:40px;top:210px;width:240px;height:180px;background:#f4f4f5;border:1px solid #d4d4d8">
+          <div data-name="DeepChild" style="position:absolute;left:40px;top:40px;width:80px;height:60px;background:#f59e0b"></div>
+        </div>
+        <div data-name="Mover" style="position:absolute;left:440px;top:250px;width:80px;height:80px;background:#14b8a6"></div>
+      </div>`,
+    );
+    const stageId = t.byName("Stage");
+    const s1 = t.byName("S1");
+    const s2 = t.byName("S2");
+    const s3 = t.byName("S3");
+    const targetId = t.byName("Target");
+    const deepChild = t.byName("DeepChild");
+    const mover = t.byName("Mover");
+    const sb = await boxOf(page, stageId);
+    const k = sb.width / 760;
+
+    // 1. Corner radius handles on S1: uniform drag, ⌥ single-corner drag, double-click reset to 0.
+    await sel(page, [s1]);
+    await page.waitForTimeout(150);
+    const tl = (await page.locator('.bd-rad-h[data-radius="tl"]').boundingBox())!;
+    await page.mouse.move(tl.x + tl.width / 2, tl.y + tl.height / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 6; i++) await page.mouse.move(tl.x + tl.width / 2 + (18 * k * i) / 6, tl.y + tl.height / 2 + (18 * k * i) / 6);
+    await page.waitForTimeout(80);
+    const radPill = await S(page, () => document.querySelector(".bd-rad-v")?.textContent ?? "");
+    await picture(page, "figma-radius");
+    await page.mouse.up();
+    await page.waitForTimeout(350);
+    const radAll = parseFloat(styleOf(t, s1).borderRadius ?? "0");
+    // Option-drag bottom-right corner only.
+    const br = (await page.locator('.bd-rad-h[data-radius="br"]').boundingBox())!;
+    await page.mouse.move(br.x + br.width / 2, br.y + br.height / 2);
+    await page.keyboard.down("Alt");
+    await page.mouse.down();
+    for (let i = 1; i <= 6; i++) await page.mouse.move(br.x + br.width / 2 - (10 * k * i) / 6, br.y + br.height / 2 - (10 * k * i) / 6);
+    await page.mouse.up();
+    await page.keyboard.up("Alt");
+    await page.waitForTimeout(350);
+    const radSingle = { tl: styleOf(t, s1).borderTopLeftRadius, br: styleOf(t, s1).borderBottomRightRadius };
+    // Double-click corner dot resets radius to 0.
+    const tl2 = (await page.locator('.bd-rad-h[data-radius="tl"]').boundingBox())!;
+    await page.mouse.dblclick(tl2.x + tl2.width / 2, tl2.y + tl2.height / 2);
+    await page.waitForTimeout(350);
+    const radReset = styleOf(t, s1).borderRadius ?? styleOf(t, s1).borderTopLeftRadius ?? null;
+
+    // 2. Smart Selection on S1, S2, S3 (30px uniform gaps): pink gap handles & center reorder dots!
+    await sel(page, [s1, s2, s3]);
+    await page.waitForTimeout(180);
+    const smartUi = await S(page, () => ({
+      gaps: document.querySelectorAll(".bd-smart-gap-h").length,
+      dots: document.querySelectorAll(".bd-smart-dot").length,
+    }));
+    await picture(page, "figma-smart-selection");
+    // Drag first gap handle +20px -> gap becomes 50px (S1=40, S2=180, S3=320).
+    const sg = (await page.locator('.bd-smart-gap-h[data-smart-gap="0"]').boundingBox())!;
+    await page.mouse.move(sg.x + sg.width / 2, sg.y + sg.height / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 6; i++) await page.mouse.move(sg.x + sg.width / 2 + (20 * k * i) / 6, sg.y + sg.height / 2);
+    await page.mouse.up();
+    await page.waitForTimeout(350);
+    const smartGapLefts = [parseFloat(styleOf(t, s1).left ?? "0"), parseFloat(styleOf(t, s2).left ?? "0"), parseFloat(styleOf(t, s3).left ?? "0")];
+    // Drag S1's center dot past S3's center -> S1 swaps to the rightmost slot (S2=40, S3=180, S1=320).
+    const d1 = (await page.locator(`.bd-smart-dot[data-smart-dot="${s1}"]`).boundingBox())!;
+    const d3 = (await page.locator(`.bd-smart-dot[data-smart-dot="${s3}"]`).boundingBox())!;
+    await page.mouse.move(d1.x + d1.width / 2, d1.y + d1.height / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(d1.x + d1.width / 2 + ((d3.x + d3.width / 2 + 20 - (d1.x + d1.width / 2)) * i) / 8, d1.y + d1.height / 2);
+    await page.mouse.up();
+    await page.waitForTimeout(350);
+    const smartSwapLefts = [parseFloat(styleOf(t, s2).left ?? "0"), parseFloat(styleOf(t, s3).left ?? "0"), parseFloat(styleOf(t, s1).left ?? "0")];
+
+    // 3. Option-drag Mover to the right by 120px -> original stays at 440px, duplicate created at ~560px & selected!
+    await sel(page, [mover]);
+    await page.waitForTimeout(150);
+    const mb = await boxOf(page, mover);
+    const countBeforeDup = (nodeOf(t, stageId).children ?? []).length;
+    await page.mouse.move(mb.x + mb.width / 2, mb.y + mb.height / 2);
+    await page.keyboard.down("Alt");
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(mb.x + mb.width / 2 + (120 * k * i) / 8, mb.y + mb.height / 2);
+    await page.waitForTimeout(100);
+    const dupMid = await S(page, () => ({
+      dupGhosts: document.querySelectorAll(".bd-ghost.dup").length,
+      copying: document.querySelector(".bd-canvas")?.classList.contains("copying") ?? false,
+    }));
+    await picture(page, "figma-alt-dup");
+    await page.mouse.up();
+    await page.keyboard.up("Alt");
+    await page.waitForTimeout(400);
+    const countAfterDup = (nodeOf(t, stageId).children ?? []).length;
+    const dupSelId = await S(page, async () => (await import("/ui/board-state.js" as string)).B.sel[0] ?? null);
+    const origMoverLeft = styleOf(t, mover).left;
+    const dupMoverLeft = dupSelId ? parseFloat(styleOf(t, dupSelId).left ?? "0") : 0;
+
+    // 4. Drag Mover directly over Target while holding Space mid-drag -> stays in Stage (does NOT auto-nest into Target)!
+    await sel(page, [mover]);
+    await page.waitForTimeout(150);
+    const tb = await boxOf(page, targetId);
+    await page.mouse.move(mb.x + mb.width / 2, mb.y + mb.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(mb.x + mb.width / 2 - 20 * k, mb.y + mb.height / 2);
+    await page.keyboard.down("Space");
+    for (let i = 1; i <= 8; i++) {
+      await page.mouse.move(
+        mb.x + mb.width / 2 - 20 * k + ((tb.x + tb.width * 0.7 - (mb.x + mb.width / 2 - 20 * k)) * i) / 8,
+        mb.y + mb.height / 2 + ((tb.y + tb.height * 0.6 - (mb.y + mb.height / 2)) * i) / 8,
+      );
+    }
+    await page.waitForTimeout(100);
+    await page.mouse.up();
+    await page.keyboard.up("Space");
+    await page.waitForTimeout(400);
+    const moverParentAfterSpace = nodeOf(t, mover).parent;
+
+    // 5. Cmd-marquee across Target -> selects DeepChild directly!
+    await sel(page, []);
+    await page.waitForTimeout(120);
+    const dcb = await boxOf(page, deepChild);
+    await page.keyboard.down("Meta");
+    await page.mouse.move(sb.x + 12 * k, tb.y + 10 * k);
+    await page.mouse.down();
+    for (let i = 1; i <= 6; i++) {
+      await page.mouse.move(sb.x + 12 * k + ((dcb.x + dcb.width + 10 - (sb.x + 12 * k)) * i) / 6, tb.y + 10 * k + ((dcb.y + dcb.height + 10 - (tb.y + 10 * k)) * i) / 6);
+    }
+    await page.mouse.up();
+    await page.keyboard.up("Meta");
+    await page.waitForTimeout(250);
+    const cmdMarqueeSel = await S(page, async () => (await import("/ui/board-state.js" as string)).B.sel.join(","));
+
+    // 6. Holding Space mid-draw with R tool shifts the drawn rectangle's origin, and R stays active to draw multiple rectangles in a row!
+    await page.keyboard.press("r");
+    await page.waitForTimeout(80);
+    const rx0 = sb.x + 560 * k;
+    const ry0 = sb.y + 40 * k;
+    await page.mouse.move(rx0, ry0);
+    await page.mouse.down();
+    await page.mouse.move(rx0 + 60 * k, ry0 + 60 * k, { steps: 4 });
+    await page.keyboard.down("Space");
+    await page.mouse.move(rx0 + 110 * k, ry0 + 90 * k, { steps: 4 }); // shifts origin by (+50, +30) -> left ≈ 610, top ≈ 70, size ≈ 60×60
+    await page.keyboard.up("Space");
+    await page.mouse.up();
+    await page.waitForTimeout(350);
+    const drawnId = await S(page, async () => (await import("/ui/board-state.js" as string)).B.sel[0] ?? null);
+    const rectToolAfterFirst = await S(page, async () => (await import("/ui/board-state.js" as string)).B.tool);
+    const drawnSt = drawnId ? styleOf(t, drawnId) : {};
+    // Immediately draw a second rectangle without pressing R again!
+    await page.mouse.move(sb.x + 610 * k, sb.y + 160 * k);
+    await page.mouse.down();
+    await page.mouse.move(sb.x + 670 * k, sb.y + 210 * k, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(350);
+    const drawnId2 = await S(page, async () => (await import("/ui/board-state.js" as string)).B.sel[0] ?? null);
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+    const toolAfterEsc = await S(page, async () => (await import("/ui/board-state.js" as string)).B.tool);
+
+    // 7. Multi-layer snapping: dragging 2 selected layers near Stage's centre snaps the group to centre AND shows both X and Y snap guides!
+    await sel(page, [s2, s3]);
+    await page.waitForTimeout(150);
+    const s2b = await boxOf(page, s2);
+    const s3b = await boxOf(page, s3);
+    const grpMidX = (Math.min(s2b.x, s3b.x) + Math.max(s2b.x + s2b.width, s3b.x + s3b.width)) / 2;
+    const grpMidY = (Math.min(s2b.y, s3b.y) + Math.max(s2b.y + s2b.height, s3b.y + s3b.height)) / 2;
+    const stageMidX = sb.x + sb.width / 2;
+    const stageMidY = sb.y + sb.height / 2;
+    // Drag to within 2px of Stage's exact centre so snapping kicks in.
+    const dragDx = stageMidX - grpMidX + 2;
+    const dragDy = stageMidY - grpMidY - 2;
+    await page.mouse.move(s2b.x + s2b.width / 2, s2b.y + s2b.height / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(s2b.x + s2b.width / 2 + (dragDx * i) / 8, s2b.y + s2b.height / 2 + (dragDy * i) / 8);
+    await page.waitForTimeout(100);
+    const multiSnapGuides = await S(page, () => ({
+      x: document.querySelectorAll(".bd-guide.x").length,
+      y: document.querySelectorAll(".bd-guide.y").length,
+    }));
+    await page.mouse.up();
+    await page.waitForTimeout(350);
+    const s2Left = parseFloat(styleOf(t, s2).left ?? "0");
+    const s3Left = parseFloat(styleOf(t, s3).left ?? "0");
+    const s2Top = parseFloat(styleOf(t, s2).top ?? "0");
+    const multiGroupMidX = (Math.min(s2Left, s3Left) + Math.max(s2Left + 90, s3Left + 90)) / 2;
+    const multiGroupMidY = s2Top + 45;
+
+    boards.deleteBoard(t.id);
+    if (radAll < 10 || !radPill) return `corner radius drag: all=${radAll}, pill=${radPill}`;
+    if (!radSingle.tl || !radSingle.br || radSingle.tl === radSingle.br) return `⌥ single corner radius: ${JSON.stringify(radSingle)}`;
+    if (radReset !== null) return `dblclick radius reset left: ${radReset}`;
+    if (smartUi.gaps !== 2 || smartUi.dots !== 3) return `smart selection UI: ${JSON.stringify(smartUi)}`;
+    if (Math.abs(smartGapLefts[1] - 180) > 3 || Math.abs(smartGapLefts[2] - 320) > 3) return `smart gap drag lefts: ${JSON.stringify(smartGapLefts)}`;
+    if (Math.abs(smartSwapLefts[0] - 40) > 3 || Math.abs(smartSwapLefts[1] - 180) > 3 || Math.abs(smartSwapLefts[2] - 320) > 3) return `smart reorder lefts: ${JSON.stringify(smartSwapLefts)}`;
+    if (!dupMid.copying || dupMid.dupGhosts !== 1 || countAfterDup !== countBeforeDup + 1 || dupSelId === mover || origMoverLeft !== "440px" || Math.abs(dupMoverLeft - 560) > 4) {
+      return `⌥-drag duplicate: mid=${JSON.stringify(dupMid)}, count=${countBeforeDup}->${countAfterDup}, orig=${origMoverLeft}, dup=${dupMoverLeft}`;
+    }
+    if (moverParentAfterSpace !== stageId) return `Space mid-drag still nested into ${moverParentAfterSpace}`;
+    if (!cmdMarqueeSel.split(",").includes(deepChild)) return `⌘-marquee sel: ${cmdMarqueeSel} (expected ${deepChild})`;
+    if (Math.abs(parseFloat(drawnSt.left ?? "0") - 610) > 6 || Math.abs(parseFloat(drawnSt.top ?? "0") - 70) > 6 || Math.abs(parseFloat(drawnSt.width ?? "0") - 60) > 6) {
+      return `Space mid-draw origin shift: ${JSON.stringify(drawnSt)}`;
+    }
+    if (rectToolAfterFirst !== "rect" || !drawnId2 || drawnId2 === drawnId || toolAfterEsc !== "move") {
+      return `sticky rect tool: afterFirst=${rectToolAfterFirst}, id1=${drawnId}, id2=${drawnId2}, afterEsc=${toolAfterEsc}`;
+    }
+    if (multiSnapGuides.x < 1 || multiSnapGuides.y < 1 || Math.abs(multiGroupMidX - 380) > 2 || Math.abs(multiGroupMidY - 220) > 2) {
+      return `multi-layer centre snap: guides=${JSON.stringify(multiSnapGuides)}, mid=(${multiGroupMidX}, ${multiGroupMidY}) expected (380, 220)`;
+    }
+    return "ok";
+  },
+  async "grid: moving elements across rows works in CSS grids (rectangles, pinned/mixed, implicit cols, multi-select), wrapped flex grids, flex rows, and Shift+G"(page) {
+    const dragPts = async (from: { x: number; y: number }, to: { x: number; y: number }, pause = 0) => {
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      for (let i = 1; i <= 10; i++) await page.mouse.move(from.x + ((to.x - from.x) * i) / 10, from.y + ((to.y - from.y) * i) / 10);
+      if (pause) await page.waitForTimeout(pause);
+      await page.mouse.up();
+      await page.waitForTimeout(450);
+    };
+    const mid = (b: { x: number; y: number; width: number; height: number }) => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 });
+
+    // 1. CSS Grid of 6 empty rectangles (0 children): dragging R5 (Row 2 Col 2) onto the dead center of R2 (Row 1 Col 2) and pausing 350ms moves R5 to (2,1) — NEVER nests inside R2!
+    const t1 = await openMaskBoard(
+      page,
+      `<div data-name="G" style="display:grid;grid-template-columns:repeat(3, 1fr);gap:16px;padding:16px;width:540px;background:#fff">
+        <div data-name="R1" style="height:80px;background:#ef4444"></div>
+        <div data-name="R2" style="height:80px;background:#f97316"></div>
+        <div data-name="R3" style="height:80px;background:#eab308"></div>
+        <div data-name="R4" style="height:80px;background:#22c55e"></div>
+        <div data-name="R5" style="height:80px;background:#3b82f6"></div>
+        <div data-name="R6" style="height:80px;background:#8b5cf6"></div>
+      </div>`,
+    );
+    const g1 = t1.byName("G");
+    const r2 = t1.byName("R2");
+    const r5 = t1.byName("R5");
+    await sel(page, [r5]);
+    await page.waitForTimeout(150);
+    await dragPts(mid(await boxOf(page, r5)), mid(await boxOf(page, r2)), 350);
+    const afterRectGrid = childNames(t1, g1);
+    const r5Parent = nodeOf(t1, r5).parent;
+    // Also test implicit columns (grid-auto-flow: column with only 1 explicit col track): dragging R6 onto col 2 row 1 keeps col 2 (not clamped to col 1)!
+    await commitOps(page, [{ op: "set", id: g1, style: { gridTemplateColumns: "1fr", gridTemplateRows: "repeat(2, 80px)", gridAutoFlow: "column", gridAutoColumns: "1fr" } }]);
+    await page.waitForTimeout(400);
+    const r6 = t1.byName("R6");
+    const r1 = t1.byName("R1");
+    await sel(page, [r6]);
+    await page.waitForTimeout(150);
+    // In column flow with 2 rows: col1=[R1,R5], col2=[R2,R3], col3=[R4,R6]. Drag R6 onto R2 (col 2, row 1)!
+    await dragPts(mid(await boxOf(page, r6)), mid(await boxOf(page, r2)));
+    const afterImplicitCol = childNames(t1, g1);
+    boards.deleteBoard(t1.id);
+
+    // 2. Wrapped Flex grid (flex-wrap: wrap, 3 rows × 3 cols): dragging W9 (Row 3 Col 3) onto W5 (Row 2 Col 2) lands in Row 2 Col 2 (index 4), NOT Row 1!
+    const t2 = await openMaskBoard(
+      page,
+      `<div data-name="Wrap" style="display:flex;flex-direction:row;flex-wrap:wrap;gap:12px;padding:12px;width:360px;background:#fff">
+        ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `<div data-name="W${n}" style="width:100px;height:80px;background:#6366f1;flex-shrink:0"></div>`).join("")}
+      </div>`,
+    );
+    const wrapId = t2.byName("Wrap");
+    const w5 = t2.byName("W5");
+    const w9 = t2.byName("W9");
+    await sel(page, [w9]);
+    await page.waitForTimeout(150);
+    const w5b = await boxOf(page, w5);
+    await dragPts(mid(await boxOf(page, w9)), { x: w5b.x + 25, y: w5b.y + w5b.height / 2 });
+    const afterWrap = childNames(t2, wrapId);
+    boards.deleteBoard(t2.id);
+
+    // 3. Flex column of Flex rows: dragging M5 (from RowB) onto M2 (middle of RowA) inserts into RowA beside M2 (does NOT nest inside M2)!
+    const t3 = await openMaskBoard(
+      page,
+      `<div data-name="Stack" style="display:flex;flex-direction:column;gap:16px;padding:16px;width:420px;background:#fff">
+        <div data-name="RowA" style="display:flex;flex-direction:row;gap:12px">
+          <div data-name="M1" style="width:110px;height:70px;background:#f87171"></div>
+          <div data-name="M2" style="width:110px;height:70px;background:#fb923c"></div>
+          <div data-name="M3" style="width:110px;height:70px;background:#facc15"></div>
+        </div>
+        <div data-name="RowB" style="display:flex;flex-direction:row;gap:12px">
+          <div data-name="M4" style="width:110px;height:70px;background:#4ade80"></div>
+          <div data-name="M5" style="width:110px;height:70px;background:#60a5fa"></div>
+          <div data-name="M6" style="width:110px;height:70px;background:#c084fc"></div>
+        </div>
+      </div>`,
+    );
+    const rowA = t3.byName("RowA");
+    const m2 = t3.byName("M2");
+    const m5 = t3.byName("M5");
+    await sel(page, [m5]);
+    await page.waitForTimeout(150);
+    const m2b = await boxOf(page, m2);
+    await dragPts(mid(await boxOf(page, m5)), { x: m2b.x + 35, y: m2b.y + m2b.height / 2 });
+    const afterFlexRows = childNames(t3, rowA);
+    const m5Parent = nodeOf(t3, m5).parent;
+    boards.deleteBoard(t3.id);
+
+    // 4. Default flex-column frame with 6 absolute items in a 3×2 grid -> Shift+G infers 3 columns (not 1fr)!
+    const t4 = await openMaskBoard(
+      page,
+      `<div data-name="Canvas" style="position:relative;width:520px;height:300px;background:#fff">
+        ${[0, 1, 2, 3, 4, 5].map((i) => `<div data-name="P${i}" style="position:absolute;left:${20 + (i % 3) * 140}px;top:${20 + Math.floor(i / 3) * 110}px;width:120px;height:90px;background:#38bdf8"></div>`).join("")}
+      </div>`,
+    );
+    const canvasId = t4.byName("Canvas");
+    await sel(page, [canvasId]);
+    await page.waitForTimeout(150);
+    await page.keyboard.press("Shift+g");
+    await page.waitForTimeout(450);
+    const gridCols = styleOf(t4, canvasId).gridTemplateColumns ?? "";
+    // 5. Transform controls in Layout panel: Rotate 90°, Flip horizontal (button + Shift+H), Flip vertical (button + Shift+V), preserving combined transform.
+    const p0 = t4.byName("P0");
+    await sel(page, [p0]);
+    await page.waitForTimeout(200);
+    await page.locator('.bd-xform button[data-xform="rotate90"]').click();
+    await page.waitForTimeout(200);
+    await page.locator('.bd-xform button[data-xform="flipH"]').click();
+    await page.waitForTimeout(200);
+    await page.locator('.bd-xform button[data-xform="flipV"]').click();
+    await page.waitForTimeout(200);
+    await picture(page, "inspector-transform-controls");
+    const tfCombined = styleOf(t4, p0).transform ?? "";
+    await page.keyboard.press("Shift+h");
+    await page.waitForTimeout(200);
+    await page.keyboard.press("Shift+v");
+    await page.waitForTimeout(200);
+    const tfUnflipped = styleOf(t4, p0).transform ?? "";
+    boards.deleteBoard(t4.id);
+
+    if (r5Parent !== g1 || afterRectGrid !== "R1,R5,R2,R3,R4,R6") return `CSS grid of rectangles: parent=${r5Parent === g1}, order=${afterRectGrid}`;
+    if (afterImplicitCol !== "R1,R5,R6,R2,R3,R4") return `implicit column grid drag: ${afterImplicitCol}`;
+    if (afterWrap !== "W1,W2,W3,W4,W9,W5,W6,W7,W8") return `flex-wrap grid drag: ${afterWrap}`;
+    if (m5Parent !== rowA || afterFlexRows !== "M1,M5,M2,M3") return `flex-rows cross-row drag: parent=${m5Parent === rowA}, rowA=${afterFlexRows}`;
+    if (gridCols !== "repeat(3, 1fr)") return `Shift+G on hand-laid flex frame gave columns="${gridCols}"`;
+    if (tfCombined !== "rotate(90deg) scaleX(-1) scaleY(-1)") return `rotate90/flipH/flipV wrote "${tfCombined}"`;
+    if (tfUnflipped !== "rotate(90deg)") return `Shift+H / Shift+V toggle left "${tfUnflipped}"`;
+    return "ok";
+  },
   async "on a board, double-click goes in, a drag reorders a flex row and undo puts it back"(page) {
     const t = await openTestBoard(page);
     const one = await boxOf(page, t.byName("Row One"));
@@ -697,15 +1504,11 @@ const CHECKS: Record<string, Check> = {
   async "a video shows its first frame, plays from its button, and stops when let go"(page) {
     const t = await openTestBoard(page);
     // A clip each engine can play: H.264 where it can, else VP8 WebM (Playwright's Chromium has no H.264).
-    const { execFileSync } = await import("node:child_process");
     const mp4 = path.join(LIB, "clip.mp4");
     const webm = path.join(LIB, "clip.webm");
     const still = path.join(LIB, "clip.jpg");
-    if (!existsSync(webm)) {
-      execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15", "-t", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", mp4]);
-      execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15", "-t", "3", "-c:v", "libvpx", "-b:v", "400k", webm]);
-      execFileSync("ffmpeg", ["-v", "error", "-y", "-i", mp4, "-frames:v", "1", still]);
-    }
+    // Sample clips kept with the tests (made once, so the tests need no ffmpeg).
+    for (const [from, to] of [["clip.mp4", mp4], ["clip.webm", webm], ["clip.jpg", still]]) if (!existsSync(to)) copyFileSync(path.join(import.meta.dirname, "fixtures", from), to);
     const h264 = await S(page, () => document.createElement("video").canPlayType('video/mp4; codecs="avc1.42E01E"'));
     const id = boardCore.newId();
     const phoneId = t.byName("Phone");
@@ -812,45 +1615,34 @@ const CHECKS: Record<string, Check> = {
   },
   async "on a board, a comment pins to a layer, reaches its agent, shows the reply and resolves"(page) {
     const t = await openTestBoard(page);
-    const phone = t.byName("Phone");
     const row = t.byName("Row Two");
-    // An agent worked on the artboard: the Studio learns it with its next poll.
-    boards.changeBoard(t.id, [{ op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [phone], at: new Date().toISOString() }], "agent");
-    await page.waitForTimeout(1200);
     await page.keyboard.press("c");
     const r = await boxOf(page, row);
     await page.mouse.click(r.x + r.width - 18, r.y + 8);
     await page.waitForSelector(".bd-thread textarea");
     if (await S(page, () => Boolean(document.querySelector(".bd-thread .bd-to")))) return "the comment box has a To row";
-    const sentBefore = agentman.sent.length;
-    // Only a tagged agent gets it: @ and its name.
+    // Only a tagged agent gets it: @ and its name (the connected agents are listed).
     await page.keyboard.type("@Des");
     await page.waitForSelector(".bd-picker button", { timeout: 6000 });
     await page.keyboard.press("Enter");
     await page.keyboard.type("make this row taller");
+    // Posting it sends it to the agent it tags.
     await page.keyboard.press("Enter");
-    // It waits on the board until it's sent from the bar.
-    await page.waitForSelector(".bd-sendbar .bd-sendbar-send", { timeout: 5000 });
-    if (agentman.sent.length !== sentBefore) return "the comment went to the agent before Send";
-    await page.click(".bd-sendbar .bd-sendbar-send");
-    await page.waitForFunction(() => !document.querySelector(".bd-sendbar") && !document.querySelector(".bd-pin.pending"), null, { timeout: 8000 }).catch(() => undefined);
+    for (let i = 0; i < 40 && !talk.getComments(t.id).threads[0]?.messages[0]?.delivery?.[AGENT]; i++) await page.waitForTimeout(150);
     const thread = talk.getComments(t.id).threads[0];
-    await page.click(`.bd-pin[data-thread="${thread?.id}"]`).catch(() => undefined);
-    await page.waitForFunction(() => document.querySelector(".bd-thread .bd-sent")?.textContent?.startsWith("Sent to Design agent"), null, { timeout: 8000 }).catch(() => undefined);
     if (!thread || thread.anchor.layer !== row) return `the comment is on ${thread?.anchor.layer ? boards.getBoard(t.id).nodes[thread.anchor.layer]?.name : "nothing"}, not Row Two`;
-    const sent = agentman.sent.find((s) => s.text.includes(thread.id));
-    if (!sent || sent.sessionId !== AGENT || !sent.text.includes(`#${row}`) || !sent.text.includes("> @Design agent make this row taller")) return "Agentman wasn't handed the comment, with its layer, for the agent";
-    const shown = await S(page, () => document.querySelector(".bd-thread .bd-sent")?.textContent ?? "");
-    if (!shown.startsWith("Sent to Design agent")) return `the thread says "${shown}", not that it was sent`;
-    // While Agentman says the agent is busy, the thread shows it at work.
-    agentman.sessions[0].state = "busy";
-    const working = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-working-on")?.textContent?.includes("Design agent is working on it") && document.querySelector(".bd-thread .bd-dots"), null, { timeout: 9000 }).then(() => true, () => false);
+    // Posting opened the thread. This agent can't be woken: it says the comment waits for its next step, and that it's at work on it.
+    const shown = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-sent")?.textContent ?? "", null, { timeout: 8000 }).then((h) => h.jsonValue(), () => "");
+    if (!String(shown).startsWith("Queued for Design agent")) return `the thread says "${shown}", not that it's queued for the agent`;
+    const working = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-working-on")?.textContent?.includes("Design agent is working on it"), null, { timeout: 5000 }).then(() => true, () => false);
     if (!working) return "the thread didn't show the agent at work";
-    // The agent answers (as board_comment does); the open thread shows it within a poll or two.
-    talk.reply(t.id, thread.id, { text: "Done: 72px tall now.", by: AGENT, name: "Design agent" });
+    // The agent's next Glassine step brings it the comment, with its layer and how to answer.
+    const got = await designAgent.call("board_list");
+    if (!got.includes(`#${row}`) || !got.includes("@Design agent make this row taller") || !got.includes(`comment: "${thread.id}"`)) return "the agent's next step didn't bring it the comment, with its layer and how to answer";
+    // The agent answers with board_comment; the open thread shows it within a poll or two.
+    const answer = await designAgent.call("board_comment", { board: t.id, comment: thread.id, reply: "Done: 72px tall now." });
     const replied = await page.waitForFunction(() => [...document.querySelectorAll(".bd-thread .bd-msg .txt")].some((x) => x.textContent === "Done: 72px tall now."), null, { timeout: 5000 }).then(() => true, () => false);
-    if (!replied) return "the agent's reply didn't show in the thread";
-    agentman.sessions[0].state = "idle";
+    if (!replied) return `the agent's reply didn't show in the thread (board_comment said ${JSON.stringify(answer.replace(/\s+/g, " ").slice(0, 120))})`;
     if (await S(page, () => Boolean(document.querySelector(".bd-thread .bd-working-on")))) return "the agent still shows at work after it answered";
     // Comments aren't the design: undo leaves them alone.
     await page.keyboard.press("Escape");
@@ -862,78 +1654,26 @@ const CHECKS: Record<string, Check> = {
     await page.waitForTimeout(400);
     const resolved = Boolean(talk.getComments(t.id).threads[0].resolved);
     // A resolved thread opens again with a word, not another check mark.
-    await page.click('.bd-left-tabs [data-tab="comments"]');
+    await S(page, async () => (await import("/ui/board-state.js" as string)).bset({ rightTab: "comments" }));
     await S(page, async (id: string) => (await import("/ui/board-comments.js" as string)).openThread(id), thread.id);
     await page.waitForTimeout(300);
     const reopen = await S(page, () => document.querySelector(".bd-thread header .bd-reopen")?.textContent ?? "");
     if (reopen !== "Reopen") return `a resolved thread offers "${reopen}" to open it again`;
     await page.keyboard.press("Escape");
-    await page.click('.bd-left-tabs [data-tab="layers"]').catch(() => undefined);
+    await S(page, async () => (await import("/ui/board-state.js" as string)).bset({ rightTab: "design" }));
     const pinGone = await S(page, (id: string) => !document.querySelector(`.bd-pin[data-thread="${id}"]`), thread.id);
-    await page.click('.bd-left-tabs [data-tab="comments"]');
+    await S(page, async () => (await import("/ui/board-state.js" as string)).bset({ rightTab: "comments" }));
     const listed = await S(page, () => document.querySelectorAll(".bd-crow").length);
     return resolved && pinGone && listed === 0 ? "ok" : `resolved: ${resolved}, pin hidden: ${pinGone}, open comments listed: ${listed}`;
   },
-  async "a website comes onto a new board from My designs, and a pasted address offers to bring one in"(page) {
-    const http = await import("node:http");
-    const site = http.createServer((_q, r) => {
-      r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      r.end(`<!doctype html><html><head><title>Tiny site</title><meta name="viewport" content="width=device-width"></head><body style="margin:0;font-family:-apple-system,sans-serif"><header style="display:flex;justify-content:space-between;padding:20px 40px;background:#111;color:#fff"><b>Tiny</b><span>Menu</span></header><main style="padding:60px 40px"><h1 style="font-size:44px;margin:0">A tiny site</h1><p>Brought in by a test.</p></main></body></html>`);
-    });
-    await new Promise<void>((done) => site.listen(0, "127.0.0.1", done));
-    const siteUrl = `http://127.0.0.1:${(site.address() as import("node:net").AddressInfo).port}/`;
-    let answer = "";
-    page.on("response", (res) => {
-      if (res.url().includes("/api/board/import-website")) res.text().then((t) => (answer = `${res.status()} ${t.slice(0, 300)}`), () => undefined);
-    });
-    try {
-      await S(page, async () => (await import("/ui/scenes.js" as string)).openScenesPage());
-      await page.locator(".sp-start", { hasText: "Import a website" }).click();
-      await page.waitForSelector(".web-import input");
-      await page.locator(".web-import .wi-url input").fill(siteUrl);
-      await page.waitForTimeout(200);
-      await picture(page, "import-sheet");
-      await page.keyboard.press("Enter");
-      await page.waitForFunction(() => document.querySelector(".web-import .wi-progress"), null, { timeout: 5000 }).catch(() => undefined);
-      const landed = await page.waitForFunction(() => (!document.querySelector(".web-import") && document.querySelector(".bd-world [data-bid]")) || document.querySelector(".toast.err"), null, { timeout: 90_000 }).then(() => true, () => false);
-      if (!landed || (await S(page, () => Boolean(document.querySelector(".toast.err"))))) return `the import didn't land: ${answer || (await toasts(page))}`;
-      await page.waitForTimeout(600);
-      await picture(page, "import-done");
-      const got = await S(page, async () => {
-        const m = await import("/ui/board-state.js" as string);
-        const b = m.B.board;
-        const art = b.nodes[m.B.sel[0]];
-        const words = Object.values(b.nodes as Record<string, { type: string; text?: string }>).filter((n) => n.type === "text").map((n) => (n.text ?? "").replace(/<[^>]+>/g, ""));
-        return { name: b.name, sel: m.B.sel.length, root: art && !art.parent, width: art?.style.width, words };
-      });
-      const toast = await toasts(page);
-      if (got.name !== "Tiny site" || got.sel !== 1 || !got.root || got.width !== "1440px") return `the board is ${JSON.stringify({ ...got, words: undefined })}`;
-      if (!got.words.includes("A tiny site") || !got.words.includes("Menu")) return `its words are ${got.words.join(" | ")}`;
-      if (!/Brought in Tiny site/.test(toast)) return `the toast says "${toast}"`;
-      // On a board, a pasted address is pasted as words and offers to bring the site in.
-      await S(page, async (u: string) => {
-        const dt = new DataTransfer();
-        dt.setData("text/plain", u);
-        window.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
-      }, "https://example.com/pricing");
-      const offer = await page.waitForFunction(() => [...document.querySelectorAll(".toast")].some((t) => /Import this website\?/.test(t.textContent ?? "")), null, { timeout: 4000 }).then(() => true, () => false);
-      if (!offer) return "pasting an address didn't offer to import it";
-      await page.locator(".toast button", { hasText: "Import" }).first().click();
-      const filled = await page.waitForFunction(() => (document.querySelector(".web-import .wi-url input") as HTMLInputElement | null)?.value, null, { timeout: 4000 }).then((h) => h.jsonValue(), () => "");
-      await page.keyboard.press("Escape");
-      return filled === "https://example.com/pricing" ? "ok" : `the sheet opened with "${filled}"`;
-    } finally {
-      site.close();
-    }
-  },
-  async "an agent's cursor goes to what it touches, and following it brings its changes into view until you take over"(page) {
+  async "an agent's cursor goes to what it touches, and following it brings its changes into view, at your zoom, until you look away"(page) {
     const t = await openTestBoard(page);
     const phone = t.byName("Phone");
     const touch = (id: string, doing = "edit") =>
       boards.changeBoard(t.id, [{ op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [phone], at: new Date().toISOString(), touch: { ids: [id], doing } }], "agent");
     const cursorAt = () => S(page, () => {
       const c = document.querySelector(".bd-cursor .bd-cursor-in")?.getBoundingClientRect();
-      return c ? { x: c.left, y: c.top, name: document.querySelector(".bd-cursor-name")?.textContent } : null;
+      return c ? { x: c.left, y: c.top, name: document.querySelector(".bd-cursor-name b")?.textContent, doing: document.querySelector(".bd-cursor-doing")?.textContent } : null;
     });
     touch(t.byName("Row One"));
     // The cursor is a point (the arrow and name hang from it): there, not "visible" as a box.
@@ -943,6 +1683,10 @@ const CHECKS: Record<string, Check> = {
     const one = await cursorAt();
     const r1 = await boxOf(page, t.byName("Row One"));
     if (!one || one.name !== "Design agent") return `the cursor shows ${JSON.stringify(one)}`;
+    if (!/changing Row One/.test(one.doing ?? "")) return `the cursor says it's "${one.doing}"`;
+    // The artboard it's on is marked with its name (not a nameless "Agent"), in its colour.
+    const mark = await S(page, () => document.querySelector(".bd-label.working .bd-agent")?.textContent);
+    if (mark !== "Design agent") return `the artboard's mark says "${mark}"`;
     if (one.x < r1.x - 4 || one.x > r1.x + r1.width || one.y < r1.y - 4 || one.y > r1.y + r1.height) return `the cursor is at ${one.x},${one.y}, not on Row One (${r1.x},${r1.y} ${r1.width}×${r1.height})`;
     await picture(page, "presence-cursor");
     touch(t.byName("Row Three"));
@@ -950,27 +1694,257 @@ const CHECKS: Record<string, Check> = {
     const three = await cursorAt();
     const r3 = await boxOf(page, t.byName("Row Three"));
     if (!three || three.y < r3.y - 4 || three.y > r3.y + r3.height) return "the cursor didn't move to Row Three";
-    // Follow: the view goes to what the agent touches when it's out of sight.
+    // Follow: the view frames what the agent touches.
     await page.click(".bd-avatar");
     const following = await page.waitForFunction(() => document.querySelector(".bd-following")?.textContent, null, { timeout: 3000 }).then((h) => h.jsonValue(), () => "");
     if (!/Following Design agent/.test(following)) return `following shows "${following}"`;
-    await S(page, async () => {
-      const m = await import("/ui/board-state.js" as string);
-      m.bset({ view: { ...m.B.view, x: m.B.view.x + 3000, y: m.B.view.y + 2000 } });
-    });
-    await page.waitForTimeout(200);
-    touch(t.byName("Row Two"));
-    await page.waitForTimeout(1600);
-    const r2 = await boxOf(page, t.byName("Row Two"));
     const vp = page.viewportSize()!;
-    if (r2.x < 0 || r2.y < 0 || r2.x + r2.width > vp.width || r2.y + r2.height > vp.height) return `following didn't bring Row Two into view (it's at ${Math.round(r2.x)},${Math.round(r2.y)})`;
+    const state = () => S(page, async () => { const m = await import("/ui/board-state.js" as string); return { following: m.B.following, z: m.B.view.z }; });
+    await page.waitForTimeout(900);
+    // Zooming in on the agent's work, to watch closely, keeps following...
+    const before = await state();
+    const rz = await boxOf(page, t.byName("Row Three"));
+    await page.mouse.move(rz.x + rz.width / 2, rz.y + rz.height / 2);
+    await page.keyboard.down("Control");
+    for (let i = 0; i < 4; i++) { await page.mouse.wheel(0, -15); await page.waitForTimeout(40); }   // a pinch's worth
+    await page.keyboard.up("Control");
+    await page.waitForTimeout(400);
+    const zoomed = await state();
+    if (!zoomed.following) return "zooming stopped following";
+    if (zoomed.z < before.z * 1.2) return `the zoom didn't go in (${before.z.toFixed(2)}× to ${zoomed.z.toFixed(2)}×)`;
     await picture(page, "presence-following");
-    // Taking over (a scroll) stops it.
+    // ...and the agent's next move, now out of sight, is brought into view at that zoom.
+    touch(t.byName("Row One"));
+    await page.waitForTimeout(1600);
+    const then = await state();
+    const r1b = await boxOf(page, t.byName("Row One"));
+    if (!then.following) return "following stopped when the agent moved";
+    if (Math.abs(then.z - zoomed.z) > 0.01) return `the view went to ${then.z.toFixed(2)}×, not the ${zoomed.z.toFixed(2)}× zoomed to`;
+    if (r1b.x < 0 || r1b.y < 0 || r1b.x + r1b.width > vp.width || r1b.y + r1b.height > vp.height) return `following at your zoom didn't bring Row One into view (it's at ${Math.round(r1b.x)},${Math.round(r1b.y)})`;
+    // A write of several layers: the cursor walks them in order, naming each, and they build in.
+    boards.changeBoard(t.id, [{ op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [phone], at: new Date().toISOString(), touch: { ids: [t.byName("Row One"), t.byName("Row Two"), t.byName("Row Three")], doing: "write" } }], "agent");
+    const said = new Set<string>();
+    for (let i = 0; i < 30; i++) { const d = await S(page, () => document.querySelector(".bd-cursor-doing")?.textContent ?? ""); if (d) said.add(d); await page.waitForTimeout(100); }
+    if (!["adding Row One", "adding Row Two", "adding Row Three"].every((w) => said.has(w))) return `the walk said ${[...said].join(" / ")}`;
+    // Moving the view off what the agent is doing stops it.
     await page.mouse.move(vp.width / 2, vp.height / 2);
-    await page.mouse.wheel(0, 200);
-    await page.waitForTimeout(300);
-    const after = await S(page, async () => (await import("/ui/board-state.js" as string)).B.following);
-    return after ? `still following ${after} after a scroll` : "ok";
+    for (let i = 0; i < 12; i++) { await page.mouse.wheel(900, 900); await page.waitForTimeout(30); }
+    await page.waitForTimeout(400);
+    const after = await state();
+    return after.following ? `still following ${after.following} with the view moved away` : "ok";
+  },
+  async "the tab bar: an opened board gets a tab, Home keeps it, and closing it lets it go"(page) {
+    const b = boards.createBoard("Tabbed board", "studio");
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), b.id);
+    await page.waitForSelector(".bd-app .tabbar .tab.on");
+    const onBoard = await S(page, () => document.querySelector(".tabbar .tab.on")?.textContent?.trim());
+    await page.click(".tabbar .tab-home");
+    await page.waitForSelector(".home");
+    const kept = await S(page, (id: string) => Boolean(document.querySelector(`.home .tabbar [data-tab-board="${id}"]`)), b.id);
+    await page.click(`.tabbar [data-tab-board="${b.id}"]`);
+    await page.waitForSelector(".bd-app");
+    const back = await S(page, async () => (await import("/ui/board-state.js" as string)).B.id);
+    await page.click(`.tabbar [data-tab-board="${b.id}"] .tab-x`);
+    await page.waitForSelector(".home");
+    const gone = await S(page, (id: string) => !document.querySelector(`[data-tab-board="${id}"]`), b.id);
+    boards.deleteBoard(b.id);
+    return onBoard === "Tabbed board" && kept && back === b.id && gone ? "ok" : `tab: "${onBoard}", kept on Home: ${kept}, reopened: ${back === b.id}, closed: ${gone}`;
+  },
+  async "the tab bar: switching from one board's tab to another's never shows Home in between, even when the board loads slowly"(page) {
+    const a = boards.createBoard("Tab one", "studio");
+    const b = boards.createBoard("Tab two", "studio");
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), a.id);
+    await page.waitForSelector(".bd-app .tabbar .tab.on");
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), b.id);
+    await page.waitForFunction((id: string) => document.querySelector(".tabbar .tab.on")?.getAttribute("data-tab-board") === id, b.id);
+    // Watch every change to the page while switching back, with the board's load held up for a moment.
+    await page.route(`**/api/board?id=${a.id}`, async (r) => { await new Promise((ok) => setTimeout(ok, 400)); await r.continue(); });
+    await S(page, () => {
+      (window as any).__sawHome = false;
+      const o = new MutationObserver(() => { if (document.querySelector(".home")) (window as any).__sawHome = true; });
+      o.observe(document.body, { childList: true, subtree: true });
+      (window as any).__homeWatch = o;
+    });
+    await page.click(`.tabbar [data-tab-board="${a.id}"]`);
+    await page.waitForFunction((id: string) => document.querySelector(".tabbar .tab.on")?.getAttribute("data-tab-board") === id, a.id, { timeout: 5000 });
+    await page.waitForTimeout(150);
+    const r = await S(page, async () => {
+      (window as any).__homeWatch.disconnect();
+      return { sawHome: (window as any).__sawHome as boolean, id: (await import("/ui/board-state.js" as string)).B.id as string, drawn: document.querySelectorAll(".bd-app").length };
+    });
+    await page.unroute(`**/api/board?id=${a.id}`);
+    for (const id of [a.id, b.id]) await S(page, async (id: string) => (await import("/ui/tabs.js" as string)).closeTab(id), id);
+    boards.deleteBoard(a.id);
+    boards.deleteBoard(b.id);
+    return !r.sawHome && r.id === a.id && r.drawn === 1 ? "ok" : `Home showed during the switch: ${r.sawHome}, open board: ${r.id === a.id ? "the right one" : r.id}, editors drawn: ${r.drawn}`;
+  },
+  async "Home: boards sort by name, show as a list, and the scratchpad stays in the sidebar"(page) {
+    const made = ["Zebra", "Apple", "Mango"].map((n) => boards.createBoard(n, "studio"));
+    await S(page, async () => (await import("/ui/board-library.js" as string)).refreshBoards());
+    await page.waitForSelector(".home .sp-card");
+    const names = () => S(page, () => [...document.querySelectorAll(".home .sp-card .sp-text b")].map((e) => e.textContent ?? ""));
+    await page.click(".home-filters .dd-btn");
+    await page.locator(".menu-item", { hasText: "Name" }).click();
+    await page.waitForTimeout(250);
+    const sorted = (await names()).filter((n) => ["Zebra", "Apple", "Mango"].includes(n));
+    const scratch = await S(page, () => Boolean(document.querySelector('.home .sp-card[data-board="scratchpad"]')));
+    await page.click('.home-view button[title="List"]');
+    await page.waitForTimeout(200);
+    const rows = await S(page, () => {
+      const cards = [...document.querySelectorAll(".home .sp-card")].map((c) => c.getBoundingClientRect());
+      return cards.length > 1 && cards.every((r) => r.height < 70) && cards[1].top > cards[0].top && Math.abs(cards[1].left - cards[0].left) < 1;
+    });
+    await page.click('.home-view button[title="Grid"]');
+    await page.click(".home-filters .dd-btn");
+    await page.locator(".menu-item", { hasText: "Last edited" }).click();
+    for (const b of made) boards.deleteBoard(b.id);
+    await S(page, async () => (await import("/ui/board-library.js" as string)).refreshBoards());
+    return sorted.join() === "Apple,Mango,Zebra" && !scratch && rows ? "ok" : `by name: ${sorted.join()}, scratchpad among them: ${scratch}, list rows: ${rows}`;
+  },
+  async "on a board: tools dock at the bottom, the chat opens beside Design with Comments, and Code shows the layer's HTML"(page) {
+    const t = await openTestBoard(page);
+    const dock = await S(page, () => {
+      const d = document.querySelector(".bd-dock")?.getBoundingClientRect();
+      const st = document.querySelector(".bd-stage")?.getBoundingClientRect();
+      return d && st ? { low: st.bottom - d.bottom < 40 && d.top > st.top + st.height / 2, mid: Math.abs(d.left + d.width / 2 - (st.left + st.width / 2)) < 2 } : null;
+    });
+    await page.click(".bd-agent-toggle");
+    await page.waitForSelector(".bd-chat-col");
+    await page.waitForTimeout(350);
+    const beside = await S(page, () => {
+      const c = document.querySelector(".bd-chat-col")?.getBoundingClientRect();
+      const r = document.querySelector(".bd-right")?.getBoundingClientRect();
+      return Boolean(c && r && c.width > 200 && Math.abs(c.right - r.left) < 2);
+    });
+    await page.click('.bd-chat-tabs [data-tab="comments"]');
+    await page.waitForTimeout(200);
+    const comments = await S(page, () => Boolean(document.querySelector(".bd-chat-col .bd-comments, .bd-chat-col [class*=comment]")));
+    await page.click(".bd-chat-bar .icon-btn");
+    await page.waitForTimeout(200);
+    const closed = await S(page, () => !document.querySelector(".bd-chat-col"));
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).select([id]), t.byName("Row One"));
+    await page.waitForTimeout(150);
+    await page.click('.bd-design-tabs [data-tab="code"]');
+    await page.waitForTimeout(250);
+    const code = await S(page, () => document.querySelector(".bd-codeview-text")?.textContent ?? "");
+    await page.click('.bd-design-tabs [data-tab="design"]');
+    const ok = dock?.low && dock.mid && beside && comments && closed && /<div[^>]*style=/.test(code);
+    return ok ? "ok" : `dock: ${JSON.stringify(dock)}, chat beside Design: ${beside}, comments there: ${comments}, closes: ${closed}, code: ${code.slice(0, 60)}`;
+  },
+  async "on a board: menus in the chat open by their buttons, the two right panels share one header rule, fields are 24px, and a selected frame lights what's inside it"(page) {
+    const t = await openTestBoard(page);
+    await page.click(".bd-agent-toggle");
+    await page.waitForSelector(".bd-chat-col");
+    await page.waitForTimeout(450);
+    // The chat column slides in; a menu opened inside it must still land by its button.
+    let menu: { near: boolean; inside: boolean } | "none" | null = "none";
+    if (await page.locator(".ag-pick:not(:disabled)").count()) {
+      await page.click(".ag-pick");
+      await page.waitForTimeout(250);
+      menu = await S(page, () => {
+        const b = document.querySelector(".ag-pick")?.getBoundingClientRect();
+        const p = document.querySelector(".ag-composer .pop")?.getBoundingClientRect();
+        return b && p ? { near: Math.abs(p.left - b.left) < 24 && Math.abs(p.bottom - b.top) < 24, inside: p.left >= 0 && p.right <= innerWidth && p.top >= 0 && p.bottom <= innerHeight } : null;
+      });
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(150);
+    }
+    const rule = await S(page, () => {
+      const a = document.querySelector(".bd-chat-col .ag-head")?.getBoundingClientRect();
+      const r = document.querySelector(".bd-right-head")?.getBoundingClientRect();
+      return a && r ? Math.round(a.bottom - r.bottom) : null;
+    });
+    await page.click('.bd-chat-tabs [data-tab="comments"]');
+    await page.waitForTimeout(200);
+    const rule2 = await S(page, () => {
+      const a = document.querySelector(".bd-comments > .bd-head")?.getBoundingClientRect();
+      const r = document.querySelector(".bd-right-head")?.getBoundingClientRect();
+      return a && r ? Math.round(a.bottom - r.bottom) : null;
+    });
+    await page.click(".bd-chat-bar .icon-btn");
+    // A frame with layers inside, open in the list.
+    const phone = t.byName("Phone");
+    await S(page, async (id: string) => {
+      const s = await import("/ui/board-state.js" as string);
+      s.bset({ open: new Set([id]) });
+      s.select([id]);
+    }, phone);
+    await page.waitForTimeout(250);
+    const look = await S(page, () => {
+      const rows = [...document.querySelectorAll(".bd-row")];
+      const on = rows.filter((r) => r.classList.contains("on"));
+      const under = rows.filter((r) => r.classList.contains("under"));
+      const lit = rows.filter((r) => r.classList.contains("on") || r.classList.contains("under"));
+      const num = document.querySelector(".bd-right .num")?.getBoundingClientRect();
+      const h3 = document.querySelector(".bd-right .section-head h3");
+      return {
+        on: on.length,
+        under: under.length,
+        caps: lit.length > 1 && /cap-t/.test(lit[0].className) && /cap-b/.test(lit[lit.length - 1].className) && lit.slice(1, -1).every((r) => !/cap-/.test(r.className)),
+        row: Math.round(rows[0]?.getBoundingClientRect().height ?? 0),
+        field: Math.round(num?.height ?? 0),
+        type: h3 ? getComputedStyle(h3).fontSize : "",
+      };
+    });
+    const ok = (menu === "none" || (menu && menu.near && menu.inside)) && (rule === 0 || (rule === null && menu === "none")) && rule2 === 0 && look.on === 1 && look.under >= 3 && look.caps && look.row === 24 && look.field === 24 && look.type === "11px";
+    return ok ? "ok" : `the agent menu: ${JSON.stringify(menu)}, chat rule off by ${rule}px, comments rule off by ${rule2}px, layers: ${JSON.stringify(look)}`;
+  },
+  async "the sign-in screen: an email gets the code boxes, a wrong code says so, and signing in goes on to the first-run steps"(page) {
+    await S(page, async () => (await import("/ui/board-state.js" as string)).closeBoard());
+    const need = (sel: string) => page.waitForSelector(sel, { timeout: 8000 }).then(() => true, () => false);
+    await page.route("**/api/cloud/signin/email/send", (r) => r.fulfill({ json: { email: "ada@example.com" } }));
+    let tries = 0;
+    await page.route("**/api/cloud/signin/email/verify", (r) => (tries++ === 0 ? r.fulfill({ status: 400, headers: { "x-test-refusal": "1" }, json: { error: "That code isn't right. Check it and try again." } }) : r.fulfill({ json: { user: { id: "u-test", name: "ada@example.com", email: "ada@example.com" }, teams: [] } })));
+    await page.route("**/api/cloud/account", (r) => r.fulfill({ json: { signedIn: tries > 1, serverUrl: "", user: tries > 1 ? { id: "u-test", name: "ada@example.com", email: "ada@example.com" } : undefined, teams: [] } }));
+    const before = await S(page, async () => {
+      const st = await import("/ui/store.js" as string);
+      const keep = { opts: st.S.opts, cloud: st.S.cloud ?? null };
+      st.set({ modal: null, opts: { ...st.S.opts, requireAccount: true }, cloud: { loaded: true, signedIn: false, teams: [], serverUrl: "" }, gate: undefined });
+      return keep;
+    });
+    const restore = async () => {
+      await page.unroute("**/api/cloud/signin/email/send");
+      await page.unroute("**/api/cloud/signin/email/verify");
+      await page.unroute("**/api/cloud/account");
+      await S(page, async (keep: Record<string, unknown>) => (await import("/ui/store.js" as string)).set({ ...keep, gate: false }), before as Record<string, unknown>);
+      await page.waitForTimeout(300);
+    };
+    if (!(await need(".gate"))) return await restore(), "the sign-in screen didn't show";
+    const hidden = await S(page, () => !document.querySelector(".home, .bd-app"));
+    await page.fill(".gate-input", "ada@example.com");
+    await page.click(".gate-btn");
+    if (!(await need(".gate-code"))) return await restore(), "no code boxes after the email";
+    await page.waitForTimeout(200);
+    await page.keyboard.type("111111");
+    if (!(await need(".gate-err"))) return await restore(), `a wrong code said nothing (boxes: "${await S(page, () => document.querySelector(".gate-code")?.textContent ?? "")}", tries: ${tries})`;
+    const wrong = await S(page, () => document.querySelector(".gate-err")?.textContent ?? "");
+    await page.waitForTimeout(250);
+    await page.keyboard.type("222222");
+    const on = await need(".gate-steps");
+    const step = await S(page, () => document.querySelector(".gate h1")?.textContent ?? "");
+    await restore();
+    return hidden && /isn't right/.test(wrong) && on && /call you/.test(step) ? "ok" : `app hidden: ${hidden}, wrong code: "${wrong}", steps shown: ${on}, then: "${step}", tries: ${tries}`;
+  },
+  async "Settings has its sections down the side, and the Team plan adds up seats and price"(page) {
+    await S(page, async () => (await import("/ui/store.js" as string)).set({ modal: { kind: "settings", tab: "general" } }));
+    await page.waitForSelector(".set-sheet");
+    await page.waitForTimeout(350);
+    const size = () => S(page, () => { const r = document.querySelector(".set-sheet")!.getBoundingClientRect(); return `${Math.round(r.width)}x${Math.round(r.height)}`; });
+    const a = await size();
+    await page.locator(".set-nav button", { hasText: "Shortcuts" }).click();
+    const b = await size();
+    await page.locator(".set-nav button", { hasText: "Plan" }).click();
+    await page.locator(".set-row button", { hasText: /^(See Team plan|Upgrade)$/ }).first().click();
+    await page.waitForSelector(".plan-sheet");
+    const total = async () => (await page.waitForTimeout(350), S(page, () => document.querySelector(".plan-total")?.textContent ?? ""));
+    const yearly = await total();
+    await page.locator(".plan-opt", { hasText: "Monthly" }).click();
+    await page.click('.plan-step button[title="One more"]');
+    const monthly = await total();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(200);
+    const closed = await S(page, () => !document.querySelector(".plan-sheet"));
+    return a === b && yearly === "$720.00" && monthly === "$96.00" && closed ? "ok" : `sheet ${a} then ${b}, yearly for 3: ${yearly}, monthly for 4: ${monthly}, Esc closes: ${closed}`;
   },
   async "the theme: picked in Settings, there from the first frame after a reload, and System follows the Mac"(page) {
     await S(page, async () => (await import("/ui/store.js" as string)).set({ modal: { kind: "settings" } }));
@@ -983,7 +1957,7 @@ const CHECKS: Record<string, Check> = {
     const served = /data-theme-pref="(\w+)"/.exec(await (await fetch(BASE)).text())?.[1];
     await page.reload({ waitUntil: "domcontentloaded" });
     const first = await S(page, () => document.documentElement.dataset.theme);
-    await page.waitForSelector(".topbar, .app, .app-board", { timeout: 15000 });
+    await page.waitForSelector(".topbar, .home", { timeout: 15000 });
     // System: whatever the Mac is, as it changes.
     await S(page, async () => (await import("/ui/store.js" as string)).setTheme("system"));
     await page.emulateMedia({ colorScheme: "light" });
@@ -995,7 +1969,7 @@ const CHECKS: Record<string, Check> = {
     await page.waitForTimeout(900);
     const servedAfter = /data-theme-pref="(\w+)"/.exec(await (await fetch(BASE)).text())?.[1];
     const got = { picked, bg, served, first, sysLight, sysDark, servedAfter };
-    return picked === "light" && bg === "rgb(231, 231, 234)" && served === "light" && first === "light" && sysLight === "light" && sysDark === "dark" && servedAfter === "system" ? "ok" : JSON.stringify(got);
+    return picked === "light" && bg === "rgb(239, 239, 241)" && served === "light" && first === "light" && sysLight === "light" && sysDark === "dark" && servedAfter === "system" ? "ok" : JSON.stringify(got);
   },
   async "light and dark: on every screen the words read, and nothing is left in the other theme's colours"(page) {
     const problems: string[] = [];
@@ -1003,7 +1977,7 @@ const CHECKS: Record<string, Check> = {
       await S(page, async (t: string) => (await import("/ui/store.js" as string)).setTheme(t), theme);
       await S(page, async () => {
         const st = await import("/ui/store.js" as string);
-        st.set({ scenesPage: false, modal: null, toasts: [], menu: null, boardId: null });
+        st.set({ modal: null, toasts: [], menu: null });
       });
       await page.waitForTimeout(300);
       const look = async (screen: string) => {
@@ -1016,7 +1990,7 @@ const CHECKS: Record<string, Check> = {
         await look(screen);
       }
       // A board: its editor, a layer picked, the comments, a thread and the bar that sends them.
-      await S(page, async () => (await import("/ui/scenes.js" as string)).closeScenesPage?.());
+      await store(page, { modal: null });
       const t = await openTestBoard(page);
       boards.changeBoard(t.id, [{ op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [t.byName("Phone")], at: new Date().toISOString() }], "agent");
       talk.startThread(t.id, { layer: t.byName("Row One") }, { text: "Row one is too tight", by: "person", pending: true });
@@ -1028,7 +2002,10 @@ const CHECKS: Record<string, Check> = {
       await look("board-layer");
       await page.click('.bd-left-tabs [data-tab="assets"]').catch(() => undefined);
       await look("board-assets");
-      await page.click('.bd-left-tabs [data-tab="comments"]').catch(() => undefined);
+      await S(page, async () => (await import("/ui/board-state.js" as string)).bset({ rightTab: "agent" }));
+      await look("board-agent");
+      await S(page, async () => (await import("/ui/board-state.js" as string)).bset({ rightTab: "design" }));
+      await S(page, async () => (await import("/ui/board-state.js" as string)).bset({ rightTab: "comments" }));
       await S(page, async (id: string) => (await import("/ui/board-comments.js" as string)).openThread(id), sent.thread.id);
       await look("board-comments");
       await page.click(".bd-sendbar-count").catch(() => undefined);
@@ -1038,74 +2015,20 @@ const CHECKS: Record<string, Check> = {
     await S(page, async () => (await import("/ui/store.js" as string)).setTheme("system"));
     return problems.length ? `${problems.length} problems:\n    ${problems.join("\n    ")}` : "ok";
   },
-  async "on a board, comments wait until Send, then reach the agent as one list"(page) {
-    const t = await openTestBoard(page);
-    boards.changeBoard(t.id, [{ op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [t.byName("Phone")], at: new Date().toISOString() }], "agent");
-    await page.waitForTimeout(1200);
-    const before = agentman.sent.length;
-    await page.keyboard.press("c");
-    for (const [name, words] of [["Row One", "Row one is too tight"], ["Row Two", "Row two should be bold"]]) {
-      const r = await boxOf(page, t.byName(name));
-      await page.mouse.click(r.x + r.width - 18, r.y + 8);
-      await page.waitForSelector(".bd-thread textarea");
-      await page.keyboard.type(words);
-      await page.keyboard.press("Enter");
-      // The card closes, so the next click comments somewhere else.
-      await page.waitForFunction(() => !document.querySelector(".bd-thread"), null, { timeout: 4000 }).catch(() => undefined);
-    }
-    await page.waitForTimeout(300);
-    const bar = await S(page, () => ({ count: document.querySelector(".bd-sendbar-count")?.textContent ?? "", to: document.querySelector(".bd-sendbar-to .nm")?.textContent ?? "", pins: document.querySelectorAll(".bd-pin.pending").length }));
-    if (bar.count !== "2comments to send" || bar.to !== "Design agent" || bar.pins !== 2) return `the bar says ${JSON.stringify(bar)}`;
-    if (agentman.sent.length !== before) return "a comment went to the agent before Send";
-    // Look them over: the list, then one changed where it is.
-    await page.click(".bd-sendbar-count");
-    await page.waitForTimeout(250);
-    await picture(page, "comments-pending-list");
-    const rows = await S(page, () => [...document.querySelectorAll(".bd-sendbar-row .txt")].map((x) => x.textContent).join("|"));
-    if (rows !== "Row one is too tight|Row two should be bold") return `the list shows "${rows}"`;
-    await page.click(".bd-sendbar-row .go");
-    await page.waitForSelector(".bd-thread .bd-pending-tag");
-    await page.waitForTimeout(250);
-    await picture(page, "comments-pending-thread");
-    await page.click(".bd-thread .bd-msg.pending .bd-link");
-    await page.keyboard.press("Meta+a");
-    await page.keyboard.type("Row one needs 12px more padding");
-    await page.keyboard.press("Enter");
-    await page.waitForTimeout(500);
-    const edited = talk.getComments(t.id).threads.flatMap((x) => x.messages).some((m) => m.pending && m.text === "Row one needs 12px more padding");
-    if (!edited) return "changing a comment that hasn't been sent didn't save";
-    await page.keyboard.press("Escape");
-    await page.click(".bd-sendbar-to");
-    await page.waitForTimeout(250);
-    await picture(page, "comments-send-to");
-    await page.click(".bd-sendbar-to");
-    await page.click(".bd-sendbar-send");
-    await page.waitForFunction(() => !document.querySelector(".bd-sendbar"), null, { timeout: 8000 }).catch(() => undefined);
-    await page.waitForTimeout(800);
-    const out = agentman.sent.slice(before);
-    if (out.length !== 1 || out[0].sessionId !== AGENT) return `Send handed Agentman ${out.length} messages`;
-    if (!/sent you 2 comments at once/.test(out[0].text) || !out[0].text.includes("> Row one needs 12px more padding") || !out[0].text.includes("> Row two should be bold") || !/\n2\. Comment /.test(out[0].text)) return "the message isn't the list of both comments";
-    const delivered = talk.getComments(t.id).threads.every((x) => x.messages.every((m) => !m.pending && m.delivery?.[AGENT]?.status === "delivered"));
-    if (!delivered) return "the comments don't say they were delivered";
-    // A reply waits in its thread too, with the thread left open.
-    const first = talk.getComments(t.id).threads[0];
-    await S(page, async (id: string) => (await import("/ui/board-comments.js" as string)).openThread(id), first.id);
-    await page.waitForSelector(".bd-thread textarea");
-    await page.keyboard.type("Also round the corners");
-    await page.keyboard.press("Enter");
-    const waiting = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-msg.pending .txt")?.textContent === "Also round the corners" && document.querySelector(".bd-pin i.pending") && document.querySelector(".bd-sendbar-count")?.textContent === "1comment to send", null, { timeout: 5000 }).then(() => true, () => false);
-    return waiting && agentman.sent.length === before + 1 ? "ok" : "a reply didn't wait in its open thread to be sent";
-  },
-  async "on a board, @ tags an agent in the words, even one from Agentman that hasn't worked here"(page) {
+  async "on a board, @ tags an agent in the words, even a connected one that hasn't worked here"(page) {
     const t = await openTestBoard(page);
     await page.keyboard.press("c");
     const r = await boxOf(page, t.byName("Row One"));
     await page.mouse.click(r.x + r.width - 18, r.y + 8);
     await page.waitForSelector(".bd-thread textarea");
-    await page.keyboard.type("Hey @Hel");
+    await page.keyboard.type("Hey @");
     await page.waitForSelector(".bd-picker button", { timeout: 6000 });
+    await page.waitForTimeout(150);
+    await picture(page, "comment-at-picker");
+    await page.keyboard.type("Hel");
+    await page.waitForTimeout(100);
     const listed = await S(page, () => [...document.querySelectorAll(".bd-picker button .nm")].map((x) => x.textContent).join());
-    if (listed !== "Helper") return `typing @Hel lists "${listed}", not Agentman's Helper`;
+    if (listed !== "Helper") return `typing @Hel lists "${listed}", not the connected Helper`;
     await page.keyboard.press("Enter");
     await page.keyboard.type("can you tidy this row?");
     // The tag is green while it's being written, not only once it's sent.
@@ -1117,24 +2040,25 @@ const CHECKS: Record<string, Check> = {
     const typed = await S(page, () => (document.querySelector(".bd-thread textarea") as HTMLTextAreaElement).value);
     const button = await S(page, () => document.querySelector(".bd-compose .bd-send")?.getAttribute("aria-label") ?? "");
     const to = await S(page, () => document.querySelector(".bd-compose-row .to")?.textContent ?? "");
-    if (typed !== "Hey @Helper can you tidy this row?" || button !== "Add comment" || to !== "To Helper") return `the words are "${typed}", the button says "${button}", "${to}"`;
-    // ⌘⏎ adds it and sends at once.
-    await page.keyboard.press("Meta+Enter");
-    const tidy = () => talk.getComments(t.id).threads.find((x) => x.messages.some((m) => m.text.includes("tidy this row") && m.delivery?.["codex:helper"]?.status === "delivered"));
+    if (typed !== "Hey @Helper can you tidy this row?" || button !== "Post comment" || to !== "To Helper") return `the words are "${typed}", the button says "${button}", "${to}"`;
+    // Posting it sends it to Helper at once.
+    await page.keyboard.press("Enter");
+    const tidy = () => talk.getComments(t.id).threads.find((x) => x.messages.some((m) => m.text.includes("tidy this row") && m.delivery?.[HELPER]?.status === "delivered"));
     for (let i = 0; i < 40 && !tidy(); i++) await page.waitForTimeout(200);
     const tagged = tidy();
     await S(page, async (id: string) => (await import("/ui/board-comments.js" as string)).openThread(id), tagged?.id ?? "");
     await page.waitForFunction(() => document.querySelector(".bd-thread .bd-sent")?.textContent?.startsWith("Sent to Helper"), null, { timeout: 8000 }).catch(() => undefined);
-    const sent = agentman.sent.find((x) => x.sessionId === "codex:helper");
-    const onBoard = boards.getBoard(t.id).agents?.["codex:helper"]?.name;
+    // Helper is a Codex: Glassine put it in its chat with `codex queue`, for its thread.
+    const asked = codexAsked().find((a) => a.join(" ").includes("tidy this row"));
+    const onBoard = boards.getBoard(t.id).agents?.[HELPER]?.name;
     const mark = await S(page, () => {
       const m = document.querySelector(".bd-thread .bd-msg .bd-mention");
       return m ? `${m.textContent} ${getComputedStyle(m).color}` : "";
     });
-    if (!sent?.text.includes("Hey @Helper can you tidy this row?") || onBoard !== "Helper" || mark !== "@Helper rgb(74, 222, 128)") return `sent: ${Boolean(sent)}, on the board as: ${onBoard}, marked: "${mark}"`;
+    if (!asked?.includes("ui-thread") || !asked.join(" ").includes("Hey @Helper can you tidy this row?") || onBoard !== "Helper" || mark !== "@Helper rgb(74, 222, 128)") return `codex queue: ${JSON.stringify(asked)?.slice(0, 80)}, on the board as: ${onBoard}, marked: "${mark}"`;
     // An agent's answer in Markdown reads as it was meant: a list, bold, code, a link, nothing that runs.
     const th = talk.getComments(t.id).threads.find((x) => x.messages.some((m) => m.text.includes("tidy this row")))!;
-    talk.reply(t.id, th.id, { by: "codex:helper", name: "Helper", text: "Tidied:\n\n1. **Spacing** to `16px`\n2. A [guide](https://example.com) and <img src=x onerror=alert(1)>" });
+    talk.reply(t.id, th.id, { by: HELPER, name: "Helper", text: "Tidied:\n\n1. **Spacing** to `16px`\n2. A [guide](https://example.com) and <img src=x onerror=alert(1)>" });
     const md = await page.waitForFunction(() => {
       const last = [...document.querySelectorAll(".bd-thread .bd-md")].pop();
       return last && last.querySelectorAll("ol li").length === 2 ? { b: last.querySelector("b")?.textContent, code: last.querySelector("code")?.textContent, a: last.querySelector("a")?.getAttribute("target"), img: Boolean(last.querySelector("img")) } : null;
@@ -1167,19 +2091,16 @@ const CHECKS: Record<string, Check> = {
   },
   async "on a board, one agent answering doesn't hide another still at work"(page) {
     const t = await openTestBoard(page);
-    const at = new Date().toISOString();
-    boards.changeBoard(t.id, [
-      { op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [t.byName("Phone")], at },
-      { op: "agent", agent: { key: "codex:helper", session: "codex:helper", how: "tmux", kind: "codex", name: "Helper", cwd: "/tmp/helper-app" }, artboards: [], at },
-    ], "agent");
-    const th = talk.startThread(t.id, { layer: t.byName("Row One") }, { text: "@Design agent @Helper both of you", by: "person", to: [AGENT, "codex:helper"] });
+    const th = talk.startThread(t.id, { layer: t.byName("Row One") }, { text: "@Design agent @Helper both of you", by: "person", to: [AGENT, HELPER] });
     await talk.deliver(t.id, th.thread.id, th.message.id);
-    talk.reply(t.id, th.thread.id, { text: "Done my part.", by: AGENT, name: "Design agent" });
-    agentman.sessions[1].state = "busy";
-    await page.waitForTimeout(1200);
+    await designAgent.call("board_comment", { board: t.id, comment: th.thread.id, reply: "Done my part." });
+    // The window picks up the new thread with its next look at the comments, then it can be opened.
+    for (let i = 0; i < 40; i++) {
+      if (await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).B.comments.threads.find((x: any) => x.id === id)?.messages.length === 2, th.thread.id)) break;
+      await page.waitForTimeout(200);
+    }
     await S(page, async (id: string) => (await import("/ui/board-comments.js" as string)).openThread(id), th.thread.id);
     const shown = await page.waitForFunction(() => [...document.querySelectorAll(".bd-thread .bd-working-on")].map((x) => x.textContent).join("|"), null, { timeout: 9000 }).then((h) => h.jsonValue(), () => "");
-    agentman.sessions[1].state = "idle";
     return /Helper is working on it/.test(String(shown)) && !/Design agent is working/.test(String(shown)) ? "ok" : `the thread shows "${shown}"`;
   },
   async "on a board, a token is renamed from the token list, everywhere it's used, and undone in one step"(page) {
@@ -1365,20 +2286,21 @@ const CHECKS: Record<string, Check> = {
     const steps = (await past()) - before;
     return boards.getBoard(t.id).nodes[phone].style.width === "300px" && steps === 1 ? "ok" : `Enter: width ${boards.getBoard(t.id).nodes[phone].style.width}, ${steps} undo steps`;
   },
-  async "with a board open, a paste goes onto the board, and a capture's Edit opens the design"(page) {
+  async "a paste goes onto the open board; on Home it starts a board with it"(page) {
     const t = await openTestBoard(page);
+    const cmd = (p: string) => S(page, (p: string) => (window as unknown as { studio: { command: (n: string, a: unknown) => unknown } }).studio.command("imported", [{ path: p, width: 390, height: 844 }]), p);
     // A paste in the Mac app (or a file opened from Finder) arrives as `imported`.
-    await S(page, (p: string) => (window as unknown as { studio: { command: (n: string, a: unknown) => unknown } }).studio.command("imported", [{ path: p, width: 390, height: 844 }]), shot);
+    await cmd(shot);
     await page.waitForTimeout(1500);
     const onBoard = Object.values(boards.getBoard(t.id).nodes).some((n) => n.type === "image" && n.src === shot);
-    // The corner card's Edit after a screenshot: the board makes way for the design.
-    await S(page, (p: string) => (window as unknown as { studio: { command: (n: string, a: unknown) => unknown } }).studio.command("openRecording", { image: p, width: 1206, height: 2622 }), shot);
+    // On Home: a new board, open, with the picture on it.
+    await S(page, async () => (await import("/ui/board-state.js" as string)).closeBoard());
+    await page.waitForTimeout(300);
+    await cmd(used);
     await page.waitForTimeout(1800);
-    const st = await S(page, async () => {
-      const s = (await import("/ui/store.js" as string)).S;
-      return { board: Boolean(s.boardId), shown: Boolean(document.querySelector(".bd-app")), devices: (s.scene.devices ?? []).map((d: { screenshot?: string }) => d.screenshot) };
-    });
-    return onBoard && !st.board && !st.shown && st.devices.includes(shot) ? "ok" : `pasted onto the board: ${onBoard}; after Edit: ${JSON.stringify(st)}`;
+    const opened = await S(page, async () => (await import("/ui/store.js" as string)).S.boardId as string | null);
+    const started = Boolean(opened && opened !== t.id && Object.values(boards.getBoard(opened).nodes).some((n) => n.type === "image" && n.src === used));
+    return onBoard && started ? "ok" : `pasted onto the board: ${onBoard}; on Home, a board started with it: ${started} (${opened})`;
   },
   async "on a board, a save the engine misses is tried again, and one it refuses leaves undo"(page) {
     const t = await openTestBoard(page);
@@ -1402,6 +2324,86 @@ const CHECKS: Record<string, Check> = {
     await page.unroute("**/api/board/ops");
     const told = /Couldn.t save/.test(String(await toasts(page)));
     return after.name === "Kept" && after.undo === 0 && told ? "ok" : `after a refusal: ${JSON.stringify(after)}, told ${told}`;
+  },
+  async "the first run is remembered with the app's saved state, not only the window's storage (a new port each launch)"(page) {
+    const r = await S(page, async () => {
+      const st = await import("/ui/store.js" as string);
+      const gate = await import("/ui/gate.js" as string);
+      const user = { id: "first-run-check" };
+      const key = `onboarded:${user.id}`;
+      const before = gate.onboarded(user);
+      st.touch(key);
+      // A launch on another port starts with empty storage.
+      localStorage.clear();
+      const now = gate.onboarded(user);
+      await new Promise((ok) => setTimeout(ok, 900));
+      const saved = await st.api("/api/state");
+      return { before, now, saved: Boolean(saved?.ui?.touched?.[key]) };
+    });
+    return !r.before && r.now && r.saved ? "ok" : JSON.stringify(r);
+  },
+  async "Settings › Plan: the preview's note while everything is unlocked, then each team's plan once plans are enforced"(page) {
+    const show = async (cloud: unknown) => {
+      await S(page, async (cloud: unknown) => {
+        const st = await import("/ui/store.js" as string);
+        st.set({ cloud, modal: null });
+        await new Promise((ok) => setTimeout(ok, 50));
+        st.set({ modal: { kind: "settings", tab: "plan" } });
+      }, cloud);
+      await page.waitForTimeout(400);
+      return S(page, () => document.querySelector(".set-body, .settings, .sheet")?.textContent ?? "");
+    };
+    const user = { id: "u1", email: "maya@example.com", name: "Maya" };
+    const was = await S(page, async () => (await import("/ui/store.js" as string)).S.cloud);
+    const preview = await show({ loaded: true, signedIn: true, serverUrl: "", user: { ...user, plan: "free", effectivePlan: "pro", plans: { mode: "preview", graceUntil: null, personal: { plan: "free", source: null, endsAt: null } } }, teams: [{ id: "t1", name: "Northwind", slug: "northwind", role: "owner", plan: { active: true, source: "preview", endsAt: null } }] });
+    await picture(page, "settings-plan-preview");
+    const enforced = await show({ loaded: true, signedIn: true, serverUrl: "", user: { ...user, plan: "pro", effectivePlan: "pro", plans: { mode: "enforce", graceUntil: null, personal: { plan: "pro", source: "manual", endsAt: "2027-01-31T00:00:00.000Z" } } }, teams: [{ id: "t1", name: "Northwind", slug: "northwind", role: "owner", plan: { active: false, source: "preview", endsAt: null } }, { id: "t2", name: "Acme", slug: "acme", role: "member", plan: { active: true, source: "manual", endsAt: null } }] });
+    await picture(page, "settings-plan-enforced");
+    await S(page, async (was: unknown) => (await import("/ui/store.js" as string)).set({ cloud: was, modal: null }), was);
+    const ok1 = /Everything is unlocked/.test(preview) && /Pro/.test(preview);
+    const ok2 = !/Everything is unlocked/.test(enforced) && /Pro until/.test(enforced) && /No plan: its boards can be looked at, not changed/.test(enforced) && /Get Team/.test(enforced);
+    return ok1 && ok2 ? "ok" : `preview: ${ok1}; enforced: ${ok2} (${enforced.slice(0, 300)})`;
+  },
+  async "the welcome board walks through the app card by card, over real screenshots, with agents' sticky notes on it"(page) {
+    const made = await S(page, async () => (await import("/ui/store.js" as string)).api("/api/board/welcome", {}));
+    // Asked again (another first run, another window): the same board, never a second.
+    const again = await S(page, async () => (await import("/ui/store.js" as string)).api("/api/board/welcome", {}));
+    if (again.id !== made.id) return "a second welcome board was made";
+    const b = boards.getBoard(made.id);
+    const nodes = Object.values(b.nodes);
+    const roots = b.pages[0].children.map((id) => b.nodes[id]);
+    const cards = roots.filter((n) => n.type === "frame");
+    const shots = nodes.filter((n) => n.type === "image" && n.name === "Screenshot");
+    const kept = nodes.filter((n) => n.type === "image").every((n) => n.src && existsSync(n.src) && n.src.includes(`${path.sep}.studio${path.sep}`));
+    const notes = roots.filter((n) => n.shape?.type === "note");
+    boards.deleteBoard(made.id);
+    // The feature cards are live layers: a shader under glass, a component with its copies, shapes and stickers.
+    const live = nodes.some((n) => n.shader?.preset) && nodes.some((n) => n.effects?.some((e) => e.type === "glass")) && nodes.filter((n) => n.instanceOf).length === 3 && nodes.some((n) => n.shape?.type === "burst") && b.tokens.some((t) => /brand/.test(t.name));
+    const ok = cards[0]?.name === "Start here" && cards.length === 12 && shots.length === 6 && kept && notes.length === 4 && notes.some((n) => n.shape?.caption === "Claude Code") && live;
+    return ok ? "ok" : `cards: ${cards.map((c) => c.name).join(", ")}; screenshots: ${shots.length} (in the library: ${kept}); notes: ${notes.length}; live layers: ${live}`;
+  },
+  async "a sticky note from the Assets panel: handwriting on the canvas, its words and pin in the Design panel"(page) {
+    const t = await openTestBoard(page);
+    await S(page, async () => (await import("/ui/board-state.js" as string)).select([]));
+    await page.locator(".bd-left-tabs button", { hasText: "Assets" }).click();
+    await page.waitForTimeout(400);
+    await page.locator(".bd-asset.shape", { hasText: "Sticky note" }).click();
+    await page.waitForTimeout(600);
+    const made = Object.values(boards.getBoard(t.id).nodes).find((n) => n.name === "Sticky note");
+    if (!made?.shape || made.shape.type !== "note") return "no sticky note landed on the page";
+    await page.waitForSelector(".bd-note-words");
+    await page.fill(".bd-note-words", "Swapped Inter for Geist everywhere");
+    await page.locator(".bd-right .dd-btn", { hasText: "Tape" }).click();
+    await page.locator(".menu-item", { hasText: "Pin" }).click();
+    await page.waitForTimeout(500);
+    const after = boards.getBoard(t.id).nodes[made.id];
+    const drawn = await S(page, (id: string) => {
+      const el = document.querySelector(`.bd-world [data-bid="${id}"]`);
+      const text = el?.querySelector("text");
+      return { family: text ? getComputedStyle(text).fontFamily : "", words: [...(el?.querySelectorAll("text") ?? [])].map((x) => x.textContent).join(" "), loaded: document.fonts.check("20px 'Gloria Hallelujah'") };
+    }, made.id);
+    const ok = after.shape?.text === "Swapped Inter for Geist everywhere" && after.shape?.attach === "pin" && /Gloria Hallelujah/.test(drawn.family) && /Geist/.test(drawn.words);
+    return ok ? "ok" : `words: ${after.shape?.text}, held by: ${after.shape?.attach}, drawn in: ${drawn.family}, shows: "${drawn.words}"`;
   },
   async "on a board, assets from the rest of the app go into the selected frame, and filters apply"(page) {
     const t = await openTestBoard(page);
@@ -1763,6 +2765,140 @@ const CHECKS: Record<string, Check> = {
     if (on !== "accent") return `the picker marks ${on ?? "no token"} as the one in use`;
     return drawn === "rgb(255, 51, 102)" ? "ok" : `the canvas draws ${drawn}`;
   },
+  async "on a board, gradients that come from a token show over the fill's colour, and can be detached"(page) {
+    const t = await openTestBoard(page);
+    const phone = t.byName("Phone");
+    const ground = "radial-gradient(60% 55% at 12% 0%, rgba(255, 0, 0, 0.5), transparent 70%), radial-gradient(45% 60% at 96% 28%, rgba(0, 0, 255, 0.4), transparent 72%)";
+    await S(page, async (a: { id: string; ground: string }) => (await import("/ui/board-state.js" as string)).commit([{ op: "token", name: "--ground", value: a.ground }, { op: "set", id: a.id, style: { background: "var(--ground)", backgroundColor: null } }]), { id: phone, ground });
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).commit([{ op: "set", id, style: { backgroundColor: "#ffffff" } }]), phone);
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).select(id), phone);
+    await page.waitForTimeout(400);
+    const fill = page.locator(".bd-right section", { has: page.locator("h3", { hasText: /^Fill$/ }) });
+    const rows = async () => (await fill.locator(".bd-prow-main").allTextContents()).map((x) => x.replace(/\s+/g, " ").trim()).join(" | ");
+    const draws = () => S(page, (id: string) => { const c = getComputedStyle(document.querySelector(`.bd-world [data-bid="${id}"]`)!); return `${c.backgroundImage} on ${c.backgroundColor}`; }, phone);
+    const first = await rows();
+    const before = await draws();
+    if (!/^ground ?2 gradients \| #ffffff$/.test(first)) return `the fill's rows are "${first}"`;
+    await fill.locator(".bd-prow-main").first().click();
+    await page.locator("[data-detach-token]").click();
+    await page.waitForTimeout(500);
+    const after = await rows();
+    if (!/^Radial ?2 colours \| Radial ?2 colours \| #ffffff$/.test(after)) return `detached, the rows are "${after}"`;
+    if ((await draws()) !== before) return `detaching changed what it draws: ${before} became ${await draws()}`;
+    await page.keyboard.press("Escape");
+    await fill.locator(".bd-prow-main").first().click();
+    await page.waitForTimeout(300);
+    const across = page.locator('.pop .num[title^="How far it reaches across"] input');
+    if ((await across.inputValue()) !== "60") return `the gradient's width reads ${await across.inputValue()}`;
+    await across.fill("80");
+    await across.press("Enter");
+    await page.waitForTimeout(400);
+    if (!(await draws()).includes("80% 55% at 12% 0%")) return `a new width draws ${(await draws()).slice(0, 160)}`;
+    await page.keyboard.press("Escape");
+    await S(page, async () => { const s = await import("/ui/board-state.js" as string); s.undo(); s.undo(); });
+    await page.waitForTimeout(500);
+    const back = `${await rows()} ${await draws()}`;
+    return back === `${first} ${before}` ? "ok" : `undone, it shows ${back.slice(0, 200)}`;
+  },
+  async "on a board, text shows the size and colour it draws with, wherever they come from"(page) {
+    const t = await openTestBoard(page);
+    const phone = t.byName("Phone");
+    const styles = { tshort: { font: "600 23px/30px Inter" }, ttoken: { fontSize: "var(--step)" }, tinherit: {}, tfilled: { color: "#00aa00", webkitTextFillColor: "#0000ff" } };
+    const nodes = Object.fromEntries(Object.entries(styles).map(([id, style]) => [id, { id, type: "text", name: id, parent: phone, text: id, style }]));
+    await S(page, async (ops: object[]) => (await import("/ui/board-state.js" as string)).commit(ops), [
+      { op: "token", name: "--step", value: "21px" },
+      { op: "set", id: phone, style: { fontSize: "19px", color: "#aa0000" } },
+      { op: "add", parent: phone, ids: Object.keys(nodes), nodes },
+    ]);
+    const colour = page.locator(".bd-right section", { has: page.locator("h3", { hasText: /^Text$/ }) }).locator(".color-btn").first();
+    const size = page.locator('.bd-right .num[title^="Font size"] input').first();
+    const shown = async (id: string) => { await sel(page, [id]); await page.waitForTimeout(250); return (await size.inputValue()) || (await size.getAttribute("placeholder")) || ""; };
+    const px = (id: string) => S(page, (id: string) => getComputedStyle(document.querySelector(`.bd-world [data-bid="${id}"]`)!).fontSize, id);
+    for (const id of ["tshort", "ttoken", "tinherit"]) {
+      const s = await shown(id);
+      if (`${parseFloat(s)}px` !== (await px(id))) return `${id} shows a size of "${s}" and draws ${await px(id)}`;
+    }
+    await sel(page, ["tshort"]);
+    await page.waitForTimeout(250);
+    await size.fill("31");
+    await size.press("Enter");
+    await page.waitForTimeout(400);
+    const now = await S(page, () => { const c = getComputedStyle(document.querySelector('.bd-world [data-bid="tshort"]')!); return `${c.fontSize} ${c.fontWeight} ${c.lineHeight}`; });
+    if (now !== "31px 600 30px") return `a new size on a layer with a font shorthand draws ${now}`;
+    await sel(page, ["tfilled"]);
+    await page.waitForTimeout(250);
+    const says = (await colour.textContent())?.trim();
+    return says === "#0000ff" ? "ok" : `text drawn in #0000ff says "${says}"`;
+  },
+  async "on a board, a text's font is picked from a select: the board's tokens and fonts, listed ones, and any on Google Fonts"(page) {
+    // Google Fonts has these three here, in these capitals, and nothing else.
+    await page.route("https://fonts.googleapis.com/**", (r) => {
+      const has = /family=(Zalando\+Sans|Zilla\+Slab|Inter)(&|:|$)/.test(r.request().url());
+      // As the real one does, its refusals don't say the page may read them.
+      return r.fulfill({ status: has ? 200 : 400, contentType: "text/css", headers: has ? { "access-control-allow-origin": "*" } : { "x-test-refusal": "1" }, body: "" });
+    });
+    const t = await openTestBoard(page);
+    const phone = t.byName("Phone");
+    await S(page, async (ops: object[]) => (await import("/ui/board-state.js" as string)).commit(ops), [
+      { op: "token", name: "--brand-font", value: "Newsreader, serif" },
+      { op: "token", name: "--gutter", value: "16px" },
+      { op: "token", name: "--ink", value: "navy" },
+      { op: "set", id: phone, style: { fontFamily: "Lora, serif" } },
+      { op: "add", parent: phone, ids: ["words"], nodes: { words: { id: "words", type: "text", name: "words", parent: phone, text: "Words", style: {} } } },
+    ]);
+    await sel(page, ["words"]);
+    await page.waitForTimeout(300);
+    const field = page.locator(".bd-right button.bd-font");
+    const says = async () => (await field.textContent())?.trim();
+    const row = (words: string | RegExp) => page.locator(".pop .menu-item", { hasText: words });
+    const saved = () => S(page, async () => (await import("/ui/board-state.js" as string)).B.board.nodes.words.style.fontFamily ?? null);
+    if (await page.locator(".bd-right input[list=bd-fonts]").count()) return "the font is still a text input";
+    if ((await says()) !== "Lora") return `with none of its own it says "${await says()}", not its frame's Lora`;
+    await field.click();
+    await page.waitForTimeout(250);
+    const groups = (await page.locator(".pop .menu-group").allTextContents()).join();
+    if (groups !== "Tokens,On this board,Sans,Serif,Display,Handwriting,Mono") return `the menu's groups are ${groups}`;
+    const tokens = (await page.locator(".pop .menu-item .cb-token").allTextContents()).join();
+    if (tokens !== "brand-font") return `the font tokens offered are ${tokens || "none"}`;
+    await row("brand-font").click();
+    await page.waitForTimeout(250);
+    if ((await saved()) !== "var(--brand-font)" || (await says()) !== "Newsreader") return `a token was saved as ${await saved()} and shows "${await says()}"`;
+    await field.click();
+    await page.waitForTimeout(200);
+    await page.locator(".pop").evaluate((el) => (el.scrollTop = 900));
+    await page.locator(".pop .menu-search input").fill("serif");
+    await page.waitForTimeout(100);
+    if (await page.locator(".pop").evaluate((el) => el.scrollTop)) return "what a search finds starts part way down";
+    await page.locator(".pop .menu-search input").fill("playfair");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(250);
+    if (!(await saved())?.startsWith("'Playfair Display',") || (await says()) !== "Playfair Display") return `a searched font was saved as ${await saved()} and shows "${await says()}"`;
+    await field.click();
+    await page.waitForTimeout(200);
+    await page.locator(".pop .menu-search input").fill("zalando sans");
+    await row("Google Fonts").waitFor({ timeout: 4000 });
+    await row("Google Fonts").click();
+    await page.waitForTimeout(250);
+    if (!(await saved())?.startsWith("'Zalando Sans',")) return `"zalando sans" was saved as ${await saved()}`;
+    await field.click();
+    await page.waitForTimeout(200);
+    await page.locator(".pop .menu-search input").fill("My Own Face");
+    await row("Not on Google").waitFor({ timeout: 4000 });
+    await page.keyboard.press("Escape");
+    // Enter before the look-up is done still saves the name Google has.
+    await field.click();
+    await page.waitForTimeout(200);
+    await page.locator(".pop .menu-search input").fill("zilla slab");
+    await page.waitForTimeout(60);
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(700);
+    if (!(await saved())?.startsWith("'Zilla Slab',")) return `Enter at once saved ${await saved()}`;
+    await field.click();
+    await page.waitForTimeout(200);
+    await row(/^Inherit/).click();
+    await page.waitForTimeout(250);
+    return (await saved()) === null && (await says()) === "Lora" ? "ok" : `Inherit left ${await saved()}, showing "${await says()}"`;
+  },
   async "on a board, a colour becomes a token in one step, and the token list counts and selects its layers"(page) {
     const t = await openTestBoard(page);
     const one = t.byName("Row One");
@@ -1800,265 +2936,8 @@ const CHECKS: Record<string, Check> = {
     if (count !== "2×") return `the token list says ${count} layers use it`;
     return picked === "Row One,Row Two" ? "ok" : `a click on the count selected ${picked || "nothing"}`;
   },
-  async "the Images panel's grids fit the panel"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone(), leftTab: "images", leftOpen: true });
-    await page.waitForTimeout(1200);
-    return S(page, () => {
-      const bad: string[] = [];
-      for (const g of document.querySelectorAll(".panel.left .sticker-grid, .panel.left .image-grid")) {
-        const r = g.getBoundingClientRect();
-        for (const t of g.querySelectorAll(":scope > button, :scope > .image-tile")) {
-          const k = t.getBoundingClientRect();
-          if (k.right > r.right + 1 || k.left < r.left - 1) bad.push(`${g.className}: a tile runs past the edge`);
-        }
-        const next = g.parentElement?.nextElementSibling?.getBoundingClientRect();
-        if (next && next.top < r.bottom - 1) bad.push(`${g.className}: overlaps what follows`);
-      }
-      return bad.length ? [...new Set(bad)].join("; ") : "ok";
-    });
-  },
-  async "clicking a sticker, an illustration and a picture adds each"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone(), leftTab: "images", leftOpen: true });
-    await page.waitForTimeout(1200);
-    for (const sel of [".sticker-grid:not(.art-grid) button >> nth=2", ".art-grid button >> nth=4", ".image-grid .image-tile > button:first-child >> nth=0"]) {
-      await page.locator(sel).scrollIntoViewIfNeeded();
-      await page.locator(sel).click();
-      await page.waitForTimeout(800);
-    }
-    await page.waitForTimeout(1000);
-    const n = await S(page, async () => ((await import("/ui/store.js" as string)).S.scene.images ?? []).length);
-    const shown = await shownOnCanvas(page);
-    return n === 3 && shown === 3 ? "ok" : `${n} added, ${shown} shown`;
-  },
-  async "dragging a sticker, an illustration and a picture onto a blank screen of a square set lands each"(page) {
-    const full = phone({ canvas: "1:1", layout: "custom", headline: "Hi" });
-    const blank = { devices: [], background: "cream-grain", canvas: "1:1", layout: "custom" };
-    await setDesign(page, { shots: [full, full, blank].map((scene) => ({ scene })), shot: 2, groups: null, scene: blank, leftTab: "images", leftOpen: true });
-    await page.waitForTimeout(1800);
-    for (const sel of [".sticker-grid:not(.art-grid) button >> nth=5", ".art-grid button >> nth=2", ".image-grid .image-tile > button:first-child >> nth=0"]) await dragToCanvas(page, sel);
-    await page.waitForTimeout(1000);
-    const imgs = await S(page, async () => ((await import("/ui/store.js" as string)).S.scene.images ?? []) as Array<{ x: number; y: number; src: string }>);
-    const shown = await shownOnCanvas(page);
-    const inside = imgs.every((b) => b.x > 0 && b.x < 1 && b.y > 0 && b.y < 1);
-    const builtIns = imgs.slice(0, 2).every((b) => /^(sticker|art):/.test(b.src));
-    const ghost = await S(page, () => Boolean(document.querySelector(".shape-ghost")));
-    return imgs.length === 3 && shown === 3 && inside && builtIns && !ghost ? "ok" : `${imgs.length} added (${imgs.map((b) => b.src.split("/").pop()).join(", ")}), ${shown} shown, inside ${inside}, ghost left ${ghost}`;
-  },
-  async "an illustration takes its colour"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone({ images: [{ src: "art:blob-1", x: 0.3, y: 0.3, height: 0.2, tint: "#ff0000" }] }) });
-    await page.waitForTimeout(1500);
-    return S(page, () => {
-      const t = document.querySelector(".stage .artboard .image-body .tinted");
-      if (!t) return "no coloured layer";
-      const cs = getComputedStyle(t);
-      const mask = cs.webkitMaskImage || cs.maskImage || "";
-      return /255, 0, 0/.test(cs.backgroundColor) && mask.includes("url") && t.getBoundingClientRect().width > 4 ? "ok" : `colour ${cs.backgroundColor}, mask ${mask.slice(0, 40)}`;
-    });
-  },
-  async "the squiggly underline draws, and Wavy underline is the headline's Accent"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone({ headline: "Say it **wavy**", textStyle: { accentMark: "squiggle", accentColor: "#e0662a" } }), selected: "caption", rightOpen: true });
-    await page.waitForTimeout(1500);
-    return S(page, () => {
-      const mark = [...document.querySelectorAll<HTMLElement>(".stage .artboard .mark")].some((x) => (x.style.backgroundImage || "").includes("svg"));
-      // Accent is a dropdown now: its button shows the mark in use.
-      const wavy = [...document.querySelectorAll(".panel.right .dd-btn")].some((b) => b.textContent?.trim() === "Wavy underline");
-      return mark && wavy ? "ok" : `mark ${mark}, Wavy underline shown ${wavy}`;
-    });
-  },
-  async "the store page's app icon can be chosen, and is still there after a reload"(page) {
-    await setDesign(page, { shots: null, groups: null, sceneName: "Icon test", appIcon: null, scene: phone({ headline: "Hi" }) });
-    await page.waitForTimeout(800);
-    await S(page, async () => (await import("/ui/store.js" as string)).set({ modal: { kind: "storePage" } }));
-    await page.waitForTimeout(700);
-    await page.locator(".stp-icon").click();
-    await page.waitForTimeout(700);
-    await page.locator(".stp-icon-menu .pics button >> nth=0").click();
-    await page.waitForTimeout(700);
-    const before = await S(page, () => ((document.querySelector(".stp-icon img") as HTMLImageElement | null)?.naturalWidth ?? 0) > 0);
-    await S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      st.set({ modal: null });
-      await st.flushPersist?.();
-      await st.saveSceneNow();
-    });
-    await page.waitForTimeout(1000);
-    await page.reload({ waitUntil: "networkidle" });
-    await page.waitForTimeout(1500);
-    await S(page, async () => (await import("/ui/store.js" as string)).set({ modal: { kind: "storePage" } }));
-    await page.waitForTimeout(900);
-    const after = await S(page, () => ((document.querySelector(".stp-icon img") as HTMLImageElement | null)?.naturalWidth ?? 0) > 0);
-    return before && after ? "ok" : `shown ${before}, after a reload ${after}`;
-  },
-  async "deleting an unused picture deletes it; Undo brings it back"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone(), appIcon: null, leftTab: "images", leftOpen: true });
-    await page.waitForTimeout(900);
-    await S(page, async (p: string) => (await import("/ui/actions.js" as string)).deletePicture(p), unused);
-    await page.waitForTimeout(700);
-    const gone = !existsSync(unused) && !(await listed(unused));
-    await undoToast(page);
-    await page.waitForTimeout(700);
-    const back = existsSync(unused) && (await listed(unused));
-    return gone && back ? "ok" : `deleted ${gone}, back ${back}`;
-  },
-  async "deleting a picture the open design uses keeps it on the design; Undo lists it again"(page) {
-    await setDesign(page, { shots: null, groups: null, sceneId: null, scene: phone({ images: [{ src: used, x: 0.5, y: 0.2, height: 0.1 }] }), leftTab: "images", leftOpen: true });
-    await page.waitForTimeout(1400);
-    await S(page, async (p: string) => (await import("/ui/actions.js" as string)).deletePicture(p), used);
-    await page.waitForTimeout(1400);
-    const inList = await listed(used);
-    const said = await toasts(page);
-    const shown = await S(page, () => [...document.querySelectorAll<HTMLImageElement>(".stage .artboard .image-body img")].some((i) => i.naturalWidth > 0));
-    await undoToast(page);
-    await page.waitForTimeout(700);
-    const relisted = await listed(used);
-    return existsSync(used) && !inList && shown && /Removed/.test(said) && relisted ? "ok" : `file ${existsSync(used)}, listed ${inList}, on the design ${shown}, "${said.slice(0, 70)}", listed after Undo ${relisted}`;
-  },
-  async "a design of just words and doodles starts, exports and shows its finished look"(page) {
-    await S(page, async () => (await import("/ui/actions.js" as string)).newScene());
-    await page.waitForTimeout(1000);
-    const welcome = await S(page, () => Boolean(document.querySelector(".welcome")));
-    await page.locator(".welcome-alt .alt", { hasText: "Start with text" }).click();
-    await page.waitForTimeout(1600);
-    const r = await S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      const a = await import("/ui/actions.js" as string);
-      const exportOn = !([...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Export") as HTMLButtonElement | undefined)?.disabled;
-      // Its headline is the stand-in, so Export asks first; going ahead exports it as it is.
-      const going = a.exportImage();
-      await new Promise((r) => setTimeout(r, 400));
-      const asked = st.S.modal?.kind === "confirm" && /placeholder/i.test(st.S.modal.title);
-      ([...document.querySelectorAll(".sheet-foot button")].find((b) => b.textContent?.includes("Export anyway")) as HTMLButtonElement | undefined)?.click();
-      await going;
-      for (let i = 0; i < 100 && st.S.rendering; i++) await new Promise((r) => setTimeout(r, 400));
-      const exported = asked && st.S.toasts.some((t: { title: string }) => /exported/i.test(t.title));
-      // The editor stays put; the finished look settles over the design.
-      let finished = false;
-      for (let i = 0; i < 60 && !finished; i++) {
-        await new Promise((r) => setTimeout(r, 400));
-        finished = Boolean(document.querySelector(".stage .artboard > img.finished.on"));
-      }
-      return { exportOn, exported, finished, stayed: !st.S.modal, layout: Boolean(st.S.layout) };
-    });
-    return welcome && r.exportOn && r.exported && r.finished && r.stayed && r.layout ? "ok" : `start screen ${welcome}, ${JSON.stringify(r)}`;
-  },
-  async "the first screenshot of a new design offers starting designs; picking one goes to the editor"(page) {
-    await S(page, async () => (await import("/ui/actions.js" as string)).newScene());
-    await page.waitForTimeout(800);
-    await S(page, async (p: string) => (await import("/ui/actions.js" as string)).addDevice(p), shot);
-    await page.locator(".start-pick .pick-card").first().waitFor({ timeout: 20000 });
-    const cards = await page.locator(".start-pick .pick-card").count();
-    await page.waitForFunction(() => !(window as any).studio.state.designing, null, { timeout: 30000 });
-    await page.locator(".start-pick .pick-card", { hasText: "Tilted" }).click();
-    await page.waitForFunction(() => !(window as any).studio.state.starting, null, { timeout: 30000 });
-    await page.waitForTimeout(800);
-    const r = await S(page, () => ({ canvas: Boolean(document.querySelector(".stage .artboard")), pick: Boolean(document.querySelector(".start-pick")), tilted: (window as any).studio.state.scene.layout === "tilted" }));
-    return cards >= 6 && r.canvas && !r.pick && r.tilted ? "ok" : `${cards} cards, ${JSON.stringify(r)}`;
-  },
-  async "a design of just words comes back after a reload"(page) {
-    await S(page, async () => (await import("/ui/actions.js" as string)).newScene());
-    await page.waitForTimeout(800);
-    await page.locator(".welcome-alt .alt", { hasText: "Start with text" }).click();
-    await page.waitForTimeout(1400);
-    await S(page, async () => (await import("/ui/store.js" as string)).flushPersist?.());
-    await page.waitForTimeout(900);
-    await page.reload({ waitUntil: "networkidle" });
-    await page.waitForTimeout(1800);
-    return S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      const welcome = Boolean(document.querySelector(".welcome"));
-      return st.S.scene.headline && st.S.layout && !welcome ? "ok" : `headline ${Boolean(st.S.scene.headline)}, laid out ${Boolean(st.S.layout)}, start screen ${welcome}`;
-    });
-  },
-  async "a set with a phone screen, a words screen and a blank screen exports, and a words screen exports as a video"(page) {
-    const words = { devices: [], background: "cream-grain", canvas: "1:1", layout: "custom", headline: "Just **words**", textStyle: { accentMark: "squiggle" }, images: [{ src: "art:arrow-loop", x: 0.3, y: 0.6, height: 0.1 }] };
-    const blank = { devices: [], background: "cream-grain", canvas: "1:1", layout: "custom" };
-    await setDesign(page, { sceneName: "Set export", shots: [phone({ canvas: "1:1", layout: "custom", headline: "One" }), words, blank].map((scene) => ({ scene })), shot: 1, groups: null, scene: words });
-    await page.waitForTimeout(1400);
-    await S(page, async () => (await import("/ui/actions.js" as string)).exportWholeSet());
-    await waitIdle(page);
-    const set = await toasts(page);
-    await S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      st.set({ toasts: [], exportOpts: { ...st.S.exportOpts, video: { ...st.S.exportOpts.video, screens: "this" } } });
-      await (await import("/ui/actions.js" as string)).exportVideo();
-    });
-    await waitIdle(page);
-    const video = await toasts(page);
-    const ok = /export/i.test(set) && !/nothing to export|couldn/i.test(set) && /video exported/i.test(video);
-    return ok ? "ok" : `set: "${set.slice(0, 90)}", video: "${video.slice(0, 90)}"`;
-  },
-  async "a whole-set template keeps a square set square; iPad screenshots on an iPhone canvas get the iPad canvas"(page) {
-    const sq = phone({ canvas: "1:1", layout: "custom" });
-    await setDesign(page, { shots: [sq, sq].map((scene) => ({ scene })), shot: 0, groups: null, scene: sq });
-    await page.waitForTimeout(700);
-    const apply = (id: string) => S(page, async (id: string) => {
-      const st = await import("/ui/store.js" as string);
-      await (await import("/ui/actions.js" as string)).applySetTemplate(id);
-      await new Promise((r) => setTimeout(r, 1200));
-      return [st.S.scene.canvas, st.S.shots?.length];
-    }, id);
-    const square = await apply("clean");
-    await setDesign(page, { shots: null, groups: null, scene: { devices: [{ screenshot: ipad }], background: "cream-grain", canvas: "iphone-6.9" } });
-    await page.waitForTimeout(700);
-    const tablet = await apply("tablet");
-    return square[0] === "1:1" && square[1] === 5 && tablet[0] === "ipad-13" ? "ok" : `square set → ${square}, iPad screenshots → ${tablet}`;
-  },
-  async "the Templates panel's set previews load, with the ones made for the screenshot first"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: { devices: [{ screenshot: ipad }], background: "cream-grain", canvas: "ipad-13" }, leftTab: "designs", leftOpen: true });
-    // Which screenshot it is (iPad here) comes from the engine: give it a moment to reorder them.
-    let first = "";
-    const f0 = Date.now();
-    while (!/iPad spread/.test(first) && Date.now() - f0 < 15_000) {
-      await page.waitForTimeout(250);
-      first = await S(page, () => document.querySelector(".set-template b")?.textContent ?? "");
-    }
-    if (process.env.UI_TEST_TIMES) console.log(`    (made-for order: ${Date.now() - f0} ms)`);
-    // Each preview draws five screens, and all sixteen are asked for at once: give them time.
-    const t0 = Date.now();
-    let loaded = 0;
-    while (loaded < 2 && Date.now() - t0 < 150_000) {
-      await page.waitForTimeout(1000);
-      loaded = await S(page, () => [...document.querySelectorAll<HTMLImageElement>(".set-template .strip img")].slice(0, 3).filter((i) => i.naturalWidth > 0).length);
-    }
-    if (process.env.UI_TEST_TIMES) console.log(`    (previews: ${Math.round((Date.now() - t0) / 1000)} s)`);
-    return /iPad spread/.test(first) && loaded >= 2 ? "ok" : `first "${first}", ${loaded} previews loaded in ${Math.round((Date.now() - t0) / 1000)} s`;
-  },
-  async "a device dragged onto a seam sits across both screens; dragged onto the next screen it moves there"(page) {
-    const scenes = [0, 1, 2].map((i) => ({ devices: i === 1 ? [{ screenshot: shot, x: 0.5, y: 0.55, height: 0.7, anchor: "center" }] : [], background: "cream-grain", canvas: "iphone-6.9", layout: "custom", headline: `Screen ${i + 1}` }));
-    await setDesign(page, { shots: scenes.map((scene) => ({ scene })), shot: 1, groups: null, scene: scenes[1], leftOpen: false, selected: null });
-    await page.waitForTimeout(2000);
-    const state = () => S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      const shots = st.allShots() as Array<{ scene: { devices: Array<{ x: number }>; spill?: Array<{ x: number }> } }>;
-      return { shot: st.S.shot, devices: shots.map((x) => x.scene.devices.map((d) => d.x)), spill: shots.map((x) => (x.scene.spill ?? []).map((d) => d.x)) };
-    });
-    /** Drag the device on the canvas by a share of the screen's width, reading the seam label just before letting go. */
-    const drag = async (by: number) => {
-      const dev = (await page.locator(".stage .artboard .ent-device").first().boundingBox())!;
-      const board = (await page.locator(".stage .artboard").first().boundingBox())!;
-      const sx = dev.x + dev.width / 2;
-      const sy = dev.y + dev.height / 2;
-      await page.mouse.move(sx, sy);
-      await page.mouse.down();
-      for (let k = 1; k <= 14; k++) await page.mouse.move(sx + board.width * by * (k / 14), sy);
-      await page.waitForTimeout(150);
-      const label = await S(page, () => document.querySelector(".seam-label")?.textContent ?? "");
-      await page.mouse.up();
-      await page.waitForTimeout(1800);
-      return label;
-    };
-    // Near the left seam (not exactly on it): it's pulled across it, and says so.
-    const label = await drag(-0.47);
-    const across = await state();
-    const onSeam = across.shot === 1 && across.devices[1][0] === 0 && across.spill[0].some((x) => Math.abs(x - 1) < 0.01);
-    // Now well onto the next screen: it moves there, and that screen opens with it.
-    await drag(1.45);
-    const moved = await state();
-    const handed = moved.shot === 2 && moved.devices[1].length === 0 && moved.devices[2].length === 1 && Math.abs(moved.devices[2][0] - 0.5) < 0.15;
-    return /Across 1 & 2/.test(label) && onSeam && handed ? "ok" : `label "${label}", across ${JSON.stringify(across)}, moved ${JSON.stringify(moved)}`;
-  },
   // Smoothness: what moves with the pointer redraws, and nothing else does.
-  async "on a board, panning, pinching and the pointer redraw the canvas, not the panels"(page) {
+  async "on a board, panning, pinching and the pointer move the camera and redraw what's over the design, not the layers or the panels"(page) {
     const t = await openTestBoard(page);
     await sel(page, [t.byName("Two")]);
     await page.waitForTimeout(300);
@@ -2076,8 +2955,9 @@ const CHECKS: Record<string, Check> = {
     });
     if (hovered.BoardApp || hovered.PagesList || hovered.Inspector || !hovered.LayersList || hovered.Row !== 1) return `the pointer drew ${JSON.stringify(hovered)}`;
     if (!shown.hover || !shown.box || !shown.row) return `hovering a layer shows ${JSON.stringify(shown)}`;
-    // Two-finger scrolls and pinches: the canvas and the zoom in the bar follow; the panels stay.
-    const moved = await drawsDuring(page, [...PANELS, "BoardCanvas", "BoardTopbar"], () =>
+    // Two-finger scrolls and pinches: the camera moves the design (its layers aren't drawn again),
+    // what's over it (labels, selection) and the zoom in the bar follow; the panels stay.
+    const moved = await drawsDuring(page, [...PANELS, "BoardCanvas", "BoardTopbar", "Overlay", "ZoomLabel"], () =>
       S(page, async () => {
         const c = document.querySelector(".bd-canvas")!;
         const r = c.getBoundingClientRect();
@@ -2089,7 +2969,21 @@ const CHECKS: Record<string, Check> = {
         }
       }),
     );
-    if (PANELS.some((n) => moved[n]) || !moved.BoardCanvas || !moved.BoardTopbar) return `panning and pinching drew ${JSON.stringify(moved)}`;
+    if (PANELS.some((n) => moved[n]) || moved.BoardCanvas || moved.BoardTopbar || !moved.Overlay || !moved.ZoomLabel) return `panning and pinching drew ${JSON.stringify(moved)}`;
+    // Where the camera put the artboard is where the view says it is, while it's still and once
+    // it's drawn sharp again.
+    for (const wait of [0, 400]) {
+      await page.waitForTimeout(wait);
+      const off = await S(page, async (id: string) => {
+        const { B } = await import("/ui/board-state.js" as string);
+        const n = B.board.nodes[id];
+        const c = document.querySelector(".bd-canvas")!.getBoundingClientRect();
+        const r = document.querySelector(`.bd-world [data-bid="${id}"]`)!.getBoundingClientRect();
+        const { x, y, z } = B.view;
+        return Math.max(Math.abs(r.left - (c.left + x + (parseFloat(n.style.left) || 0) * z)), Math.abs(r.top - (c.top + y + (parseFloat(n.style.top) || 0) * z)), Math.abs(r.width - parseFloat(n.style.width) * z));
+      }, t.byName("Phone"));
+      if (off > 1) return `the artboard is ${off.toFixed(2)} px from where the view puts it${wait ? " once still" : ""}`;
+    }
     const zoom = await S(page, async () => ({ shown: document.querySelector(".bd-zoom")?.textContent?.trim(), z: (await import("/ui/board-state.js" as string)).B.view.z as number }));
     if (zoom.shown !== `${Math.round(zoom.z * 100)}%`) return `the bar shows ${zoom.shown} at a zoom of ${zoom.z}`;
     return "ok";
@@ -2099,7 +2993,7 @@ const CHECKS: Record<string, Check> = {
     const two = t.byName("Two");
     await S(page, async (id: string) => (await import("/ui/board.js" as string)).startTextEdit(id), two);
     await page.waitForTimeout(400);
-    const draws = await drawsDuring(page, ["BoardApp", "PagesList", "LayersList", "BoardTopbar", "Inspector", "BoardCanvas"], () =>
+    const draws = await drawsDuring(page, ["BoardApp", "PagesList", "LayersList", "BoardTopbar", "Inspector", "Overlay"], () =>
       S(page, async (id: string) => {
         const text = document.querySelector(`.bd-world [data-bid="${id}"]`)!.firstChild!;
         for (let i = 1; i <= 2; i++) {
@@ -2112,10 +3006,50 @@ const CHECKS: Record<string, Check> = {
         }
       }, two),
     );
-    if (draws.BoardApp || draws.PagesList || draws.LayersList || draws.BoardTopbar || !draws.Inspector || !draws.BoardCanvas) return `picking words drew ${JSON.stringify(draws)}`;
+    // The selection's outline over the canvas follows the words (the text box grows as it's typed in).
+    if (draws.BoardApp || draws.PagesList || draws.LayersList || draws.BoardTopbar || !draws.Inspector || !draws.Overlay) return `picking words drew ${JSON.stringify(draws)}`;
     // The panel's word buttons follow: picked words can be made bold.
     const bold = await S(page, () => [...document.querySelectorAll(".bd-right .bd-word")].some((b) => !(b as HTMLButtonElement).disabled));
     return bold ? "ok" : "with words picked, the panel's word buttons stay off";
+  },
+  async "vector editing: zoomed in, the path's outline sits on the drawn path (an <svg> at a fractional place)"(page) {
+    // Chromium paints an <svg> at whole board px; the outline used to be drawn at the exact place, so
+    // at 30× it was up to 15 px off the drawing.
+    const t = await openMaskBoard(page, `<div data-name="Stage" style="position:relative;width:200px;height:120px;background:#ffffff"><svg data-name="Mark" style="position:absolute;left:40.42px;top:30.5px;width:24px;height:24px" viewBox="0 0 24 24"><path data-name="Shape" d="M2 2H22V22H2Z" fill="#ff0000"/></svg></div>`);
+    const shape = t.byName("Shape");
+    const mark = t.byName("Mark");
+    const r = await S(page, async ([shape, mark]: string[]) => {
+      const st = await import("/ui/board-state.js" as string);
+      const cv = await import("/ui/board-canvas.js" as string);
+      const vec = await import("/ui/board-vector.js" as string);
+      const box = cv.worldBox(mark);
+      const c = document.querySelector(".bd-stage")!.getBoundingClientRect();
+      const z = 30;
+      st.bset({ view: { x: c.width / 2 - (box.x + box.width / 2) * z, y: c.height / 2 - (box.y + box.height / 2) * z, z } });
+      await new Promise((ok) => setTimeout(ok, 700));
+      st.select([shape]);
+      vec.enterVectorEdit(shape);
+      await new Promise((ok) => setTimeout(ok, 700));
+      const segs = [...document.querySelectorAll(".bd-vec-ov .bd-vec-seg")].map((s) => s.getBoundingClientRect());
+      return { left: Math.min(...segs.map((s) => s.left)), top: Math.min(...segs.map((s) => s.top)) };
+    }, [shape, mark]);
+    await page.mouse.move(5, 5);
+    // Where the red is really painted: the box of the red pixels around the outline.
+    const png = decodePng(await page.screenshot());
+    const k = png.width / page.viewportSize()!.width;
+    let px = Infinity;
+    let py = Infinity;
+    for (let y = r.top - 60; y < r.top + 200; y += 1)
+      for (let x = r.left - 60; x < r.left + 200; x += 1) {
+        const [rr, g, b] = pixelAt(png, Math.round(x * k), Math.round(y * k));
+        if (rr > 200 && g < 70 && b < 70) {
+          px = Math.min(px, x);
+          py = Math.min(py, y);
+        }
+      }
+    await S(page, async () => (await import("/ui/board-vector.js" as string)).exitVectorEdit());
+    boards.deleteBoard(t.id);
+    return Math.abs(px - r.left) <= 2.5 && Math.abs(py - r.top) <= 2.5 ? "ok" : `outline at ${r.left.toFixed(1)},${r.top.toFixed(1)}; the path painted from ${px},${py}`;
   },
   async "on a board, a vector part's size typed after zooming is in the board's units"(page) {
     const b = boards.createBoard("Vector zoom test", "studio");
@@ -2174,407 +3108,6 @@ const CHECKS: Record<string, Check> = {
     const saved = boards.getBoard(t.id).nodes[phone].style.left;
     if (saved !== `${shown}px`) return `the panel shows X ${shown}, the board has ${saved}`;
     return saves.length >= 1 && saves.length <= 12 ? "ok" : `scrubbing saved the board ${saves.length} times`;
-  },
-  async "on the canvas, a burst of trackpad events in one frame all count, and screenshots load at the engine's sizes"(page) {
-    await page.evaluate("globalThis.__name = (f) => f");
-    await setDesign(page, { shots: null, groups: null, scene: phone({ headline: "Hi" }), selected: null });
-    await page.waitForTimeout(1500);
-    const r = await S(page, async () => {
-      const { canvasApi } = await import("/ui/canvas.js" as string);
-      const vp = document.querySelector(".stage .viewport")!;
-      const b = vp.getBoundingClientRect();
-      const frames = () => new Promise((f) => requestAnimationFrame(() => requestAnimationFrame(f)));
-      const worldX = () => new DOMMatrix(getComputedStyle(document.querySelector(".stage .world")!).transform).m41;
-      const s0 = canvasApi.scale as number;
-      // Five pinch steps and four scrolls, each burst within one frame.
-      for (let i = 0; i < 5; i++) vp.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: b.left + b.width / 2, clientY: b.top + b.height / 2, ctrlKey: true, deltaY: -10 }));
-      await frames();
-      const s1 = canvasApi.scale as number;
-      const x1 = worldX();
-      for (let i = 0; i < 4; i++) vp.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: b.left + 10, clientY: b.top + 10, deltaX: 10 }));
-      await frames();
-      const widths = [...document.querySelectorAll(".stage .artboard .ent-device img")].map((i) => Number(new URL((i as HTMLImageElement).src).searchParams.get("w"))).filter(Boolean);
-      return { want: s0 * Math.exp(0.012 * 10 * 5), s1, dx: worldX() - x1, widths };
-    });
-    if (Math.abs(r.s1 - r.want) > r.want * 1e-6) return `five pinch steps zoomed to ${r.s1}, not ${r.want}`;
-    if (Math.abs(r.dx + 40) > 0.01) return `four scrolls of 10 px moved the design ${r.dx} px`;
-    if (!r.widths.length || r.widths.some((w) => w % 40)) return `the screenshot was asked for at ${r.widths.join(", ")} px wide (the engine makes them in steps of 40)`;
-    return "ok";
-  },
-  async "on the canvas, the pointer over an item redraws the canvas, not the panels"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone({ headline: "Hi" }), selected: null });
-    await page.waitForTimeout(1500);
-    const dev = (await page.locator(".stage .artboard .ent-device").first().boundingBox())!;
-    const draws = await drawsDuring(page, ["App", "Topbar", "Rail", "LeftPanel", "Inspector", "CanvasView"], async () => {
-      await page.mouse.move(dev.x + dev.width / 2, dev.y + dev.height / 2);
-      await page.waitForTimeout(150);
-    });
-    if (draws.App || draws.Topbar || draws.Rail || draws.LeftPanel || draws.Inspector || !draws.CanvasView) return `the pointer drew ${JSON.stringify(draws)}`;
-    const shown = await S(page, async ({ x, y }: { x: number; y: number }) => {
-      for (let i = 0; i < 20 && !document.querySelector(".stage .hover-box"); i++) await new Promise((r) => setTimeout(r, 50));
-      const hover = (await import("/ui/store.js" as string)).S.hover;
-      return { box: Boolean(document.querySelector(".stage .hover-box")), hover, under: document.elementFromPoint(x, y)?.className };
-    }, { x: dev.x + dev.width / 2, y: dev.y + dev.height / 2 });
-    return shown.box && shown.hover === "device-1" ? "ok" : `the pointer over the device shows ${JSON.stringify(shown)}`;
-  },
-  async "on the timeline, a fast scrub and a fast bar drag end where they're let go"(page) {
-    await page.evaluate("globalThis.__name = (f) => f");
-    await setDesign(page, { shots: null, groups: null, scene: phone({ headline: "Hi", animations: [{ targets: "caption", at: 0.5, enter: "slide-up" }, { targets: "device-1", at: 1, enter: "zoom" }] }), timelineOpen: true });
-    await page.waitForSelector(".tl-ruler");
-    await page.waitForTimeout(1500);
-    const r = await S(page, async () => {
-      const tl = await import("/ui/timeline.js" as string);
-      const st = await import("/ui/store.js" as string);
-      const pe = (type: string, el: EventTarget, x: number, y: number) => el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerType: "mouse", button: 0, buttons: type === "pointerup" ? 0 : 1 }));
-      const ruler = document.querySelector(".tl-ruler")!;
-      const tracks = document.querySelector(".tl-tracks")!.getBoundingClientRect();
-      const y = ruler.getBoundingClientRect().top + 4;
-      const total = tl.videoLength() as number;
-      // Several moves within one frame, then let go: the playhead is where the pointer let go.
-      pe("pointerdown", ruler, tracks.left + tracks.width * 0.1, y);
-      for (const f of [0.3, 0.8, 0.5, 0.62]) pe("pointermove", document.body, tracks.left + tracks.width * f, y);
-      pe("pointerup", document.body, tracks.left + tracks.width * 0.62, y);
-      const scrub = { t: tl.playhead.t as number, want: total * 0.62 };
-      // A bar dragged the same way starts where it was let go.
-      const bar = [...document.querySelectorAll(".tl-bar")].find((b) => !b.classList.contains("ambient"))!;
-      const bb = bar.getBoundingClientRect();
-      const before = st.S.scene.animations.map((a: { at: number }) => a.at);
-      const pps = tracks.width / total;
-      pe("pointerdown", bar, bb.left + 4, bb.top + bb.height / 2);
-      for (const dx of [10, 140, 20, 70]) pe("pointermove", document.body, bb.left + 4 + dx, bb.top + bb.height / 2);
-      pe("pointerup", document.body, bb.left + 74, bb.top + bb.height / 2);
-      const after = st.S.scene.animations.map((a: { at: number }) => a.at);
-      return { scrub, before, after, want: 70 / pps };
-    });
-    if (Math.abs(r.scrub.t - r.scrub.want) > 0.02) return `the scrub let go at ${r.scrub.want.toFixed(2)} s, the playhead is at ${r.scrub.t.toFixed(2)} s`;
-    const moved = r.after.map((a: number, i: number) => a - r.before[i]).filter((d: number) => d);
-    if (moved.length !== 1 || Math.abs(moved[0] - r.want) > 0.051) return `the bar moved ${JSON.stringify(moved)} s, not ${r.want.toFixed(2)} s (from ${r.before} to ${r.after})`;
-    return "ok";
-  },
-  async "polling the library for scenes, files and boards redraws nothing when nothing changed"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone({ headline: "Hi" }), selected: null });
-    await page.waitForTimeout(1500);
-    // One poll of each: which lists the store was given again though they hadn't changed.
-    const poll = () =>
-      S(page, async () => {
-        const st = await import("/ui/store.js" as string);
-        const was = { scenes: st.S.scenes, files: st.S.files, boards: st.S.boards };
-        const text = JSON.stringify([was.scenes.map(({ at, ...x }: { at: number }) => x), was.files, was.boards]);
-        await st.refreshScenes();
-        await st.refreshFiles();
-        await (await import("/ui/board-library.js" as string)).refreshBoards();
-        const same = JSON.stringify([st.S.scenes.map(({ at, ...x }: { at: number }) => x), st.S.files, st.S.boards]) === text;
-        return { same, replaced: Object.entries(was).filter(([k, v]) => st.S[k] !== v).map(([k]) => k) };
-      });
-    await poll();
-    await page.waitForTimeout(300);
-    // Nothing new: the lists are kept as they were, and the app isn't redrawn for them. (Other
-    // things can redraw it meanwhile, such as an engine drawing a board's thumbnail: tried thrice.)
-    let redrawn = 0;
-    for (let i = 0; i < 3; i++) {
-      let got: { same: boolean; replaced: string[] } | undefined;
-      const draws = await drawsDuring(page, ["App"], async () => (got = await poll()));
-      if (got!.same && got!.replaced.length) return `polling with nothing new replaced ${got!.replaced.join(", ")}`;
-      redrawn = draws.App;
-      if (!redrawn) break;
-      await page.waitForTimeout(500);
-    }
-    if (redrawn) return `polling with nothing new redrew the app ${redrawn} times, three times over`;
-    // Something new does show.
-    const fresh = path.join(LIB, "raw", "poll-new.png");
-    mkdirSync(path.dirname(fresh), { recursive: true });
-    writeFileSync(fresh, readFileSync(unused));
-    const next = await drawsDuring(page, ["App"], poll);
-    rmSync(fresh, { force: true });
-    return next.App ? "ok" : "a new capture in the library didn't redraw the app";
-  },
-  async "the scratchpad comes first among the boards, and stays"(page) {
-    boards.createBoard("A newer board", "studio");
-    await S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      st.set({ libraryShelf: "boards" });
-      (await import("/ui/scenes.js" as string)).openScenesPage();
-    });
-    await page.locator('.sp-shelves [role="tab"]', { hasText: "Boards" }).click();
-    await page.waitForSelector(".bd-card");
-    const first = await S(page, () => {
-      const c = document.querySelector(".bd-card")!;
-      return `${c.getAttribute("data-board")} ${c.querySelector(".sp-badge.scratch")?.textContent ?? ""}`;
-    });
-    if (first !== "scratchpad Scratchpad") return `the first board is "${first}"`;
-    await page.locator('.bd-card[data-board="scratchpad"] .sp-more').click();
-    await page.waitForTimeout(200);
-    const items = await S(page, () => [...document.querySelectorAll(".ctx-item .ctx-label")].map((x) => x.textContent).join(","));
-    await page.keyboard.press("Escape");
-    return items === "Open,Rename,Duplicate" ? "ok" : `its menu has ${items}`;
-  },
-  async "My designs' list lines up in columns, and the store page keeps its own layout"(page) {
-    // Two saved designs, so the list has rows.
-    for (const name of ["List test A", "List test B"]) {
-      await setDesign(page, { shots: null, groups: null, sceneId: null, sceneName: name, scene: phone({ headline: name }) });
-      await S(page, async () => (await import("/ui/store.js" as string)).saveSceneNow());
-      await page.waitForTimeout(500);
-    }
-    await S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      st.set({ scenesPrefs: { ...st.S.scenesPrefs, layout: "list" } });
-      (await import("/ui/scenes.js" as string)).openScenesPage();
-    });
-    await page.waitForTimeout(1800);
-    const list = await S(page, () => {
-      const rows = [...document.querySelectorAll(".sp-list .sp-row")];
-      if (rows.length < 3) return `only ${rows.length} rows`;
-      if (getComputedStyle(rows[0]).display !== "grid") return `rows are laid out as ${getComputedStyle(rows[0]).display}, not a grid`;
-      // Each column starts where its heading does, on every row.
-      const lefts = rows.map((r) => [...r.children].map((c) => Math.round(c.getBoundingClientRect().left)));
-      const off = lefts.slice(1).find((row) => row.some((x, i) => Math.abs(x - lefts[0][i]) > 2));
-      return off ? `columns don't line up: heading ${lefts[0]} vs row ${off}` : "ok";
-    });
-    const heading = await S(page, () => {
-      const h = document.querySelector(".sp-head");
-      return h ? getComputedStyle(h).display : "none";
-    });
-    await S(page, async () => (await import("/ui/scenes.js" as string)).closeScenesPage());
-    await setDesign(page, { shots: null, groups: null, scene: phone({ headline: "Hi" }) });
-    await page.waitForTimeout(600);
-    await S(page, async () => (await import("/ui/store.js" as string)).set({ modal: { kind: "storePage" } }));
-    await page.waitForTimeout(800);
-    const store = await S(page, () => {
-      const row = document.querySelector(".store-page .stp-row");
-      const head = document.querySelector(".store-page .stp-head");
-      return row && head && getComputedStyle(row).display === "flex" && getComputedStyle(head).display === "flex" ? "ok" : "the store page lost its layout";
-    });
-    return list === "ok" && heading !== "flex" && store === "ok" ? "ok" : `list: ${list}; Scenes heading laid out as ${heading}; store: ${store}`;
-  },
-  async "moving between the screens of a set, every screen keeps its device"(page) {
-    const sc = (i: number) => phone({ canvas: "1:1", layout: "custom", headline: `S${i}` });
-    await setDesign(page, { shots: [0, 1, 2, 3].map((i) => ({ scene: sc(i) })), shot: 0, groups: null, scene: sc(0), leftOpen: false });
-    await page.waitForTimeout(2200);
-    for (const to of [2, 3, 0]) {
-      await S(page, async (to: number) => (await import("/ui/actions.js" as string)).goToShot(to), to);
-      await page.waitForTimeout(1100);
-    }
-    const counts = await S(page, () => [...document.querySelectorAll(".ghost-wrap.set")].map((g) => g.querySelectorAll("img").length));
-    return counts.length === 3 && counts.every((c) => c > 0) ? "ok" : `pictures on the other screens: ${counts}`;
-  },
-  async "typing in a slider's box uses the units it shows, and words that aren't a value keep it"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone({ layout: "custom", texts: [{ text: "Hello", x: 0.5, y: 0.2, size: 0.05 }] }), selected: "text-1", rightOpen: true });
-    await page.waitForTimeout(1500);
-    const field = page.locator(".panel.right .row", { has: page.locator("label", { hasText: /^Size$/ }) }).locator("input.val").first();
-    const size = () => S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      return { size: st.S.scene.texts?.[0]?.size as number, h: st.S.layout.canvas.height as number };
-    });
-    // Shown in pixels: 100 is 100 px, not the most the slider goes to.
-    await field.fill("100");
-    await field.press("Enter");
-    await page.waitForTimeout(500);
-    const a = await size();
-    const shown = await field.inputValue();
-    // Words that aren't a size leave it as it was.
-    await field.fill("bigger");
-    await field.press("Enter");
-    await page.waitForTimeout(500);
-    const b = await size();
-    const back = await field.inputValue();
-    const px = Math.round(a.size * a.h);
-    return Math.abs(px - 100) <= 2 && shown === `${px} px` && b.size === a.size && back === shown ? "ok" : `typing 100 made it ${px} px (box "${shown}"); "bigger" left ${Math.round(b.size * b.h)} px (box "${back}")`;
-  },
-  async "after undoing an added shape nothing stays selected, and Delete on a stale selection is safe"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone() });
-    await page.waitForTimeout(1000);
-    const r = await S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      (await import("/ui/actions.js" as string)).addShape("box");
-      await new Promise((r) => setTimeout(r, 300));
-      const picked = st.S.selected;
-      st.undo();
-      await new Promise((r) => setTimeout(r, 300));
-      return { picked, after: st.S.selected, shapes: (st.S.scene.shapes ?? []).length };
-    });
-    await page.keyboard.press("Delete");
-    // Even a selection left pointing at nothing (set by hand here) doesn't make Delete throw.
-    await S(page, async () => (await import("/ui/store.js" as string)).set({ selected: "image-3" }));
-    await page.waitForTimeout(100);
-    await page.keyboard.press("Delete");
-    await page.waitForTimeout(300);
-    const devices = await S(page, async () => (await import("/ui/store.js" as string)).S.scene.devices.length);
-    return String(r.picked).startsWith("shape-") && r.after === null && r.shapes === 0 && devices === 1 ? "ok" : `added ${r.picked}, after undo selected ${r.after} with ${r.shapes} shapes, ${devices} devices left`;
-  },
-  async "Escape mid-drag puts a device back, Delete waits for the drag, and a lost mouse-up ends it"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone({ layout: "custom", devices: [{ screenshot: shot, x: 0.5, y: 0.55, height: 0.6, anchor: "center" }] }) });
-    await page.waitForTimeout(1500);
-    const xs = () => S(page, async () => (await import("/ui/store.js" as string)).S.scene.devices.map((d: { x: number }) => d.x) as number[]);
-    const board = (await page.locator(".stage .artboard").first().boundingBox())!;
-    const dev = (await page.locator(".stage .artboard .ent-device").first().boundingBox())!;
-    const [sx, sy] = [dev.x + dev.width / 2, dev.y + dev.height / 2];
-    const x0 = (await xs())[0];
-    // Escape: nothing is written, and the device stays selected.
-    await page.mouse.move(sx, sy);
-    await page.mouse.down();
-    await page.mouse.move(sx + 60, sy, { steps: 6 });
-    await page.keyboard.press("Escape");
-    await page.mouse.move(sx + 120, sy, { steps: 4 });
-    await page.mouse.up();
-    await page.waitForTimeout(600);
-    const esc = await xs();
-    const sel = await S(page, async () => (await import("/ui/store.js" as string)).S.selected);
-    if (esc[0] !== x0 || sel !== "device-1") return `after Escape the device is at ${esc[0]} (was ${x0}), selected ${sel}`;
-    // Delete mid-drag: ignored; the device lands where it's let go.
-    await page.mouse.move(sx, sy);
-    await page.mouse.down();
-    await page.mouse.move(sx + 60, sy, { steps: 6 });
-    await page.keyboard.press("Delete");
-    await page.mouse.up();
-    await page.waitForTimeout(800);
-    const del = await xs();
-    if (del.length !== 1 || del[0] <= x0) return `Delete mid-drag left ${del.length} device(s), at ${del}`;
-    // The window loses focus mid-drag (⌘Tab), so the mouse-up never comes: the drag ends there.
-    const d2 = (await page.locator(".stage .artboard .ent-device").first().boundingBox())!;
-    const [tx, ty] = [d2.x + d2.width / 2, d2.y + d2.height / 2];
-    await page.mouse.move(tx, ty);
-    await page.mouse.down();
-    await page.mouse.move(tx - 40, ty, { steps: 5 });
-    await S(page, () => window.dispatchEvent(new Event("blur")));
-    await page.mouse.move(tx - 160, ty, { steps: 5 });
-    await page.waitForTimeout(300);
-    const lost = await xs();
-    await page.mouse.up();
-    const by = (lost[0] - del[0]) * board.width;
-    return by < -15 && by > -90 ? "ok" : `after a lost mouse-up the device moved ${Math.round(by)} px (by 40 when the window lost focus, 160 by the end)`;
-  },
-  async "Space and Tab are the canvas's only while no control has the keyboard"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone({ headline: "Hi" }), selected: null });
-    await page.waitForTimeout(1500);
-    const st = () => S(page, async () => {
-      const s = (await import("/ui/store.js" as string)).S;
-      return { sel: s.selected as string | null, ids: s.layout.entities.map((e: { id: string }) => e.id) as string[], space: Boolean(document.querySelector(".viewport.space")), zoom: document.querySelector(".zoom-ctl .pct")?.textContent ?? "" };
-    });
-    // Nothing focused: Tab steps through the canvas's items, and past the last one lets go of them.
-    await S(page, () => (document.activeElement as HTMLElement | null)?.blur());
-    await page.keyboard.press("Tab");
-    const first = await st();
-    for (let i = 1; i < first.ids.length; i++) await page.keyboard.press("Tab");
-    const last = await st();
-    await page.keyboard.press("Tab");
-    const out = await st();
-    if (first.sel !== first.ids[0] || last.sel !== first.ids[first.ids.length - 1] || out.sel !== null) return `Tab selected ${first.sel}, then ${last.sel}, then ${out.sel} (items ${first.ids})`;
-    // A button with the keyboard keeps Space (it presses it, rather than panning) and Tab (focus moves on).
-    await S(page, async () => {
-      (document.activeElement as HTMLElement | null)?.blur();
-      (await import("/ui/store.js" as string)).set({ selected: "device-1" });
-    });
-    await page.keyboard.press("Shift");
-    await page.focus('.zoom-ctl button[title^="Zoom in"]');
-    const visible = await S(page, () => document.activeElement!.matches(":focus-visible"));
-    const z0 = await st();
-    await page.keyboard.down("Space");
-    const held = await st();
-    await page.keyboard.up("Space");
-    await page.waitForTimeout(200);
-    const z1 = await st();
-    await page.keyboard.press("Tab");
-    const tabbed = await st();
-    if (!visible) return "the zoom button, focused after a key, isn't :focus-visible";
-    if (held.space || z1.zoom === z0.zoom) return `with the zoom button focused, Space ${held.space ? "panned" : "didn't pan"} and the zoom went ${z0.zoom} → ${z1.zoom}`;
-    if (tabbed.sel !== "device-1") return `with a button focused, Tab changed the selection to ${tabbed.sel}`;
-    // A button that has focus only because it was clicked leaves Space to the canvas: it pans,
-    // rather than pressing the button again.
-    await page.locator('.zoom-ctl button[title^="Zoom in"]').click();
-    await page.waitForTimeout(200);
-    const c0 = await st();
-    await page.keyboard.down("Space");
-    const clickedHeld = await st();
-    await page.keyboard.up("Space");
-    await page.waitForTimeout(200);
-    const c1 = await st();
-    if (!clickedHeld.space || c1.zoom !== c0.zoom) return `after clicking the zoom button, Space ${clickedHeld.space ? "panned" : "didn't pan"} and the zoom went ${c0.zoom} → ${c1.zoom}`;
-    // Nothing focused again: Space pans, and switching to another app mid-pan lets go of it.
-    await S(page, () => (document.activeElement as HTMLElement | null)?.blur());
-    await page.keyboard.down("Space");
-    await page.waitForTimeout(100);
-    const panning = await st();
-    await S(page, () => window.dispatchEvent(new Event("blur")));
-    await page.waitForTimeout(100);
-    const after = await st();
-    await page.keyboard.up("Space");
-    return panning.space && !after.space ? "ok" : `Space with nothing focused: pan ${panning.space}; after the window lost focus: still ${after.space}`;
-  },
-  async "Enter while composing Japanese keeps the text being edited, and emptying a text lets go of it"(page) {
-    await setDesign(page, { shots: null, groups: null, scene: phone({ layout: "custom", texts: [{ text: "First", x: 0.5, y: 0.2 }, { text: "Second", x: 0.5, y: 0.35 }] }), selected: "text-1" });
-    await page.waitForTimeout(1500);
-    await S(page, async () => (await import("/ui/canvas.js" as string)).canvasApi.editText("text-1"));
-    await page.waitForSelector(".stage .editing[contenteditable]");
-    // The Enter that confirms a word in an input method: isComposing, or Safari's keyCode 229.
-    await S(page, () => {
-      const el = document.querySelector(".stage .editing[contenteditable]")!;
-      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
-      const safari = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
-      Object.defineProperty(safari, "keyCode", { value: 229 });
-      el.dispatchEvent(safari);
-    });
-    await page.waitForTimeout(200);
-    const still = await S(page, () => Boolean(document.querySelector(".stage .editing[contenteditable]")));
-    // Emptied (its words are all selected as editing starts) and finished: it goes, and nothing is left selected.
-    await page.keyboard.press("Backspace");
-    await page.keyboard.press("Enter");
-    await page.waitForTimeout(600);
-    const r = await S(page, async () => {
-      const s = (await import("/ui/store.js" as string)).S;
-      return { texts: (s.scene.texts ?? []).map((t: { text: string }) => t.text).join(), sel: s.selected };
-    });
-    return still && r.texts === "Second" && r.sel === null ? "ok" : `editing after a composing Enter: ${still}; texts "${r.texts}", selected ${r.sel}`;
-  },
-  async "the set row never draws another design's screens, and says when it can't draw one"(page) {
-    const a = (i: number) => phone({ canvas: "1:1", layout: "custom", headline: `A${i}` });
-    await setDesign(page, { shots: [0, 1, 2].map((i) => ({ scene: a(i) })), shot: 0, groups: null, scene: a(0), leftOpen: false });
-    await page.waitForTimeout(2200);
-    const drawn = await S(page, () => document.querySelectorAll(".ghost-wrap.set img").length);
-    // The next design's other screens can't be laid out (the engine is away for them).
-    await page.route("**/api/layout", (route) => (/"B[12]"/.test(route.request().postData() ?? "") ? route.abort() : route.continue()));
-    const b = (i: number) => ({ devices: [{ screenshot: unused }], background: "cream-grain", canvas: "1:1", layout: "custom", headline: `B${i}` });
-    await setDesign(page, { shots: [0, 1, 2].map((i) => ({ scene: b(i) })), shot: 0, groups: null, scene: b(0) });
-    await page.waitForTimeout(2200);
-    const r = await S(page, () => ({ stale: [...document.querySelectorAll<HTMLImageElement>(".ghost-wrap.set img")].filter((i) => i.src.includes("phone.png")).length, tiles: document.querySelectorAll(".set-unshown").length }));
-    await page.unroute("**/api/layout");
-    if (!drawn) return "the first design's other screens weren't drawn";
-    return !r.stale && r.tiles === 2 ? "ok" : `${r.stale} pictures of the first design's screens in the row, ${r.tiles} "couldn't show" tiles`;
-  },
-  async "an agent's save of the open design isn't written over by the Studio's next save"(page) {
-    await setDesign(page, { shots: null, groups: null, sceneId: null, sceneName: "Agent race", scene: phone({ headline: "Mine" }) });
-    const id = await S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      await st.saveSceneNow();
-      return st.S.sceneId as string;
-    });
-    const { saveScene, getScene } = await import("../src/studio/scenes.js");
-    // An agent replaces it (save_scene with replace), and the person edits it before the Studio has looked.
-    saveScene({ id, scene: phone({ headline: "Agent's" }), by: "agent" });
-    await S(page, async () => (await import("/ui/store.js" as string)).edit((d: { headline: string }) => (d.headline = "Mine again")));
-    await page.waitForTimeout(2500);
-    const kept = getScene(id).scene.headline;
-    const shown = await S(page, async () => (await import("/ui/store.js" as string)).S.scene.headline);
-    const said = await toasts(page);
-    // Undo brings the person's edit back, and that one is saved.
-    await S(page, async () => (await import("/ui/store.js" as string)).undo());
-    await page.waitForTimeout(2000);
-    const mine = getScene(id).scene.headline;
-    return kept === "Agent's" && shown === "Agent's" && /agent updated/i.test(said) && mine === "Mine again" ? "ok" : `on disk "${kept}", on the canvas "${shown}", toasts "${said.slice(0, 80)}", after undo on disk "${mine}"`;
-  },
-  async "closing the window saves a design too big for a keepalive request"(page) {
-    await setDesign(page, { shots: null, groups: null, sceneId: null, sceneName: "Long chat", scene: phone({ headline: "Before" }) });
-    const id = await S(page, async () => {
-      const st = await import("/ui/store.js" as string);
-      await st.saveSceneNow();
-      // A long Ask AI conversation: well past the 64 KB a keepalive request may carry.
-      st.set({ ai: { ...st.S.ai, thread: Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: `${i} ${"words ".repeat(400)}` })) } });
-      st.edit((d: { headline: string }) => (d.headline = "After"));
-      await st.flushPersist();
-      return st.S.sceneId as string;
-    });
-    const { getScene } = await import("../src/studio/scenes.js");
-    const s = getScene(id);
-    return s.scene.headline === "After" && s.chat?.length === 60 ? "ok" : `saved: "${s.scene.headline}", ${s.chat?.length ?? 0} messages`;
   },
   async "the colour picker keeps transparency, ⌘B keeps line breaks, one Escape closes one popover, popovers follow scrolling, and a menu works by keyboard"(page) {
     // tsx keeps the names of the functions written below, through a helper of its own the page needs too.
@@ -3123,7 +3656,13 @@ const CHECKS: Record<string, Check> = {
     const f0 = await frameNo();
     await page.waitForTimeout(500);
     const f1 = await frameNo();
-    if (f1 !== f0) return `with only stills, the shader runtime still ran ${f1 - f0} frames in half a second`;
+    if (f1 !== f0) {
+      // What drew, and what might have asked it to: the pointer on a tile, a tile not at its still, the panel changing size.
+      const why = await page.evaluate(
+        "JSON.stringify({ first: BoardShaders.stats().layers[0], layers: BoardShaders.stats().layers.length, under: [...document.querySelectorAll(':hover')].slice(-2).map((e) => e.tagName + '.' + String(e.className).slice(0, 40)), notStill: [...document.querySelectorAll('canvas[data-shader-state]')].filter((c) => c.dataset.shaderState !== 'paused').map((c) => c.dataset.shaderState + ' in ' + String(c.parentElement && c.parentElement.className).slice(0, 40)).slice(0, 4), assets: [document.querySelector('.bd-assets').clientWidth, document.querySelector('.bd-assets').scrollHeight] })",
+      );
+      return `with only stills, the shader runtime still ran ${f1 - f0} frames in half a second: ${why}`;
+    }
     // The pointer on one plays it, only it; off it, it's a still again.
     await page.locator(".bd-asset.shader", { hasText: "Liquid chrome" }).hover();
     await page.waitForTimeout(400);
@@ -3132,13 +3671,19 @@ const CHECKS: Record<string, Check> = {
     await page.mouse.move(5, 300);
     await page.waitForTimeout(300);
     if ((await states()).some((s) => s !== "paused")) return `a shader tile kept playing once the pointer left: ${JSON.stringify(await states())}`;
-    // One clicked (into the middle of the view), one dragged onto the canvas.
+    // One clicked (into the middle of the view, panned clear of the artboards), one dragged onto the canvas under it.
+    await page.mouse.move(700, 400);
+    for (let i = 0; i < 8; i++) await page.mouse.wheel(60, 0);
+    await page.waitForTimeout(300);
     await page.locator(".bd-asset.shader", { hasText: "Mesh gradient" }).click();
     await page.waitForTimeout(700);
-    const phone = await boxOf(page, t.byName("Phone"));
-    await page.locator(".bd-asset.shader", { hasText: "Aurora" }).dragTo(page.locator(".bd-canvas"), { targetPosition: { x: Math.round(phone.x + phone.width + 260 - 300), y: Math.round(phone.y + 200 - 52) } });
+    const meshId = Object.values(boards.getBoard(t.id).nodes).find((n) => n.shader?.preset === "mesh-gradient")?.id;
+    if (!meshId) return "clicking Mesh gradient in Assets added nothing";
+    const mesh = await boxOf(page, meshId);
+    const cv = (await page.locator(".bd-canvas").boundingBox())!;
+    await page.locator(".bd-asset.shader", { hasText: "Aurora" }).dragTo(page.locator(".bd-canvas"), { targetPosition: { x: Math.round(mesh.x + mesh.width / 2 - cv.x), y: Math.round(mesh.y + mesh.height + 150 - cv.y) } });
     await page.waitForTimeout(900);
-    const shaders = () => Object.values(boards.getBoard(t.id).nodes).filter((n) => n.type === "shader");
+    const shaders = () => Object.values(boards.getBoard(t.id).nodes).filter((n) => n.shader);
     const made = shaders();
     if (made.length !== 2 || !made.some((n) => n.shader?.preset === "mesh-gradient") || !made.some((n) => n.shader?.preset === "aurora")) return `the board's shaders: ${JSON.stringify(made.map((n) => n.shader))}`;
     const before = await layerFrames(page, made.map((n) => n.id));
@@ -3148,7 +3693,7 @@ const CHECKS: Record<string, Check> = {
     const gl = await S(page, () => ({ made: (window as unknown as { __gl: number }).__gl, runtime: (globalThis as unknown as { BoardShaders: { stats(): { contexts: number } } }).BoardShaders.stats().contexts }));
     if (gl.made !== 1 || gl.runtime !== 1) return `${gl.made} WebGL contexts made for 2 layers and ${tiles} tiles (the runtime says ${gl.runtime})`;
     // A second of play redraws no component: the runtime draws in the canvases itself.
-    const draws = await drawsDuring(page, ["BoardCanvas", "Layer", "ShaderLayer", "Inspector", "LayersList", "AssetsPanel", "ShaderAssets"], () => page.waitForTimeout(1000));
+    const draws = await drawsDuring(page, ["BoardCanvas", "Layer", "ShaderCanvas", "Inspector", "LayersList", "AssetsPanel", "ShaderAssets"], () => page.waitForTimeout(1000));
     if (Object.values(draws).some((n) => n > 2)) return `components drew while the shaders played: ${JSON.stringify(draws)}`;
     // Panned: drawn at half the resolution while it moves, sharp again once it stops.
     const id = made.find((n) => n.shader?.preset === "mesh-gradient")!.id;
@@ -3182,7 +3727,9 @@ const CHECKS: Record<string, Check> = {
     const f0 = await layerFrames(page, [id]);
     await page.waitForTimeout(400);
     if ((await layerFrames(page, [id]))[id] <= f0[id] + 5) return "it isn't playing";
-    // Paused: its still, drawn once.
+    // Paused (in its shader settings): its still, drawn once.
+    await page.click("[data-shader-settings]");
+    await page.waitForSelector("[data-shader-settings-pop]");
     await page.click("[data-shader-play]");
     await page.waitForTimeout(400);
     if (!nodeOf(t, id).shader?.paused) return `pause didn't pause it: ${JSON.stringify(nodeOf(t, id).shader)}`;
@@ -3238,6 +3785,220 @@ const CHECKS: Record<string, Check> = {
     await picture(page, "shaders-masked");
     return "ok";
   },
+  async "shaders: any frame takes one as its fill (Fill › shader), drawn behind its layers, filling its grid cell"(page) {
+    const t = await openMaskBoard(page, `<div data-name="Art" style="width:520px;height:300px;background:#fff;display:grid;grid-template-columns:1fr 1fr;gap:20px;padding:20px"><div data-name="Cell" style="background:#fff;padding:30px"><div data-name="Chip" style="width:60px;height:60px;background:#0000ff"></div></div><div data-name="Other" style="background:#808080"></div></div>`);
+    await shaderBudget(page, 1000);
+    const art = t.byName("Art");
+    const cell = t.byName("Cell");
+    await sel(page, [cell]);
+    await page.waitForTimeout(300);
+    // The chooser: every preset's still, playing only under the pointer, and a search.
+    await page.click("[data-shader-add]");
+    await page.waitForSelector("[data-shader-chooser] .bd-shpick-tile canvas");
+    // The pointer off the tiles (where it opened the chooser may be over one).
+    await page.mouse.move(4, 4);
+    await page.waitForTimeout(250);
+    await page.waitForTimeout(700);
+    const tiles = () => S(page, () => [...document.querySelectorAll("[data-shader-chooser] .bd-shpick-tile canvas")].map((c) => (c as HTMLCanvasElement).dataset.shaderState ?? ""));
+    const st0 = await tiles();
+    if (st0.length < 10 || st0.some((s) => s !== "paused")) return `the chooser's tiles: ${JSON.stringify(st0)}`;
+    await page.locator("[data-shader-chooser] .bd-shpick-tile", { hasText: "Waves" }).hover();
+    await page.waitForTimeout(400);
+    if ((await tiles()).filter((s) => s === "playing").length !== 1) return `hovering a tile in the chooser: ${JSON.stringify(await tiles())}`;
+    const search = page.locator("[data-shader-chooser] input");
+    await search.fill("aur");
+    await page.waitForTimeout(150);
+    const found = await S(page, () => [...document.querySelectorAll("[data-shader-chooser] .bd-shpick-tile .nm")].map((e) => e.textContent));
+    if (found.join() !== "Aurora") return `searching "aur" shows ${JSON.stringify(found)}`;
+    await search.fill("");
+    // Picked: the frame has it, keeps its name and its layers, and the chooser stays open to try another.
+    await page.locator("[data-shader-chooser] .bd-shpick-tile", { hasText: "Aurora" }).click();
+    await page.waitForTimeout(600);
+    const n1 = nodeOf(t, cell);
+    if (n1.shader?.preset !== "aurora" || n1.name !== "Cell" || n1.children?.length !== 1 || n1.type !== "frame") return `picked: ${JSON.stringify(n1)}`;
+    if (!(await page.isVisible("[data-shader-chooser] .bd-shpick-tile.on .tick"))) return "the chooser doesn't mark the shader the frame has";
+    const first = await S(page, (id: string) => document.querySelector(`[data-bid="${id}"]`)?.firstElementChild?.getAttribute("data-layer"), cell);
+    if (first !== cell) return "the shader's canvas isn't the frame's first child";
+    for (const theme of ["dark", "light"]) {
+      await S(page, async (th: string) => (await import("/ui/store.js" as string)).setTheme(th), theme);
+      await page.waitForTimeout(300);
+      await picture(page, `shaders-${theme}-chooser`);
+      const problems = await themeAudit(page);
+      if (problems.length) return `${theme}, choosing: ${problems.join(" | ")}`;
+    }
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(200);
+    if (await page.isVisible("[data-shader-chooser]")) return "Escape didn't close the chooser";
+    // Its colours are in the panel, under its row: one changed there is what's drawn (Aurora's sky, at the top).
+    const skyBefore = (await canvasPixels(page, cell)).split(",").map(Number);
+    await page.locator('.bd-right [data-shader-fill] .row[data-param="sky"] .color-btn').click();
+    const hex = page.locator('.pop input[placeholder="#ff5fa2"]').first();
+    // Typed once the picker has opened and settled where it shows.
+    await page.waitForTimeout(250);
+    await hex.click();
+    await hex.fill("#ff0000");
+    await hex.press("Enter");
+    await page.waitForTimeout(600);
+    for (const theme of ["dark", "light"]) {
+      await S(page, async (th: string) => (await import("/ui/store.js" as string)).setTheme(th), theme);
+      await page.waitForTimeout(300);
+      await picture(page, `shaders-${theme}-colour`);
+      const problems = await themeAudit(page);
+      if (problems.length) return `${theme}, a shader's colour: ${problems.join(" | ")}`;
+    }
+    await page.keyboard.press("Escape");
+    const skyAfter = (await canvasPixels(page, cell)).split(",").map(Number);
+    if (nodeOf(t, cell).shader?.params?.sky !== "#ff0000") return `the sky colour on the board: ${JSON.stringify(nodeOf(t, cell).shader)}`;
+    if (!(skyBefore[0] < 80 && skyAfter[0] > 150 && skyAfter[0] > skyAfter[2] * 1.5)) return `the sky colour changed, the sky drawn went from ${skyBefore.slice(0, 3)} to ${skyAfter.slice(0, 3)}`;
+    // The grid cell's size, filled: the canvas is the cell, the frame laid out as before.
+    const cellBox = await boxOf(page, cell);
+    const drawn = await S(page, (id: string) => { const c = document.querySelector(`canvas[data-layer="${id}"]`) as HTMLCanvasElement; const r = c.getBoundingClientRect(); return { w: r.width, h: r.height }; }, cell);
+    if (Math.abs(drawn.w - cellBox.width) > 1.5 || Math.abs(drawn.h - cellBox.height) > 1.5) return `the canvas is ${drawn.w}×${drawn.h}, the cell ${cellBox.width}×${cellBox.height}`;
+    // Code of its own, from the row: red, so its pixels read; the frame's layer stays over it.
+    await page.click("[data-shader-choose]");
+    await page.click('[data-shader-pick="custom"]');
+    await page.waitForTimeout(300);
+    await page.keyboard.press("Escape");
+    await page.click("[data-shader-settings]");
+    await page.waitForSelector("[data-shader-settings-pop] .bd-code textarea");
+    const code = page.locator("[data-shader-settings-pop] .bd-code textarea");
+    await code.fill("void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }");
+    await code.press("Meta+Enter");
+    await page.waitForTimeout(500);
+    for (const theme of ["dark", "light"]) {
+      await S(page, async (th: string) => (await import("/ui/store.js" as string)).setTheme(th), theme);
+      await page.waitForTimeout(300);
+      await picture(page, `shaders-${theme}-fill-settings`);
+      const problems = await themeAudit(page);
+      if (problems.length) return `${theme}, its settings: ${problems.join(" | ")}`;
+    }
+    await page.keyboard.press("Escape");
+    await sel(page, []);
+    await page.waitForTimeout(500);
+    const seen = await colorsAt(page, art, 520, [[80, 80], [200, 220], [380, 150], [8, 8]]);
+    if (seen.join() !== "blue,red,rgb(128,128,128),white") return `the chip, the shader behind it, the other cell, outside: ${seen.join(", ")}`;
+    // Taken away: the frame and its layer stay, the canvas goes.
+    await sel(page, [cell]);
+    await page.waitForTimeout(200);
+    await page.click("[data-shader-remove]");
+    await page.waitForTimeout(400);
+    const n2 = nodeOf(t, cell);
+    const left = await S(page, (id: string) => Boolean(document.querySelector(`canvas[data-layer="${id}"]`)), cell);
+    if (n2.shader || n2.children?.length !== 1 || left) return `removed: ${JSON.stringify(n2)}, canvas left ${left}`;
+    // A shader in Assets clicked with a frame selected is its fill, not a new layer.
+    const other = t.byName("Other");
+    const count = Object.keys(boards.getBoard(t.id).nodes).length;
+    await sel(page, [other]);
+    await page.locator(".bd-left-tabs button", { hasText: "Assets" }).click();
+    await page.locator(".bd-asset.shader", { hasText: "Waves" }).click();
+    await page.waitForTimeout(500);
+    const n3 = nodeOf(t, other);
+    return n3.shader?.preset === "waves" && Object.keys(boards.getBoard(t.id).nodes).length === count ? "ok" : `clicked in Assets with a frame selected: ${JSON.stringify(n3)}, ${Object.keys(boards.getBoard(t.id).nodes).length - count} layers more`;
+  },
+  async "layers: deep layers keep their names: deeper levels step in by less, then the list scrolls sideways to the one selected or opened; the panel drags wider"(page) {
+    // Words sixteen levels down: fifteen frames, each inside the last, in an artboard.
+    let inner = `<p data-name="Deepest words" style="margin:0">Deep</p>`;
+    for (let i = 15; i >= 1; i--) inner = `<div data-name="Level ${i}" style="padding:2px">${inner}</div>`;
+    const t = await openMaskBoard(page, `<div data-name="Art" style="width:420px;height:320px;background:#fff">${inner}</div>`);
+    const deep = t.byName("Deepest words");
+    const look = (name: string) => S(page, (name: string) => {
+      const list = document.querySelector(".bd-rows") as HTMLElement;
+      const L = list.getBoundingClientRect();
+      const rows = [...list.querySelectorAll(".bd-row")] as HTMLElement[];
+      const row = rows.find((r) => r.querySelector(".nm")?.textContent === name);
+      const nm = row?.querySelector(".nm")?.getBoundingClientRect();
+      return {
+        step: parseFloat(getComputedStyle(list).getPropertyValue("--step")),
+        least: Math.round(Math.min(...rows.map((r) => (r.querySelector(".nm") as HTMLElement).getBoundingClientRect().width))),
+        shown: nm ? Math.round(Math.min(nm.right, L.right) - Math.max(nm.left, L.left)) : -1,
+        sideways: list.scrollWidth - list.clientWidth,
+        panel: (document.querySelector(".bd-left") as HTMLElement).offsetWidth,
+      };
+    }, name);
+    await page.mouse.move(700, 400);
+    try {
+      await sel(page, [deep]);
+      await page.waitForTimeout(300);
+      const a = await look("Deepest words");
+      if (!(a.step >= 12 && a.step < 20)) return `sixteen levels deep, each steps in by ${a.step}px (it should be less than 20, and no less than 12)`;
+      if (a.least < 90) return `a name kept only ${a.least}px`;
+      if (a.sideways <= 0 || a.shown < 80) return `selected sixteen levels down, ${a.shown}px of its name shows (the list can scroll ${a.sideways}px sideways)`;
+      // Opening a group brings its layer into sight.
+      await S(page, async (id: string) => {
+        const st = await import("/ui/board-state.js" as string);
+        const open = new Set(st.B.open as Set<string>);
+        open.delete(id);
+        st.bset({ open, sel: [] });
+      }, t.byName("Level 15"));
+      await page.waitForTimeout(200);
+      await S(page, () => ((document.querySelector(".bd-rows") as HTMLElement).scrollLeft = 0));
+      await page.locator(`.bd-row[data-lid="${t.byName("Level 15")}"] .tw`).click();
+      await page.waitForTimeout(300);
+      const b = await look("Deepest words");
+      if (b.shown < 80) return `opened, the layer inside shows ${b.shown}px of its name`;
+      // A locked layer keeps its lock showing (and only that) without the pointer on it.
+      await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).commit([{ op: "set", id, locked: true }], { label: "Lock" }), t.byName("Level 2"));
+      await page.mouse.move(700, 400);
+      await page.waitForTimeout(250);
+      const kept = await S(page, (id: string) => [...document.querySelectorAll(`.bd-row[data-lid="${id}"] .acts .icon-btn`)].map((b) => getComputedStyle(b).opacity + "/" + getComputedStyle(b.parentElement!).opacity), t.byName("Level 2"));
+      if (kept.join() !== "1/1,0/1") return `a locked layer's buttons, as opacity/row opacity: ${kept}`;
+      // The panel drags wider, and then nothing needs to scroll sideways; a double-click puts it back.
+      const edge = (await page.locator(".bd-resizer").boundingBox())!;
+      await page.mouse.move(edge.x + edge.width / 2, edge.y + edge.height / 2);
+      await page.mouse.down();
+      for (let i = 1; i <= 10; i++) await page.mouse.move(edge.x + edge.width / 2 + 20 * i, edge.y + edge.height / 2);
+      await page.mouse.up();
+      await page.waitForTimeout(300);
+      const c = await look("Deepest words");
+      const kept2 = await S(page, () => localStorage.getItem("board:left-w"));
+      if (!(c.panel >= 440 && c.panel <= 452) || kept2 !== String(c.panel)) return `dragged 200px, the panel is ${c.panel}px wide (kept as ${kept2})`;
+      if (c.sideways > 1 || c.step <= a.step) return `at ${c.panel}px, levels step in by ${c.step}px and the list scrolls ${c.sideways}px sideways`;
+      await page.locator(".bd-resizer").dblclick();
+      await page.waitForTimeout(300);
+      const d = await look("Deepest words");
+      if (d.panel !== 240 || (await S(page, () => localStorage.getItem("board:left-w")))) return `double-clicked, the panel is ${d.panel}px wide`;
+      return "ok";
+    } finally {
+      await S(page, async () => {
+        (await import("/ui/board-state.js" as string)).bset({ leftW: null });
+        localStorage.removeItem("board:left-w");
+      });
+    }
+  },
+  async "shaders: not all at once: zoomed out they hold their frame, the biggest in view plays, the selected one always does"(page) {
+    const t = await openMaskBoard(page, `<div data-name="Page" style="width:600px;display:flex;flex-direction:column;background:#fff"><div data-name="One" data-shader="mesh-gradient" style="height:400px"></div><div data-name="Two" data-shader="aurora" style="height:400px"></div><div data-name="Three" data-shader="waves" style="height:400px"></div></div>`);
+    await shaderBudget(page, 1000);
+    const ids = ["One", "Two", "Three"].map((n) => t.byName(n));
+    const states = () => S(page, (ids: string[]) => ids.map((id) => (document.querySelector(`canvas[data-layer="${id}"]`) as HTMLCanvasElement | null)?.dataset.shaderState ?? ""), ids);
+    const moved = async (ms = 500) => {
+      const a = await layerFrames(page, ids);
+      await page.waitForTimeout(ms);
+      const b = await layerFrames(page, ids);
+      return ids.map((id) => b[id] - a[id]);
+    };
+    const zoom = (z: number) => S(page, async (z: number) => (await import("/ui/board-canvas.js" as string)).zoomTo(z), z);
+    await sel(page, []);
+    // Zoomed out, each is a thumbnail: none moves.
+    await zoom(0.15);
+    await page.waitForTimeout(700);
+    const far = await moved();
+    if (far.some((n) => n > 0) || (await states()).some((s) => s !== "held")) return `zoomed out: frames ${far}, states ${await states()}`;
+    // The selected one plays, however small.
+    await sel(page, [ids[1]]);
+    await page.waitForTimeout(500);
+    const picked = await moved();
+    if (!(picked[1] > 5 && picked[0] === 0 && picked[2] === 0)) return `with Two selected, zoomed out: frames ${picked}`;
+    // At full size, only what fits the budget plays: here the one filling the view, at 30 frames a second.
+    await sel(page, []);
+    await S(page, async (id: string) => (await import("/ui/board-canvas.js" as string)).fit([id], { instant: true }), ids[0]);
+    await zoom(2.2);
+    await page.waitForTimeout(800);
+    const near = await moved(1000);
+    const st = await states();
+    if (!(near[0] >= 8 && near[0] <= 36)) return `the one in view drew ${near[0]} frames in a second (it should play, at no more than 30 a second); states ${st}`;
+    if (near[2] > 0) return `one out of view drew: ${near}`;
+    return "ok";
+  },
   async "shaders: one too slow is stopped at its still and says so; code of its own shows its errors by line"(page) {
     const t = await openMaskBoard(page, `<div data-name="Art" style="width:420px;height:320px;background:#fff;position:relative"><div data-name="Mine" data-shader="custom" data-code="uniform vec3 uTint; // @color = #ff3b30
 void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" style="position:absolute;left:10px;top:10px;width:400px;height:300px"></div></div>`);
@@ -3258,7 +4019,9 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     const s2 = await layerFrames(page, [id]);
     await page.waitForTimeout(400);
     if ((await layerFrames(page, [id]))[id] <= s2[id] + 5) return "Try again didn't play it";
-    // Its code, broken on line 2: listed by line as it's typed, and the canvas shows the error once applied.
+    // Its code (in its shader settings), broken on line 2: listed by line as it's typed, and the canvas shows the error once applied.
+    await page.click("[data-shader-settings]");
+    await page.waitForSelector("[data-shader-settings-pop]");
     const code = page.locator(".bd-code textarea");
     await code.fill("uniform vec3 uTint; // @color = #ff3b30\nvoid main() { gl_FragColor = vec4(oops, 1.0); }");
     await page.waitForTimeout(600);
@@ -3356,13 +4119,1068 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     await own.close();
     return c.length === 1 && d[0] > c[0] + 5 ? "ok" : `the copied page drew ${c} then ${d} frames`;
   },
+  async "AI image generation: GPT Image and Nano Banana generate, edit, replace, and fill layers through the cloud API"(page) {
+    const t = await openTestBoard(page);
+    // Prepare two real PNGs inside the library so generated previews & board layers load actual dimensions.
+    const pngDir = path.join(LIB, "images");
+    mkdirSync(pngDir, { recursive: true });
+    const png1 = path.join(pngDir, "ai-mock-gpt.png");
+    const png2 = path.join(pngDir, "ai-mock-nano.png");
+    const png3 = path.join(pngDir, "ai-mock-edit.png");
+    writeFileSync(png1, readFileSync(ipad));
+    writeFileSync(png2, readFileSync(shot));
+    writeFileSync(png3, readFileSync(ipad));
+
+    const calls: any[] = [];
+    await page.route("**/api/cloud/images/models", (r) =>
+      r.fulfill({
+        json: {
+          signedIn: true,
+          serverUrl: "https://glassine.thesunset.live",
+          providers: {
+            openai: {
+              available: true,
+              label: "GPT Image",
+              vendor: "OpenAI",
+              defaultModel: "gpt-image-2",
+              models: [
+                { id: "gpt-image-2", label: "GPT Image 2", hint: "Balanced" },
+                { id: "gpt-image-2.6-flare", label: "GPT Image 2.6 Flare", hint: "Fast" },
+              ],
+              supportsTransparent: true,
+            },
+            gemini: {
+              available: true,
+              label: "Nano Banana",
+              vendor: "Google Gemini",
+              defaultModel: "gemini-3.1-flash-image",
+              models: [
+                { id: "gemini-3.1-flash-image", label: "Nano Banana 2", hint: "Fast & crisp" },
+                { id: "gemini-3-pro-image", label: "Nano Banana Pro", hint: "Best quality" },
+              ],
+              supportsTransparent: false,
+            },
+          },
+          aspects: ["1:1", "4:3", "3:2", "16:9", "3:4", "2:3", "9:16"],
+        },
+      }),
+    );
+    await page.route("**/api/cloud/images/generate", async (r) => {
+      const body = JSON.parse(r.request().postData() || "{}");
+      calls.push(body);
+      const out = body.referencePath ? png3 : body.provider === "gemini" ? png2 : png1;
+      await r.fulfill({ json: { path: out, width: 1024, height: 1024, provider: body.provider, model: body.model || body.provider, mimeType: "image/png" } });
+    });
+
+    try {
+      // 1. Open from bottom dock's Generate image wand button.
+      await page.click('.bd-tools button[title^="Generate image"]');
+      await page.waitForSelector(".sheet.img-gen");
+      await page.waitForTimeout(220);
+
+      // Capture compact idle composer screenshot (dark).
+      await picture(page, "image-studio-empty-dark");
+
+      // Pick GPT Image, open visual Shape popover -> 16:9, toggle Transparent, type prompt, Generate.
+      await page.locator(".ig-prov-btn", { hasText: "GPT Image" }).click();
+      await page.locator('.ig-pill[title="Aspect ratio"]').click();
+      await page.waitForSelector(".ig-pop-aspects");
+      await page.waitForTimeout(150);
+      await picture(page, "image-studio-aspect-pop");
+      await page.locator(".ig-aspect-card", { hasText: "16:9" }).click();
+      await page.fill(".ig-input", "Minimalist glass bottle on warm travertine stone, morning sunlight");
+      await page.click(".ig-trans-pill");
+      await page.locator(".ig-go", { hasText: "Generate" }).click();
+      await page.waitForSelector(".ig-preview");
+      await page.waitForTimeout(320);
+
+      // Capture dark-theme darkroom preview screenshot.
+      await picture(page, "image-studio-result-dark");
+
+      // Switch to Nano Banana, confirm transparent pill disables cleanly, generate a 2nd variation.
+      await page.locator(".ig-prov-btn", { hasText: "Nano Banana" }).click();
+      await page.waitForTimeout(150);
+      const transDisabled = await S(page, () => Boolean(document.querySelector(".ig-trans-pill.off")));
+      await page.locator(".ig-go", { hasText: "Generate" }).click();
+      await page.waitForSelector(".ig-history .ig-thumb");
+      await page.waitForTimeout(320);
+      const thumbCount = await page.locator(".ig-history .ig-thumb").count();
+
+      // Switch to light theme briefly for a light-theme screenshot with result + filmstrip!
+      if (process.env.UI_SHOTS) {
+        await S(page, () => document.documentElement.setAttribute("data-theme", "light"));
+        await page.waitForTimeout(180);
+        await picture(page, "image-studio-result-light");
+        await S(page, () => document.documentElement.setAttribute("data-theme", "dark"));
+      }
+
+      // Add to board -> places new image layer!
+      await page.locator(".ig-apply-btn", { hasText: "Add to board" }).click();
+      await page.waitForTimeout(250);
+      const placed = await S(page, async () => {
+        const st = await import("/ui/board-state.js" as string);
+        const id = st.B.sel[0];
+        const n = id ? st.node(id) : null;
+        return n ? { id, type: n.type, src: n.src } : null;
+      });
+      if (!placed || placed.type !== "image" || placed.src !== png2) return `placed layer wrong: ${JSON.stringify(placed)}`;
+
+      // 2. Right Inspector on image layer: "Edit with AI…" pre-attaches reference shelf & replaces layer!
+      await page.locator(".bd-right .bd-img-ai button", { hasText: "Edit with AI" }).click();
+      await page.waitForSelector(".sheet.img-gen .ig-ref-shelf");
+      await page.waitForTimeout(220);
+      await picture(page, "image-studio-edit-dark");
+      await page.fill(".ig-input", "Add golden sunset reflections");
+      await page.locator(".ig-go", { hasText: "Generate" }).click();
+      await page.waitForSelector(".ig-preview");
+      await page.locator(".ig-apply-btn", { hasText: "Replace image" }).click();
+      await page.waitForTimeout(250);
+      const editedSrc = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).node(id)?.src, placed.id);
+
+      const ok =
+        calls.length === 3 &&
+        calls[0].provider === "openai" &&
+        calls[0].aspect === "16:9" &&
+        calls[0].background === "transparent" &&
+        calls[1].provider === "gemini" &&
+        calls[2].referencePath === png2 &&
+        transDisabled &&
+        thumbCount === 2 &&
+        editedSrc === png3;
+      return ok ? "ok" : `calls=${JSON.stringify(calls)}, transDisabled=${transDisabled}, thumbs=${thumbCount}, editedSrc=${editedSrc}`;
+    } finally {
+      await page.unroute("**/api/cloud/images/models");
+      await page.unroute("**/api/cloud/images/generate");
+    }
+  },
+  async "canvas edge auto-pan: drawing a frame past the viewport pans the camera smoothly and keeps the anchor locked"(page) {
+    await openTestBoard(page);
+    await S(page, async () => {
+      const st = await import("/ui/board-state.js" as string);
+      st.bset({ tool: "frame", view: { x: 120, y: 120, z: 1 } });
+    });
+    await page.waitForTimeout(150);
+    const stage = await S(page, () => {
+      const r = document.querySelector(".bd-canvas")!.getBoundingClientRect();
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const startX = stage.left + stage.width * 0.65;
+    const startY = stage.top + stage.height * 0.65;
+    const viewBefore = await S(page, async () => ({ ...(await import("/ui/board-state.js" as string)).B.view }));
+    // Start drawing inside the canvas, then drag past the right & bottom edges!
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(stage.right + 40, stage.bottom + 30, { steps: 6 });
+    // Hold near/past the edge briefly so the rAF auto-pan glides the camera.
+    await page.waitForTimeout(320);
+    const viewMid = await S(page, async () => ({ ...(await import("/ui/board-state.js" as string)).B.view }));
+    await page.mouse.up();
+    await page.waitForTimeout(180);
+    const viewAfter = await S(page, async () => ({ ...(await import("/ui/board-state.js" as string)).B.view }));
+    const drawn = await S(page, async () => {
+      const st = await import("/ui/board-state.js" as string);
+      const id = st.B.sel[0];
+      const n = id ? st.node(id) : null;
+      return n ? { w: parseFloat(n.style.width), h: parseFloat(n.style.height), left: parseFloat(n.style.left), top: parseFloat(n.style.top) } : null;
+    });
+    const pannedRight = viewBefore.x - viewMid.x > 60;
+    const pannedDown = viewBefore.y - viewMid.y > 40;
+    const stoppedOnUp = Math.abs(viewAfter.x - viewMid.x) < 30 && Math.abs(viewAfter.y - viewMid.y) < 30;
+    const grewBeyondEdge = Boolean(drawn && drawn.w > stage.right + 40 - startX + 40 && drawn.h > stage.bottom + 30 - startY + 25);
+    return pannedRight && pannedDown && stoppedOnUp && grewBeyondEdge
+      ? "ok"
+      : `before=${JSON.stringify(viewBefore)}, mid=${JSON.stringify(viewMid)}, after=${JSON.stringify(viewAfter)}, drawn=${JSON.stringify(drawn)}`;
+  },
+  async "agent panel: lists agents and chats, switches chats, deletes chats, and starts a new chat"(page) {
+    const t = await openTestBoard(page);
+    // Seed two chats on this board (one Codex, one Antigravity) into the temp library.
+    const chatsDir = path.join(tmp, "library", ".studio", "chats");
+    mkdirSync(chatsDir, { recursive: true });
+    const seed = [
+      {
+        id: "aaaa11112222",
+        board: t.id,
+        agent: "codex",
+        title: "Refine the pricing card spacing",
+        session: "sess-codex-1",
+        createdAt: "2026-11-24T10:00:00Z",
+        updatedAt: "2026-11-24T12:00:00Z",
+        rev: 2,
+        messages: [
+          { id: "u1", role: "user", text: "Refine the pricing card spacing", at: "2026-11-24T10:00:00Z" },
+          { id: "a1", role: "agent", agent: "codex", status: "done", startedAt: "2026-11-24T10:00:01Z", endedAt: "2026-11-24T10:00:08Z", parts: [{ kind: "tool", id: "t1", name: "board_edit", label: "Changed 2 things" }, { kind: "text", id: "p1", text: "Tightened card padding to 20px and balanced the feature row gap." }] },
+        ],
+      },
+      {
+        id: "bbbb33334444",
+        board: t.id,
+        agent: "agy",
+        title: "Explore a warm light palette",
+        session: "sess-agy-1",
+        createdAt: "2026-11-24T11:00:00Z",
+        updatedAt: "2026-11-24T13:00:00Z",
+        rev: 2,
+        messages: [
+          { id: "u2", role: "user", text: "Explore a warm light palette", at: "2026-11-24T11:00:00Z" },
+          { id: "a2", role: "agent", agent: "agy", status: "done", startedAt: "2026-11-24T11:00:01Z", endedAt: "2026-11-24T11:00:09Z", parts: [{ kind: "tool", id: "t2", name: "mcp_glassine_canvas_board_read", label: "Read the board" }, { kind: "text", id: "p2", text: "Added a soft paper surface and warm charcoal ink." }] },
+        ],
+      },
+    ];
+    for (const c of seed) writeFileSync(path.join(chatsDir, `${c.id}.json`), JSON.stringify(c));
+    await S(page, async (id: string) => (await import("/ui/board-agent.js" as string)).boardOpened(id), t.id);
+    await page.click(".bd-agent-toggle");
+    await page.waitForSelector(".bd-chat-col");
+    await page.waitForTimeout(350);
+    // New chat screen shows recent chats and count badge.
+    await picture(page, "agent-starts-dark");
+    const startsInfo = await S(page, () => ({
+      recent: document.querySelectorAll(".ag-recent .ag-crow").length,
+      countBadge: document.querySelector(".ag-count")?.textContent ?? "",
+    }));
+    // Open the Chats list view.
+    await page.click(".ag-chats");
+    await page.waitForSelector(".ag-list");
+    await page.waitForTimeout(200);
+    await picture(page, "agent-list-dark");
+    const listInfo = await S(page, () => ({
+      chats: document.querySelectorAll(".ag-list .ag-crow").length,
+      dels: document.querySelectorAll(".ag-list .ag-row-del").length,
+    }));
+    // Open the Antigravity chat from the list.
+    await page.click('.ag-list .ag-crow:first-child .ag-crow-main');
+    await page.waitForSelector(".ag-thread");
+    await page.waitForTimeout(250);
+    await picture(page, "agent-thread-dark");
+    const openInfo = await S(page, () => ({
+      title: document.querySelector(".ag-title")?.textContent ?? "",
+      pick: document.querySelector(".ag-pick")?.textContent ?? "",
+      hasHeadDel: Boolean(document.querySelector(".ag-head .ag-del")),
+    }));
+    // Start a new chat via the + button.
+    await page.click(".ag-new");
+    await page.waitForSelector(".ag-starts");
+    await page.waitForTimeout(200);
+    const backToNew = await S(page, () => Boolean(document.querySelector(".ag-starts")) && !document.querySelector(".ag-thread"));
+    // Open list again, switch to light theme for visual check, and delete one chat.
+    await page.click(".ag-chats");
+    await page.waitForSelector(".ag-list");
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(250);
+    await picture(page, "agent-list-light");
+    const lightProblems = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+    await page.click('.ag-list .ag-crow:first-child .ag-row-del');
+    await page.waitForTimeout(250);
+    const afterDel = await S(page, () => document.querySelectorAll(".ag-list .ag-crow").length);
+    // Open the remaining chat and delete it from the header trash button.
+    await page.click('.ag-list .ag-crow:first-child .ag-crow-main');
+    await page.waitForSelector(".ag-thread");
+    await page.click(".ag-head .ag-del");
+    await page.waitForSelector(".ag-starts");
+    await page.waitForTimeout(200);
+    const finalChats = await S(page, () => document.querySelectorAll(".ag-recent .ag-crow").length);
+    const ok =
+      startsInfo.recent === 2 &&
+      startsInfo.countBadge === "2" &&
+      listInfo.chats === 2 &&
+      listInfo.dels === 2 &&
+      openInfo.title.includes("warm light palette") &&
+      openInfo.hasHeadDel &&
+      backToNew &&
+      afterDel === 1 &&
+      finalChats === 0 &&
+      lightProblems.length === 0;
+    return ok
+      ? "ok"
+      : `starts=${JSON.stringify(startsInfo)}, list=${JSON.stringify(listInfo)}, open=${JSON.stringify(openInfo)}, backToNew=${backToNew}, afterDel=${afterDel}, finalChats=${finalChats}, lightProblems=${JSON.stringify(lightProblems)}`;
+  },
+  async "toasts: deduplicate, pause on hover, dismiss cleanly, and avoid phantom notifications on reopen"(page) {
+    const t = await openTestBoard(page);
+    // 1. Deduplication + max 3 visible
+    await S(page, async () => {
+      const st = await import("/ui/store.js" as string);
+      st.set({ toasts: [] });
+      st.toast({ kind: "ok", title: "Copied", timeout: 0 });
+      st.toast({ kind: "ok", title: "Copied", timeout: 0 });
+      st.toast({ kind: "info", title: "Hover me", text: "Stays open while hovered", timeout: 500 });
+    });
+    await page.waitForTimeout(80);
+    const dedupCount = await S(page, () => document.querySelectorAll(".toast").length);
+    // 2. Hover the timed toast past its 500ms timeout to verify pause-on-hover works
+    const box = await page.locator(".toast.info").boundingBox();
+    if (box) await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForTimeout(700);
+    const stillThereOnHover = await S(page, () => Boolean(document.querySelector(".toast.info")));
+    // Move away and let it auto-dismiss (resumes with min 1400ms + 180ms leave)
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(1800);
+    const goneAfterLeave = await S(page, () => !document.querySelector(".toast.info"));
+    // 3. Reopening a board with existing agent replies must NOT fire phantom comment notifications
+    talk.startThread(t.id, { layer: t.byName("Row One") }, { text: "Old question", by: "person" });
+    const th = talk.getComments(t.id).threads[0];
+    talk.reply(t.id, th.id, { text: "Old answer", by: AGENT, name: "Design agent" });
+    await S(page, async () => (await import("/ui/store.js" as string)).set({ toasts: [] }));
+    await S(page, async () => (await import("/ui/board-state.js" as string)).closeBoard());
+    await page.waitForTimeout(200);
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), t.id);
+    await page.waitForTimeout(1200);
+    const phantomToasts = await S(page, async () => (await import("/ui/store.js" as string)).S.toasts.length);
+    const ok = dedupCount === 2 && stillThereOnHover && goneAfterLeave && phantomToasts === 0;
+    return ok ? "ok" : `dedupCount=${dedupCount}, stillThereOnHover=${stillThereOnHover}, goneAfterLeave=${goneAfterLeave}, phantomToasts=${phantomToasts}`;
+  },
+  async "vector editing: Pen, Pencil, Vector Edit Mode, Bend, Delete & Heal, Join, and Booleans"(page) {
+    const t = await openTestBoard(page);
+    const stageId = boardCore.newId();
+    const r1 = boardCore.newId();
+    const r2 = boardCore.newId();
+    const fresh = boardCore.applyOps(boards.getBoard(t.id), [
+      {
+        op: "add",
+        parent: null,
+        page: boards.getBoard(t.id).pages[0].id,
+        ids: [stageId],
+        nodes: {
+          [stageId]: {
+            id: stageId,
+            type: "frame",
+            name: "Vector Stage",
+            parent: null,
+            style: { position: "relative", left: "1200px", top: "40px", width: "860px", height: "540px", backgroundColor: "#ffffff", overflow: "hidden" },
+            children: [r1, r2],
+          },
+          [r1]: {
+            id: r1,
+            type: "frame",
+            name: "Box A",
+            parent: stageId,
+            style: { position: "absolute", left: "520px", top: "90px", width: "130px", height: "130px", backgroundColor: "#3b82f6", borderRadius: "16px" },
+            children: [],
+          },
+          [r2]: {
+            id: r2,
+            type: "frame",
+            name: "Box B",
+            parent: stageId,
+            style: { position: "absolute", left: "585px", top: "155px", width: "130px", height: "130px", backgroundColor: "#f59e0b", borderRadius: "65px" },
+            children: [],
+          },
+        },
+      },
+    ]);
+    boards.changeBoard(t.id, [
+      { op: "add", parent: null, page: boards.getBoard(t.id).pages[0].id, ids: [stageId], nodes: { [stageId]: fresh.board.nodes[stageId], [r1]: fresh.board.nodes[r1], [r2]: fresh.board.nodes[r2] } },
+    ], "studio");
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), t.id);
+    await page.waitForSelector(`[data-bid="${stageId}"]`);
+    await S(page, async (id: string) => {
+      const c = await import("/ui/board-canvas.js" as string);
+      c.fit([id]);
+    }, stageId);
+    await page.waitForTimeout(300);
+
+    const sb = (await page.locator(`[data-bid="${stageId}"]`).boundingBox())!;
+    const k = sb.width / 860;
+    const pt = (x: number, y: number) => ({ x: sb.x + x * k, y: sb.y + y * k });
+
+    // 1. Pen tool (P): draw a closed 3-point shape with a smooth Bezier curve on vertex 3
+    await page.keyboard.press("p");
+    await page.waitForTimeout(100);
+    const penToolOn = await S(page, async () => (await import("/ui/board-state.js" as string)).B.tool === "pen");
+    const p1 = pt(120, 120);
+    const p2 = pt(320, 120);
+    const p3 = pt(220, 290);
+    await page.mouse.click(p1.x, p1.y);
+    await page.waitForTimeout(80);
+    await page.mouse.click(p2.x, p2.y);
+    await page.waitForTimeout(80);
+    // Drag on point 3 to pull smooth Bezier handles
+    await page.mouse.move(p3.x, p3.y);
+    await page.mouse.down();
+    await page.mouse.move(p3.x - 75 * k, p3.y + 10 * k, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+    // Hover over start point 1 for rubber-band & close ring screenshot
+    await page.mouse.move(p1.x, p1.y);
+    await page.waitForTimeout(120);
+    await picture(page, "vector-pen-rubberband");
+    const hasCloseRing = await S(page, () => Boolean(document.querySelector(".bd-vec-close-ring")));
+    // Click point 1 to close loop
+    await page.mouse.click(p1.x, p1.y);
+    await page.waitForTimeout(150);
+
+    const afterPen = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const ve = bs.B.vecEdit;
+      const d = ve ? bs.node(ve.id)?.attrs?.d ?? "" : "";
+      return {
+        inEdit: Boolean(ve),
+        verts: ve?.net?.vertices?.length ?? 0,
+        segs: ve?.net?.segments?.length ?? 0,
+        hasCubic: d.includes("C"),
+        closed: d.includes("Z"),
+        hasDock: Boolean(document.querySelector(".bd-vec-dock")),
+      };
+    });
+
+    // 2. Move subTool (V): select vertex 3 (curved), drag vertex 1, inspect handles + dark & light screenshots
+    await page.keyboard.press("v");
+    await page.waitForTimeout(80);
+    await page.mouse.click(p3.x, p3.y);
+    await page.waitForTimeout(120);
+    const handleCount = await S(page, () => document.querySelectorAll(".bd-vec-handle").length);
+    await picture(page, "vector-edit-dark");
+    const darkAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "vector-edit-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    // 3. Insert vertex on straight top segment (p1->p2) with Pen, then Delete & Heal (⇧⌫)
+    await page.keyboard.press("p");
+    await page.waitForTimeout(80);
+    const midTop = pt(220, 120);
+    await page.mouse.move(midTop.x, midTop.y);
+    await page.waitForTimeout(80);
+    const hasInsertDot = await S(page, () => Boolean(document.querySelector(".bd-vec-insert")));
+    await page.mouse.click(midTop.x, midTop.y);
+    await page.waitForTimeout(120);
+    const afterInsertVerts = await S(page, async () => (await import("/ui/board-state.js" as string)).B.vecEdit?.net?.vertices?.length ?? 0);
+    await page.keyboard.press("Shift+Backspace");
+    await page.waitForTimeout(150);
+    const afterHeal = await S(page, async () => {
+      const ve = (await import("/ui/board-state.js" as string)).B.vecEdit;
+      return { verts: ve?.net?.vertices?.length ?? 0, segs: ve?.net?.segments?.length ?? 0 };
+    });
+
+    // 4. Bend subTool (⇧B): pull top straight segment upward into an arch
+    await page.keyboard.press("Shift+B");
+    await page.waitForTimeout(80);
+    const bendToolOn = await S(page, async () => (await import("/ui/board-state.js" as string)).B.vecEdit?.subTool === "bend");
+    await page.mouse.move(midTop.x, midTop.y);
+    await page.mouse.down();
+    await page.mouse.move(midTop.x, midTop.y - 48 * k, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+
+    // 5. Paint Bucket (B): toggle fill on
+    await page.keyboard.press("b");
+    await page.waitForTimeout(60);
+    await page.mouse.click(pt(220, 190).x, pt(220, 190).y);
+    await page.waitForTimeout(120);
+    const fillAfterBucket = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      return bs.node(bs.B.vecEdit?.id)?.attrs?.fill ?? "none";
+    });
+
+    // 6. Exit Vector Edit Mode (Enter) -> refits bounds cleanly, then re-enter via Enter & test Undo in edit mode
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(200);
+    const afterExit = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const id = bs.B.sel[0];
+      const n = id ? bs.node(id) : null;
+      return { inEdit: Boolean(bs.B.vecEdit), selType: n?.type ?? null, vb: n?.attrs?.viewBox ?? "" };
+    });
+
+    // Re-enter via Enter, delete a segment, then Join (⌘J), then Undo (⌘Z) stays in edit mode
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(150);
+    const reentered = await S(page, async () => Boolean((await import("/ui/board-state.js" as string)).B.vecEdit));
+    await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const bv = await import("/ui/board-vector.js" as string);
+      const ve = bs.B.vecEdit;
+      const s0 = ve.net.segments[0];
+      ve.selVerts = new Set();
+      ve.selSegs = new Set([s0.id]);
+      bv.vecDeleteSelection({ heal: false });
+      ve.selVerts = new Set([s0.a, s0.b]);
+      ve.selSegs = new Set();
+    });
+    await page.waitForTimeout(100);
+    const segsAfterBreak = await S(page, async () => (await import("/ui/board-state.js" as string)).B.vecEdit?.net?.segments?.length ?? 0);
+    await page.keyboard.press("Meta+j");
+    await page.waitForTimeout(150);
+    const segsAfterJoin = await S(page, async () => (await import("/ui/board-state.js" as string)).B.vecEdit?.net?.segments?.length ?? 0);
+    await page.keyboard.press("Meta+z");
+    await page.waitForTimeout(180);
+    const afterUndoInEdit = await S(page, async () => {
+      const ve = (await import("/ui/board-state.js" as string)).B.vecEdit;
+      return { inEdit: Boolean(ve), segs: ve?.net?.segments?.length ?? 0 };
+    });
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(150);
+
+    // 7. Pencil tool (⇧P): freehand smooth wave stroke
+    await page.keyboard.press("Shift+P");
+    await page.waitForTimeout(80);
+    const pencilToolOn = await S(page, async () => (await import("/ui/board-state.js" as string)).B.tool === "pencil");
+    const wave0 = pt(90, 410);
+    await page.mouse.move(wave0.x, wave0.y);
+    await page.mouse.down();
+    for (let i = 1; i <= 24; i++) {
+      const wx = 90 + i * 13;
+      const wy = 410 + Math.sin((i / 24) * Math.PI * 2) * 34;
+      const wp = pt(wx, wy);
+      await page.mouse.move(wp.x, wp.y);
+    }
+    await page.mouse.up();
+    await page.waitForTimeout(250);
+    const pencilRes = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const id = bs.B.sel[0];
+      const n = id ? bs.node(id) : null;
+      const pathChild = n?.children?.[0] ? bs.node(n.children[0]) : null;
+      return { type: n?.type, name: n?.name, d: pathChild?.attrs?.d ?? "" };
+    });
+
+    // 8. Restyled Figma-style floating dock: grouped submenus, shape drawing (Ellipse & Star), contextual Edit path & Boolean dock controls!
+    await page.keyboard.press("v");
+    await page.waitForTimeout(100);
+    // Open Shape submenu from chevron & capture dark + light visual screenshots
+    await page.click('[data-group-toggle="shape"]');
+    await page.waitForSelector(".bd-tmenu");
+    await page.waitForTimeout(140);
+    await picture(page, "dock-submenu-dark");
+    const shapeMenuCount = await S(page, () => document.querySelectorAll(".bd-tmenu .bd-tmenu-item").length);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(180);
+    await picture(page, "dock-submenu-light");
+    const dockLightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(140);
+    // Pick Star from submenu and draw a star on the canvas
+    await page.click('[data-menu-tool="star"]');
+    await page.waitForTimeout(80);
+    const hasStarHint = await S(page, () => Boolean(document.querySelector(".bd-dock-hint")));
+    const st0 = pt(600, 340);
+    await page.mouse.move(st0.x, st0.y);
+    await page.mouse.down();
+    await page.mouse.move(st0.x + 110 * k, st0.y + 110 * k, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    await page.keyboard.press("v");
+    await page.waitForTimeout(120);
+    // Selecting a single editable vector shows the contextual "Edit path" button right in the floating bar!
+    const hasDockEditVec = await S(page, () => Boolean(document.querySelector('[data-dock-edit-vec="1"]')));
+    await picture(page, "dock-edit-vec-dark");
+
+    // 9. Boolean Subtract via Skia PathKit on Box A + Box B (using contextual Boolean group in dock OR inspector!)
+    await S(page, async (ids: string[]) => (await import("/ui/board-state.js" as string)).select(ids), [r1, r2]);
+    await page.waitForTimeout(180);
+    const boolButtons = await S(page, () => document.querySelectorAll(".bd-bool-row button").length);
+    const hasDockBool = await S(page, () => Boolean(document.querySelector('[data-group="bool"]')));
+    await picture(page, "vector-boolean-dark");
+    await page.click('[data-bool="subtract"]');
+    await page.waitForTimeout(450);
+    await picture(page, "vector-boolean-result");
+    const afterBool = await S(page, async () => {
+      const bs = await import("/ui/board-state.js" as string);
+      const id = bs.B.sel[0];
+      const n = id ? bs.node(id) : null;
+      const p = n?.children?.[0] ? bs.node(n.children[0]) : null;
+      return { name: n?.name, type: n?.type, dLen: (p?.attrs?.d ?? "").length };
+    });
+
+    boards.deleteBoard(t.id);
+    const ok =
+      penToolOn &&
+      hasCloseRing &&
+      afterPen.inEdit &&
+      afterPen.verts === 3 &&
+      afterPen.segs === 3 &&
+      afterPen.hasCubic &&
+      afterPen.closed &&
+      afterPen.hasDock &&
+      handleCount >= 2 &&
+      darkAudit.length === 0 &&
+      lightAudit.length === 0 &&
+      hasInsertDot &&
+      afterInsertVerts === 4 &&
+      afterHeal.verts === 3 &&
+      afterHeal.segs === 3 &&
+      bendToolOn &&
+      fillAfterBucket !== "none" &&
+      !afterExit.inEdit &&
+      afterExit.selType === "svg" &&
+      afterExit.vb.startsWith("0 0 ") &&
+      reentered &&
+      segsAfterBreak === 2 &&
+      segsAfterJoin === 3 &&
+      afterUndoInEdit.inEdit &&
+      afterUndoInEdit.segs === 2 &&
+      pencilToolOn &&
+      pencilRes.type === "svg" &&
+      pencilRes.d.includes("C") &&
+      shapeMenuCount === 5 &&
+      dockLightAudit.length === 0 &&
+      hasStarHint &&
+      hasDockEditVec &&
+      hasDockBool &&
+      boolButtons === 4 &&
+      afterBool.name === "Subtract" &&
+      afterBool.type === "svg" &&
+      afterBool.dLen > 20;
+
+    return ok
+      ? "ok"
+      : JSON.stringify({
+          penToolOn,
+          hasCloseRing,
+          afterPen,
+          handleCount,
+          darkAudit,
+          lightAudit,
+          hasInsertDot,
+          afterInsertVerts,
+          afterHeal,
+          bendToolOn,
+          fillAfterBucket,
+          afterExit,
+          reentered,
+          segsAfterBreak,
+          segsAfterJoin,
+          afterUndoInEdit,
+          pencilToolOn,
+          pencilRes,
+          shapeMenuCount,
+          dockLightAudit,
+          hasStarHint,
+          hasDockEditVec,
+          hasDockBool,
+          boolButtons,
+          afterBool,
+        });
+  },
+  async "version history: save checkpoint, preview read-only, copy from version, restore with backup, and dark/light audit"(page) {
+    const t = await openTestBoard(page);
+    const rowId = t.byName("Row One");
+    // 1. Open Version History from topbar History button and save a named checkpoint ("Initial layout")
+    await page.click('[data-history-btn="1"]');
+    await page.waitForSelector(".bd-vh");
+    await page.click('[data-vh-add="1"]');
+    await page.fill('[data-vh-title="1"]', "Initial layout");
+    await page.fill('[data-vh-note="1"]', "Clean baseline before hero experiment");
+    await page.click('[data-vh-save="1"]');
+    await page.waitForSelector('[data-vh-item]');
+    await page.waitForTimeout(200);
+    const cp1Id = await S(page, () => document.querySelector("[data-vh-item]")?.getAttribute("data-vh-item") ?? "");
+
+    // 2. Make an edit on the live board (change Row One's background color)
+    await S(page, async (id: string) => {
+      const bs = await import("/ui/board-state.js" as string);
+      bs.commit([{ op: "set", id, style: { backgroundColor: "#ef4444" } }], { label: "Red test" });
+    }, rowId);
+    await page.waitForTimeout(350);
+    const liveColorAfterEdit = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).node(id)?.style?.backgroundColor ?? "", rowId);
+
+    // 3. Click "Initial layout" in Version History -> enters read-only preview mode!
+    await page.click(`[data-vh-item="${cp1Id}"]`);
+    await page.waitForSelector(".bd-ver-banner");
+    await page.waitForTimeout(200);
+    const previewColor = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).node(id)?.style?.backgroundColor ?? "", rowId);
+    const dockHiddenInPreview = await S(page, () => !document.querySelector(".bd-dock"));
+    // Attempting a commit while previewing must be blocked!
+    const blockedEdit = await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).commit([{ op: "set", id, style: { backgroundColor: "#00ff00" } }]) === false, rowId);
+    // Let the read-only toast settle past its 240ms entrance animation before auditing & screenshotting
+    await page.waitForTimeout(320);
+    // Capture dark & light screenshots and audit contrast!
+    await picture(page, "version-history-dark");
+    const darkAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "version-history-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    // 4. Click Restore on the floating preview banner -> restores Initial layout & auto-backs up Red state!
+    await page.click('[data-ver-restore="1"]');
+    await page.waitForTimeout(450);
+    const afterRestore = await S(page, async (id: string) => {
+      const bs = await import("/ui/board-state.js" as string);
+      return {
+        previewGone: !bs.B.versionPreview,
+        color: bs.node(id)?.style?.backgroundColor ?? "",
+        rows: document.querySelectorAll("[data-vh-item]").length,
+      };
+    }, rowId);
+
+    // Close history panel cleanly
+    await page.click('[data-vh-close="1"]');
+    await page.waitForTimeout(150);
+    const historyClosed = await S(page, () => !document.querySelector(".bd-vh"));
+    boards.deleteBoard(t.id);
+
+    const ok =
+      Boolean(cp1Id) &&
+      liveColorAfterEdit === "#ef4444" &&
+      previewColor !== "#ef4444" &&
+      dockHiddenInPreview &&
+      blockedEdit &&
+      darkAudit.length === 0 &&
+      lightAudit.length === 0 &&
+      afterRestore.previewGone &&
+      afterRestore.color !== "#ef4444" &&
+      afterRestore.rows >= 3 &&
+      historyClosed;
+    return ok
+      ? "ok"
+      : JSON.stringify({ cp1Id, liveColorAfterEdit, previewColor, dockHiddenInPreview, blockedEdit, darkAudit, lightAudit, afterRestore, historyClosed });
+  },
+  async "css inspector phase 1: per-side borders, radius %, split flex gaps, overflow axes, text-decoration-line, drop-shadow, and other styles"(page) {
+    const t = await openTestBoard(page);
+    const listId = t.byName("List");
+    const titleId = t.byName("Today");
+    // Give List a realistic mix of Phase-1 ghost styles + exotic unclaimed CSS (`scrollSnapAlign`, `--card-accent`)
+    boards.changeBoard(
+      t.id,
+      [
+        {
+          op: "set",
+          id: listId,
+          style: {
+            ...boards.getBoard(t.id).nodes[listId].style,
+            borderTop: "1px solid #BACBDB",
+            borderRadius: "50%",
+            rowGap: "14px",
+            columnGap: "22px",
+            overflowX: "hidden",
+            overflowY: "auto",
+            filter: "drop-shadow(0px 4px 12px rgba(0, 0, 0, 0.25))",
+            scrollSnapAlign: "start",
+            "--card-accent": "#4c8dff",
+          },
+        },
+        {
+          op: "set",
+          id: titleId,
+          style: {
+            ...boards.getBoard(t.id).nodes[titleId].style,
+            textDecorationLine: "underline",
+          },
+        },
+      ],
+      "agent",
+    );
+    await page.waitForTimeout(1000);
+    await sel(page, [listId]);
+    await page.waitForTimeout(350);
+
+    // 1. Verify Stroke auto-opens in Per-Side mode with Top lit and #BACBDB visible
+    const p1State = await S(page, () => {
+      const topBtn = document.querySelector('[data-border-side="top"]');
+      const rightBtn = document.querySelector('[data-border-side="right"]');
+      const strokeSec = [...document.querySelectorAll(".bd-right section")].find((s) => s.querySelector("h3")?.textContent?.trim() === "Stroke");
+      const strokeText = strokeSec?.textContent ?? "";
+      const radInput = document.querySelector(".bd-radius input") as HTMLInputElement | null;
+      const radPctOn = document.querySelector('.bd-rad-unit button.on')?.textContent?.trim();
+      const hasSplitGap = Boolean(document.querySelector('[data-split-gap="1"]'));
+      const ovSplit = document.querySelector('[data-overflow-ctl="1"]')?.classList.contains("split") ?? false;
+      const otherProps = [...document.querySelectorAll('[data-other-styles="1"] [data-css-prop]')].map((el) => el.getAttribute("data-css-prop"));
+      const filterSec = [...document.querySelectorAll(".bd-right section")].find((s) => s.querySelector("h3")?.textContent?.trim() === "Filters");
+      const hasDropShadow = /Drop shadow/.test(filterSec?.textContent ?? "");
+      return {
+        topOn: topBtn?.classList.contains("on") ?? false,
+        rightOn: rightBtn?.classList.contains("on") ?? false,
+        hasColor: /#BACBDB/i.test(strokeText),
+        radVal: radInput?.value ?? "",
+        radPctOn,
+        hasSplitGap,
+        ovSplit,
+        otherProps,
+        hasDropShadow,
+      };
+    });
+
+    // 2. Toggle Bottom border ON right from the Edge Bar -> writes `borderBottom` cleanly!
+    await page.click('[data-border-side="bottom"]');
+    await page.waitForTimeout(350);
+    const afterBottom = boards.getBoard(t.id).nodes[listId].style;
+    const addedBottom = afterBottom.borderTop === "1px solid #BACBDB" && afterBottom.borderBottom === "1px solid #BACBDB";
+
+    // 3. Edit `scroll-snap-align` inline via Other styles -> updates node style cleanly!
+    const sInput = page.locator('[data-css-prop="scroll-snap-align"] input');
+    await sInput.click();
+    await sInput.fill("center");
+    await sInput.press("Enter");
+    await page.waitForTimeout(350);
+    const snapAfter = boards.getBoard(t.id).nodes[listId].style.scrollSnapAlign;
+
+    // 4. Audit dark & light screenshots with all Phase 1 controls visible!
+    await picture(page, "css-phase1-dark");
+    const darkAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "css-phase1-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    // 5. Verify `text-decoration-line: underline` displays as "Underline" on Title!
+    await sel(page, [titleId]);
+    await page.waitForTimeout(250);
+    const titleDeco = await S(page, () => {
+      const sec = [...document.querySelectorAll(".bd-right section")].find((s) => s.querySelector("h3")?.textContent?.trim() === "Text");
+      return /Underline/.test(sec?.textContent ?? "");
+    });
+
+    boards.deleteBoard(t.id);
+    const ok =
+      p1State.topOn &&
+      !p1State.rightOn &&
+      p1State.hasColor &&
+      p1State.radVal === "50" &&
+      p1State.radPctOn === "%" &&
+      p1State.hasSplitGap &&
+      p1State.ovSplit &&
+      p1State.hasDropShadow &&
+      p1State.otherProps.includes("scroll-snap-align") &&
+      p1State.otherProps.includes("--card-accent") &&
+      !p1State.otherProps.includes("border-top") &&
+      addedBottom &&
+      snapAfter === "center" &&
+      titleDeco &&
+      darkAudit.length === 0 &&
+      lightAudit.length === 0;
+    return ok ? "ok" : JSON.stringify({ p1State, addedBottom, snapAfter, titleDeco, darkAudit, lightAudit });
+  },
+  async "css inspector phase 2: frequency-ordered primary panel + collapsible Advanced pills for margin, min/max, aspect-ratio, z-index, flex item, and typography"(page) {
+    const t = await openTestBoard(page);
+    const listId = t.byName("List");
+    const titleId = t.byName("Today");
+    boards.changeBoard(
+      t.id,
+      [
+        {
+          op: "set",
+          id: listId,
+          style: {
+            ...boards.getBoard(t.id).nodes[listId].style,
+            borderTop: "1px solid #BACBDB",
+            margin: "12px auto",
+            maxWidth: "360px",
+            aspectRatio: "16 / 9",
+            position: "relative",
+            zIndex: "5",
+            flexShrink: "0",
+            order: "2",
+          },
+        },
+        {
+          op: "set",
+          id: titleId,
+          style: {
+            ...boards.getBoard(t.id).nodes[titleId].style,
+            fontStyle: "italic",
+            lineHeight: "1.35",
+            letterSpacing: "-0.5px",
+            fontVariantNumeric: "tabular-nums",
+            textDecorationLine: "underline",
+            textDecorationStyle: "wavy",
+            textUnderlineOffset: "4px",
+            WebkitLineClamp: "2",
+            display: "-webkit-box",
+            WebkitBoxOrient: "vertical",
+            overflow: "hidden",
+          },
+        },
+      ],
+      "agent",
+    );
+    await page.waitForTimeout(900);
+    await sel(page, [listId]);
+    await page.waitForTimeout(350);
+
+    // 1. Collapsed by default: primary Layout stays compact (no Margin/MinMax clutter at top), Advanced shows compact summary pills!
+    const collapsed = await S(page, () => {
+      const bodyHidden = !document.querySelector('[data-adv-body="1"]');
+      const pills = [...document.querySelectorAll('[data-adv-pill]')].map((el) => el.getAttribute("data-adv-pill"));
+      const noOther = !document.querySelector('[data-other-styles="1"]');
+      const strokeVisibleAboveFold = Boolean(document.querySelector('[data-border-side="top"]'));
+      return { bodyHidden, pills, noOther, strokeVisibleAboveFold };
+    });
+    await picture(page, "css-phase2-collapsed-dark");
+
+    // 2. Click a summary pill -> expands Advanced with Margin, Min/Max, Aspect ratio, Position & Z, and Flex item!
+    await page.click('[data-adv-pill="margin"]');
+    await page.waitForTimeout(250);
+    const expanded = await S(page, () => ({
+      hasMargin: Boolean(document.querySelector('[data-opt-margin="1"]')),
+      autoXOn: Boolean(document.querySelector('[data-opt-margin="1"] .bd-mini-pill.on')),
+      hasMinMax: Boolean(document.querySelector('[data-opt-minmax="1"]')),
+      hasRatio: Boolean(document.querySelector('[data-opt-ratio="1"]')),
+      hasPos: Boolean(document.querySelector('[data-opt-pos="1"]')),
+      hasFlexItem: Boolean(document.querySelector('[data-flex-item="1"]')),
+    }));
+    const layoutDarkAudit = await themeAudit(page);
+
+    // 3. Select Today (text) -> primary Text stays compact (Italic + Line × + Letter px), rare type props show as pills under Advanced!
+    await sel(page, [titleId]);
+    await page.waitForTimeout(300);
+    const typeCollapsed = await S(page, () => ({
+      italicOn: document.querySelector('[data-font-italic="1"]')?.classList.contains("on") ?? false,
+      lhUnit: document.querySelector('[data-lh-unit="1"]')?.textContent?.trim(),
+      lsUnit: document.querySelector('[data-ls-unit="1"]')?.textContent?.trim(),
+      pills: [...document.querySelectorAll('[data-adv-pill]')].map((el) => el.getAttribute("data-adv-pill")),
+      noOther: !document.querySelector('[data-other-styles="1"]'),
+      labelOverlaps: [...document.querySelectorAll(".bd-right .num")].filter((el) => {
+        const sc = el.querySelector(".scrub")!.getBoundingClientRect();
+        const inp = el.querySelector("input")!.getBoundingClientRect();
+        return sc.right > inp.left + 1;
+      }).length,
+    }));
+    await page.click('[data-adv-toggle="1"]');
+    await page.waitForTimeout(220);
+    const typeExpanded = await S(page, () => ({
+      hasDeco: Boolean(document.querySelector('[data-opt-deco="1"]')),
+      hasWrap: Boolean(document.querySelector('[data-opt-wrap="1"]')),
+      hasOpenType: Boolean(document.querySelector('[data-opt-opentype="1"]')),
+    }));
+    await page.click('[data-font-italic="1"]');
+    await page.click('[data-lh-unit="1"]');
+    await page.waitForTimeout(300);
+    const afterTypeToggle = boards.getBoard(t.id).nodes[titleId].style;
+    const typeEdited = !afterTypeToggle.fontStyle && /px$/.test(afterTypeToggle.lineHeight ?? "");
+
+    await picture(page, "css-phase2-type-dark");
+    const typeDarkAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "css-phase2-type-light");
+    const typeLightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    boards.deleteBoard(t.id);
+    const ok =
+      collapsed.bodyHidden &&
+      collapsed.strokeVisibleAboveFold &&
+      collapsed.noOther &&
+      ["margin", "minmax", "ratio", "pos", "flexItem"].every((k) => collapsed.pills.includes(k)) &&
+      expanded.hasMargin &&
+      expanded.autoXOn &&
+      expanded.hasMinMax &&
+      expanded.hasRatio &&
+      expanded.hasPos &&
+      expanded.hasFlexItem &&
+      layoutDarkAudit.length === 0 &&
+      typeCollapsed.italicOn &&
+      typeCollapsed.lhUnit === "×" &&
+      typeCollapsed.lsUnit === "px" &&
+      typeCollapsed.noOther &&
+      typeCollapsed.labelOverlaps === 0 &&
+      ["deco", "wrap", "opentype"].every((k) => typeCollapsed.pills.includes(k)) &&
+      typeExpanded.hasDeco &&
+      typeExpanded.hasWrap &&
+      typeExpanded.hasOpenType &&
+      typeEdited &&
+      typeDarkAudit.length === 0 &&
+      typeLightAudit.length === 0;
+    return ok ? "ok" : JSON.stringify({ collapsed, expanded, layoutDarkAudit, typeCollapsed, typeExpanded, typeEdited, typeDarkAudit, typeLightAudit });
+  },
+  async "css inspector phase 3: 3D transforms, clip-path, fade mask, gradient text, text stroke, and live canvas hover overlays"(page) {
+    const t = await openTestBoard(page);
+    const listId = t.byName("List");
+    const titleId = t.byName("Today");
+    boards.changeBoard(
+      t.id,
+      [
+        {
+          op: "set",
+          id: listId,
+          style: {
+            ...boards.getBoard(t.id).nodes[listId].style,
+            borderTop: "2px solid #BACBDB",
+            marginTop: "20px",
+            transform: "perspective(800px) rotateY(12deg) skewX(-4deg)",
+            transformOrigin: "top left",
+            clipPath: "inset(0% 0% 0% 0% round 12px)",
+            maskImage: "linear-gradient(to bottom, black 70%, transparent 100%)",
+            WebkitMaskImage: "linear-gradient(to bottom, black 70%, transparent 100%)",
+          },
+        },
+        {
+          op: "set",
+          id: titleId,
+          style: {
+            ...boards.getBoard(t.id).nodes[titleId].style,
+            backgroundImage: "linear-gradient(90deg, #4c8dff 0%, #d7ff3f 100%)",
+            backgroundClip: "text",
+            WebkitBackgroundClip: "text",
+            WebkitTextFillColor: "transparent",
+            WebkitTextStroke: "1px #111111",
+          },
+        },
+      ],
+      "agent",
+    );
+    await page.waitForTimeout(900);
+    await sel(page, [listId]);
+    await page.waitForTimeout(300);
+
+    // 1. Hover Top border button -> live border-edge canvas highlight appears!
+    await page.locator('[data-border-side="top"]').hover();
+    await page.waitForTimeout(150);
+    const hasBorderHoverOverlay = await S(page, () => Boolean(document.querySelector('[data-inspect-overlay="border"] .bd-ih-edge')));
+
+    // 2. Open Advanced -> verify Transform & 3D, Clip path, Fade mask, Margin all render with 0 Other styles, and hovering Margin draws amber canvas band!
+    await page.click('[data-adv-toggle="1"]');
+    await page.waitForTimeout(250);
+    await page.locator('[data-opt-margin="1"] input').first().hover();
+    await page.waitForTimeout(150);
+    const p3Frame = await S(page, () => ({
+      hasTransform: Boolean(document.querySelector('[data-opt-transform="1"]')),
+      hasClip: Boolean(document.querySelector('[data-opt-clip="1"]')),
+      hasFadeMask: Boolean(document.querySelector('[data-opt-fademask="1"]')),
+      hasMarginOverlay: Boolean(document.querySelector('[data-inspect-overlay="margin"] .bd-ih-band')),
+      noOther: !document.querySelector('[data-other-styles="1"]'),
+    }));
+    await picture(page, "css-phase3-dark");
+    const darkAudit = await themeAudit(page);
+
+    // 3. Select Today (text) -> open Advanced -> verify Gradient text & Text stroke render with 0 Other styles!
+    await sel(page, [titleId]);
+    await page.waitForTimeout(250);
+    await page.click('[data-adv-toggle="1"]');
+    await page.waitForTimeout(250);
+    const p3Text = await S(page, () => ({
+      hasTextGrad: Boolean(document.querySelector('[data-opt-textgrad="1"]')),
+      hasTextStroke: Boolean(document.querySelector('[data-opt-textstroke="1"]')),
+      noOther: !document.querySelector('[data-other-styles="1"]'),
+    }));
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "css-phase3-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    boards.deleteBoard(t.id);
+    const ok =
+      hasBorderHoverOverlay &&
+      p3Frame.hasTransform &&
+      p3Frame.hasClip &&
+      p3Frame.hasFadeMask &&
+      p3Frame.hasMarginOverlay &&
+      p3Frame.noOther &&
+      p3Text.hasTextGrad &&
+      p3Text.hasTextStroke &&
+      p3Text.noOther &&
+      darkAudit.length === 0 &&
+      lightAudit.length === 0;
+    return ok ? "ok" : JSON.stringify({ hasBorderHoverOverlay, p3Frame, p3Text, darkAudit, lightAudit });
+  },
 };
 
 const engines = { chromium, webkit } as const;
 const asked = process.argv.slice(2).filter((a) => a in engines) as Array<keyof typeof engines>;
 let failed = 0;
 try {
-  for (const name of asked.length ? asked : (["chromium", "webkit"] as const)) {
+  for (const name of asked.length ? asked : (["chromium"] as const)) {
     await fixtures();
     let browser: Browser;
     try {
@@ -3398,8 +5216,9 @@ try {
     await browser.close();
   }
 } finally {
+  designAgent.kill();
+  helper.kill();
   server.close();
-  await agentman.close();
   await closeBrowser();
   rmSync(tmp, { recursive: true, force: true });
 }

@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { closeBridgeClient, configureBridgeClient, ensureBridgeConnected } from "./agent/bridge-client.js";
+import { serveOverStdio } from "./agent/mcp-wire.js";
 import { closeBrowser } from "./render/browser.js";
 import { createServer } from "./server.js";
-import { useAppHelpers } from "./util/tools.js";
 
 async function main() {
-  useAppHelpers();
   const [command, ...rest] = process.argv.slice(2);
 
   if (command === "studio") {
@@ -19,6 +18,9 @@ async function main() {
     }
     await startStudio(port, !rest.includes("--no-open"));
     const stop = async () => {
+      // Agents mid-turn stop with the app.
+      (await import("./agent/chat.js")).stopAll();
+      (await import("./agent/bridge.js")).closeAgentBridge();
       await closeBrowser();
       process.exit(0);
     };
@@ -35,13 +37,20 @@ async function main() {
   }
 
   if (process.platform !== "darwin") {
-    console.error("screenshotter-mcp needs macOS with Xcode for simulator capture; mockup rendering still works.");
+    console.error("Screenshotter is made for macOS; boards may still work here.");
   }
-  const server = createServer();
-  await server.connect(new StdioServerTransport());
-  (await import("./native/ocr.js")).warmUpOcr();
+  // Once the agent says who it is (initialize, or the first request on 2026-07-28): live agent
+  // presence, and the singleton process-bound WS bridge to Studio.
+  const { noteConnected, noteGone } = await import("./board/agents-live.js");
+  serveOverStdio(createServer, (info) => {
+    noteConnected(info);
+    configureBridgeClient({ clientName: info.name, clientVersion: info.version });
+    void ensureBridgeConnected();
+  });
 
   const shutdown = async () => {
+    closeBridgeClient();
+    noteGone();
     await closeBrowser();
     process.exit(0);
   };

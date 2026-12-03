@@ -1,0 +1,151 @@
+# The Windows app, built and checked on Windows: the app staged and checked as it is (the desktop
+# check: engine, window, native calls, keys, rendering, paste, MCP), signed (Azure Artifact Signing,
+# once its secrets are set), made an installer, installed silently, checked again as installed, and
+# uninstalled. The installer and pictures of the window are kept with the run.
+#
+# Signing needs these repository secrets (Settings › Secrets and variables › Actions):
+#   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET   an app registration with the
+#                                                            "Artifact Signing Certificate Profile Signer" role
+#   AZURE_SIGNING_ENDPOINT    the signing account's region endpoint, e.g. https://eus.codesigning.azure.net/
+#   AZURE_SIGNING_ACCOUNT     the signing account's name
+#   AZURE_SIGNING_PROFILE     the certificate profile's name
+# Without them the build is unsigned (Windows SmartScreen warns about an unknown publisher).
+
+name: Windows
+
+on:
+  push:
+    branches: [glassine-windows, glassine]
+    paths-ignore: ["server/**", "site/**", "docs/**", "app/**/*.swift", "**/*.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, sign, install and check (x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      SCREENSHOTTER_APP_NAME: Glassine
+      SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SIGNING_ACCOUNT != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # The runner's screen is 1024 × 768; the app's window is at least 1040 × 660.
+      - name: A bigger screen
+        shell: pwsh
+        continue-on-error: true
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+
+      - run: npm ci --no-audit --no-fund
+
+      # npm ci leaves Electron's own download to a script it doesn't always run.
+      - name: Electron
+        run: node node_modules/electron/install.js
+
+      - name: Build the app
+        run: node scripts/build-windows.mjs --stage
+
+      - name: Check the app as built
+        run: npx tsx scripts/desktop-check.ts --app
+        env:
+          DESKTOP_SHOT: ${{ runner.temp }}\window-built.png
+
+      - name: Pictures of the window, for the Downloads page
+        continue-on-error: true
+        run: |
+          npx tsx scripts/window-shot.ts --app "--out=${{ runner.temp }}\window-dark.png"
+          npx tsx scripts/window-shot.ts --app --light "--out=${{ runner.temp }}\window-light.png"
+
+      - name: Sign the app
+        if: env.SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\build\win-x64\Glassine\Glassine.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Glassine
+
+      - name: NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Make the installer
+        run: node scripts/build-windows.mjs --installer
+
+      - name: Sign the installer
+        if: env.SIGNING == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\build
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Glassine Setup
+
+      - name: Install it silently, as the updater does
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem build -Filter "Glassine-Setup-*-x64.exe" | Select-Object -First 1
+          "Installer: $($setup.Name), $([math]::Round($setup.Length / 1MB, 1)) MB, sha256 $((Get-FileHash $setup.FullName).Hash.ToLower())"
+          "Signature: $((Get-AuthenticodeSignature $setup.FullName).Status)"
+          $p = Start-Process $setup.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "The installer ended with $($p.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\Glassine\Glassine.exe"
+          if (-not (Test-Path $exe)) { throw "Nothing at $exe" }
+          $entry = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.screenshotter.glassine"
+          "Settings › Apps: $($entry.DisplayName) $($entry.DisplayVersion), $($entry.EstimatedSize) KB"
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Glassine.lnk")) { throw "No Start menu shortcut" }
+          (Get-Item $exe).VersionInfo | Format-List ProductName, FileDescription, ProductVersion
+
+      - name: Check the app as installed
+        shell: pwsh
+        run: npx tsx scripts/desktop-check.ts "--exe=$env:LOCALAPPDATA\Programs\Glassine\Glassine.exe"
+        env:
+          DESKTOP_SHOT: ${{ runner.temp }}\window-installed.png
+
+      - name: Install it again over itself, then uninstall
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem build -Filter "Glassine-Setup-*-x64.exe" | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          $u = "$env:LOCALAPPDATA\Programs\Glassine\Uninstall Glassine.exe"
+          # The uninstaller runs a copy of itself from a temporary folder, so it's waited for by its work.
+          Start-Process $u -ArgumentList "/S" -Wait
+          for ($i = 0; $i -lt 60 -and (Test-Path "$env:LOCALAPPDATA\Programs\Glassine\Glassine.exe"); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path "$env:LOCALAPPDATA\Programs\Glassine\Glassine.exe") { throw "Uninstalling left the app" }
+          if (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.screenshotter.glassine") { throw "Uninstalling left its Settings › Apps entry" }
+          "Uninstalled cleanly."
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glassine-windows-x64
+          if-no-files-found: warn
+          path: |
+            build/Glassine-Setup-*.exe
+            ${{ runner.temp }}/window-*.png

@@ -5,15 +5,14 @@
  *   npm run build && npm run test:board
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 // Tests never ask the Keychain (macOS would ask the person to allow it).
 process.env.SCREENSHOTTER_NO_KEYCHAIN = "1";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { fakeAgentman } from "./fake-agentman.js";
-import { sendableText, sessionInFolder } from "../src/board/agentman.js";
-import { OpError, addHtmlOps, applyOps, componentOps, defaultRecipients, detachOps, emptyBoard, expandOps, flattenSvgOps, htmlToNodes, instanceTree, mapPath, nodeHtml, parseHtml, parsePath, parseStyle, resetOps, splitSvgOps, styleText, treeText, vectorFit, vectorTransform, type Board, type Op } from "../src/board/core.js";
+import { OpError, addHtmlOps, applyOps, componentOps, defaultRecipients, detachOps, emptyBoard, expandOps, flattenSvgOps, htmlToNodes, instanceTree, mapPath, nodeHtml, parseHtml, parsePath, parseStyle, resetOps, settleStyle, splitSvgOps, styleText, treeText, vectorFit, vectorTransform, type Board, type Op } from "../src/board/core.js";
 
 let failures = 0;
 const check = (ok: unknown, what: string) => {
@@ -36,6 +35,33 @@ const CARD = `<div style="display:flex;flex-direction:column;gap:12px;padding:24
   check(row.style.display === "flex" && !row.style.flexDirection, "a flex row stays a row");
   const block = htmlToNodes(`<div><div style="height:10px"></div><p>Hi</p></div>`);
   check(block.nodes[block.roots[0]].style.display === "flex" && block.nodes[block.roots[0]].style.flexDirection === "column", "a block becomes a flex column");
+  {
+    // A synced board's styles come back with their keys sorted by length: what drew before has to draw after.
+    const sorted = (o: Record<string, string>) => Object.fromEntries(Object.entries(o).sort(([x], [y]) => x.length - y.length || (x < y ? -1 : 1)));
+    const same = (s: Record<string, string>) => JSON.stringify(settleStyle(sorted(settleStyle(s)))) === JSON.stringify(sorted(settleStyle(s)));
+    check(JSON.stringify(settleStyle({ backgroundColor: "#ffffff", background: "var(--ground)" })) === '{"background":"var(--ground)"}', "a colour that a later background resets isn't kept");
+    check(Object.keys(settleStyle({ background: "var(--ground)", backgroundColor: "#ffffff" })).length === 2, "one after it is");
+    check(settleStyle({ inset: "0", top: "auto" }).top === "auto" && settleStyle({ inset: "0", top: "auto" }).left === "0" && settleStyle({ inset: "0 4px", width: "1px" }).inset === "0 4px", "inset with a side of its own is written out as its sides");
+    check(settleStyle({ fontSize: "14px", font: "600 20px" }).fontSize === "14px" && settleStyle({ fontSize: "14px", font: "600 20px Inter" }).fontSize === undefined, "a font the browser wouldn't take resets nothing");
+    check([{ backgroundColor: "#fff", background: "red" }, { top: "auto", inset: "0" }, { inset: "0", left: "4px" }, { fontSize: "1px", font: "400 2px/3px a" }, { paddingTop: "1px", padding: "2px" }].every((x) => same(x as Record<string, string>)), "a settled style is the same however its keys are sorted");
+    const one = emptyBoard("ord", "Order", new Date().toISOString());
+    one.nodes = { a: { id: "a", type: "frame", name: "A", parent: null, style: { fontSize: "14px", padding: "8px", paddingTop: "2px", backgroundColor: "#f00" }, children: [] } };
+    one.pages[0].children = ["a"];
+    const steps: Op[][] = [
+      [{ op: "set", id: "a", style: { font: "600 20px Inter" } }],
+      [{ op: "set", id: "a", style: { background: "blue" } }],
+      [{ op: "set", id: "a", style: { paddingTop: null, padding: "4px" } }],
+      [{ op: "set", id: "a", style: { paddingTop: null, padding: null } }],
+    ];
+    for (const ops of steps) {
+      const did = applyOps(one, ops);
+      const back = applyOps(did.board, did.inverse).board.nodes.a.style;
+      const draws = (x: Record<string, string>) => JSON.stringify(sorted(settleStyle(x)));
+      check(draws(back) === draws(one.nodes.a.style), `undo of ${JSON.stringify((ops[0] as { style: unknown }).style)} draws what it did (${JSON.stringify(back)})`);
+    }
+    const late = applyOps({ ...one, nodes: { a: { ...one.nodes.a, style: { fontSize: "14px", font: "600 20px Inter" } } } }, [{ op: "set", id: "a", style: { fontSize: "18px" } }]).board.nodes.a.style;
+    check(Object.keys(late).indexOf("fontSize") > Object.keys(late).indexOf("font") && late.fontSize === "18px", "a size set on a layer with a font shorthand counts");
+  }
   const icon = htmlToNodes(`<svg viewBox="0 0 24 24" onclick="x()"><path d="M0 0h24v24" /><script>bad()</script></svg>`);
   const svg = icon.nodes[icon.roots[0]];
   const part = icon.nodes[svg.children![0]];
@@ -279,15 +305,6 @@ const CARD = `<div style="display:flex;flex-direction:column;gap:12px;padding:24
   const two = applyOps(b, [{ op: "agent", agent: { key: "codex:2", kind: "codex", name: "Other" }, artboards: ["c"], at: "2026-11-11T12:00:00.000Z" }]).board;
   check(defaultRecipients(two, "a").join() === "claude:1" && defaultRecipients(two, "z").length === 0 && defaultRecipients(b, "z").join() === "claude:1", "a comment goes to who worked on its artboard, else the board's only agent");
   check(defaultRecipients(two, "a", [{ by: "codex:2" }]).join() === "codex:2", "a reply goes to who's already in the thread");
-}
-{
-  const sessions = [
-    { id: "claude:x", kind: "claude", name: "X", cwd: "/work/app" },
-    { id: "claude:y", kind: "claude", name: "Y", cwd: "/work/app" },
-    { id: "codex:z", kind: "codex", name: "Z", cwd: "/work/app" },
-  ];
-  check(sessionInFolder(sessions, "codex", "/work/app").session?.id === "codex:z" && sessionInFolder(sessions, "claude", "/work/app").count === 2 && !sessionInFolder(sessions, "claude", "/work/app").session, "an agent found by its folder: only when it's the one agent of its kind there");
-  check(sendableText("a\r\nb\u0007c‮") === "a\nbc", "a message to Agentman carries no terminal control characters");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -585,20 +602,53 @@ const CARD = `<div style="display:flex;flex-direction:column;gap:12px;padding:24
 void main() { gl_FragColor = vec4(uTint, 1.0); }</script></canvas><canvas data-shader="aurora" data-params="{oops"></canvas></div>`);
   const kids = wrote.nodes[wrote.roots[0]].children!.map((id) => wrote.nodes[id]);
   const [ht, mine, broken] = kids;
-  check(ht.type === "shader" && ht.shader?.preset === "halftone" && ht.shader.params?.spacing === 14 && ht.shader.speed === 0.5 && ht.shader.time === 2.5 && ht.shader.paused === true && ht.style.inset === "0" && !ht.style.height, "<div data-shader> is a shader layer with its params, speed, time and pause, sized by its CSS");
-  check(mine.type === "shader" && !mine.shader?.preset && /gl_FragColor = vec4\(uTint/.test(mine.shader?.code ?? "") && mine.style.width === "200px" && mine.style.height === "100px" && mine.name === "Mine", "<canvas data-shader=custom> takes its GLSL from a script inside it, and its size from its attributes");
-  check(broken.type === "shader" && broken.shader?.preset === "aurora" && broken.style.height === "300px" && wrote.warnings.some((w) => /data-params isn't JSON/.test(w)), "bad data-params is said, and a shader sized by nothing gets a size");
+  check(ht.type === "frame" && !ht.children?.length && ht.shader?.preset === "halftone" && ht.shader.params?.spacing === 14 && ht.shader.speed === 0.5 && ht.shader.time === 2.5 && ht.shader.paused === true && ht.style.inset === "0" && !ht.style.height, "<div data-shader> is a frame with a shader (its params, speed, time and pause), sized by its CSS");
+  check(mine.type === "frame" && !mine.shader?.preset && /gl_FragColor = vec4\(uTint/.test(mine.shader?.code ?? "") && mine.style.width === "200px" && mine.style.height === "100px" && mine.name === "Mine", "<canvas data-shader=custom> takes its GLSL from a script inside it, and its size from its attributes");
+  check(broken.type === "frame" && broken.shader?.preset === "aurora" && broken.style.height === "300px" && wrote.warnings.some((w) => /data-params isn't JSON/.test(w)), "bad data-params is said, and a shader sized by nothing gets a size");
   let sb: Board = emptyBoard("shaderboard", "Shaders", new Date().toISOString());
   sb.tokens = [{ name: "--brand", value: "#ff0000" }];
   sb = applyOps(sb, [{ op: "add", nodes: wrote.nodes, ids: wrote.roots, parent: null, page: sb.pages[0].id }]).board;
   const frame = wrote.roots[0];
   const plain = nodeHtml(sb, frame);
   const played = nodeHtml(sb, frame, { code: true });
-  check(/<div data-shader="halftone" data-params="\{&quot;spacing&quot;:14,&quot;ink&quot;:&quot;var\(--brand\)&quot;\}" data-speed="0.5" data-time="2.5" data-paused style="[^"]*"|<div style="[^"]*" data-shader="halftone"/.test(plain) && !/data-shader="halftone"[^>]*data-code/.test(plain) && /data-shader="custom"[^>]*data-code="uniform vec3 uTint/.test(plain) && /<canvas style="display:block;width:100%;height:100%;border-radius:inherit"><\/canvas>/.test(plain), "out as HTML: a preset by name, code of its own carried, a canvas inside each");
+  check(/<div data-shader="halftone" data-params="\{&quot;spacing&quot;:14,&quot;ink&quot;:&quot;var\(--brand\)&quot;\}" data-speed="0.5" data-time="2.5" data-paused style="[^"]*"|<div style="[^"]*" data-shader="halftone"/.test(plain) && !/data-shader="halftone"[^>]*data-code/.test(plain) && /data-shader="custom"[^>]*data-code="uniform vec3 uTint/.test(plain) && (plain.match(/<canvas style="position:absolute;left:0;top:0;z-index:-1;display:block;width:100%;height:100%;border-radius:inherit;pointer-events:none"><\/canvas><\/div>/g) ?? []).length === 3 && (plain.match(/isolation:isolate/g) ?? []).length === 3, "out as HTML: a preset by name, code of its own carried, a canvas inside each, behind what it holds");
   check(/data-shader="halftone"[^>]*data-code="[^"]*uSpacing[^"]*" data-uniforms="\{&quot;uInk&quot;:&quot;var\(--brand\)&quot;[^"]*uSpacing&quot;:&quot;14px/.test(played), "for a page that plays it, each carries its GLSL and its uniforms");
   const round = htmlToNodes(plain);
-  const back = Object.values(round.nodes).filter((n) => n.type === "shader");
-  check(back.length === 3 && JSON.stringify(back.map((n) => n.shader)) === JSON.stringify([ht.shader, mine.shader, broken.shader]), "HTML out comes back in as the same shaders");
+  const back = Object.values(round.nodes).filter((n) => n.shader);
+  check(back.length === 3 && JSON.stringify(back.map((n) => n.shader)) === JSON.stringify([ht.shader, mine.shader, broken.shader]) && back.every((n) => !n.children?.length && !n.style.isolation), "HTML out comes back in as the same shaders, the canvas not a layer");
+
+  // A shader as any frame's fill: behind its layers, the frame laid out as written.
+  const hero = htmlToNodes(`<section data-shader="aurora" data-blend="soft-light" data-name="Hero" style="display:flex;flex-direction:column;gap:12px;padding:40px;height:320px;background:url(/p.jpg) center / cover"><h1 style="color:#fff">Night skies</h1><p>Words over a shader</p></section>`);
+  const hn = hero.nodes[hero.roots[0]];
+  const hkids = hn.children!.map((id) => hero.nodes[id]);
+  check(hn.type === "frame" && hn.shader?.preset === "aurora" && hn.shader.blend === "soft-light" && hn.name === "Hero" && hn.style.display === "flex" && hn.style.padding === "40px" && hkids.length === 2 && hkids.every((k) => k.type === "text"), `a frame with a shader holds its layers as written (${JSON.stringify(hn)})`);
+  const hbase = emptyBoard("hero", "Hero", new Date().toISOString());
+  let hb: Board = applyOps(hbase, [{ op: "add", nodes: hero.nodes, ids: hero.roots, parent: null, page: hbase.pages[0].id }]).board;
+  const hh = nodeHtml(hb, hn.id);
+  check(/^<div style="[^"]*isolation:isolate[^"]*position:relative[^"]*" data-shader="aurora" data-blend="soft-light"><canvas style="[^"]*z-index:-1[^"]*;mix-blend-mode:soft-light"><\/canvas><div[^>]*>Night skies<\/div>/.test(hh), `out as HTML, the shader is drawn first, behind its layers (${hh.slice(0, 260)})`);
+  const placed = applyOps(hb, [{ op: "set", id: hn.id, style: { position: "absolute", left: "10px", top: "10px" } }]).board;
+  check(!/position:relative/.test(nodeHtml(placed, hn.id, { placed: true })) && /position:absolute/.test(nodeHtml(placed, hn.id, { placed: true })), "a frame placed by hand keeps its place: the shader goes in it as it is");
+  const hround = htmlToNodes(hh);
+  const hr = hround.nodes[hround.roots[0]];
+  check(hr.shader?.preset === "aurora" && hr.children?.length === 2 && !hr.style.isolation, "in again, the same frame: its canvas isn't a layer, the isolation it needs isn't its own CSS");
+  const words = htmlToNodes(`<div data-shader="waves" style="width:300px;height:200px">Hello</div>`);
+  const wn = words.nodes[words.roots[0]];
+  check(wn.type === "frame" && wn.shader?.preset === "waves" && wn.children?.length === 1 && words.nodes[wn.children[0]].type === "text", "words in a shader element are a text layer over the shader, not the shader lost");
+  hb = applyOps(hb, [{ op: "set", id: hn.id, shader: null }]).board;
+  check(!hb.nodes[hn.id].shader && hb.nodes[hn.id].children?.length === 2 && !/data-shader|<canvas/.test(nodeHtml(hb, hn.id)), "the shader taken away, the frame and its layers stay");
+  let onText = "";
+  try {
+    applyOps(hb, [{ op: "set", id: hkids[0].id, shader: { preset: "aurora" } }]);
+  } catch (e) {
+    onText = (e as Error).message;
+  }
+  check(/Only frames take a shader fill/.test(onText), `only frames take a shader (${onText})`);
+  const { upgradeBoard } = await import("../src/board/core.js");
+  const old = { ...emptyBoard("old", "Old", new Date().toISOString()) };
+  old.nodes = { s1: { id: "s1", type: "shader" as never, name: "Glow", parent: null, style: { width: "200px", height: "100px" }, shader: { preset: "aurora" } } };
+  old.pages[0].children = ["s1"];
+  upgradeBoard(old);
+  check(old.nodes.s1.type === "frame" && Array.isArray(old.nodes.s1.children) && old.nodes.s1.shader?.preset === "aurora" && /data-shader="aurora"/.test(nodeHtml(old, "s1")), "a board from before, with shader layers, opens with each a frame with its shader");
   const sneaky = { ...sb, nodes: { ...sb.nodes, [mine.id]: { ...mine, shader: { code: 'void main(){} // </script><script>alert(1)</script>"><img src=x onerror=alert(1)>' } } } };
   const safe = nodeHtml(sneaky, mine.id, { code: true });
   check(!/<script|<img/i.test(safe) && /&lt;\/script>/.test(safe), "code can't break out of its attribute: no script or element gets through");
@@ -696,25 +746,45 @@ void main() { gl_FragColor = vec4(uTint, 1.0); }" data-params='{"tint":"var(--br
 // The tools, through MCP
 
 const out = mkdtempSync(path.join(tmpdir(), "board-test-"));
-// A stand-in for Agentman, so nothing here reaches the person's real agents. The MCP server finds
-// its agent as it would under Claude Code: a record of the session kept under this process's id.
-const socket = path.join(out, "am.sock");
-process.env.SCREENSHOTTER_AGENTMAN_SOCKET = socket;
+// The MCP server names itself from Claude Code's record of the session it runs in: one is made
+// here, under this process's id, so it does what it would under Claude Code. AGENT is its key on
+// the boards it changes ("bridge:<its pid>"), read once it has changed one (the comments below).
 process.env.SCREENSHOTTER_OUTPUT_DIR = out;
-const AGENT = "claude:test-session-1";
-const fake = await fakeAgentman(socket, [
-  { id: AGENT, kind: "claude", name: "Design agent", cwd: process.cwd(), state: "idle", inject: "tmux" },
-  { id: "claude:someone-else", kind: "claude", name: "Another agent", cwd: "/elsewhere", state: "idle", inject: "hook" },
-]);
+let AGENT = "";
 const claudeDir = path.join(out, "claude");
 mkdirSync(path.join(claudeDir, "sessions"), { recursive: true });
 writeFileSync(path.join(claudeDir, "sessions", `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: "test-session-1", cwd: process.cwd(), name: "design-agent", kind: "interactive" }));
+// Glassine's server, for the design guide's library: /design/<path> sends a link into the bucket
+// (here, /bucket/<path>), and anything it hasn't got is a 404.
+const designHits: string[] = [];
+const designPng = (await import("../src/util/png.js")).encodePng({ width: 640, height: 400, rgba: Buffer.alloc(640 * 400 * 4, 200) });
+const designJpg = path.join(out, "design-frame.jpg");
+writeFileSync(path.join(out, "design-frame.png"), designPng);
+await (await import("../src/util/imageops.js")).convertImage(path.join(out, "design-frame.png"), designJpg, { format: "jpeg" });
+const designLibrary: Record<string, Buffer> = {
+  "library/styles/sites/air/frames/0020.jpg": readFileSync(designJpg),
+  "library/styles/sites/air/frames-sheet.jpg": readFileSync(designJpg),
+  "library/mockups/sites/stripe-com/screens/s03.jpg": readFileSync(designJpg),
+  "library/mockups/sites/stripe-com/illustrations.md": Buffer.from("# Stripe\n\nThe study of Stripe's illustrations."),
+};
+const designServer = http.createServer((req, res) => {
+  const rel = decodeURIComponent((req.url ?? "").replace(/^\/(design|bucket)\//, ""));
+  if (req.url?.startsWith("/design/")) {
+    designHits.push(rel);
+    if (!designLibrary[rel]) return void res.writeHead(404).end();
+    return void res.writeHead(302, { Location: `/bucket/${rel}` }).end();
+  }
+  if (req.url?.startsWith("/bucket/") && designLibrary[rel]) return void res.writeHead(200).end(designLibrary[rel]);
+  res.writeHead(404).end();
+});
+await new Promise<void>((r) => designServer.listen(0, "127.0.0.1", r));
+const designOrigin = `http://127.0.0.1:${(designServer.address() as { port: number }).port}`;
 const client = new Client({ name: "board-test", version: "0.0.0" });
 await client.connect(
   new StdioClientTransport({
     command: "node",
     args: ["dist/index.js"],
-    env: { ...(process.env as Record<string, string>), SCREENSHOTTER_OUTPUT_DIR: out, SCREENSHOTTER_STUDIO_FILE: path.join(out, "studio.json"), SCREENSHOTTER_AGENTMAN_SOCKET: socket, CLAUDE_CONFIG_DIR: claudeDir },
+    env: { ...(process.env as Record<string, string>), SCREENSHOTTER_OUTPUT_DIR: out, SCREENSHOTTER_STUDIO_FILE: path.join(out, "studio.json"), CLAUDE_CONFIG_DIR: claudeDir, GLASSINE_DESIGN_ORIGIN: designOrigin, GLASSINE_DESIGN_CACHE: path.join(out, "design-cache") },
   }),
 );
 
@@ -725,7 +795,8 @@ async function call(name: string, args: Record<string, unknown>, expectError = f
   check(Boolean(r.isError) === expectError, `${name}${expectError ? " (refuses)" : ""}: ${text.replace(/\s+/g, " ").slice(0, 140)}`);
   let json: any;
   try {
-    json = JSON.parse(r.content.find((c: any) => c.type === "text")?.text ?? "");
+    // Glassine's notes (a reminder to listen, comments that came while busy) go before the answer.
+    json = JSON.parse(r.content.find((c: any) => c.type === "text" && !/^(Glassine: |New from the person in Glassine)/.test(c.text))?.text ?? "");
   } catch {}
   return { json, text, images };
 }
@@ -734,6 +805,7 @@ const pngSize = (b: Buffer) => ({ width: b.readUInt32BE(16), height: b.readUInt3
 
 const made = await call("board_create", { name: "Onboarding" });
 const board = made.json.id;
+check(/^Glassine: before you design further, read the design guide: board_design_guide/.test(made.text), "the first board an agent makes points it at the design guide");
 const screen = await call("board_write_html", {
   board,
   html: `<div data-name="Welcome" style="width:390px;height:844px;background:#0a0a0b;color:#f4f4f5;font-family:Inter,sans-serif;padding:64px 24px 40px;display:flex;flex-direction:column;gap:16px"><h1 style="margin:0;font-size:34px;line-height:40px">Plan your week<br>in a minute</h1><p style="margin:0;color:#a1a1aa;font-size:16px">One list for everything you said you'd do.</p></div>`,
@@ -780,18 +852,18 @@ const rowHtml = await call("board_read", { board, what: "html", node: row });
 check((rowHtml.text.match(/<svg/g) ?? []).length === 2 && rowHtml.text.includes("currentColor") && !rowHtml.text.includes("sticker:"), "stickers and illustrations in an agent's HTML come in as vectors (one-ink art takes its colour)");
 const shaped = await call("board_edit", { board, changes: [{ do: "shape", type: "burst", width: 120, height: 120, into: row, fill: "#ff3b30", text: "NEW", labelColor: "#fff" }, { do: "shape", type: "arrow", width: 160, height: 90, x: 1200, y: 40, stroke: "#0a84ff", strokeWidth: 5 }] });
 check(shaped.json.results.every((r: any) => r.shape), "an agent adds Screenshotter's shapes, in a frame or on the page");
-const dev = await call("board_edit", { board, changes: [{ do: "device", artboard: second.json.created[0].id, height: 300, x: 1500, y: 0 }] });
-check(dev.json.results[0].device && dev.json.results[0].picture.endsWith(".png"), "an agent puts an artboard in a device frame");
-{
-  // Around the frame is see-through, not white, so the device sits on whatever is behind it.
-  const { readBmp } = await import("../src/util/png.js");
-  const { execFileSync } = await import("node:child_process");
-  const bmp = path.join(out, "device.bmp");
-  execFileSync("sips", ["-s", "format", "bmp", dev.json.results[0].picture, "--out", bmp], { stdio: "ignore" });
-  const f = readBmp(readFileSync(bmp));
-  const alpha = (x: number, y: number) => f.rgba[(y * f.width + x) * 4 + 3];
-  check(alpha(2, 2) === 0 && alpha(f.width - 3, f.height - 3) === 0 && alpha(f.width >> 1, f.height >> 1) === 255, `a device picture is see-through round the frame (corner alpha ${alpha(2, 2)}, middle ${alpha(f.width >> 1, f.height >> 1)})`);
-}
+// A sticky note: the agent's words in handwriting, signed with its name; one without words is refused.
+const noted = await call("board_edit", { board, changes: [{ do: "shape", type: "note", width: 220, height: 220, text: "Trying a calmer hero here." }] });
+const noteNode = await call("board_read", { board, what: "html", node: noted.json.results[0].shape });
+// The words wrap to the paper, so they're read back line by line.
+const noteWords = [...noteNode.text.matchAll(/>([^<]*)<\/text>/g)].map((m) => m[1]).join(" ");
+const noteOk = /Gloria Hallelujah/.test(noteNode.text) && noteWords.startsWith("Trying a calmer hero here.") && /— \S/.test(noteWords) && /Sticky note/.test(noteNode.text);
+if (!noteOk) console.log(noteWords);
+check(noteOk, "an agent's sticky note is written in handwriting and signed with its name");
+// The note was a check of its own: it leaves, so the board's artboards are as the rest of the test expects.
+await call("board_edit", { board, changes: [{ do: "delete", ids: [noted.json.results[0].shape] }] });
+const wordless = await call("board_edit", { board, changes: [{ do: "shape", type: "note", width: 220, height: 220 }] }, true);
+check(/needs its words/.test(wordless.text), "a sticky note without words is refused, with what to put in it");
 // In one batch, each change works from the ones before it: a copy placed after its component was restyled has the new style.
 const pillMade = await call("board_write_html", { board, target: art, html: `<div data-name="Pill" style="display:flex;padding:6px 12px;background:#dddddd"><span>Pill</span></div>` });
 const pill = pillMade.json.created[0].id;
@@ -826,17 +898,34 @@ writeFileSync(path.join(out, "welcome.png"), shot.images[0]);
 const close = await call("board_screenshot", { board, nodes: [card], scale: 2 });
 check(close.images.length === 1 && pngSize(close.images[0]).width === 640, "a layer is cut out of its artboard (its 320 px at 2×)");
 const exp = await call("board_export", { board, scale: 1 });
-check(exp.json.files.length === 7 && exp.json.files.every((f: string) => readFileSync(f).length > 100), "every artboard exports");
+check(exp.json.files.length === 6 && exp.json.files.every((f: string) => readFileSync(f).length > 100), "every artboard exports");
 const list = await call("board_list", {});
 check(list.json.find((x: any) => x.id === board).working.length >= 1, "the artboards being worked on are listed");
 await call("board_done", { board });
 check((await call("board_list", {})).json.find((x: any) => x.id === board).working.length === 0, "board_done clears them");
+{
+  // Each round of an agent's work is a version in the board's history (board_done saves it).
+  const v1 = await call("board_read", { board, what: "versions" });
+  const first = v1.json.versions.find((x: any) => x.kind === "agent");
+  check(Boolean(first?.by) && Boolean(first?.agent), "board_done after the agent's changes saves a version of the board in its history, with who made it");
+  await call("board_edit", { board, changes: [{ do: "style", ids: [card], style: { opacity: 0.8 } }] });
+  const d2 = await call("board_done", { board, summary: "Card a little lighter" });
+  const v2 = await call("board_read", { board, what: "versions" });
+  check(d2.text.includes("Card a little lighter") && v2.json.versions[0].label === "Card a little lighter" && v2.json.versions[0].kind === "agent", "named by board_done's summary");
+  const d3 = await call("board_done", { board });
+  const v3 = await call("board_read", { board, what: "versions" });
+  check(!d3.text.includes("Saved a version") && v3.json.versions.length === v2.json.versions.length, "with no changes since, board_done saves nothing");
+  const cp = await call("board_edit", { board, changes: [{ do: "style", ids: [card], style: { opacity: 0.9 } }, { do: "checkpoint", label: "Before cleanup" }] });
+  const d4 = await call("board_done", { board });
+  const v4 = await call("board_read", { board, what: "versions" });
+  check(cp.json.results.some((r: any) => r.checkpoint) && v4.json.versions[0].label === "Before cleanup" && !d4.text.includes("Saved a version"), "a checkpoint counts as a version: board_done right after it doesn't add another");
+}
 
 // Videos: an agent writes <video>; it's copied into the library with its first frame as its still.
 {
-  const { execFileSync } = await import("node:child_process");
+  const { copyFileSync } = await import("node:fs");
   const clip = path.join(out, "clip.mp4");
-  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15", "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
+  copyFileSync(path.join(import.meta.dirname, "fixtures", "clip.mp4"), clip);
   const made = await call("board_write_html", { board, html: `<video data-name="Clip" src="${clip}" autoplay loop muted style="width:320px;height:180px;border-radius:10px"></video>` });
   const vid = made.json.created[0].id;
   const nb = (await import("../src/board/store.js")).getBoard(board);
@@ -848,7 +937,7 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   const pic = await call("board_screenshot", { board, nodes: [vid] });
   check(pic.images.length === 1, "board_screenshot draws it (as its still)");
   const clip2 = path.join(mkdtempSync(path.join(tmpdir(), "board-clip-")), "clip2.mp4");
-  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=15", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip2]);
+  copyFileSync(path.join(import.meta.dirname, "fixtures", "clip2.mp4"), clip2);
   await call("board_edit", { board, changes: [{ do: "image", id: vid, src: clip2 }] });
   const v2 = (await import("../src/board/store.js")).getBoard(board).nodes[vid];
   check(v2.src !== v.src && v2.src!.startsWith(out) && v2.poster !== v.poster && existsSync(v2.poster!), "board_edit image swaps a video layer's video (copied into the library from outside it), and its still");
@@ -962,7 +1051,7 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
 }
 
 // ---------------------------------------------------------------------------------------------
-// Comments: who worked on a board, and comments that reach them through (a stand-in for) Agentman
+// Comments: who worked on a board, the comments the person sends them, and what they're told
 
 {
   const store = await import("../src/board/store.js");
@@ -1026,30 +1115,47 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   check(rects.join() === "#ff0000,#00ff00" && !Object.values(two.nodes).some((n) => /<style/.test(n.defs ?? "")) && !/<style/.test(svgText) && /style="fill:#0000ff"/.test(svgText), "an SVG's <style> rules are written onto its parts, not left to style the whole page");
   const talk = await import("../src/board/comments.js");
   const b0 = store.getBoard(board);
+  // The MCP server above is a connection of its own ("bridge:<pid>"), named after the Claude Code
+  // session it runs in (the record made above).
+  AGENT = Object.keys(b0.agents ?? {}).find((k) => k.startsWith("bridge:")) ?? "";
   const agent = b0.agents?.[AGENT];
-  check(agent?.session === AGENT && agent.how === "process" && agent.name === "Design agent" && agent.artboards.includes(art), "an agent's changes record it on the board: its Agentman session (from its own process), the name Agentman shows and its artboards");
+  const NAME = agent?.name ?? "";
+  check(Boolean(AGENT) && Boolean(NAME) && agent!.artboards.includes(art), `an agent's changes record it on the board: its connection, its name and its artboards (${AGENT} "${NAME}")`);
   check(b0.rev === store.getBoard(board).rev, "recording it doesn't count as a change to the design");
   const titleId = b0.nodes[art].children![0];
+  const appName = process.env.SCREENSHOTTER_PRODUCT_NAME || process.env.SCREENSHOTTER_APP_NAME || "Glassine";
+  const threadOf = (id: string) => talk.getComments(board).threads.find((t) => t.id === id)!;
+
+  // Comments go only to agents connected to Glassine right now: a Studio for this part, which the
+  // MCP server above connects to as it would to the app.
+  process.env.SCREENSHOTTER_NO_ACCOUNT = "1";
+  process.env.SCREENSHOTTER_STUDIO_FILE = path.join(out, "studio.json");
+  const { startStudio } = await import("../src/studio/server.js");
+  const { closeAgentBridge, getBridgeAgent } = await import("../src/agent/bridge.js");
+  const studio = await startStudio(0, false);
+  await call("board_connect", { board });
+  for (let i = 0; i < 50 && !getBridgeAgent(AGENT); i++) await new Promise((r) => setTimeout(r, 100));
+  check(Boolean(getBridgeAgent(AGENT)), "the agent connects to Glassine");
 
   // The person comments on a layer, as the Studio does: it's saved, then sent.
-  const first = talk.startThread(board, { layer: titleId, at: { x: 0.9, y: 0.1 } }, { text: "Make the title bigger\nand bolder.", by: "person" });
+  const first = talk.startThread(board, { layer: titleId, at: { x: 0.9, y: 0.1 } }, { text: "Make the title bigger\nand bolder.", by: "person", to: [AGENT] });
   const cid = first.thread.id;
-  check(first.message.to?.join() === AGENT && first.message.delivery?.[AGENT].status === "sending", "a comment goes to the agent that worked on its artboard, marked as being sent");
+  check(first.message.to?.join() === AGENT && first.message.delivery?.[AGENT].status === "sending", "a comment goes to the agent the person picks, marked as being sent");
+  const sent = talk.messageFor(store.getBoard(board), threadOf(cid), first.message, AGENT);
+  check(sent.startsWith(`(From ${appName})`) && sent.includes(`"${b0.name}" (id ${board})`) && sent.includes(`comment ${cid}`), "what the agent gets says where it's from, with the board and the comment");
+  check(sent.includes(`#${titleId}`) && sent.includes(`#${art}`) && sent.includes("> Make the title bigger\n> and bolder.") && /board_comment \{ board: "[a-z0-9]+", comment: "[a-z0-9]+", reply/.test(sent), "with the layer it's on (names and ids), the words, and how to answer");
+  // This agent can't be woken (no listening task, no channel, not Codex or opencode): it waits for its next step.
   await talk.deliver(board, cid, first.message.id);
-  const sent = fake.sent[fake.sent.length - 1];
-  check(sent?.sessionId === AGENT && sent.text.startsWith("(From Screenshotter)") && sent.text.includes(`"${b0.name}" (id ${board})`) && sent.text.includes(`comment ${cid}`), "it reaches the agent through Agentman, from Screenshotter, with the board and the comment");
-  check(sent.text.includes(`#${titleId}`) && sent.text.includes(`#${art}`) && sent.text.includes("> Make the title bigger\n> and bolder.") && /board_comment \{ board: "[a-z0-9]+", comment: "[a-z0-9]+", reply/.test(sent.text), "with the layer it's on (names and ids), the words, and how to answer");
-  check(!/resolve: true/.test(sent.text) && /The user resolves the comment/.test(sent.text), "and that the user, not the agent, resolves it");
-  check(fake.badFrames.length === 0 && fake.requests.some((r) => r.type === "list_sessions"), "every request is one v2 envelope a line, addressed to the daemon (the stand-in's other events are skipped)");
-  check(talk.getComments(board).threads[0].messages[0].delivery?.[AGENT].status === "delivered", "the comment says it was delivered");
+  check(threadOf(cid).messages[0].delivery?.[AGENT]?.status === "queued", "a comment to an agent that can't be woken waits for its next Glassine step (queued)");
 
   // The agent answers through the MCP.
   const mine = await call("board_comments", {});
-  const listed = mine.json?.[0]?.threads?.[0];
+  const listed = (Array.isArray(mine.json) ? mine.json : mine.json?.boards)?.[0]?.threads?.[0];
   check(listed?.comment === cid && listed.waitingOnYou === true && listed.anchor.layer === titleId && listed.messages[0].from === "user", "board_comments lists it for the agent, waiting on it");
+  check(mine.json?.delivered?.[0]?.prompt?.includes("Make the title bigger"), "and hands over what was waiting for it");
   await call("board_comment", { board, comment: cid, reply: "Done: 40px, weight 700.", resolve: true });
-  const t1 = talk.getComments(board).threads.find((t) => t.id === cid)!;
-  check(t1.messages[1]?.by === AGENT && t1.messages[1].name === "Design agent" && t1.messages[1].text === "Done: 40px, weight 700." && !t1.resolved, "board_comment replies in the thread; an agent can't resolve it");
+  const t1 = threadOf(cid);
+  check(t1.messages[1]?.by === AGENT && t1.messages[1].name === store.getBoard(board).agents?.[AGENT]?.name && t1.messages[1].text === "Done: 40px, weight 700." && !t1.resolved, "board_comment replies in the thread under the agent's name; an agent can't resolve it");
   await call("board_comment", { board, comment: cid }, true);
   talk.setResolved(board, cid, true, "person");
   check((await call("board_comments", {})).text.includes("No open comments"), "a resolved comment no longer waits on anyone");
@@ -1057,24 +1163,20 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   const own = await call("board_comment", { board, on: art, reply: "Should the list scroll under the header?" });
   check(Boolean(own.json?.comment) && talk.getComments(board).threads.some((t) => t.id === own.json.comment && t.anchor.layer === art && t.messages[0].by === AGENT), "an agent can start a thread on a layer");
 
-  // The person tags an agent that hasn't worked here, from Agentman's list: it joins the board.
+  // Only agents connected to Glassine right now can be tagged or brought in.
   const now0 = await talk.agentsNow(board);
-  check(now0.agentman && now0.states[AGENT] === "idle" && now0.others.some((o) => o.key === "claude:someone-else" && o.name === "Another agent" && o.folder === "elsewhere"), "the Studio sees what the board's agents are doing, and Agentman's other agents to tag");
-  await talk.bringIn(board, ["claude:someone-else", "claude:not-running"]);
-  const joined = store.getBoard(board).agents ?? {};
-  check(joined["claude:someone-else"]?.session === "claude:someone-else" && joined["claude:someone-else"].name === "Another agent" && !joined["claude:not-running"], "a tagged agent from Agentman joins the board (one Agentman doesn't run doesn't)");
-  check(!(await talk.agentsNow(board)).others.some((o) => o.key === "claude:someone-else"), "and is no longer listed as another agent");
+  await talk.bringIn(board, ["bridge:not-running"]);
+  check(now0.others.some((o) => o.key === AGENT) && !(store.getBoard(board).agents ?? {})["bridge:not-running"], "the connected agent can be tagged; one that isn't connected can't be brought in");
 
-  // The person replies; the agent is waiting on a question in Agentman, so it can't take it yet.
-  fake.sessions[0].question = { id: "q1" };
-  const second = talk.reply(board, cid, { text: "Bigger still", by: "person" });
-  check(!second.thread.resolved && second.message.to?.join() === AGENT, "a reply opens a resolved comment again and goes to who was in the thread");
+  // The person replies to the resolved comment.
+  const second = talk.reply(board, cid, { text: "Bigger still", by: "person", to: [AGENT] });
+  check(!second.thread.resolved && second.message.to?.join() === AGENT, "a reply opens a resolved comment again and goes to the agent the person picks");
 
   // Two agents tagged: one answering doesn't end the wait on the other.
-  const both = talk.startThread(board, { layer: titleId }, { text: "Both of you, look at this", by: "person", to: [AGENT, "claude:someone-else"] });
-  talk.reply(board, both.thread.id, { text: "Looked.", by: "claude:someone-else", name: "Another agent" });
-  const tb = talk.getComments(board).threads.find((t) => t.id === both.thread.id)!;
-  check(talk.threadForAgent(store.getBoard(board), tb, new Set([AGENT])).waitingOnYou === true && talk.threadForAgent(store.getBoard(board), tb, new Set(["claude:someone-else"])).waitingOnYou === false, "with two agents tagged, one answering doesn't end the wait on the other");
+  const both = talk.startThread(board, { layer: titleId }, { text: "Both of you, look at this", by: "person", to: [AGENT, "bridge:someone-else"] });
+  talk.reply(board, both.thread.id, { text: "Looked.", by: "bridge:someone-else", name: "Another agent" });
+  const tb = threadOf(both.thread.id);
+  check(talk.threadForAgent(store.getBoard(board), tb, new Set([AGENT])).waitingOnYou === true && talk.threadForAgent(store.getBoard(board), tb, new Set(["bridge:someone-else"])).waitingOnYou === false, "with two agents tagged, one answering doesn't end the wait on the other");
 
   // The Studio works out how a component change reaches its copies before it sends it; a copy an agent
   // placed meanwhile still gets the change, and copies keep their own.
@@ -1098,30 +1200,16 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
     check(now.nodes[late].style.background === "#ffd93d" && now.nodes[late].style.borderRadius === "999px" && saved.repaired === true && saved.stale, "a copy an agent placed while the Studio's change to its component was on its way still gets the change");
     check(now.nodes[firstCopy].style.background === "#000000" && now.nodes[firstCopy].style.borderRadius === "999px", "and a copy's own changes are kept");
   }
-  await talk.deliver(board, cid, second.message.id);
-  const refused = talk.getComments(board).threads.find((t) => t.id === cid)!.messages[2].delivery?.[AGENT];
-  check(refused?.status === "failed" && /question/.test(refused.error ?? ""), "when Agentman can't hand it over, the comment says why");
-  fake.sessions[0].question = undefined;
-  talk.markSending(board, cid, second.message.id, [AGENT]);
-  await talk.deliver(board, cid, second.message.id, [AGENT]);
-  check(talk.getComments(board).threads.find((t) => t.id === cid)!.messages[2].delivery?.[AGENT].status === "delivered" && fake.sent[fake.sent.length - 1].text.includes("The thread before this:\n- The user: Make the title bigger and bolder.\n- You: Done: 40px"), "trying again delivers it, with the thread so far");
+  // A reply carries the thread so far.
+  const sentAgain = talk.messageFor(store.getBoard(board), threadOf(cid), threadOf(cid).messages[2], AGENT);
+  check(sentAgain.includes(`replied on comment ${cid}`) && sentAgain.includes("The thread before this:\n- The user: Make the title bigger and bolder.\n- You: Done: 40px, weight 700.") && sentAgain.includes("> Bigger still"), "a reply comes with the thread before it");
 
-  // A region, and an agent Agentman doesn't know.
+  // A region, and an agent that isn't connected.
   const region = talk.startThread(board, { artboard: art, rect: { x: 10, y: 20, width: 300, height: 120 }, layers: [titleId, "not-a-layer"] }, { text: "Too much space here", by: "person", to: [] });
-  check(!region.message.to && region.thread.anchor.layers?.join() === titleId && talk.describeAnchor(store.getBoard(board), region.thread.anchor).includes("x 10, y 20, 300×120"), "a region keeps its rect in the artboard's terms and the layers inside it; with no one to tell, it's a note");
-  store.changeBoard(board, [{ op: "agent", agent: { key: "local:codex:/nowhere", kind: "codex", name: "Codex in nowhere", cwd: "/nowhere" }, artboards: [art], at: new Date().toISOString() }], "agent");
-  const lost = talk.reply(board, region.thread.id, { text: "Codex, take this one", by: "person", to: ["local:codex:/nowhere"] });
-  await talk.deliver(board, region.thread.id, lost.message.id);
-  const why = talk.getComments(board).threads.find((t) => t.id === region.thread.id)!.messages[1].delivery?.["local:codex:/nowhere"];
-  check(why?.status === "failed" && /doesn't list an agent in nowhere/.test(why.error ?? ""), "an agent with no session Agentman knows: the comment is kept and says so");
-
-  // Agentman isn't running.
-  process.env.SCREENSHOTTER_AGENTMAN_SOCKET = path.join(out, "no-agentman.sock");
-  const offline = talk.reply(board, cid, { text: "Hello?", by: "person" });
-  await talk.deliver(board, cid, offline.message.id);
-  const down = talk.getComments(board).threads.find((t) => t.id === cid)!.messages.find((m) => m.id === offline.message.id)!;
-  check(down.text === "Hello?" && down.delivery?.[AGENT].status === "failed" && down.delivery[AGENT].error === "Agentman isn't running", "with Agentman not running, the comment is still saved, and says so");
-  process.env.SCREENSHOTTER_AGENTMAN_SOCKET = socket;
+  check(!region.message.to && region.thread.anchor.layers?.join() === titleId && talk.describeAnchor(store.getBoard(board), region.thread.anchor).includes("x 10, y 20, 300×120"), "a region keeps its rect in the artboard's terms and the layers inside it; with no one tagged, it goes to no one");
+  store.changeBoard(board, [{ op: "agent", agent: { key: "bridge:gone", kind: "codex", name: "Codex in nowhere", cwd: "/nowhere" }, artboards: [art], at: new Date().toISOString() }], "agent");
+  const lost = talk.reply(board, region.thread.id, { text: "Codex, take this one", by: "person", to: ["bridge:gone"] });
+  check(!lost.message.to && !lost.message.delivery && threadOf(region.thread.id).messages[1].text === "Codex, take this one", "a comment for an agent that isn't connected is kept on the board, sent to no one");
 
   // Comments aren't the design: changing (and undoing) the board leaves them be.
   const before = talk.getComments(board).rev;
@@ -1131,47 +1219,40 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   check(talk.getComments(board).rev === before && talk.getComments(board).threads.length === threadCount, "changing and undoing the design leaves the comments as they were");
   talk.remove(board, region.thread.id);
   check(talk.getComments(board).threads.length === threadCount - 1, "deleting a comment deletes its thread");
-  check(fake.sent.every((s) => s.sessionId === AGENT), "nothing went to an agent no one named");
 
   // Sending several at once: comments wait on the board (pending) until the person sends them, then
   // each agent gets one message with all of its, not one per comment while it works on the last.
   {
     const msgOf = (id: string) => talk.getComments(board).threads.flatMap((t) => t.messages).find((m) => m.id === id)!;
-    const sentBefore = fake.sent.length;
     const p1 = talk.startThread(board, { layer: titleId }, { text: "Tighten the title", by: "person", to: [], pending: true });
     const p2 = talk.startThread(board, { artboard: art, rect: { x: 0, y: 0, width: 100, height: 50 } }, { text: "Less space up here", by: "person", pending: true });
     const p3 = talk.reply(board, cid, { text: "And make it navy", by: "person", pending: true });
-    check(p1.message.pending === true && !p1.message.delivery && !p2.message.to && p3.message.pending === true && fake.sent.length === sentBefore, "a pending comment is kept on the board and sent to no one yet");
+    check(p1.message.pending === true && !p1.message.delivery && !p2.message.to && p3.message.pending === true && !p3.message.delivery, "a pending comment is kept on the board and sent to no one yet");
     check(talk.pendingOf(talk.getComments(board)).map((x) => x.message.id).join() === [p1.message.id, p2.message.id, p3.message.id].join(), "the pending comments are listed in the order they were written");
     const seen = await call("board_comments", { all: true });
     check(!seen.text.includes("Tighten the title") && !seen.text.includes("And make it navy") && seen.text.includes("Make the title bigger"), "agents don't see what the person hasn't sent");
     // The agent answers the thread while the reply waits; the person changes a pending comment.
-    talk.reply(board, cid, { text: "Bolder now.", by: AGENT, name: "Design agent" });
+    talk.reply(board, cid, { text: "Bolder now.", by: AGENT, name: NAME });
     talk.editPending(board, p1.thread.id, p1.message.id, "Tighten the title's letter spacing");
-    let sentAlready = "";
-    try {
-      talk.editPending(board, cid, first.message.id, "Changed");
-    } catch (e) {
-      sentAlready = (e as Error).message;
-    }
-    check(msgOf(p1.message.id).text === "Tighten the title's letter spacing" && /has been sent/.test(sentAlready), "a pending comment can be changed; a sent one can't");
+    check(msgOf(p1.message.id).text === "Tighten the title's letter spacing" && msgOf(p1.message.id).pending === true, "a pending comment can be changed before it's sent");
     const r = talk.sendPending(board, [AGENT]);
-    await talk.deliverBatch(board, r.batch);
-    const out1 = fake.sent.slice(sentBefore);
-    check(r.count === 3 && out1.length === 1 && out1[0].sessionId === AGENT, "sending them is one message to the agent, with all three");
-    const said = out1[0]?.text ?? "";
+    const inBatch = talk.getComments(board).threads.flatMap((thread) => thread.messages.filter((m) => m.batch === r.batch).map((message) => ({ thread, message })));
+    const said = talk.batchMessageFor(store.getBoard(board), inBatch, AGENT);
+    check(r.count === 3 && inBatch.length === 3, "sending them puts all three in one send");
     check(
-      said.startsWith("(From Screenshotter)") && said.includes("sent you 3 comments at once") && said.includes(`\n1. Comment ${p1.thread.id}, on the text`) && said.includes(`\n3. A reply on comment ${cid}`) && said.includes("> Tighten the title's letter spacing") && said.includes("- You: Bolder now.") && said.includes("x 0, y 0, 100×50"),
-      "it's a numbered list: each comment with where it is, and a reply with the thread before it",
+      said.startsWith(`(From ${appName}) Comments sent to you on board "${b0.name}" (id ${board})`) && said.includes("3 threads to handle") && said.includes(`. Comment ${p1.thread.id}, on the text`) && said.includes(`. Comment ${p2.thread.id}, on a region`) && said.includes(`. Reply on comment ${cid}`) && said.includes("Tighten the title's letter spacing") && said.includes("The thread before it:\n   - The user: Make the title bigger") && said.includes("And make it navy"),
+      "it's one numbered list: each comment with where it is, and a reply with the thread before it",
     );
     check(/board_comment \{ board: "[a-z0-9]+", replies: \[\{ comment: "[a-z0-9]+", reply: "…" \}/.test(said), "and it says how to answer them all in one call");
-    const thread = talk.getComments(board).threads.find((t) => t.id === cid)!;
+    await talk.deliverBatch(board, r.batch);
+    const thread = threadOf(cid);
     const last = thread.messages[thread.messages.length - 1];
-    check(last.id === p3.message.id && !last.pending && last.batch === r.batch && last.to?.join() === AGENT && last.delivery?.[AGENT].status === "delivered", "a reply that waited goes out after what was said meanwhile, marked delivered");
-    check(talk.pendingOf(talk.getComments(board)).length === 0 && msgOf(p2.message.id).delivery?.[AGENT].status === "delivered", "nothing is left waiting, and each comment says it was delivered");
+    check(last.id === p3.message.id && !last.pending && last.batch === r.batch && last.to?.join() === AGENT && last.delivery?.[AGENT].status === "queued", "a reply that waited goes out after what was said meanwhile");
+    check(talk.pendingOf(talk.getComments(board)).length === 0 && msgOf(p2.message.id).delivery?.[AGENT].status === "queued", "nothing is left waiting on the board, and each comment says how its send went");
+    check(talk.markBatchSending(board, r.batch, [AGENT]).length === 0, "trying the send again doesn't send what already reached the agent");
     const answered = await call("board_comment", { board, replies: [{ comment: p1.thread.id, reply: "Tightened to -0.02em." }, { comment: p2.thread.id, reply: "Halved the padding." }, { comment: "nope", reply: "?" }] });
-    const t1 = talk.getComments(board).threads.find((t) => t.id === p1.thread.id)!;
-    check(answered.json?.answered?.length === 2 && answered.json.failed?.[0]?.comment === "nope" && t1.messages[1]?.by === AGENT && t1.messages[1].text === "Tightened to -0.02em.", "board_comment's replies answers several comments in one call, and says which it couldn't");
+    const tp1 = threadOf(p1.thread.id);
+    check(answered.json?.answered?.length === 2 && answered.json.failed?.[0]?.comment === "nope" && tp1.messages[1]?.by === AGENT && tp1.messages[1].text === "Tightened to -0.02em.", "board_comment's replies answers several comments in one call");
 
     // A comment that tags an agent goes to it; the rest go to who the person picked.
     let nothing = "";
@@ -1187,28 +1268,12 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
     } catch (e) {
       noOne = (e as Error).message;
     }
-    check(/nothing waiting/.test(nothing) && /Pick the agents/.test(noOne) && msgOf(lonely.message.id).pending === true, "with nothing waiting, or no one to send to, nothing is sent and the comments stay");
+    check(/nothing waiting/.test(nothing) && /Pick/.test(noOne) && msgOf(lonely.message.id).pending === true, "with nothing waiting, or no one to send to, nothing is sent and the comments stay");
     talk.remove(board, lonely.thread.id);
-
-    // Agentman isn't running: the whole send says so, and trying again sends it as one message.
-    process.env.SCREENSHOTTER_AGENTMAN_SOCKET = path.join(out, "no-agentman.sock");
-    const q1 = talk.reply(board, p1.thread.id, { text: "Also lighter", by: "person", pending: true });
-    const q2 = talk.reply(board, p2.thread.id, { text: "Even less", by: "person", pending: true });
-    const r2 = talk.sendPending(board, [AGENT]);
-    await talk.deliverBatch(board, r2.batch);
-    const bothFailed = [q1, q2].every((q) => msgOf(q.message.id).delivery?.[AGENT].status === "failed");
-    process.env.SCREENSHOTTER_AGENTMAN_SOCKET = socket;
-    const n0 = fake.sent.length;
-    const again = talk.markBatchSending(board, r2.batch, [AGENT]);
-    await talk.deliverBatch(board, r2.batch, { agents: [AGENT], messages: again });
-    const retried = fake.sent.slice(n0);
-    check(
-      bothFailed && again.length === 2 && retried.length === 1 && retried[0].text.includes("> Also lighter") && retried[0].text.includes("> Even less") && [q1, q2].every((q) => msgOf(q.message.id).delivery?.[AGENT].status === "delivered"),
-      "a send that didn't reach the agent goes again as one message, and both comments say delivered",
-    );
   }
+  closeAgentBridge();
+  studio.close();
 }
-await fake.close();
 
 // ---------------------------------------------------------------------------------------------
 // Fixes from the 0.14 review: copies of components in the wrong place, components that go with
@@ -1324,9 +1389,13 @@ await fake.close();
   const rgba = Buffer.alloc(64 * 64 * 4);
   for (let i = 0; i < rgba.length; i += 4) rgba.set([42, 157, 143, 255], i);
   const png = encodePng({ width: 64, height: 64, rgba });
-  // Somewhere else on this Mac that the page asks for: it must never be reached.
-  let elsewhere = 0;
-  const other = http.createServer((_q, r) => (elsewhere++, r.end("no")));
+  // Another port on this Mac, as a site in development has (a storage stand-in): a signed link to an
+  // upload with no extension, sent as octet-stream.
+  const other = http.createServer((q, r) => {
+    if (!/^\/bucket\/upload-7f3a\?X-Amz-Algorithm=AWS4-HMAC-SHA256&.*X-Amz-Signature=/.test(q.url ?? "") || q.headers.origin) return r.writeHead(403), r.end("signature");
+    r.writeHead(200, { "Content-Type": "application/octet-stream" });
+    r.end(png);
+  });
   await new Promise<void>((done) => other.listen(0, "127.0.0.1", done));
   const otherPort = (other.address() as import("node:net").AddressInfo).port;
   const page = `<!doctype html><html><head><title>Fixture shop</title><meta name="viewport" content="width=device-width, initial-scale=1"><style>
@@ -1354,10 +1423,71 @@ await fake.close();
       <div class="card"><h3>Three</h3><canvas width="60" height="30"></canvas></div>
     </div>
     <p class="hidden">Never shown</p><span class="sr">Screen reader only</span><p class="reveal">Revealed later</p>
-    <img src="http://127.0.0.1:${otherPort}/x.png" alt="Elsewhere" width="10" height="10">
+    <img src="http://127.0.0.1:${otherPort}/bucket/upload-7f3a?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=K%2F20261128%2Fauto%2Fs3%2Faws4_request&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=0f1e2d" alt="Stored upload" width="10" height="10">
     <script>const c = document.querySelector("canvas").getContext("2d"); c.fillStyle = "#e63946"; c.fillRect(0, 0, 60, 30);</script>
   </body></html>`;
+  // A page that tells a story as it's scrolled: a pinned section with a tall runway, words that fade
+  // in when scrolled to and out again when scrolled back, a cookie banner, line breaks.
+  const story = `<!doctype html><html><head><title>Story</title><style>
+    body { margin: 0; font-family: sans-serif; }
+    .intro { height: 1000px; background: #eee; }
+    .runway { height: 2700px; }
+    .stick { position: sticky; top: 0; height: 600px; background: #264653; color: #fff; }
+    .after { height: 400px; background: #e9c46a; padding-top: 100px; }
+    .fade { opacity: 0; transition: opacity .3s; font-size: 30px; }
+    .fade.on { opacity: 1; }
+    .cookie { position: fixed; bottom: 0; left: 0; right: 0; background: #fff; padding: 16px; }
+    .reveal::after { content: ""; display: block; height: 100vh; }
+  </style></head><body>
+    <div class="intro"><h1>Story<br>time</h1><div style="display:contents"><div style="display:contents"><span>Deep contents</span></div></div></div>
+    <section class="runway"><div class="stick"><p class="fade">Shown in the pinned part</p></div></section>
+    <div class="after"><p class="fade">Shown when scrolled to</p></div>
+    <div style="padding: 20px 40px 60px"><a href="#" style="display:inline-flex;padding:20px;background:#0a0e27;color:#fff">Create a free account</a></div>
+    <div style="margin-top:-150px;padding-top:160px;background:#fff">The next section, pulled up over the button</div>
+    <section style="height:1400px"><div style="position:sticky;top:0;height:300px;background:#0a0a1f"><div style="width:min(600px, calc(100% - 100px));margin-inline:auto;position:relative;height:100%"><h2 style="position:absolute;left:0;top:20px;margin:0;color:#fff">Send your way</h2></div></div></section>
+    <div class="reveal" style="position:relative;display:flow-root"><div style="position:relative;z-index:2;height:200px;background:#fff">The last section</div><footer style="position:sticky;top:0;margin-top:-900px;height:300px;background:#00000f;color:#fff">Footer links</footer></div>
+    <div class="cookie">We use cookies to improve your experience. <button>Accept</button> <button>Reject</button></div>
+    <script>
+      const io = new IntersectionObserver((es) => es.forEach((e) => e.target.classList.toggle("on", e.isIntersecting)));
+      document.querySelectorAll(".fade").forEach((f) => io.observe(f));
+    </script>
+  </body></html>`;
+  // A dashboard in a dark theme: boxes with heights of their own (a tab bar whose tabs stretch to
+  // fill it, 32px buttons round one line of words, a segmented control), and empty fields showing
+  // placeholders in their own colour, type and opacity.
+  const dash = `<!doctype html><html><head><title>Dash</title><style>
+    *{box-sizing:border-box} body{margin:0;background:#0b0d10;color:#e6e8eb;font:14px/20px Helvetica, Arial, sans-serif}
+    .header{display:flex;align-items:center;justify-content:space-between;height:56px;padding:0 20px;border-bottom:1px solid #1f2328}
+    .hbtn{height:32px;padding:0 12px;border:1px solid #2a2f36;border-radius:8px;background:#15181c;color:#e6e8eb;font:inherit;transition:all .3s}
+    .tabs{display:flex;height:40px;border-bottom:1px solid #1f2328;padding:0 20px;gap:4px}
+    .tab{display:flex;align-items:center;padding:0 12px;color:#8b949e} .tab.active{color:#fff;box-shadow:inset 0 -2px 0 #fff}
+    .row{display:flex;gap:12px;align-items:center;padding:16px 20px}
+    .btn{height:32px;padding:0 14px;border-radius:6px;border:0;background:#2f81f7;color:#fff;font:500 13px Helvetica, Arial, sans-serif;transition:all .2s}
+    .seg{display:inline-flex;border:1px solid #2a2f36;border-radius:8px;padding:2px;height:32px}
+    .seg button{border:0;background:transparent;color:#8b949e;padding:0 10px;border-radius:6px;font:inherit} .seg button.on{background:#2a2f36;color:#fff}
+    input{height:36px;width:220px;padding:0 12px;border-radius:8px;border:1px solid #2a2f36;background:#0f1216;color:#fff;font:14px Helvetica, Arial, sans-serif}
+    .search::placeholder{color:#6e7681;font-style:italic} .faded::placeholder{color:currentColor;opacity:.4}
+    .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:0 20px} .card{height:120px;border:1px solid #1f2328;border-radius:10px;padding:16px;background:#111418}
+  </style></head><body>
+    <div class="header"><div>Pier</div><button class="hbtn">Deploy</button></div>
+    <div class="tabs"><div class="tab active">Overview</div><div class="tab">Deployments</div><div class="tab">Logs</div></div>
+    <div class="row"><button class="btn">New project</button><div class="seg"><button class="on">Day</button><button>Week</button></div><input class="search" placeholder="Files starting with…"><input class="faded" placeholder="Faded hint"></div>
+    <div class="grid"><div class="card">Card one</div><div class="card">Card two</div><div class="card">Card three</div></div>
+  </body></html>`;
+  // Behind a sign-in (a session cookie, or a token header), and a dialog a script opens late.
+  const signedIn = (q: import("node:http").IncomingMessage) => /(^|;\s*)session=s3cret(;|$)/.test(q.headers.cookie ?? "") || q.headers["x-token"] === "t0ken";
+  const inside = `<!doctype html><html><head><title>Inside</title></head><body style="margin:0;font:16px sans-serif"><h1>Your projects</h1><img src="/private/pic.png" alt="Private picture" width="20" height="20"></body></html>`;
+  const late = `<!doctype html><html><head><title>Late</title><style>.dialog{position:fixed;inset:100px;background:#fff;box-shadow:0 10px 40px #0004;padding:24px;transition:opacity .4s;opacity:0}.dialog.in{opacity:1}</style></head><body style="margin:0;background:#ddd;font:16px sans-serif"><p>Page</p>
+    <script>setTimeout(() => { const d = document.createElement("div"); d.className = "dialog"; d.textContent = "Rename the project"; document.body.appendChild(d); requestAnimationFrame(() => requestAnimationFrame(() => d.classList.add("in"))); }, 2500);</script></body></html>`;
   const site = http.createServer((q, r) => {
+    if (q.url === "/dash") return r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }), r.end(dash);
+    if (q.url === "/late") return r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }), r.end(late);
+    if (q.url?.startsWith("/private")) {
+      if (!signedIn(q)) return r.writeHead(401, { "Content-Type": "text/plain" }), r.end("sign in");
+      if (q.url === "/private/pic.png") return r.writeHead(200, { "Content-Type": "image/png" }), r.end(png);
+      return r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }), r.end(inside);
+    }
+    if (q.url === "/story") return r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }), r.end(story);
     if (q.url === "/pic.png") return r.writeHead(200, { "Content-Type": "image/png" }), r.end(png);
     if (q.url === "/font.ttf") return r.writeHead(200, { "Content-Type": "font/ttf" }), r.end(readFileSync(fontFile));
     r.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -1374,6 +1504,12 @@ await fake.close();
     refused = (e as Error).message;
   }
   check(/Only web pages/.test(refused), "only web pages can be brought in, never files");
+  {
+    const { mayReach } = await import("../src/board/web-import.js");
+    const reach = (page: string, u: string) => mayReach(new URL(page), new URL(u));
+    check(!reach("https://example.com/", "http://127.0.0.1:5432/") && !reach("https://example.com/", "http://localhost:3000/x.png") && !reach("https://example.com/", "http://192.168.1.4/") && reach("https://example.com/", "https://cdn.example.net/a.png"), "a site on the web never reaches this Mac or its network");
+    check(reach("http://127.0.0.1:27900/", "http://127.0.0.1:27802/b/k?X-Amz-Signature=1") && reach("http://localhost:3000/", "http://127.0.0.1:9000/") && reach("http://192.168.1.4:3000/", "http://192.168.1.4:9000/") && !reach("http://192.168.1.4:3000/", "http://127.0.0.1:9000/") && !reach("http://192.168.1.4:3000/", "http://192.168.1.5/"), "a site on this Mac reaches this Mac's other ports; one on the network reaches only its own host");
+  }
 
   const shop = store.createBoard("Shop", "studio");
   const steps: number[] = [];
@@ -1404,7 +1540,8 @@ await fake.close();
   check(Boolean(vec) && /42, 157, 143|2a9d8f/i.test(JSON.stringify(vec)), "an SVG keeps the colours its stylesheet gave it");
   check(pics.some((n) => n.src?.startsWith(lib) && n.style.width === "60px" && n.style.height === "30px"), "a <canvas> comes in as a picture of itself");
   check((b.fonts ?? []).some((f) => f.family === "Fixture Sans" && existsSync(f.src) && f.src.startsWith(lib)), "the page's own font is copied and carried by the board");
-  check(elsewhere === 0, "the page couldn't reach anything else on this Mac");
+  const upload = pics.find((n) => n.name?.includes("Stored upload"));
+  check(Boolean(upload?.src?.startsWith(lib)) && upload!.src!.endsWith(".png") && existsSync(upload!.src!) && !r.warnings.some((w) => /couldn't be copied/.test(w)), `a signed link to an upload on another port of this Mac (no extension, octet-stream) is copied, and known for a PNG (${upload?.src})`);
   // Drawn back out, it looks like the page.
   const drawn = await drawLayers(b, [r.artboard], { scale: 1 });
   const p = await newPage();
@@ -1423,6 +1560,97 @@ await fake.close();
   }, `data:image/png;base64,${real.toString("base64")}`, `data:image/png;base64,${drawn.images[r.artboard].toString("base64")}`);
   await p.close();
   check(diff.mean < 6 && Math.abs(diff.sizes[1] - diff.sizes[3]) <= 2, `drawn back out, it matches the page (mean difference ${diff.mean.toFixed(2)} of 255, heights ${diff.sizes[1]} and ${diff.sizes[3]})`);
+  // Scroll animations: seen as a visitor sees them when scrolled to, without the room they scroll through.
+  {
+    const sr = await importWebsite(null, { url: `${siteUrl}story`, width: 1200 }, "studio");
+    const sb = store.getBoard(sr.board);
+    const sn = Object.values(sb.nodes);
+    const words = (t: string) => sn.find((n) => n.type === "text" && plainOf(n.text).includes(t));
+    const sroot = sb.nodes[sr.artboard];
+    check(/Story<br>time/.test(words("Story")?.text ?? ""), `a line break in a heading stays a line break (${words("Story")?.text})`);
+    check(Boolean(words("Deep contents")) && !sn.some((n) => /#contents/.test(n.text ?? "")), "an element inside nested display:contents boxes comes in, and nothing of the boxes themselves");
+    check(Boolean(words("Shown in the pinned part")) && Number(words("Shown in the pinned part")!.style.opacity ?? 1) > 0.9, "words that fade in inside a pinned section come in shown");
+    check(Boolean(words("Shown when scrolled to")) && Number(words("Shown when scrolled to")!.style.opacity ?? 1) > 0.9, "words that fade in when scrolled to, and out when scrolled back, come in shown");
+    const tall = parseFloat(sroot.style.minHeight ?? sroot.style.height ?? "0");
+    check(tall > 2700 && tall < 3400, `pinned sections keep their own height, not the room they scroll through (${tall}px; the page is 6400)`);
+    check(!words("We use cookies") && sr.warnings.some((w) => /cookie/.test(w)), "a cookie banner is left out, and that's said");
+    const cta = words("Create a free account");
+    // Lifted: the layer itself, its frame, or the button inside its words (a link kept as styled text).
+    const lifted = (n?: { style: Record<string, string>; parent?: string | null; text?: string }) => n?.style.position === "relative" || /position:\s*relative/.test(n?.text ?? "") || (n?.parent ? sb.nodes[n.parent]?.style.position === "relative" : false);
+    check(lifted(cta), "a button a later section is pulled up over (negative margin, white background) stays on top, as in the page");
+    const send = words("Send your way");
+    const holder = send?.parent ? sb.nodes[send.parent] : undefined;
+    const even = holder && ((holder.style.marginLeft === "auto" && holder.style.marginRight === "auto") || (parseFloat(holder.style.marginLeft ?? "0") > 0 && holder.style.marginLeft === holder.style.marginRight));
+    check(even, `a centred box in a pinned section stays centred (margins ${holder?.style.marginLeft} ${holder?.style.marginRight})`);
+    check(Boolean(words("Footer links")) && Boolean(words("The last section")), "a footer revealed from under the last section comes in whole, after it (and its scroll room doesn't)");
+  }
+  // Heights of their own and placeholders, as the page draws them; a sign-in; a dialog opened late.
+  {
+    const dr = await importWebsite(null, { url: `${siteUrl}dash`, width: 1200, fullPage: false }, "studio");
+    const db = store.getBoard(dr.board);
+    const dn = Object.values(db.nodes);
+    const layer = (t: string) => dn.find((n) => n.type === "text" && plainOf(n.text) === t);
+    const holder = (t: string) => db.nodes[layer(t)?.parent ?? ""];
+    const tab = holder("Overview");
+    check(tab?.style.minHeight === "39px" && /inset/.test(tab.style.boxShadow ?? ""), `a tab stretched to fill its 40px bar keeps its height, so its underline sits at the bar's foot (${tab?.style.minHeight})`);
+    const btn = layer("New project");
+    check(btn?.style.paddingTop === "8.5px" && btn.style.paddingBottom === "8.5px" && !btn.style.minHeight, `a 32px button round one line of words keeps its height as padding, its words centred (${btn?.style.paddingTop} ${btn?.style.paddingBottom})`);
+    check(Boolean(layer("Day")?.style.paddingTop) && layer("Day")!.style.paddingTop === layer("Week")!.style.paddingTop, `a segmented control's buttons keep their height (${layer("Day")?.style.paddingTop})`);
+    const search = holder("Files starting with…"), faded = holder("Faded hint");
+    check(search?.style.color === "#6e7681" && search.style.fontStyle === "italic" && !search.style.webkitTextFillColor, `a placeholder comes in in its own colour and type, not the field's (${search?.style.color} ${search?.style.fontStyle} ${search?.style.webkitTextFillColor})`);
+    check(faded?.style.color === "rgba(255, 255, 255, 0.4)", `a placeholder's opacity comes in with its colour (${faded?.style.color})`);
+    const drawn2 = await drawLayers(db, [dr.artboard], { scale: 1 });
+    const p2 = await newPage();
+    await p2.setViewport({ width: 1200, height: 900 });
+    await p2.goto(`${siteUrl}dash`, { waitUntil: "networkidle0" });
+    const real2 = Buffer.from(await p2.screenshot({ type: "png" }));
+    const diff2 = await p2.evaluate(async (a: string, c: string) => {
+      const load = (src: string) => new Promise<HTMLImageElement>((ok) => { const i = new Image(); i.onload = () => ok(i); i.src = src; });
+      const [x, y] = await Promise.all([load(a), load(c)]);
+      const w = Math.min(x.width, y.width), h = Math.min(x.height, y.height);
+      const px = (img: HTMLImageElement) => { const cv = document.createElement("canvas"); cv.width = w; cv.height = h; const g = cv.getContext("2d")!; g.drawImage(img, 0, 0); return g.getImageData(0, 0, w, h).data; };
+      const pa = px(x), pb = px(y);
+      let sum = 0;
+      for (let i = 0; i < pa.length; i += 4) sum += (Math.abs(pa[i] - pb[i]) + Math.abs(pa[i + 1] - pb[i + 1]) + Math.abs(pa[i + 2] - pb[i + 2])) / 3;
+      return sum / (w * h);
+    }, `data:image/png;base64,${real2.toString("base64")}`, `data:image/png;base64,${drawn2.images[dr.artboard].toString("base64")}`);
+    await p2.close();
+    check(diff2 < 1.5, `drawn back out, the dashboard matches the page (mean difference ${diff2.toFixed(2)} of 255)`);
+
+    let shut = "";
+    try {
+      await importWebsite(null, { url: `${siteUrl}private` }, "studio");
+    } catch (e) {
+      shut = (e as Error).message;
+    }
+    check(/401/.test(shut) && /sign-in/.test(shut), `a page behind a sign-in says so (${shut})`);
+    const ir = await importWebsite(null, { url: `${siteUrl}private`, cookies: "session=s3cret; theme=dark", fullPage: false }, "studio");
+    const ib = store.getBoard(ir.board);
+    const ipic = Object.values(ib.nodes).find((n) => n.type === "image");
+    check(Object.values(ib.nodes).some((n) => plainOf(n.text) === "Your projects") && Boolean(ipic?.src?.startsWith(lib)), "with its session cookie it comes in, its pictures copied with the cookie too");
+    check(!JSON.stringify(ib).includes("s3cret"), "the cookie isn't kept on the board");
+    const hr = await importWebsite(null, { url: `${siteUrl}private`, headers: { "X-Token": "t0ken" }, fullPage: false }, "studio");
+    check(Object.values(store.getBoard(hr.board).nodes).some((n) => plainOf(n.text) === "Your projects"), "or with a header for its own origin");
+
+    const lr = await importWebsite(null, { url: `${siteUrl}late`, waitFor: ".dialog.in", fullPage: false }, "studio");
+    const dialog = Object.values(store.getBoard(lr.board).nodes).find((n) => plainOf(n.text) === "Rename the project");
+    check(Boolean(dialog) && Number((dialog!.parent ? store.getBoard(lr.board).nodes[dialog!.parent].style.opacity : undefined) ?? dialog!.style.opacity ?? 1) > 0.95, "waitFor reads a dialog a script opens late, once it's shown and finished fading in");
+    const boards = store.listBoards().length;
+    let never = "";
+    try {
+      await importWebsite(null, { url: `${siteUrl}late`, waitFor: "#never-there" }, "studio");
+    } catch (e) {
+      never = (e as Error).message;
+    }
+    check(/never showed/.test(never) && store.listBoards().length === boards, `waiting for something that never shows brings nothing in, and says so (${never})`);
+    let garbled = "";
+    try {
+      await importWebsite(null, { url: `${siteUrl}late`, waitFor: "div[[" }, "studio");
+    } catch (e) {
+      garbled = (e as Error).message;
+    }
+    check(/isn't a CSS selector/.test(garbled), `a waitFor that isn't a selector says so (${garbled.slice(0, 80)})`);
+  }
   // Agents bring sites in too, onto a new board named after it.
   const viaAgent = await call("board_import_website", { url: siteUrl, width: 390, fullPage: false });
   const made = viaAgent.json && store.getBoard(viaAgent.json.board);
@@ -1469,7 +1697,88 @@ await fake.close();
   check(del.json.results[0].layersKeepItsCode?.includes(r.shader) && still[0] > 240 && still[1] < 80, "a board's preset removed, the layers using it keep its code and draw the same");
   const refused = await call("board_edit", { board: sb, changes: [{ do: "shader", preset: "lava-lamp" }] }, true);
   check(/There's no shader preset "lava-lamp"\. Built in: mesh-gradient/.test(refused.text), "an unknown preset is refused, with the ones there are");
+
+  // A frame there given a shader fill: drawn behind what it holds, and taken away again.
+  const card = (await call("board_write_html", { board: sb, html: `<div data-name="Card" style="width:200px;height:120px;padding:20px;background:#000"><div data-name="Chip" style="width:40px;height:40px;background:#00ff00"></div><p data-name="Words" style="margin:0;color:#fff">Over the shader</p></div>` })).json.created[0].id;
+  const given = await call("board_edit", { board: sb, changes: [{ do: "shader", id: card, code: "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }" }] });
+  const cardShot = decodePng((await call("board_screenshot", { board: sb, nodes: [card] })).images[0]);
+  const behind = pixelAt(cardShot, 150, 100);
+  const chip = pixelAt(cardShot, 40, 40);
+  check(given.json.results[0].shader === card && behind[0] > 240 && behind[1] < 40 && chip[1] > 240 && chip[0] < 40, `board_edit gives a frame a shader fill, drawn behind its layers (shader ${behind.slice(0, 3)}, layer over it ${chip.slice(0, 3)})`);
+  const cardTree = await call("board_read", { board: sb, node: card });
+  check(/frame "Card"[^\n]*shader of its own code/.test(cardTree.text) && /"Chip"/.test(cardTree.text), "board_read says the frame has a shader, and still holds its layers");
+  const gone = await call("board_edit", { board: sb, changes: [{ do: "shader", id: card, remove: true }] });
+  const shot2 = decodePng((await call("board_screenshot", { board: sb, nodes: [card] })).images[0]);
+  check(gone.json.results[0].removedShader === card && pixelAt(shot2, 150, 100)[0] < 20, "remove takes the shader away, the frame's own fill shows again");
+  const cardHtml = (await call("board_read", { board: sb, node: card, what: "html" })).text;
+  const wordsId = /data-id="([^"]+)" data-name="Words"/.exec(cardHtml)?.[1] ?? `none in ${cardHtml.slice(0, 200)}`;
+  const notFrame = await call("board_edit", { board: sb, changes: [{ do: "shader", id: wordsId, preset: "aurora" }] }, true);
+  check(/Only frames take a shader fill/.test(notFrame.text) || /Only frames take a shader fill/.test(JSON.stringify(notFrame.json ?? {})), `a shader on something that isn't a frame is refused (${notFrame.text.slice(0, 120)})`);
+
+  // Optical & layer effects (Liquid Glass, Pattern refraction, Warp, Bloom, etc.): HTML round-trip,
+  // undo/redo, board_edit, board_read catalog, and headless Chrome rendering.
+  const fxBoard = (await call("board_create", { name: "Effects tools" })).json.id;
+  const fxArt = (
+    await call("board_write_html", {
+      board: fxBoard,
+      html: `<div data-name="Glass Stage" style="width:400px;height:300px;position:relative;background:linear-gradient(90deg,#1d4ed8 50%,#ec4899 50%)">
+        <div data-name="Lens" data-glass='{"refraction":95,"depth":80,"dispersion":75,"frost":0,"lightAngle":-60,"lightIntensity":85}' style="position:absolute;left:100px;top:50px;width:200px;height:200px;border-radius:100px;background:rgba(255,255,255,0.16);overflow:hidden"></div>
+      </div>`,
+    })
+  ).json.created[0].id;
+  const fxHtml = (await call("board_read", { board: fxBoard, node: fxArt, what: "html" })).text;
+  check(/data-effects=/.test(fxHtml) && /refraction/.test(fxHtml), "board_read html preserves effects on frames");
+  const fxTree = (await call("board_read", { board: fxBoard, node: fxArt })).text;
+  check(/glass/.test(fxTree), "board_read tree mentions optical effects on the layer");
+  const lensId = /data-id="([^"]+)" data-name="Lens"/.exec(fxHtml)?.[1] ?? "";
+  const fxUpdated = await call("board_edit", {
+    board: fxBoard,
+    changes: [{ do: "effects", id: lensId, effects: [{ type: "glass", refraction: 80, dispersion: 50, frost: 8 }, { type: "bloom", intensity: 70, radius: 14 }] }],
+  });
+  check(fxUpdated.json.results?.[0]?.count === 2 && fxUpdated.json.results?.[0]?.types?.join(",") === "glass,bloom", `board_edit sets optical & layer effects (${JSON.stringify(fxUpdated.json.results?.[0])})`);
+  check(/- glass \[behind/.test(listed.text) && /- pattern-refraction \[behind/.test(listed.text), "board_read shaders also lists the 16 optical & layer effects");
+  const fxShot = await call("board_screenshot", { board: fxBoard, nodes: [fxArt] });
+  const fxPng = decodePng(fxShot.images[0]);
+  const fxPx = pixelAt(fxPng, 200, 150);
+  check(fxPng.width === 400 && fxPng.height === 300 && fxPx[3] === 255, `board_screenshot renders a Liquid Glass frame cleanly (${fxPng.width}x${fxPng.height}, center ${fxPx.slice(0, 3)})`);
+  const fxRemoved = await call("board_edit", { board: fxBoard, changes: [{ do: "effects", id: lensId, remove: true }] });
+  check(fxRemoved.json.results?.[0]?.removedEffects === lensId, "board_edit removes effects cleanly");
 }
+
+// The design guide: the skills come with the app, the library they cite from Glassine's server.
+{
+  const index = await call("board_design_guide", {});
+  check(/- website-design: /.test(index.text) && /- designer: /.test(index.text) && /- product-illustration: /.test(index.text) && /"air\/frames\/0020\.jpg"/.test(index.text), "board_design_guide with no path lists the three skills and how to reach the library");
+  const skill = await call("board_design_guide", { path: "website-design" });
+  check(/^---\nname: website-design/.test(skill.text) && !/AskUserQuestion|Agentman|Desktop\/skills/.test(skill.text), "a skill reads by its name, Glassine's edition (no questions for the person, nothing of this Mac's own setup)");
+  const colour = await call("board_design_guide", { path: "references/colour.md" });
+  const old = await call("board_design_guide", { path: "~/Desktop/skills/designer/references/tells.md" });
+  check(/^# /m.test(colour.text) && /colour|color/i.test(colour.text.slice(0, 400)) && /tells|generated/i.test(old.text.slice(0, 600)), "a reference reads by the link a skill gives it, or by the path of the person's own skills folder");
+  const folder = await call("board_design_guide", { path: "designer/references/styles" });
+  check(/designer\/references\/styles\/glass\.md/.test(folder.text), "a folder of the guide lists its files");
+  const long = await call("board_design_guide", { path: "product-illustration/references/motion.md" });
+  const second = await call("board_design_guide", { path: "product-illustration/references/motion.md", part: 2 });
+  check(/^\(product-illustration\/references\/motion\.md: part 1 of \d+\. Read on with board_design_guide \{ path: "product-illustration\/references\/motion\.md", part: 2 \}\.\)/.test(long.text) && /part 2 of/.test(second.text) && long.text.length <= 61_000, "a long reference comes in parts of about 15,000 tokens");
+  const frame = await call("board_design_guide", { path: "air/frames/0020.jpg", maxEdge: 300 });
+  const { imageSize } = await import("../src/util/image.js");
+  writeFileSync(path.join(out, "design-seen.jpg"), frame.images[0] ?? Buffer.alloc(0));
+  const seen = frame.images[0] ? await imageSize(path.join(out, "design-seen.jpg")) : null;
+  check(seen?.width === 300 && Math.abs(seen.height - 187.5) <= 1 && designHits.includes("library/styles/sites/air/frames/0020.jpg") && /design-cache/.test(frame.text), `a frame of a site's scroll is fetched from Glassine's server and shown as small as asked (${seen?.width}×${seen?.height})`);
+  const hits = designHits.length;
+  await call("board_design_guide", { path: "air/frames/0020.jpg" });
+  check(designHits.length === hits, "the second time, it comes from this computer");
+  const screen2x = await call("board_design_guide", { path: "stripe-com s03" });
+  const sheet = await call("board_design_guide", { path: "air" });
+  const study = await call("board_design_guide", { path: "stripe-com/illustrations.md" });
+  check(
+    screen2x.images.length === 1 && designHits.includes("library/mockups/sites/stripe-com/screens/s03.jpg") && sheet.images.length === 1 && designHits.includes("library/styles/sites/air/frames-sheet.jpg") && /The study of Stripe's illustrations/.test(study.text),
+    "a 2x screen by its citation (stripe-com s03), a site's frames by its name, and a page's study, looked for among the style sites and then the illustration pages",
+  );
+  const nothing = await call("board_design_guide", { path: "nowhere/frames/0001.jpg" }, true);
+  const climb = await call("board_design_guide", { path: "designer/../../../etc/passwd" }, true);
+  check(/has nothing at "nowhere\/frames\/0001\.jpg"/.test(nothing.text) && /isn't a path in the design guide/.test(climb.text), "what the library hasn't got says so, and nothing outside the guide can be read");
+}
+designServer.close();
 
 console.log(`\nFiles in ${out}`);
 

@@ -1,18 +1,22 @@
 /**
- * Comments on a board: threads pinned to a layer, or to a region of an artboard, between the person
- * and the agents that worked on it. They live beside the board (comments/<id>.json), not in it, so
- * undoing the design never touches them, and they're written under their own lock, as the board is.
+ * Human-first comments on a board: threads pinned to a layer or a region of an artboard.
  *
- * What the person writes waits on the board (pending) until they send it, with everything else
- * they wrote, as one list: each agent gets one message through Agentman with every comment for it
- * (it lands in the agent's own chat, so its answer shows in Agentman too), not one message per
- * comment while it's busy with the last. Agents answer with board_comment, which adds to the
- * thread here, and the Studio picks it up as it does an agent's change to the design.
+ * Synced boards mirror comments from Postgres + /live WebSockets into the hidden local cache
+ * (comments/<id>.json) so MCP tools (`board_comments`) always see the latest human & agent
+ * conversation instantly.
+ *
+ * Sending comments to an agent is strictly local to THIS user's own agents:
+ *   1. Live external agent processes connected over Glassine's singleton WS bridge: woken by
+ *      `board_wait_comments`, Claude Code's background `board_listen` task, a Claude Code channel
+ *      (only when the session was started with one), or Codex's and opencode's own commands; else
+ *      queued until the agent's next Glassine tool call (bridge-client.ts).
+ *   2. Locally installed coding CLIs (Claude Code, Codex, Antigravity, opencode) dispatched
+ *      directly via Glassine's built-in runner (`src/agent/chat.ts`).
  */
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { listSessions, liveSessions, sendToAgent, sessionInFolder, type AgentmanSession } from "./agentman.js";
-import { defaultRecipients, newId, pageOf, plainText, rootOf, round, subtree, type Board, type BoardAgent } from "./core.js";
+import { connectedBridgeAgents, dispatchToBridgeAgent, getBridgeAgent, kindDisplayLabel } from "../agent/bridge.js";
+import { newId, pageOf, plainText, rootOf, round, subtree, type Board, type BoardAgent } from "./core.js";
 import { changeBoard, commentsFile, getBoard, validBoardId, withFileLock } from "./store.js";
 
 export interface CommentAnchor {
@@ -34,37 +38,51 @@ export type DeliveryStatus = "sending" | "delivered" | "queued" | "failed";
 
 export interface Delivery {
   status: DeliveryStatus;
+  via?: "channel" | "wait" | "task" | "codex" | "opencode" | "queue" | "cli";
   error?: string;
   at: string;
-  /** The Agentman session it went to. */
+  /** The local bridge connectionId or chat threadId it went to. */
   session?: string;
-  /** The session was the only agent in the agent's folder: probably right, not certain. */
-  guess?: boolean;
+  chatThread?: string;
 }
 
 export interface CommentMessage {
   id: string;
-  /** "person", or the key of the agent (on the board) that wrote it. */
+  /** "person", a userId, or an agent's key. */
   by: string;
-  /** The agent's name as it wrote. */
+  authorKind?: "user" | "agent";
+  authorUserId?: string | null;
+  authorName?: string;
+  authorEmail?: string | null;
+  authorImage?: string | null;
+  agentKey?: string | null;
+  agentKind?: string | null;
+  /** Human user IDs @mentioned in this message. */
+  mentions?: string[];
+  /** Legacy agent display name. */
   name?: string;
   text: string;
   createdAt: string;
-  /** The agents told about it, by key (while it's pending: the ones it tags, if any). */
+  updatedAt?: string | null;
+  /** Local agents this user explicitly dispatched this comment to (never triggers teammates' agents). */
   to?: string[];
-  /** How telling each of them went. */
+  /** Local delivery status per agent key. */
   delivery?: Record<string, Delivery>;
-  /** The person's, written but not sent yet: it goes out with the others when they send them. */
+  /** Legacy draft flag (human-first comments post immediately with pending unset/false). */
   pending?: boolean;
-  /** The send it went out in, with the person's other comments. */
+  /** Batch id when multiple comments were dispatched together. */
   batch?: string;
 }
 
 export interface CommentThread {
   id: string;
   anchor: CommentAnchor;
+  createdBy?: string | null;
+  createdByName?: string;
+  createdByEmail?: string | null;
+  createdByImage?: string | null;
   messages: CommentMessage[];
-  resolved?: { at: string; by: string };
+  resolved?: { at: string; by: string; byName?: string | null };
   createdAt: string;
   updatedAt: string;
 }
@@ -87,7 +105,6 @@ function read(id: string): BoardComments {
     const c = JSON.parse(text);
     if (Array.isArray(c?.threads)) return { rev: Number(c.rev) || 0, threads: c.threads };
   } catch {}
-  // A file that can't be read is kept aside, so the next comment doesn't write over every thread in it.
   try {
     renameSync(commentsFile(id), `${commentsFile(id)}.damaged-${new Date().toISOString().replace(/[:.]/g, "-")}`);
   } catch {}
@@ -114,6 +131,84 @@ export function changeComments<T>(id: string, fn: (c: BoardComments) => T): { co
   });
 }
 
+function normalizeSyncedThread(raw: any, prev?: CommentThread): CommentThread {
+  const prevMsgs = new Map((prev?.messages ?? []).map((m) => [m.id, m]));
+  const messages: CommentMessage[] = (Array.isArray(raw.messages) ? raw.messages : []).map((m: any) => {
+    const old = prevMsgs.get(m.id);
+    const isAgent = m.authorKind === "agent";
+    return {
+      id: m.id,
+      by: isAgent ? m.agentKey || m.by || "agent" : m.authorUserId || m.by || "person",
+      authorKind: isAgent ? "agent" : "user",
+      authorUserId: m.authorUserId ?? null,
+      authorName: m.authorName || m.name || (isAgent ? "Agent" : "Member"),
+      authorEmail: m.authorEmail ?? null,
+      authorImage: m.authorImage ?? null,
+      agentKey: m.agentKey ?? null,
+      agentKind: m.agentKind ?? null,
+      ...(Array.isArray(m.mentions) && m.mentions.length ? { mentions: m.mentions } : {}),
+      name: m.authorName || m.name,
+      text: m.text,
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt ?? null,
+      // Preserve local-only agent dispatch metadata (never synced to other teammates).
+      ...(old?.to?.length ? { to: old.to } : {}),
+      ...(old?.delivery ? { delivery: old.delivery } : {}),
+      ...(old?.batch ? { batch: old.batch } : {}),
+    };
+  });
+  return {
+    id: raw.id,
+    anchor: raw.anchor,
+    createdBy: raw.createdBy ?? null,
+    createdByName: raw.createdByName || messages[0]?.authorName || "Member",
+    createdByEmail: raw.createdByEmail ?? null,
+    createdByImage: raw.createdByImage ?? null,
+    messages,
+    ...(raw.resolved ? { resolved: raw.resolved } : {}),
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+  };
+}
+
+/** Overwrite the hidden local comments cache from the server while preserving local delivery receipts. */
+export function writeSyncedComments(boardId: string, data: { rev: number; threads: any[] }): BoardComments {
+  if (!validBoardId(boardId)) throw new Error("Unknown board");
+  const file = commentsFile(boardId);
+  return withFileLock(file, () => {
+    const prev = read(boardId);
+    const prevMap = new Map(prev.threads.map((t) => [t.id, t]));
+    const threads = (data.threads ?? []).map((t) => normalizeSyncedThread(t, prevMap.get(t.id)));
+    const next: BoardComments = { rev: Math.max(prev.rev, Number(data.rev) || 0), threads };
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(next));
+    renameSync(tmp, file);
+    return next;
+  });
+}
+
+/** Merge a single live WebSocket comment event (`t: "comments"`) into the local comments cache. */
+export function applySyncedCommentEvent(boardId: string, event: { action?: string; rev?: number; thread?: any; threadId?: string }): BoardComments {
+  if (!validBoardId(boardId)) throw new Error("Unknown board");
+  const file = commentsFile(boardId);
+  return withFileLock(file, () => {
+    const c = read(boardId);
+    if (event.action === "deleted" && event.threadId) {
+      c.threads = c.threads.filter((t) => t.id !== event.threadId);
+    } else if (event.thread?.id) {
+      const idx = c.threads.findIndex((t) => t.id === event.thread.id);
+      const merged = normalizeSyncedThread(event.thread, idx >= 0 ? c.threads[idx] : undefined);
+      if (idx >= 0) c.threads[idx] = merged;
+      else c.threads.push(merged);
+    }
+    c.rev = Math.max(c.rev + 1, Number(event.rev) || 0);
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(c));
+    renameSync(tmp, file);
+    return c;
+  });
+}
+
 const threadIn = (c: BoardComments, id: string) => {
   const t = c.threads.find((x) => x.id === id);
   if (!t) throw new Error(`There's no comment ${id} on this board (it may have been deleted). board_comments lists them.`);
@@ -124,6 +219,11 @@ const cleanText = (text: unknown) => {
   const t = String(text ?? "").replace(/\r\n?/g, "\n").trim();
   if (!t) throw new Error("Write something first.");
   return t.slice(0, MAX_TEXT);
+};
+
+export const isHumanMessage = (m: CommentMessage): boolean => {
+  if (m.authorKind) return m.authorKind === "user";
+  return m.by === "person";
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -185,7 +285,6 @@ export function describeAnchor(board: Board, a: CommentAnchor): string {
 // ---------------------------------------------------------------------------------------------
 // Threads
 
-// Times only go forward, a millisecond at least, so comments written in a burst keep their order.
 let lastAt = 0;
 const now = () => {
   lastAt = Math.max(Date.now(), lastAt + 1);
@@ -194,26 +293,43 @@ const now = () => {
 
 export interface Post {
   text: string;
-  /** "person" or an agent's key. */
+  /** "person", a userId, or an agent's key. */
   by: string;
+  authorKind?: "user" | "agent";
+  authorUserId?: string | null;
+  authorName?: string;
+  authorEmail?: string | null;
+  authorImage?: string | null;
+  agentKind?: string | null;
   name?: string;
-  /** Agents to tell (keys); left out, the comment goes to the usual ones (see defaultRecipients). */
+  /** Human user IDs @mentioned in this comment. */
+  mentions?: string[];
+  /** Optional actively connected local agents (`bridge:<pid>`) to dispatch to. Empty = pure human comment. */
   to?: string[];
-  /** The person's comment waits to be sent with the others (sendPending); `to` is then only who it tags. */
+  /** Legacy batching flag (human-first comments default to immediate post). */
   pending?: boolean;
 }
 
-const known = (board: Board, keys: string[] | undefined) => [...new Set(keys ?? [])].filter((k) => board.agents?.[k]);
+/** Only agents with an active local WebSocket bridge connection may be tagged or dispatched to. */
+const activeAgentKeys = (keys: string[] | undefined) =>
+  [...new Set(keys ?? [])].filter((k) => Boolean(getBridgeAgent(k)));
 
 function message(board: Board, p: Post): CommentMessage {
   const at = now();
-  const person = p.by === "person";
-  const to = person ? known(board, p.to) : [];
-  const pending = person && p.pending;
+  const human = p.authorKind ? p.authorKind === "user" : p.by === "person";
+  const to = human ? activeAgentKeys(p.to) : [];
+  const mentions = human && p.mentions?.length ? [...new Set(p.mentions)] : [];
+  const pending = human && Boolean(p.pending);
   return {
     id: newId(10),
     by: p.by,
-    ...(p.name ? { name: p.name.slice(0, 80) } : {}),
+    authorKind: human ? "user" : "agent",
+    ...(p.authorUserId ? { authorUserId: p.authorUserId } : {}),
+    ...(p.authorName || p.name ? { authorName: (p.authorName || p.name)!.slice(0, 80), name: (p.authorName || p.name)!.slice(0, 80) } : {}),
+    ...(p.authorEmail ? { authorEmail: p.authorEmail } : {}),
+    ...(p.authorImage ? { authorImage: p.authorImage } : {}),
+    ...(!human ? { agentKey: p.by, ...(p.agentKind ? { agentKind: p.agentKind } : {}) } : {}),
+    ...(mentions.length ? { mentions } : {}),
     text: cleanText(p.text),
     createdAt: at,
     ...(to.length ? { to } : {}),
@@ -221,84 +337,113 @@ function message(board: Board, p: Post): CommentMessage {
   };
 }
 
-/** Who a comment goes to: whoever it names; else (sent now, not pending) the usual ones. */
-const recipients = (board: Board, p: Post, artboard: string, before?: CommentMessage[]) => (p.pending ? p.to : (p.to ?? defaultRecipients(board, artboard, before)));
-
 export function startThread(boardId: string, anchor: AnchorInput, p: Post) {
   const board = getBoard(boardId);
   const a = anchorFor(board, anchor);
-  const m = message(board, { ...p, to: recipients(board, p, a.artboard) });
+  // Human-first: only attach `to` if the caller explicitly specified agent targets (never auto-force an agent).
+  const m = message(board, p);
   const at = m.createdAt;
-  const thread: CommentThread = { id: newId(10), anchor: a, messages: [m], createdAt: at, updatedAt: at };
+  const thread: CommentThread = {
+    id: newId(10),
+    anchor: a,
+    ...(p.authorUserId ? { createdBy: p.authorUserId } : {}),
+    ...(p.authorName ? { createdByName: p.authorName } : {}),
+    ...(p.authorEmail ? { createdByEmail: p.authorEmail } : {}),
+    ...(p.authorImage ? { createdByImage: p.authorImage } : {}),
+    messages: [m],
+    createdAt: at,
+    updatedAt: at,
+  };
   const { comments } = changeComments(boardId, (c) => c.threads.push(thread));
   return { thread, message: m, rev: comments.rev };
 }
 
 export function reply(boardId: string, threadId: string, p: Post) {
   const board = getBoard(boardId);
-  const before = threadIn(read(boardId), threadId);
-  const m = message(board, { ...p, to: recipients(board, p, before.anchor.artboard, before.messages.filter((x) => !x.pending)) });
+  threadIn(read(boardId), threadId);
+  const m = message(board, p);
   const { comments, result } = changeComments(boardId, (c) => {
     const t = threadIn(c, threadId);
     t.messages.push(m);
     t.updatedAt = m.createdAt;
-    // Answering a resolved comment opens it again.
     delete t.resolved;
     return t;
   });
   return { thread: result, message: m, rev: comments.rev };
 }
 
-/**
- * Agents the person tagged who haven't worked on the board: Agentman's sessions by their ids. They
- * join the board's agents, so the comment can go to them and they show by name.
- */
+// ---------------------------------------------------------------------------------------------
+// Own actively connected local agents: the singleton WS bridge only
+
+export interface LocalAgentOption {
+  key: string;
+  name: string;
+  kind: string;
+  kindLabel: string;
+  namedBy: string;
+  folder: string;
+  source: "bridge";
+  state: string;
+  wakeMode: "task" | "channel" | "codex" | "opencode" | "wait";
+  attachedToBoard: boolean;
+}
+
+/** Register actively connected local bridge agents on `board.agents` so comments display their names. */
 export async function bringIn(boardId: string, keys: string[] | undefined): Promise<void> {
   const board = getBoard(boardId);
-  const missing = [...new Set(keys ?? [])].filter((k) => !board.agents?.[k]);
-  if (!missing.length) return;
-  let sessions: AgentmanSession[] = [];
-  try {
-    sessions = await liveSessions();
-  } catch {
-    return;
-  }
+  const want = [...new Set(keys ?? [])].filter((k) => {
+    const conn = getBridgeAgent(k);
+    if (!conn) return false;
+    const prev = board.agents?.[k];
+    return !prev || prev.name !== conn.name || prev.kind !== conn.kind;
+  });
+  if (!want.length) return;
   const at = now();
-  const ops = sessions
-    .filter((s) => missing.includes(s.id) && s.state !== "ended")
-    .map((s) => ({ op: "agent" as const, agent: { key: s.id, session: s.id, kind: s.kind || "agent", name: s.name || s.id, cwd: s.cwd }, at }));
+  const ops: Array<{ op: "agent"; agent: Omit<BoardAgent, "artboards" | "firstAt" | "lastAt">; at: string }> = [];
+
+  for (const key of want) {
+    const conn = getBridgeAgent(key);
+    if (conn) {
+      ops.push({ op: "agent", agent: { key: conn.connectionId, session: conn.connectionId, kind: conn.kind, name: conn.name, cwd: conn.cwd }, at });
+    }
+  }
   if (ops.length) changeBoard(boardId, ops, "studio", undefined, { expand: false });
 }
 
 /**
- * What the board's agents are doing now, by Agentman (busy, idle, waiting_input, ended), and the
- * other agents it runs, to tag. Empty when Agentman isn't running.
+ * Only THIS user's own local agents that currently have an ACTIVE WebSocket bridge connection.
+ * Offline/historical agents and disconnected CLIs are excluded — you can only tag active agents.
  */
-export async function agentsNow(boardId: string): Promise<{ states: Record<string, string>; others: { key: string; name: string; kind: string; folder: string; state?: string }[]; agentman: boolean }> {
-  const board = getBoard(boardId);
-  let sessions: AgentmanSession[];
-  try {
-    sessions = await liveSessions();
-  } catch {
-    return { states: {}, others: [], agentman: false };
-  }
+export async function agentsNow(boardId: string): Promise<{
+  states: Record<string, string>;
+  others: LocalAgentOption[];
+  bridge: LocalAgentOption[];
+}> {
+  const liveBridge = connectedBridgeAgents(boardId);
+
+  const bridgeOptions: LocalAgentOption[] = liveBridge.map((a) => ({
+    key: a.connectionId,
+    name: a.name,
+    kind: a.kind,
+    kindLabel: a.kindLabel || kindDisplayLabel(a.kind),
+    namedBy: a.namedBy,
+    folder: a.cwd ? path.basename(a.cwd) : "",
+    source: "bridge",
+    state: a.state === "listening" ? "listening" : a.state === "working" ? "busy" : "connected",
+    wakeMode: a.capabilities.wakeMode,
+    attachedToBoard: a.boards.includes(boardId),
+  }));
+
   const states: Record<string, string> = {};
-  for (const a of Object.values(board.agents ?? {})) {
-    const s = a.session ? sessions.find((x) => x.id === a.session) : undefined;
-    if (s?.state) states[a.key] = s.state;
-  }
-  const taken = new Set(Object.values(board.agents ?? {}).flatMap((a) => [a.key, a.session]));
-  const others = sessions
-    .filter((s) => s.state !== "ended" && !taken.has(s.id))
-    .map((s) => ({ key: s.id, name: s.name || s.id, kind: s.kind, folder: s.cwd ? path.basename(s.cwd) : "", state: s.state }));
-  return { states, others, agentman: true };
+  for (const b of bridgeOptions) states[b.key] = b.state;
+
+  return { states, others: bridgeOptions, bridge: bridgeOptions };
 }
 
-/** Resolving is the person's call: they asked, they say when it's done. */
-export function setResolved(boardId: string, threadId: string, resolved: boolean, by: string) {
+export function setResolved(boardId: string, threadId: string, resolved: boolean, by: string, byName?: string) {
   const { comments, result } = changeComments(boardId, (c) => {
     const t = threadIn(c, threadId);
-    if (resolved) t.resolved = { at: now(), by };
+    if (resolved) t.resolved = { at: now(), by, ...(byName ? { byName } : {}) };
     else delete t.resolved;
     t.updatedAt = now();
     return t;
@@ -306,7 +451,6 @@ export function setResolved(boardId: string, threadId: string, resolved: boolean
   return { thread: result, rev: comments.rev };
 }
 
-/** Delete a thread, or one message in it (the first message is the comment: deleting it deletes the thread). */
 export function remove(boardId: string, threadId: string, messageId?: string) {
   const { comments } = changeComments(boardId, (c) => {
     const t = threadIn(c, threadId);
@@ -318,52 +462,45 @@ export function remove(boardId: string, threadId: string, messageId?: string) {
   return { rev: comments.rev };
 }
 
-// ---------------------------------------------------------------------------------------------
-// Pending: what the person has written and not sent yet
+export function editMessage(boardId: string, threadId: string, messageId: string, text: string, to?: string[]) {
+  getBoard(boardId);
+  const words = cleanText(text);
+  const keys = to && activeAgentKeys(to);
+  const { comments, result } = changeComments(boardId, (c) => {
+    const t = threadIn(c, threadId);
+    const m = t.messages.find((x) => x.id === messageId);
+    if (!m) throw new Error("That comment isn't there any more.");
+    m.text = words;
+    m.updatedAt = now();
+    if (keys?.length) m.to = keys;
+    else if (keys) delete m.to;
+    t.updatedAt = m.updatedAt;
+    return t;
+  });
+  return { thread: result, rev: comments.rev };
+}
 
-/** The person's comments waiting to be sent, thread by thread, oldest first. */
+// ---------------------------------------------------------------------------------------------
+// Pending (kept for batch-send UX) & Dispatching any comment to your own actively connected agent
+
 export function pendingOf(c: BoardComments): Array<{ thread: CommentThread; message: CommentMessage }> {
   return c.threads
     .flatMap((thread) => thread.messages.filter((m) => m.pending).map((message) => ({ thread, message })))
     .sort((a, b) => a.message.createdAt.localeCompare(b.message.createdAt));
 }
 
-/** The comments as agents see them: without what the person hasn't sent yet. */
 export function sentOnly(c: BoardComments): BoardComments {
   return { ...c, threads: c.threads.map((t) => ({ ...t, messages: t.messages.filter((m) => !m.pending) })).filter((t) => t.messages.length) };
 }
 
-/** Change a comment that hasn't been sent: its words, and who it tags (`to`, when given). */
-export function editPending(boardId: string, threadId: string, messageId: string, text: string, to?: string[]) {
-  const board = getBoard(boardId);
-  const words = cleanText(text);
-  const keys = to && known(board, to);
-  const { comments, result } = changeComments(boardId, (c) => {
-    const t = threadIn(c, threadId);
-    const m = t.messages.find((x) => x.id === messageId);
-    if (!m) throw new Error("That comment isn't there any more.");
-    if (!m.pending) throw new Error("That comment has been sent, so it can't be changed.");
-    m.text = words;
-    if (keys?.length) m.to = keys;
-    else if (keys) delete m.to;
-    return t;
-  });
-  return { thread: result, rev: comments.rev };
-}
+export const editPending = editMessage;
 
-/**
- * Send everything the person has written: each comment to the agents it tags, the rest to `to`.
- * They go out together (one `batch`), at the end of their threads, after anything said while they
- * waited; deliverBatch then tells each agent once, with the whole list.
- */
 export function sendPending(boardId: string, to: string[]) {
-  const board = getBoard(boardId);
-  const others = known(board, to);
+  getBoard(boardId);
+  const others = activeAgentKeys(to);
   const batch = newId(10);
   const { comments, result } = changeComments(boardId, (c) => {
     const at = now();
-    // Each goes out at the time of sending, a millisecond apart in the order they were written, so
-    // the agent reads them in that order.
     const order = new Map(pendingOf(c).map((x, i) => [x.message.id, i]));
     const base = Date.parse(at);
     const sent: CommentMessage[] = [];
@@ -372,8 +509,8 @@ export function sendPending(boardId: string, to: string[]) {
       if (!waiting.length) continue;
       t.messages = [...t.messages.filter((m) => !m.pending), ...waiting];
       for (const m of waiting) {
-        const keys = known(board, m.to).length ? known(board, m.to) : others;
-        if (!keys.length) throw new Error(Object.keys(board.agents ?? {}).length ? "Pick the agents to send them to." : "No agent has worked on this board yet: pick one in Agentman to send them to.");
+        const keys = activeAgentKeys(m.to).length ? activeAgentKeys(m.to) : others;
+        if (!keys.length) throw new Error("Pick an actively connected local agent to send these comments to.");
         delete m.pending;
         Object.assign(m, { createdAt: new Date(base + (order.get(m.id) ?? 0)).toISOString(), batch, to: keys, delivery: Object.fromEntries(keys.map((k) => [k, { status: "sending" as const, at }])) });
         sent.push(m);
@@ -387,7 +524,31 @@ export function sendPending(boardId: string, to: string[]) {
   return { batch, rev: comments.rev, ...result };
 }
 
-/** Mark what an agent didn't get from a send as being sent again; the messages' ids, for deliverBatch. */
+/** Mark already-posted human comment thread(s) as being dispatched to YOUR OWN actively connected local agent(s). */
+export function markThreadsForDispatch(boardId: string, threadIds: string[], agentKeys: string[]) {
+  getBoard(boardId);
+  const keys = activeAgentKeys(agentKeys);
+  if (!keys.length) throw new Error("That agent doesn't have an active connection right now.");
+  const batch = newId(10);
+  const at = now();
+  const { comments, result } = changeComments(boardId, (c) => {
+    const dispatched: Array<{ threadId: string; messageId: string }> = [];
+    for (const tid of [...new Set(threadIds)]) {
+      const t = c.threads.find((x) => x.id === tid);
+      if (!t || !t.messages.length) continue;
+      const target = [...t.messages].reverse().find(isHumanMessage) ?? t.messages[t.messages.length - 1];
+      target.to = [...new Set([...(target.to ?? []), ...keys])];
+      target.batch = batch;
+      target.delivery = { ...(target.delivery ?? {}), ...Object.fromEntries(keys.map((k) => [k, { status: "sending" as const, at }])) };
+      t.updatedAt = at;
+      dispatched.push({ threadId: t.id, messageId: target.id });
+    }
+    if (!dispatched.length) throw new Error("No comment threads selected to send.");
+    return { dispatched, agents: keys };
+  });
+  return { batch, rev: comments.rev, ...result };
+}
+
 export function markBatchSending(boardId: string, batch: string, keys: string[]): string[] {
   return changeComments(boardId, (c) => {
     const ids: string[] = [];
@@ -404,7 +565,7 @@ export function markBatchSending(boardId: string, batch: string, keys: string[])
 }
 
 // ---------------------------------------------------------------------------------------------
-// Telling agents
+// Formatting & Delivering comments to YOUR OWN local agents (WS Bridge -> Direct CLI fallback)
 
 const quote = (text: string) =>
   text
@@ -417,19 +578,19 @@ const short = (text: string, n = 220) => {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 };
 
-/** Who wrote a message, as the agent `to` reads it. */
 function authorFor(board: Board, m: CommentMessage, to: string): string {
-  if (m.by === "person") return "The user";
+  if (isHumanMessage(m)) return m.authorName || "The user";
   if (m.by === to) return "You";
-  return board.agents?.[m.by]?.name ?? m.name ?? "Another agent";
+  return board.agents?.[m.by]?.name ?? m.authorName ?? m.name ?? "Another agent";
 }
 
-/** The message an agent gets: where the comment is, what it says, and how to answer. */
 export function messageFor(board: Board, thread: CommentThread, m: CommentMessage, to: string): string {
+  const appName = process.env.SCREENSHOTTER_PRODUCT_NAME || process.env.SCREENSHOTTER_APP_NAME || "Glassine";
   const first = thread.messages[0]?.id === m.id;
+  const who = authorFor(board, m, to);
   const where = `the board "${board.name}" (id ${board.id})`;
   const lines = [
-    first ? `(From Screenshotter) The user left a comment for you on ${where}, comment ${thread.id}:` : `(From Screenshotter) The user replied on comment ${thread.id}, on ${where}:`,
+    first ? `(From ${appName}) ${who} left a comment on ${where}, comment ${thread.id}:` : `(From ${appName}) ${who} replied on comment ${thread.id}, on ${where}:`,
     "",
     quote(m.text),
     "",
@@ -441,16 +602,13 @@ export function messageFor(board: Board, thread: CommentThread, m: CommentMessag
   lines.push(
     `It's on ${describeAnchor(board, thread.anchor)}.`,
     "",
-    `Answer in the thread with Screenshotter's MCP tool board_comment { board: "${board.id}", comment: "${thread.id}", reply: "…" }; the user sees your reply on the board in the Studio. If the comment asks for a change, make it on the board (board_read, board_edit, board_write_html), look at it with board_screenshot, then reply saying what you changed. The user resolves the comment when they're happy with it.`,
+    `Answer in the thread with MCP tool board_comment { board: "${board.id}", comment: "${thread.id}", reply: "…" }. If the comment asks for a change, make it on the board (board_read, board_edit, board_write_html), inspect it with board_screenshot, then reply saying what you changed.`,
   );
   return lines.join("\n");
 }
 
-/**
- * One message with everything the person sent an agent together: each comment (or reply) with
- * where it is and the thread before it, numbered, and how to answer them all.
- */
 export function batchMessageFor(board: Board, items: Array<{ thread: CommentThread; message: CommentMessage }>, to: string): string {
+  const appName = process.env.SCREENSHOTTER_PRODUCT_NAME || process.env.SCREENSHOTTER_APP_NAME || "Glassine";
   const groups = new Map<string, { thread: CommentThread; messages: CommentMessage[] }>();
   for (const i of items) {
     const g = groups.get(i.thread.id) ?? groups.set(i.thread.id, { thread: i.thread, messages: [] }).get(i.thread.id)!;
@@ -459,17 +617,17 @@ export function batchMessageFor(board: Board, items: Array<{ thread: CommentThre
   const list = [...groups.values()];
   const n = list.length;
   const lines = [
-    `(From Screenshotter) The user went over the board "${board.name}" (id ${board.id}) and sent you ${n === 1 ? "this, all at once" : `${n} comments at once`}. Work through ${n === 1 ? "it" : "all of them"}, then answer each in its own thread.`,
+    `(From ${appName}) Comments sent to you on board "${board.name}" (id ${board.id}) — ${n === 1 ? "1 thread" : `${n} threads`} to handle:`,
     "",
   ];
   const indent = (text: string) => text.split("\n").map((l) => `   ${l}`);
   list.forEach(({ thread, messages }, k) => {
     const at = thread.messages.findIndex((x) => x.id === messages[0].id);
     const first = at === 0;
-    lines.push(`${k + 1}. ${first ? "Comment" : "A reply on comment"} ${thread.id}, on ${describeAnchor(board, thread.anchor)}.`);
+    lines.push(`${k + 1}. ${first ? "Comment" : "Reply on comment"} ${thread.id}, on ${describeAnchor(board, thread.anchor)}.`);
     const earlier = thread.messages.slice(0, Math.max(0, at)).filter((x) => !x.pending).slice(-4);
-    if (earlier.length) lines.push("   The thread before it:", ...earlier.map((x) => `   - ${authorFor(board, x, to)}: ${short(x.text)}`), "   The user now says:");
-    messages.forEach((m, j) => lines.push(...(j ? ["   >"] : []), ...indent(quote(m.text))));
+    if (earlier.length) lines.push("   The thread before it:", ...earlier.map((x) => `   - ${authorFor(board, x, to)}: ${short(x.text)}`));
+    messages.forEach((m, j) => lines.push(...(j ? ["   >"] : []), ...indent(`${authorFor(board, m, to)}: ${m.text}`)));
     lines.push("");
   });
   const replies = list
@@ -477,38 +635,54 @@ export function batchMessageFor(board: Board, items: Array<{ thread: CommentThre
     .map(({ thread }) => `{ comment: "${thread.id}", reply: "…" }`)
     .join(", ");
   lines.push(
-    `For each: make the change on the board (board_read, board_edit, board_write_html; one board_edit can carry many changes), look at it with board_screenshot, then say what you changed in its thread. One call answers them all: Screenshotter's MCP tool board_comment { board: "${board.id}", replies: [${replies}${n > 2 ? ", …" : ""}] }. The user sees each answer by its comment in the Studio, and resolves it when they're happy.`,
+    `For each: make the requested change on the board (board_read, board_edit, board_write_html), check with board_screenshot, then reply in each thread with board_comment { board: "${board.id}", replies: [${replies}${n > 2 ? ", …" : ""}] }.`,
   );
   return lines.join("\n");
 }
 
-const FRIENDLY: Array<[RegExp, string]> = [
-  [/answer the pending question/i, "it's waiting on a question: answer it in Agentman, then try again"],
-  [/unknown session|no such session|session not found/i, "Agentman doesn't know that agent's session any more"],
-];
-const friendly = (e: string) => FRIENDLY.find(([re]) => re.test(e))?.[1] ?? e;
-
-/** Which Agentman session to send to, or why there's none. */
-function sessionFor(agent: BoardAgent | undefined, sessions: AgentmanSession[] | null, down: string | null): { session?: string; guess?: boolean; error?: string } {
-  if (!agent) return { error: "That agent isn't on this board any more" };
-  if (!sessions) return { error: down ?? "Agentman isn't running" };
-  const listed = agent.session ? sessions.find((s) => s.id === agent.session) : undefined;
-  if (listed) {
-    if (listed.state === "ended") return { error: "its session has ended" };
-    return { session: listed.id, guess: agent.how === "folder" };
+/**
+ * Deliver a formatted prompt strictly to an ACTIVELY CONNECTED local agent over its singleton WS bridge.
+ * Offline/disconnected agents are never targeted or silently spawned.
+ */
+async function sendToLocalAgent(
+  board: Board,
+  key: string,
+  deliveryId: string,
+  prompt: string,
+  threads: Array<{ id: string; on: string; text: string }>,
+): Promise<Delivery> {
+  const at = now();
+  const boardAgent = board.agents?.[key];
+  // Strict per-connection targeting: never silently reroute to a different Claude Code / Codex process.
+  const live = getBridgeAgent(key) ?? (boardAgent?.session ? getBridgeAgent(boardAgent.session) : null);
+  if (!live) {
+    return {
+      status: "failed",
+      error: "That agent doesn't have an active connection right now.",
+      at,
+    };
   }
-  // Not listed by its id (or it had none): the only agent of its kind in its folder, if there's one.
-  const { session, count } = sessionInFolder(sessions, agent.kind, agent.cwd);
-  if (session) return { session: session.id, guess: true };
-  const folder = agent.cwd ? path.basename(agent.cwd) : "its folder";
-  if (count > 1) return { error: `Agentman lists ${count} agents in ${folder}, and can't tell which one worked here` };
-  return { error: agent.session ? "Agentman doesn't list its session (it may have ended)" : `Agentman doesn't list an agent in ${folder}` };
+  const res = await dispatchToBridgeAgent(live.connectionId, {
+    deliveryId,
+    boardId: board.id,
+    boardName: board.name,
+    prompt,
+    threads,
+  });
+  if (res.status === "delivered") {
+    return { status: "delivered", via: res.via, session: live.connectionId, at };
+  }
+  if (res.status === "queued") {
+    return { status: "queued", via: "queue", session: live.connectionId, at };
+  }
+  return {
+    status: "failed",
+    error: res.error || "Couldn't reach that connected agent.",
+    session: live.connectionId,
+    at,
+  };
 }
 
-/**
- * Send a message to the agents it names (or just `only` of them, to try again), and keep how each
- * went with it. The comment is saved first, whatever happens here.
- */
 export async function deliver(boardId: string, threadId: string, messageId: string, only?: string[]): Promise<void> {
   const thread = read(boardId).threads.find((t) => t.id === threadId);
   const m = thread?.messages.find((x) => x.id === messageId);
@@ -518,24 +692,13 @@ export async function deliver(boardId: string, threadId: string, messageId: stri
   const results: Record<string, Delivery> = {};
   try {
     const board = getBoard(boardId);
-    let sessions: AgentmanSession[] | null = null;
-    let down: string | null = null;
-    try {
-      sessions = await listSessions();
-    } catch (e) {
-      down = (e as Error).message;
-    }
     for (const key of keys) {
-      const s = sessionFor(board.agents?.[key], sessions, down);
-      if (!s.session) {
-        results[key] = { status: "failed", error: s.error, at: now() };
-        continue;
-      }
-      const sent = await sendToAgent(s.session, messageFor(board, thread, m, key), `screenshotter-${m.id}`);
-      results[key] = { status: sent.status, ...(sent.error ? { error: friendly(sent.error) } : {}), at: now(), session: s.session, ...(s.guess ? { guess: true } : {}) };
+      const prompt = messageFor(board, thread, m, key);
+      results[key] = await sendToLocalAgent(board, key, `msg-${m.id}-${key}`, prompt, [
+        { id: thread.id, on: describeAnchor(board, thread.anchor), text: m.text },
+      ]);
     }
   } catch (e) {
-    // Never left "sending": whoever wasn't reached is marked so, with why.
     for (const key of keys) results[key] ??= { status: "failed", error: (e as Error).message, at: now() };
   }
   try {
@@ -544,48 +707,33 @@ export async function deliver(boardId: string, threadId: string, messageId: stri
       const mm = t?.messages.find((x) => x.id === messageId);
       if (mm) mm.delivery = { ...(mm.delivery ?? {}), ...results };
     });
-  } catch {
-    // The board went while it was being sent.
-  }
+  } catch {}
 }
 
-/**
- * Tell each agent in a send about everything in it for them, in one message (only `agents`, and
- * only the `messages` given, to try again), and keep how it went with each comment.
- */
 export async function deliverBatch(boardId: string, batch: string, only?: { agents?: string[]; messages?: string[] }): Promise<void> {
   const items = read(boardId)
-    .threads.flatMap((thread) => thread.messages.filter((m) => m.batch === batch && m.by === "person" && (!only?.messages || only.messages.includes(m.id))).map((message) => ({ thread, message })))
+    .threads.flatMap((thread) =>
+      thread.messages
+        .filter((m) => m.batch === batch && (!only?.messages || only.messages.includes(m.id)))
+        .map((message) => ({ thread, message })),
+    )
     .sort((a, b) => a.message.createdAt.localeCompare(b.message.createdAt));
   const keys = [...new Set(items.flatMap((i) => i.message.to ?? []))].filter((k) => !only?.agents || only.agents.includes(k));
   if (!keys.length) return;
-  // By message, then agent.
   const results: Record<string, Record<string, Delivery>> = {};
   const note = (key: string, d: Delivery) => {
     for (const i of items) if (i.message.to?.includes(key)) (results[i.message.id] ??= {})[key] ??= d;
   };
   try {
     const board = getBoard(boardId);
-    let sessions: AgentmanSession[] | null = null;
-    let down: string | null = null;
-    try {
-      sessions = await listSessions();
-    } catch (e) {
-      down = (e as Error).message;
-    }
     for (const key of keys) {
       const mine = items.filter((i) => i.message.to?.includes(key));
-      const s = sessionFor(board.agents?.[key], sessions, down);
-      if (!s.session) {
-        note(key, { status: "failed", error: s.error, at: now() });
-        continue;
-      }
-      const text = mine.length === 1 ? messageFor(board, mine[0].thread, mine[0].message, key) : batchMessageFor(board, mine, key);
-      const sent = await sendToAgent(s.session, text, `screenshotter-${batch}-${key}`);
-      note(key, { status: sent.status, ...(sent.error ? { error: friendly(sent.error) } : {}), at: now(), session: s.session, ...(s.guess ? { guess: true } : {}) });
+      const prompt = mine.length === 1 ? messageFor(board, mine[0].thread, mine[0].message, key) : batchMessageFor(board, mine, key);
+      const summary = mine.map((i) => ({ id: i.thread.id, on: describeAnchor(board, i.thread.anchor), text: i.message.text }));
+      const delivery = await sendToLocalAgent(board, key, `batch-${batch}-${key}`, prompt, summary);
+      note(key, delivery);
     }
   } catch (e) {
-    // Never left "sending": whoever wasn't reached is marked so, with why.
     for (const key of keys) note(key, { status: "failed", error: (e as Error).message, at: now() });
   }
   try {
@@ -593,12 +741,9 @@ export async function deliverBatch(boardId: string, batch: string, only?: { agen
       for (const t of c.threads)
         for (const m of t.messages) if (results[m.id]) m.delivery = { ...(m.delivery ?? {}), ...results[m.id] };
     });
-  } catch {
-    // The board went while it was being sent.
-  }
+  } catch {}
 }
 
-/** Mark recipients as being sent to again, before `deliver` tries them. */
 export function markSending(boardId: string, threadId: string, messageId: string, keys: string[]) {
   return changeComments(boardId, (c) => {
     const m = threadIn(c, threadId).messages.find((x) => x.id === messageId);
@@ -612,7 +757,6 @@ export function markSending(boardId: string, threadId: string, messageId: string
 // ---------------------------------------------------------------------------------------------
 // For agents: threads as an agent reads them
 
-/** The keys an agent may have on a board: its own, and any other with the same session. */
 export function keysOf(board: Board, me: { key: string; session?: string }): Set<string> {
   const keys = new Set([me.key]);
   for (const a of Object.values(board.agents ?? {})) if (me.session && a.session === me.session) keys.add(a.key);
@@ -620,7 +764,7 @@ export function keysOf(board: Board, me: { key: string; session?: string }): Set
 }
 
 export function threadForAgent(board: Board, t: CommentThread, mine: Set<string>) {
-  const whose = (m: CommentMessage) => (m.by === "person" ? "user" : mine.has(m.by) ? "you" : board.agents?.[m.by]?.name ?? m.name ?? "another agent");
+  const whose = (m: CommentMessage) => (isHumanMessage(m) ? m.authorName || "user" : mine.has(m.by) ? "you" : board.agents?.[m.by]?.name ?? m.authorName ?? m.name ?? "another agent");
   const lastFromMe = [...t.messages].reverse().findIndex((m) => mine.has(m.by));
   const after = lastFromMe < 0 ? t.messages : t.messages.slice(t.messages.length - lastFromMe);
   return {
@@ -628,8 +772,13 @@ export function threadForAgent(board: Board, t: CommentThread, mine: Set<string>
     on: describeAnchor(board, t.anchor),
     anchor: { artboard: t.anchor.artboard, ...(t.anchor.layer ? { layer: t.anchor.layer } : {}), ...(t.anchor.rect ? { rect: t.anchor.rect, layers: t.anchor.layers } : {}) },
     ...(t.resolved ? { resolved: true } : {}),
-    // The user wrote to this agent after it last answered (another agent answering doesn't count).
-    waitingOnYou: !t.resolved && after.some((m) => m.by === "person" && m.to?.some((k) => mine.has(k))),
-    messages: t.messages.map((m) => ({ id: m.id, from: whose(m), text: m.text, at: m.createdAt, ...(m.to?.length ? { to: m.to.map((k) => (mine.has(k) ? "you" : board.agents?.[k]?.name ?? k)) } : {}) })),
+    waitingOnYou: !t.resolved && after.some((m) => isHumanMessage(m) && (!m.to?.length || m.to.some((k) => mine.has(k)))),
+    messages: t.messages.map((m) => ({
+      id: m.id,
+      from: whose(m),
+      text: m.text,
+      at: m.createdAt,
+      ...(m.to?.length ? { to: m.to.map((k) => (mine.has(k) ? "you" : board.agents?.[k]?.name ?? k)) } : {}),
+    })),
   };
 }

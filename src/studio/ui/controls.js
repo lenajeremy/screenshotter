@@ -133,7 +133,16 @@ let pressedAt = -1e9;
 let clickedFocus = null;
 if (typeof addEventListener === "function") {
   addEventListener("pointerdown", () => (pressedAt = performance.now()), true);
-  addEventListener("focusin", (e) => (clickedFocus = performance.now() - pressedAt < 600 ? e.target : null), true);
+  addEventListener(
+    "focusin",
+    (e) => {
+      clickedFocus = performance.now() - pressedAt < 600 ? e.target : null;
+      // Marked, so the styles can leave a clicked button without the ring a tabbed-to one gets.
+      if (clickedFocus?.dataset && !/^(INPUT|TEXTAREA|SELECT)$/.test(clickedFocus.tagName)) clickedFocus.dataset.clicked = "";
+    },
+    true,
+  );
+  addEventListener("focusout", (e) => e.target?.dataset && delete e.target.dataset.clicked, true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -241,11 +250,12 @@ export function sliderValue(typed, { min, max, step = 0.01, format }) {
 // ---------------------------------------------------------------------------------------------
 // Number field with a scrubbable label (drag the letter left/right)
 
-export function Num({ label, value, onChange, step = 1, min = -Infinity, max = Infinity, unit = "", digits = 0, placeholder = "auto", title, scale = 1 }) {
+export function Num({ label, value, onChange, step = 1, min = -Infinity, max = Infinity, unit = "", digits = 0, placeholder = "auto", title, scale = 1, from, token }) {
   const [draft, setDraft] = useState(null);
   // Enter and Escape are done with the field before the blur they cause: that blur mustn't commit (again).
   const settled = useRef(false);
-  const shown = value === undefined || value === null ? "" : (value * scale).toFixed(digits).replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1");
+  const numVal = value === undefined || value === null ? NaN : Number(value);
+  const shown = !Number.isFinite(numVal) ? "" : (numVal * scale).toFixed(digits).replace(/\.0+$/, "").replace(/(\.\d*?)0+$/, "$1");
   const commit = (text) => {
     setDraft(null);
     if (text.trim() === "") return onChange(undefined);
@@ -256,8 +266,8 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
     if (ev.button !== 0) return;
     ev.preventDefault();
     const start = ev.clientX;
-    const was = value;
-    const v0 = value ?? 0;
+    const was = Number.isFinite(numVal) ? numVal : undefined;
+    const v0 = was ?? from ?? 0;
     let moved = false;
     document.body.classList.add("scrubbing");
     const end = () => document.body.classList.remove("scrubbing");
@@ -276,7 +286,7 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
       },
     });
   };
-  return html`<div class="num ${value === undefined ? "auto" : ""}" title=${title}>
+  return html`<div class="num ${value === undefined ? "auto" : ""} ${token ? "from-token" : ""}" title=${token ? `${title ? `${title}. ` : ""}From the token ${token}: a number here gives this layer its own` : title}>
     <span class="scrub" onPointerDown=${scrub}>${label}</span>
     <input value=${draft ?? shown} placeholder=${placeholder}
       onFocus=${(e) => e.target.select()}
@@ -290,7 +300,7 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
         } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
           e.preventDefault();
           const d = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? step * 10 : step);
-          onChange(clamp((value ?? 0) + d / scale, min, max));
+          onChange(clamp((value ?? from ?? 0) + d / scale, min, max));
           setDraft(null);
         } else if (e.key === "Escape") {
           setDraft(null);
@@ -358,25 +368,53 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
       const hgt = el.offsetHeight;
       let left = align === "end" ? a.right - w : align === "center" ? a.left + a.width / 2 - w / 2 : a.left;
       left = clamp(left, 8, window.innerWidth - w - 8);
+      // Inside something transformed (a panel sliding in), "fixed" is measured from that thing, not
+      // the window: take its corner off, or the popover lands a panel's width away.
+      const host = el.offsetParent && el.offsetParent !== document.body ? el.offsetParent.getBoundingClientRect() : null;
+      const at = (p, side = "bottom") => {
+        const anchorCx = a.left + a.width / 2;
+        const anchorCy = a.top + a.height / 2;
+        let ox = `${Math.round(clamp(anchorCx - p.left, 12, Math.max(12, w - 12)))}px`;
+        let oy = side === "top" ? "100%" : "0%";
+        let dx = "0px";
+        let dy = side === "top" ? "4px" : "-4px";
+        if (side === "right") {
+          ox = "0%";
+          oy = `${Math.round(clamp(anchorCy - p.top, 12, Math.max(12, hgt - 12)))}px`;
+          dx = "-4px";
+          dy = "0px";
+        } else if (side === "left") {
+          ox = "100%";
+          oy = `${Math.round(clamp(anchorCy - p.top, 12, Math.max(12, hgt - 12)))}px`;
+          dx = "4px";
+          dy = "0px";
+        }
+        const next = host ? { left: p.left - host.left, top: p.top - host.top, side, ox, oy, dx, dy } : { ...p, side, ox, oy, dx, dy };
+        setPos(next);
+      };
       // `avoid`: an element to keep in view (what the popover changes). Try below, above, then
       // either side of the anchor, and take the first spot that fits and leaves it uncovered.
       if (avoid) {
         const k = avoid.getBoundingClientRect();
         const spots = [
-          { left, top: a.bottom + offset },
-          { left, top: a.top - offset - hgt },
-          { left: a.right + offset, top: a.top },
-          { left: a.left - offset - w, top: a.top },
+          { left, top: a.bottom + offset, side: "bottom" },
+          { left, top: a.top - offset - hgt, side: "top" },
+          { left: a.right + offset, top: a.top, side: "right" },
+          { left: a.left - offset - w, top: a.top, side: "left" },
         ];
         const fits = (p) => p.left >= 8 && p.top >= 8 && p.left + w <= window.innerWidth - 8 && p.top + hgt <= window.innerHeight - 8;
         const clear = (p) => p.left >= k.right || p.left + w <= k.left || p.top >= k.bottom || p.top + hgt <= k.top;
         const spot = spots.find((p) => fits(p) && clear(p));
-        if (spot) return setPos(spot);
+        if (spot) return at({ left: spot.left, top: spot.top }, spot.side);
       }
       let top = a.bottom + offset;
-      if (top + hgt > window.innerHeight - 8 && a.top - offset - hgt > 8) top = a.top - offset - hgt;
+      let side = "bottom";
+      if (top + hgt > window.innerHeight - 8 && a.top - offset - hgt > 8) {
+        top = a.top - offset - hgt;
+        side = "top";
+      }
       // Kept whole on screen: a tall one near the bottom moves up rather than running off it.
-      setPos({ left, top: clamp(top, 8, Math.max(8, window.innerHeight - hgt - 8)) });
+      at({ left, top: clamp(top, 8, Math.max(8, window.innerHeight - hgt - 8)) }, side);
     };
     place();
     const ro = new ResizeObserver(place);
@@ -424,22 +462,68 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
       window.removeEventListener("keydown", key, true);
     };
   }, [anchor, onClose]);
-  return html`<div class="pop ${cls}" ref=${ref} style=${{ left: (pos?.left ?? -9999) + "px", top: (pos?.top ?? -9999) + "px", width: width ? width + "px" : undefined, minWidth: !width && anchor ? anchor.offsetWidth + "px" : undefined }}>${children}</div>`;
+  return html`<div class="pop ${cls}" data-side=${pos?.side ?? "bottom"} ref=${ref} style=${{
+    left: (pos?.left ?? -9999) + "px",
+    top: (pos?.top ?? -9999) + "px",
+    width: width ? width + "px" : undefined,
+    minWidth: !width && anchor ? anchor.offsetWidth + "px" : undefined,
+    "--pop-ox": pos?.ox ?? "50%",
+    "--pop-oy": pos?.oy ?? "0%",
+    "--pop-dx": pos?.dx ?? "0px",
+    "--pop-dy": pos?.dy ?? "-4px",
+  }}>${children}</div>`;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Dropdown: options [{value, label, hint, group}] with optional search.
 
 /** A menu of options to pick one from. `trigger` replaces the button's contents (a bare icon button, say). */
-export function Dropdown({ value, options, onChange, placeholder = "Choose…", search = false, icon, render, trigger, btnClass = "dd-btn", title }) {
+/**
+ * A select. `options` can be a function, for a list that takes work: it's called as the menu opens, with
+ * `trigger` to show what's chosen. `search` gives it a search box (a string is what the box says), and
+ * `other` an option for words that match nothing; `item` draws a row's label.
+ */
+export function Dropdown({ value, options: given, onChange, placeholder = "Choose…", search = false, onSearch, other, item, menuClass, selectedFirst = false, icon, render, trigger, btnClass = "dd-btn", title }) {
   const btn = useRef();
   const [open, setOpen] = useState(false);
+  const made = useRef(null);
+  if (!open) made.current = null;
+  const options = typeof given !== "function" ? given : open ? (made.current ??= given()) : [];
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
   const field = useRef();
   const list = useRef();
+  // Snapshot initial ordering once on open so selected-first pickers never jump under the pointer.
+  const openOrderRef = useRef(null);
+  if (open && !openOrderRef.current) {
+    if (selectedFirst) {
+      const sel = options.filter((o) => o.value === value);
+      const rest = options.filter((o) => o.value !== value);
+      openOrderRef.current = [...sel, ...rest].map((o) => o.value);
+    } else {
+      openOrderRef.current = options.map((o) => o.value);
+    }
+  }
+  if (!open && openOrderRef.current) openOrderRef.current = null;
+  const ordered = openOrderRef.current
+    ? (() => {
+        const byVal = new Map(options.map((o) => [o.value, o]));
+        const seen = new Set();
+        const out = [];
+        for (const v of openOrderRef.current) {
+          if (byVal.has(v) && !seen.has(v)) {
+            out.push(byVal.get(v));
+            seen.add(v);
+          }
+        }
+        for (const o of options) if (!seen.has(o.value)) out.push(o);
+        return out;
+      })()
+    : options;
   const current = options.find((o) => o.value === value);
-  const filtered = q ? options.filter((o) => `${o.label} ${o.hint ?? ""} ${o.group ?? ""}`.toLowerCase().includes(q.toLowerCase())) : options;
+  const matches = q ? ordered.filter((o) => `${o.label} ${o.hint ?? ""} ${o.group ?? ""}`.toLowerCase().includes(q.trim().toLowerCase())) : ordered;
+  const extra = q && other?.(q, options);
+  const filtered = extra ? [...matches, extra] : matches;
   /** Scroll the highlighted row into sight, in the menu's own scroll. */
   const showActive = () => {
     const item = list.current?.querySelector(".menu-item.active");
@@ -504,12 +588,15 @@ export function Dropdown({ value, options, onChange, placeholder = "Choose…", 
         <${Icon} n="down" s=${13} />`}
     </button>
     ${open &&
-    html`<${Popover} anchor=${btn.current} onClose=${() => setOpen(false)}>
+    html`<${Popover} anchor=${btn.current} class=${menuClass} onClose=${() => setOpen(false)}>
       <div onKeyDown=${key} ref=${list}>
         ${search &&
-        html`<div class="menu-search"><div class="input-wrap"><${Icon} n="search" s=${13} /><input class="input sm" ref=${field} placeholder="Search" value=${q}
+        html`<div class="menu-search"><div class="input-wrap"><${Icon} n="search" s=${13} /><input class="input sm" ref=${field} placeholder=${search === true ? "Search" : search} value=${q}
           onInput=${(e) => {
             setQ(e.target.value);
+            onSearch?.(e.target.value);
+            // What's found starts at the top, wherever the list was scrolled to.
+            e.target.closest(".pop").scrollTop = 0;
             setActive(0);
           }} /></div></div>`}
         ${filtered.map((o, i) => {
@@ -518,7 +605,7 @@ export function Dropdown({ value, options, onChange, placeholder = "Choose…", 
           return html`${g}<button class="menu-item ${i === active ? "active" : ""}" onMouseEnter=${() => setActive(i)} onClick=${() => pick(o)}>
             <span class="check">${o.value === value ? html`<${Icon} n="check" s=${13} w=${2.2} />` : null}</span>
             ${o.swatch && html`<span class="chip-color" style=${{ width: "14px", height: "14px", borderRadius: "4px", background: o.swatch, boxShadow: "inset 0 0 0 1px rgb(var(--ink) / 0.2)" }}></span>`}
-            <span style=${o.font ? { fontFamily: o.font } : null}>${o.label}</span>
+            ${item ? item(o) : html`<span style=${o.font ? { fontFamily: o.font } : null}>${o.label}</span>`}
             ${o.hint && html`<span class="muted">${o.hint}</span>`}
           </button>`;
         })}
@@ -604,8 +691,9 @@ export const canPickColor = Boolean(native || window.EyeDropper);
 /** Sample a colour from anywhere on screen. Resolves to #rrggbb, or null if cancelled. */
 export async function pickScreenColor() {
   try {
-    if (native) return normalizeColor((await native.call("pickColor"))?.hex) || null;
+    // The browser's own eyedropper where there is one (Chromium, Electron); the Swift app's web view asks the Mac's.
     if (window.EyeDropper) return normalizeColor((await new window.EyeDropper().open()).sRGBHex);
+    if (native) return normalizeColor((await native.call("pickColor"))?.hex) || null;
   } catch {
     // Escape / cancelled.
   }

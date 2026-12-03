@@ -76,15 +76,38 @@ final class StudioWebView: WKWebView, NSDraggingSource {
 
     // MARK: Paste
 
-    // SVGs and GIFs come in as pictures for image blocks (logos, icons, stickers), the rest as screenshots.
+    // Pictures (SVG and GIF too) and videos, which land on the board as layers.
     static let importableTypes: [UTType] = [.png, .jpeg, .webP, .tiff, .heic, .svg, .gif, .mpeg4Movie, .quickTimeMovie]
+
+    static func isFigFile(_ u: URL) -> Bool { u.pathExtension.lowercased() == "fig" }
+
+    /// File types for a file picker from an <input accept> list (".fig", "image/*", "application/json"…);
+    /// pictures, videos and JSON when it names none.
+    static func contentTypes(forAccept accept: String) -> [UTType] {
+        var out: [UTType] = []
+        for raw in accept.split(separator: ",") {
+            let t = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            if t.isEmpty { continue }
+            if t == "image/*" { out.append(.image) }
+            else if t == "video/*" { out.append(.movie) }
+            else if t.hasPrefix(".") { if let u = UTType(filenameExtension: String(t.dropFirst())) { out.append(u) } }
+            else if let u = UTType(mimeType: t) { out.append(u) }
+        }
+        return out.isEmpty ? importableTypes + [.json] : out
+    }
 
     static func pasteboardHasImport(_ pb: NSPasteboard = .general) -> Bool {
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           urls.contains(where: { u in importableTypes.contains { UTType(filenameExtension: u.pathExtension)?.conforms(to: $0) == true } }) {
+           urls.contains(where: { u in isFigFile(u) || importableTypes.contains { UTType(filenameExtension: u.pathExtension)?.conforms(to: $0) == true } }) {
             return true
         }
         return pb.availableType(from: [.png, .tiff]) != nil
+    }
+
+    /// What Figma puts on the clipboard when you copy (its design data, inside HTML).
+    static func figmaClipboard(_ pb: NSPasteboard = .general) -> String? {
+        guard let html = pb.string(forType: .html), html.contains("(figma)") else { return nil }
+        return html
     }
 
     private static let pasteSelector = NSSelectorFromString("paste:")
@@ -92,8 +115,17 @@ final class StudioWebView: WKWebView, NSDraggingSource {
     /// WebKit implements `paste:` in Objective-C without exposing it to Swift, so this takes over
     /// the selector and calls WebKit's own version for ordinary text pastes.
     @objc(paste:) func pasteFromMenu(_ sender: Any?) {
+        // Frames copied in Figma: the page brings them in as layers (unless a text field is being typed in).
+        if let figma = StudioWebView.figmaClipboard() {
+            evaluateJavaScript("Boolean(window.studio && window.studio.isTyping())") { [weak self] result, _ in
+                guard let self else { return }
+                if (result as? Bool) == true { return self.webKitPaste(sender) }
+                self.callAsyncJavaScript("window.studio && window.studio.command('pasteFigma', html)", arguments: ["html": figma], in: nil, in: .page)
+            }
+            return
+        }
         guard StudioWebView.pasteboardHasImport() else { return webKitPaste(sender) }
-        // Text fields keep normal paste; anywhere else an image becomes a new screenshot.
+        // Text fields keep normal paste; anywhere else an image goes onto the board.
         evaluateJavaScript("Boolean(window.studio && window.studio.isTyping())") { [weak self] result, _ in
             guard let self else { return }
             if (result as? Bool) == true, NSPasteboard.general.string(forType: .string) != nil {
@@ -111,7 +143,7 @@ final class StudioWebView: WKWebView, NSDraggingSource {
     }
 
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
-        if item.action == StudioWebView.pasteSelector, StudioWebView.pasteboardHasImport() { return true }
+        if item.action == StudioWebView.pasteSelector, StudioWebView.pasteboardHasImport() || StudioWebView.figmaClipboard() != nil { return true }
         return super.validateUserInterfaceItem(item)
     }
 
@@ -144,19 +176,13 @@ final class StudioWebView: WKWebView, NSDraggingSource {
 final class StudioWindow: NSWindow {
     static let topBarHeight: CGFloat = 52
 
-    /// The window numbers of the Studio windows showing now: captures keep these, and leave out
-    /// the rest of the app (the capture bar, pickers, pill, bubble and panels).
-    @MainActor static func visibleIDs() -> Set<CGWindowID> {
-        Set(NSApp.windows.compactMap { $0 is StudioWindow && $0.isVisible && $0.windowNumber > 0 ? CGWindowID($0.windowNumber) : nil })
-    }
-
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 1360, height: 880),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                    backing: .buffered, defer: false)
         titlebarAppearsTransparent = true
         titleVisibility = .hidden
-        title = "Screenshotter"
+        title = AppName.name
         // The web UI's window colour (--win) in each theme, so a resize or a reload never flashes the other.
         backgroundColor = NSColor(name: nil) { look in
             look.bestMatch(from: [.darkAqua, .aqua]) == .aqua
