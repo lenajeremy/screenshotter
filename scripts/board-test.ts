@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 // Tests never ask the Keychain (macOS would ask the person to allow it).
 process.env.SCREENSHOTTER_NO_KEYCHAIN = "1";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { OpError, addHtmlOps, applyOps, componentOps, defaultRecipients, detachOps, emptyBoard, expandOps, flattenSvgOps, htmlToNodes, instanceTree, mapPath, nodeHtml, parseHtml, parsePath, parseStyle, resetOps, splitSvgOps, styleText, treeText, vectorFit, vectorTransform, type Board, type Op } from "../src/board/core.js";
+import { OpError, addHtmlOps, applyOps, componentOps, defaultRecipients, detachOps, emptyBoard, expandOps, flattenSvgOps, htmlToNodes, instanceTree, mapPath, nodeHtml, parseHtml, parsePath, parseStyle, resetOps, settleStyle, splitSvgOps, styleText, treeText, vectorFit, vectorTransform, type Board, type Op } from "../src/board/core.js";
 
 let failures = 0;
 const check = (ok: unknown, what: string) => {
@@ -35,6 +35,33 @@ const CARD = `<div style="display:flex;flex-direction:column;gap:12px;padding:24
   check(row.style.display === "flex" && !row.style.flexDirection, "a flex row stays a row");
   const block = htmlToNodes(`<div><div style="height:10px"></div><p>Hi</p></div>`);
   check(block.nodes[block.roots[0]].style.display === "flex" && block.nodes[block.roots[0]].style.flexDirection === "column", "a block becomes a flex column");
+  {
+    // A synced board's styles come back with their keys sorted by length: what drew before has to draw after.
+    const sorted = (o: Record<string, string>) => Object.fromEntries(Object.entries(o).sort(([x], [y]) => x.length - y.length || (x < y ? -1 : 1)));
+    const same = (s: Record<string, string>) => JSON.stringify(settleStyle(sorted(settleStyle(s)))) === JSON.stringify(sorted(settleStyle(s)));
+    check(JSON.stringify(settleStyle({ backgroundColor: "#ffffff", background: "var(--ground)" })) === '{"background":"var(--ground)"}', "a colour that a later background resets isn't kept");
+    check(Object.keys(settleStyle({ background: "var(--ground)", backgroundColor: "#ffffff" })).length === 2, "one after it is");
+    check(settleStyle({ inset: "0", top: "auto" }).top === "auto" && settleStyle({ inset: "0", top: "auto" }).left === "0" && settleStyle({ inset: "0 4px", width: "1px" }).inset === "0 4px", "inset with a side of its own is written out as its sides");
+    check(settleStyle({ fontSize: "14px", font: "600 20px" }).fontSize === "14px" && settleStyle({ fontSize: "14px", font: "600 20px Inter" }).fontSize === undefined, "a font the browser wouldn't take resets nothing");
+    check([{ backgroundColor: "#fff", background: "red" }, { top: "auto", inset: "0" }, { inset: "0", left: "4px" }, { fontSize: "1px", font: "400 2px/3px a" }, { paddingTop: "1px", padding: "2px" }].every((x) => same(x as Record<string, string>)), "a settled style is the same however its keys are sorted");
+    const one = emptyBoard("ord", "Order", new Date().toISOString());
+    one.nodes = { a: { id: "a", type: "frame", name: "A", parent: null, style: { fontSize: "14px", padding: "8px", paddingTop: "2px", backgroundColor: "#f00" }, children: [] } };
+    one.pages[0].children = ["a"];
+    const steps: Op[][] = [
+      [{ op: "set", id: "a", style: { font: "600 20px Inter" } }],
+      [{ op: "set", id: "a", style: { background: "blue" } }],
+      [{ op: "set", id: "a", style: { paddingTop: null, padding: "4px" } }],
+      [{ op: "set", id: "a", style: { paddingTop: null, padding: null } }],
+    ];
+    for (const ops of steps) {
+      const did = applyOps(one, ops);
+      const back = applyOps(did.board, did.inverse).board.nodes.a.style;
+      const draws = (x: Record<string, string>) => JSON.stringify(sorted(settleStyle(x)));
+      check(draws(back) === draws(one.nodes.a.style), `undo of ${JSON.stringify((ops[0] as { style: unknown }).style)} draws what it did (${JSON.stringify(back)})`);
+    }
+    const late = applyOps({ ...one, nodes: { a: { ...one.nodes.a, style: { fontSize: "14px", font: "600 20px Inter" } } } }, [{ op: "set", id: "a", style: { fontSize: "18px" } }]).board.nodes.a.style;
+    check(Object.keys(late).indexOf("fontSize") > Object.keys(late).indexOf("font") && late.fontSize === "18px", "a size set on a layer with a font shorthand counts");
+  }
   const icon = htmlToNodes(`<svg viewBox="0 0 24 24" onclick="x()"><path d="M0 0h24v24" /><script>bad()</script></svg>`);
   const svg = icon.nodes[icon.roots[0]];
   const part = icon.nodes[svg.children![0]];

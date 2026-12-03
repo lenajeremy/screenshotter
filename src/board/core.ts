@@ -198,6 +198,101 @@ export function pxValue(v: string | number | undefined | null): number | undefin
 /** Properties whose bare numbers are CSS numbers, not pixels. */
 const UNITLESS = new Set(["opacity", "zIndex", "fontWeight", "lineHeight", "flexGrow", "flexShrink", "flex", "order", "aspectRatio", "scale", "zoom", "gridRow", "gridColumn", "gridRowStart", "gridRowEnd", "gridColumnStart", "gridColumnEnd", "gridArea", "columnCount", "orphans", "widows", "fillOpacity", "strokeOpacity", "stopOpacity"]);
 
+const EDGES = ["Top", "Right", "Bottom", "Left"] as const;
+const CORNERS = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
+const LINE = ["Width", "Style", "Color"] as const;
+
+/**
+ * The properties each CSS shorthand sets. A shorthand resets all of them, the ones it doesn't mention
+ * too, so of a shorthand and one of its parts, whichever comes last in a style counts.
+ */
+export const SHORTHANDS: Record<string, string[]> = {
+  background: ["backgroundColor", "backgroundImage", "backgroundSize", "backgroundPosition", "backgroundPositionX", "backgroundPositionY", "backgroundRepeat", "backgroundAttachment", "backgroundOrigin", "backgroundClip", "webkitBackgroundClip", "WebkitBackgroundClip"],
+  font: ["fontStyle", "fontVariant", "fontVariantCaps", "fontVariantNumeric", "fontFeatureSettings", "fontVariationSettings", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily"],
+  border: ["borderWidth", "borderStyle", "borderColor", ...EDGES.flatMap((e) => [`border${e}`, ...LINE.map((l) => `border${e}${l}`)]), "borderImage"],
+  ...Object.fromEntries(EDGES.map((e) => [`border${e}`, LINE.map((l) => `border${e}${l}`)])),
+  ...Object.fromEntries(LINE.map((l) => [`border${l}`, EDGES.map((e) => `border${e}${l}`)])),
+  borderRadius: CORNERS,
+  outline: ["outlineWidth", "outlineStyle", "outlineColor"],
+  padding: EDGES.map((e) => `padding${e}`),
+  margin: EDGES.map((e) => `margin${e}`),
+  paddingInline: ["paddingLeft", "paddingRight"],
+  paddingBlock: ["paddingTop", "paddingBottom"],
+  marginInline: ["marginLeft", "marginRight"],
+  marginBlock: ["marginTop", "marginBottom"],
+  inset: ["top", "right", "bottom", "left"],
+  insetInline: ["left", "right"],
+  insetBlock: ["top", "bottom"],
+  gap: ["rowGap", "columnGap"],
+  overflow: ["overflowX", "overflowY"],
+  flex: ["flexGrow", "flexShrink", "flexBasis"],
+  flexFlow: ["flexDirection", "flexWrap"],
+  placeItems: ["alignItems", "justifyItems"],
+  placeContent: ["alignContent", "justifyContent"],
+  placeSelf: ["alignSelf", "justifySelf"],
+  gridArea: ["gridRow", "gridColumn", "gridRowStart", "gridRowEnd", "gridColumnStart", "gridColumnEnd"],
+  gridRow: ["gridRowStart", "gridRowEnd"],
+  gridColumn: ["gridColumnStart", "gridColumnEnd"],
+  textDecoration: ["textDecorationLine", "textDecorationStyle", "textDecorationColor", "textDecorationThickness"],
+  whiteSpace: ["whiteSpaceCollapse", "textWrapMode"],
+  textWrap: ["textWrapMode", "textWrapStyle"],
+  webkitTextStroke: ["webkitTextStrokeWidth", "webkitTextStrokeColor"],
+  WebkitTextStroke: ["WebkitTextStrokeWidth", "WebkitTextStrokeColor"],
+};
+const SHORTHAND_OF: Record<string, string[]> = {};
+for (const [short, parts] of Object.entries(SHORTHANDS)) for (const p of parts) (SHORTHAND_OF[p] ??= []).push(short);
+
+/**
+ * Set a property so that it counts, as the CSSOM does: one written before a shorthand that resets it
+ * (font-size, then font) moves after it. Otherwise a key keeps its place.
+ */
+function setProperty(style: Style, key: string, value: string): void {
+  const over = key in style ? SHORTHAND_OF[key] : undefined;
+  if (over?.some((k) => k in style)) {
+    const keys = Object.keys(style);
+    const at = keys.indexOf(key);
+    if (over.some((k) => keys.indexOf(k) > at)) delete style[key];
+  }
+  style[key] = value;
+}
+
+/**
+ * The properties to set again, in order, on an element going from one style to another. An element given
+ * only what changed loses the rest when a style has a shorthand and one of its parts: taking `background`
+ * off takes the background-color set after it along.
+ */
+export function propertiesToReset(was: Style | null | undefined, now: Style): string[] {
+  const overlaps = (s: Style) => Object.keys(s).some((k) => SHORTHAND_OF[k]?.some((short) => short in s));
+  if (!overlaps(now) && !(was && overlaps(was))) return [];
+  return Object.keys(now).filter((k) => SHORTHANDS[k] || SHORTHAND_OF[k]);
+}
+
+/** Whether a shorthand's value is one the browser takes: `font` needs a size and a family, or it's ignored. */
+const takes = (short: string, value: string) => short !== "font" || /var\(|^(inherit|initial|unset|caption|icon|menu|message-box|small-caption|status-bar)$/i.test(value) || /[\d.]+(px|r?em|%|pt|vw)(\s*\/\s*\S+)?\s+\S/i.test(value);
+
+/**
+ * A style that draws the same whatever order its properties are kept in. A synced board's styles come
+ * back from the database with their keys sorted by length, so a property that a later shorthand had
+ * reset (background-color, then background) would end up after it, and count again. Those are left
+ * out: they drew nothing. `inset` sorts after the `top` or `left` that changes it, so it's written out.
+ */
+export function settleStyle(style: Style): Style {
+  const keys = Object.keys(style);
+  let out = style;
+  for (let i = 0; i < keys.length; i++) {
+    const over = SHORTHAND_OF[keys[i]];
+    if (!over || !over.some((k) => k in style && keys.indexOf(k) > i && takes(k, style[k]))) continue;
+    if (out === style) out = { ...style };
+    delete out[keys[i]];
+  }
+  if (out.inset !== undefined && (out.top !== undefined || out.left !== undefined)) {
+    const [t, r = t, b = t, l = r] = splitWords(out.inset);
+    const { inset: _, ...rest } = out;
+    out = { top: t, right: r, bottom: b, left: l, ...rest };
+  }
+  return out;
+}
+
 /** A value as CSS: numbers become px except where CSS takes a bare number. */
 export function cssValue(prop: string, v: string | number): string {
   if (typeof v === "number") return UNITLESS.has(prop) || prop.startsWith("--") ? String(v) : `${round(v)}px`;
@@ -1751,6 +1846,11 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
           }
         }
         for (const [id, n] of Object.entries(op.nodes)) {
+          const now = placed.get(id) ?? n;
+          const style = settleStyle(now.style ?? {});
+          if (style !== now.style) placed.set(id, { ...now, style });
+        }
+        for (const [id, n] of Object.entries(op.nodes)) {
           if (board.nodes[id]) throw new OpError(`A layer ${id} is already on the board.`);
           board.nodes[id] = placed.get(id) ?? n;
         }
@@ -1771,16 +1871,25 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
         const back: Extract<Op, { op: "set" }> = { op: "set", id: op.id };
         if (op.replaceStyle) {
           back.replaceStyle = { ...n.style };
-          n.style = { ...op.replaceStyle };
+          n.style = settleStyle({ ...op.replaceStyle });
         }
         if (op.style) {
-          // With the whole style replaced, putting that back is the undo.
-          if (!op.replaceStyle) back.style = {};
+          const shorthands = Object.keys(op.style).some((k) => SHORTHANDS[k] || SHORTHAND_OF[k]);
+          // What counted before: a property a shorthand had already reset comes back as nothing.
+          const before = shorthands ? settleStyle({ ...n.style }) : n.style;
+          const undone: Record<string, string | null> = {};
+          for (const k of Object.keys(op.style)) undone[k] = before[k] ?? null;
           for (const [k, v] of Object.entries(op.style)) {
-            if (back.style) back.style[k] = n.style[k] ?? null;
             if (v === null || v === undefined || v === "") delete n.style[k];
-            else n.style[k] = String(v);
+            else setProperty(n.style, k, String(v));
           }
+          if (shorthands) {
+            n.style = settleStyle(n.style);
+            for (const k of new Set([...Object.keys(before), ...Object.keys(n.style)])) if (!(k in undone) && before[k] !== n.style[k]) undone[k] = before[k] ?? null;
+          }
+          // With the whole style replaced, putting that back is the undo. A shorthand goes back before its parts, which would be reset by it.
+          const parts = (k: string) => SHORTHANDS[k]?.length ?? 0;
+          if (!op.replaceStyle) back.style = shorthands ? Object.fromEntries(Object.entries(undone).sort(([a], [b]) => parts(b) - parts(a))) : undone;
         }
         if (op.attrs) {
           back.attrs = {};

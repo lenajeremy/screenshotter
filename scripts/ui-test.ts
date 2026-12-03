@@ -626,7 +626,60 @@ const CHECKS: Record<string, Check> = {
     await picture(page, "padding-two-fields");
     return "ok";
   },
-  async "selection: a double-click goes one level deeper at a time; on words it goes straight into them"(page) {
+  async "selection: each click goes one layer further in, past wrappers and through handles; a drag, a click that ends typing and an icon stay put"(page) {
+    const t = await openMaskBoard(page, `<div data-name="Page" style="position:relative;width:800px;height:600px;background:#ffffff"><div data-name="Wrap" style="width:800px;height:600px"><div data-name="Main" style="position:relative;width:800px;height:580px"><div data-name="Card" style="position:absolute;left:60px;top:60px;width:360px;display:flex;flex-direction:column;gap:16px;padding:20px;border-radius:16px;background:#eeeeee"><div data-name="Heading" style="height:40px;background:#ffcc99"></div><div data-name="Row" style="display:flex;align-items:center;gap:12px;padding:16px;background:#ffffff"><div data-name="Round" style="display:flex;align-items:center;justify-content:center;width:56px;height:56px;border-radius:28px;background:#003366"><svg data-name="Icon" width="20" height="20" viewBox="0 0 20 20"><path d="M1 1h18v18H1z" fill="#ffffff"/></svg></div><p data-name="Label" style="margin:0;font-size:14px">Some words</p></div></div></div></div></div>`);
+    const st = () => S(page, async () => { const m = await import("/ui/board-state.js" as string); const nodes = m.B.board.nodes; return { sel: m.B.sel.map((id: string) => nodes[id]?.name).join(), hover: m.B.hover ? nodes[m.B.hover]?.name : null, points: Boolean(m.B.vecEdit) }; });
+    // On the icon's corner, which is also where the round button's corner-radius dot goes once the button is selected.
+    const round = await boxOf(page, t.byName("Round"));
+    const x = round.x + (round.width * 20) / 56;
+    const y = round.y + (round.height * 20) / 56;
+    const clicks = async (n: number, wait: number, quick = false) => {
+      const seen: string[] = [];
+      for (let i = 1; i <= n; i++) {
+        await page.mouse.move(x, y);
+        await page.waitForTimeout(40);
+        const { hover, sel: was } = await st();
+        await page.mouse.down({ clickCount: quick ? i : 1 });
+        await page.mouse.up({ clickCount: quick ? i : 1 });
+        await page.waitForTimeout(wait);
+        const now = await st();
+        seen.push(now.sel + (now.points ? " (points)" : "") + (!quick && i === 2 && hover !== now.sel ? ` (the pointer had shown ${hover} over ${was})` : ""));
+      }
+      return seen.join(" > ");
+    };
+    const slow = await clicks(5, 380);
+    await picture(page, "click-reaches-icon");
+    await sel(page, []);
+    const quick = await clicks(4, 70, true);
+    // Only a double-click on the icon itself goes into its points.
+    await page.waitForTimeout(400);
+    await page.mouse.dblclick(round.x + round.width / 2, round.y + round.height / 2);
+    await page.waitForTimeout(300);
+    const points = (await st()).points;
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    // A field being typed in: the click on the canvas ends that, and the next one goes in.
+    await sel(page, [t.byName("Card")]);
+    await page.waitForTimeout(200);
+    await page.locator(".bd-right input").first().focus();
+    const typed = await clicks(2, 380);
+    // A drag that starts over what's inside moves what's selected.
+    await sel(page, [t.byName("Card")]);
+    await page.waitForTimeout(200);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    for (let i = 1; i <= 8; i++) await page.mouse.move(x + i * 8, y + i * 4);
+    await page.mouse.up();
+    await page.waitForTimeout(500);
+    const dragged = { sel: (await st()).sel, left: parseFloat(styleOf(t, t.byName("Card")).left ?? "0"), row: nodeOf(t, t.byName("Row")).parent === t.byName("Card") };
+    boards.deleteBoard(t.id);
+    if (slow !== "Card > Row > Round > Icon > Icon") return `one click at a time: ${slow}`;
+    if (quick !== "Card > Row > Round > Icon") return `quick clicks: ${quick}`;
+    if (!points) return "a double-click on the icon didn't go into its points";
+    if (typed !== "Card > Row") return `a click that ends typing, then another: ${typed}`;
+    return dragged.sel === "Card" && dragged.left > 70 && dragged.row ? "ok" : `dragging the selected card from inside it: ${JSON.stringify(dragged)}`;
+  },
+  async "selection: a double-click is two clicks, two layers in; on words it goes straight into them"(page) {
     const t = await openMaskBoard(page, DRAG_STAGE);
     const inner = await boxOf(page, t.byName("Inner"));
     const names = () => S(page, async () => { const m = await import("/ui/board-state.js" as string); return { sel: m.B.sel.map((id: string) => m.B.board.nodes[id].name).join(), editing: Boolean(m.B.editing) }; });
@@ -645,7 +698,7 @@ const CHECKS: Record<string, Check> = {
     const w = await names();
     await page.keyboard.press("Escape");
     boards.deleteBoard(t.id);
-    return first === "Column" && second === "Box" && third === "Inner" && w.sel === "Words" && w.editing ? "ok" : `click: ${first}, then ${second}, then ${third}; on the words: ${w.sel} (typing: ${w.editing})`;
+    return first === "Column" && second === "Inner" && third === "Inner" && w.sel === "Words" && w.editing ? "ok" : `click: ${first}, then ${second}, then ${third}; on the words: ${w.sel} (typing: ${w.editing})`;
   },
   async "dragging: out of a flex frame onto its artboard, into a frame inside the same flex frame, off the artboard, and a loose layer into the flow"(page) {
     const drag = async (from: { x: number; y: number }, to: { x: number; y: number }, rest = 0) => {
@@ -2711,6 +2764,140 @@ const CHECKS: Record<string, Check> = {
     if (!swatch.includes("rgb(255, 51, 102)")) return `the row's swatch is ${swatch.slice(0, 80)}`;
     if (on !== "accent") return `the picker marks ${on ?? "no token"} as the one in use`;
     return drawn === "rgb(255, 51, 102)" ? "ok" : `the canvas draws ${drawn}`;
+  },
+  async "on a board, gradients that come from a token show over the fill's colour, and can be detached"(page) {
+    const t = await openTestBoard(page);
+    const phone = t.byName("Phone");
+    const ground = "radial-gradient(60% 55% at 12% 0%, rgba(255, 0, 0, 0.5), transparent 70%), radial-gradient(45% 60% at 96% 28%, rgba(0, 0, 255, 0.4), transparent 72%)";
+    await S(page, async (a: { id: string; ground: string }) => (await import("/ui/board-state.js" as string)).commit([{ op: "token", name: "--ground", value: a.ground }, { op: "set", id: a.id, style: { background: "var(--ground)", backgroundColor: null } }]), { id: phone, ground });
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).commit([{ op: "set", id, style: { backgroundColor: "#ffffff" } }]), phone);
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).select(id), phone);
+    await page.waitForTimeout(400);
+    const fill = page.locator(".bd-right section", { has: page.locator("h3", { hasText: /^Fill$/ }) });
+    const rows = async () => (await fill.locator(".bd-prow-main").allTextContents()).map((x) => x.replace(/\s+/g, " ").trim()).join(" | ");
+    const draws = () => S(page, (id: string) => { const c = getComputedStyle(document.querySelector(`.bd-world [data-bid="${id}"]`)!); return `${c.backgroundImage} on ${c.backgroundColor}`; }, phone);
+    const first = await rows();
+    const before = await draws();
+    if (!/^ground ?2 gradients \| #ffffff$/.test(first)) return `the fill's rows are "${first}"`;
+    await fill.locator(".bd-prow-main").first().click();
+    await page.locator("[data-detach-token]").click();
+    await page.waitForTimeout(500);
+    const after = await rows();
+    if (!/^Radial ?2 colours \| Radial ?2 colours \| #ffffff$/.test(after)) return `detached, the rows are "${after}"`;
+    if ((await draws()) !== before) return `detaching changed what it draws: ${before} became ${await draws()}`;
+    await page.keyboard.press("Escape");
+    await fill.locator(".bd-prow-main").first().click();
+    await page.waitForTimeout(300);
+    const across = page.locator('.pop .num[title^="How far it reaches across"] input');
+    if ((await across.inputValue()) !== "60") return `the gradient's width reads ${await across.inputValue()}`;
+    await across.fill("80");
+    await across.press("Enter");
+    await page.waitForTimeout(400);
+    if (!(await draws()).includes("80% 55% at 12% 0%")) return `a new width draws ${(await draws()).slice(0, 160)}`;
+    await page.keyboard.press("Escape");
+    await S(page, async () => { const s = await import("/ui/board-state.js" as string); s.undo(); s.undo(); });
+    await page.waitForTimeout(500);
+    const back = `${await rows()} ${await draws()}`;
+    return back === `${first} ${before}` ? "ok" : `undone, it shows ${back.slice(0, 200)}`;
+  },
+  async "on a board, text shows the size and colour it draws with, wherever they come from"(page) {
+    const t = await openTestBoard(page);
+    const phone = t.byName("Phone");
+    const styles = { tshort: { font: "600 23px/30px Inter" }, ttoken: { fontSize: "var(--step)" }, tinherit: {}, tfilled: { color: "#00aa00", webkitTextFillColor: "#0000ff" } };
+    const nodes = Object.fromEntries(Object.entries(styles).map(([id, style]) => [id, { id, type: "text", name: id, parent: phone, text: id, style }]));
+    await S(page, async (ops: object[]) => (await import("/ui/board-state.js" as string)).commit(ops), [
+      { op: "token", name: "--step", value: "21px" },
+      { op: "set", id: phone, style: { fontSize: "19px", color: "#aa0000" } },
+      { op: "add", parent: phone, ids: Object.keys(nodes), nodes },
+    ]);
+    const colour = page.locator(".bd-right section", { has: page.locator("h3", { hasText: /^Text$/ }) }).locator(".color-btn").first();
+    const size = page.locator('.bd-right .num[title^="Font size"] input').first();
+    const shown = async (id: string) => { await sel(page, [id]); await page.waitForTimeout(250); return (await size.inputValue()) || (await size.getAttribute("placeholder")) || ""; };
+    const px = (id: string) => S(page, (id: string) => getComputedStyle(document.querySelector(`.bd-world [data-bid="${id}"]`)!).fontSize, id);
+    for (const id of ["tshort", "ttoken", "tinherit"]) {
+      const s = await shown(id);
+      if (`${parseFloat(s)}px` !== (await px(id))) return `${id} shows a size of "${s}" and draws ${await px(id)}`;
+    }
+    await sel(page, ["tshort"]);
+    await page.waitForTimeout(250);
+    await size.fill("31");
+    await size.press("Enter");
+    await page.waitForTimeout(400);
+    const now = await S(page, () => { const c = getComputedStyle(document.querySelector('.bd-world [data-bid="tshort"]')!); return `${c.fontSize} ${c.fontWeight} ${c.lineHeight}`; });
+    if (now !== "31px 600 30px") return `a new size on a layer with a font shorthand draws ${now}`;
+    await sel(page, ["tfilled"]);
+    await page.waitForTimeout(250);
+    const says = (await colour.textContent())?.trim();
+    return says === "#0000ff" ? "ok" : `text drawn in #0000ff says "${says}"`;
+  },
+  async "on a board, a text's font is picked from a select: the board's tokens and fonts, listed ones, and any on Google Fonts"(page) {
+    // Google Fonts has these three here, in these capitals, and nothing else.
+    await page.route("https://fonts.googleapis.com/**", (r) => {
+      const has = /family=(Zalando\+Sans|Zilla\+Slab|Inter)(&|:|$)/.test(r.request().url());
+      // As the real one does, its refusals don't say the page may read them.
+      return r.fulfill({ status: has ? 200 : 400, contentType: "text/css", headers: has ? { "access-control-allow-origin": "*" } : { "x-test-refusal": "1" }, body: "" });
+    });
+    const t = await openTestBoard(page);
+    const phone = t.byName("Phone");
+    await S(page, async (ops: object[]) => (await import("/ui/board-state.js" as string)).commit(ops), [
+      { op: "token", name: "--brand-font", value: "Newsreader, serif" },
+      { op: "token", name: "--gutter", value: "16px" },
+      { op: "token", name: "--ink", value: "navy" },
+      { op: "set", id: phone, style: { fontFamily: "Lora, serif" } },
+      { op: "add", parent: phone, ids: ["words"], nodes: { words: { id: "words", type: "text", name: "words", parent: phone, text: "Words", style: {} } } },
+    ]);
+    await sel(page, ["words"]);
+    await page.waitForTimeout(300);
+    const field = page.locator(".bd-right button.bd-font");
+    const says = async () => (await field.textContent())?.trim();
+    const row = (words: string | RegExp) => page.locator(".pop .menu-item", { hasText: words });
+    const saved = () => S(page, async () => (await import("/ui/board-state.js" as string)).B.board.nodes.words.style.fontFamily ?? null);
+    if (await page.locator(".bd-right input[list=bd-fonts]").count()) return "the font is still a text input";
+    if ((await says()) !== "Lora") return `with none of its own it says "${await says()}", not its frame's Lora`;
+    await field.click();
+    await page.waitForTimeout(250);
+    const groups = (await page.locator(".pop .menu-group").allTextContents()).join();
+    if (groups !== "Tokens,On this board,Sans,Serif,Display,Handwriting,Mono") return `the menu's groups are ${groups}`;
+    const tokens = (await page.locator(".pop .menu-item .cb-token").allTextContents()).join();
+    if (tokens !== "brand-font") return `the font tokens offered are ${tokens || "none"}`;
+    await row("brand-font").click();
+    await page.waitForTimeout(250);
+    if ((await saved()) !== "var(--brand-font)" || (await says()) !== "Newsreader") return `a token was saved as ${await saved()} and shows "${await says()}"`;
+    await field.click();
+    await page.waitForTimeout(200);
+    await page.locator(".pop").evaluate((el) => (el.scrollTop = 900));
+    await page.locator(".pop .menu-search input").fill("serif");
+    await page.waitForTimeout(100);
+    if (await page.locator(".pop").evaluate((el) => el.scrollTop)) return "what a search finds starts part way down";
+    await page.locator(".pop .menu-search input").fill("playfair");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(250);
+    if (!(await saved())?.startsWith("'Playfair Display',") || (await says()) !== "Playfair Display") return `a searched font was saved as ${await saved()} and shows "${await says()}"`;
+    await field.click();
+    await page.waitForTimeout(200);
+    await page.locator(".pop .menu-search input").fill("zalando sans");
+    await row("Google Fonts").waitFor({ timeout: 4000 });
+    await row("Google Fonts").click();
+    await page.waitForTimeout(250);
+    if (!(await saved())?.startsWith("'Zalando Sans',")) return `"zalando sans" was saved as ${await saved()}`;
+    await field.click();
+    await page.waitForTimeout(200);
+    await page.locator(".pop .menu-search input").fill("My Own Face");
+    await row("Not on Google").waitFor({ timeout: 4000 });
+    await page.keyboard.press("Escape");
+    // Enter before the look-up is done still saves the name Google has.
+    await field.click();
+    await page.waitForTimeout(200);
+    await page.locator(".pop .menu-search input").fill("zilla slab");
+    await page.waitForTimeout(60);
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(700);
+    if (!(await saved())?.startsWith("'Zilla Slab',")) return `Enter at once saved ${await saved()}`;
+    await field.click();
+    await page.waitForTimeout(200);
+    await row(/^Inherit/).click();
+    await page.waitForTimeout(250);
+    return (await saved()) === null && (await says()) === "Lora" ? "ok" : `Inherit left ${await saved()}, showing "${await says()}"`;
   },
   async "on a board, a colour becomes a token in one step, and the token list counts and selects its layers"(page) {
     const t = await openTestBoard(page);

@@ -9,6 +9,7 @@ import { maskSelection, removeMask, setMaskType, useAsMask } from "./board.js";
 import { maskOf, maskedBy } from "./board-core.js";
 import { styleWords, wordState, words } from "./board-canvas.js";
 import { ColorButton, ColorPicker, Dropdown, Num, Popover, Section, Seg, Slider, Switch, html, normalizeColor, resolveVars, tokenColor, tokenRef } from "./controls.js";
+import { FontField, shownFamily } from "./board-fonts.js";
 import { Icon } from "./icons.js";
 import { api, fail, fileUrl, toast } from "./store.js";
 import { areaRects, areasValid, gridOf, gridPatch, isGrid, parsePlacement, parseTracks, placementCss, placementSpan, trackArgs, trackKind, trackLabel } from "./board-core.js";
@@ -81,6 +82,8 @@ import {
   textTruncationToStyle,
   unclaimedStyleEntries,
 } from "./board-css.js";
+import { inheritedStyle, inlineSizes, lengthPx, partsPatch, readStyle, scopeOf, sizeToken, variableOwner } from "./board-cascade.js";
+import { covers, detachFill, fillSwatch, fillsOf, fillsStyle, imageCss, isColorValue, splitTop } from "./board-fills.js";
 import { getVertex, hasClosedLoop, incidentSegments, isStraightSegment } from "./board-vector-math.js";
 
 /** What the panel doesn't draw from: the view and the pointer (it does show the words picked in a text). */
@@ -98,11 +101,13 @@ function makeToken(name, value) {
   queueMicrotask(() => pendingTokens.length && commitOps(pendingTokens.splice(0), { label: "Token" }));
 }
 
+/** The tokens the selected layer's CSS can use: the board's, and variables set on the layer or a frame round it. */
+const scope = () => scopeOf(B.board, B.sel.find((id) => node(id)));
 /** A colour field on a board: its colour tokens to pick from, and "Make a token". */
-const BoardColor = (props) => html`<${ColorButton} tokens=${B.board.tokens} onMakeToken=${makeToken} ...${props} />`;
-const BoardPicker = (props) => html`<${ColorPicker} tokens=${B.board.tokens} onMakeToken=${makeToken} ...${props} />`;
-/** A colour as the canvas draws it, through the board's tokens (one that's missing draws nothing). */
-const paint = (c) => resolveVars(c, B.board.tokens).trim() || "transparent";
+const BoardColor = (props) => html`<${ColorButton} tokens=${scope()} onMakeToken=${makeToken} ...${props} />`;
+const BoardPicker = (props) => html`<${ColorPicker} tokens=${scope()} onMakeToken=${makeToken} ...${props} />`;
+/** A colour as the canvas draws it, through its tokens (one that's missing draws nothing). */
+const paint = (c) => resolveVars(c, scope()).trim() || "transparent";
 /** A token's name in a row or a field, marked so it doesn't read as a CSS colour name. */
 const tokenTag = (c) => {
   const t = tokenRef(c);
@@ -110,19 +115,32 @@ const tokenTag = (c) => {
 };
 
 const ids = () => B.sel.filter((id) => node(id));
-/** Set CSS on every selected layer; `key` makes a run of changes one step of undo. */
+/** A layer with its style as the browser reads it (board-cascade.js): what every field shows. */
+const seen = (n) => n && { ...n, style: readStyle(B.board, n) };
+/** The token one of these properties takes its size, font or word from, for the field's mark. */
+const tokenFor = (n, ...keys) => {
+  for (const k of keys) {
+    const t = sizeToken(node(n.id)?.style[k], scopeOf(B.board, n.id));
+    if (t) return t;
+  }
+  return undefined;
+};
+/**
+ * Set CSS on every selected layer (or what `style` gives for each); `key` makes a run of changes one
+ * step of undo.
+ */
 function setStyle(style, key, list = ids()) {
   if (!list.length) return;
   commit(
-    list.map((id) => ({ op: "set", id, style })),
+    list.map((id) => ({ op: "set", id, style: partsPatch(B.board, node(id), typeof style === "function" ? style(node(id)) : style) })),
     { key: key ? `${key}:${list.join()}` : null, label: "Style" },
   );
 }
 /** The first layer's value, or "mixed" when the selection disagrees. */
 function shared(get) {
   const list = ids();
-  const first = get(node(list[0]), list[0]);
-  return list.every((id) => get(node(id), id) === first) ? first : "mixed";
+  const first = get(seen(node(list[0])), list[0]);
+  return list.every((id) => get(seen(node(id)), id) === first) ? first : "mixed";
 }
 const px = (v) => pxValue(v);
 const isAbsolute = (n) => n.style.position === "absolute" || n.style.position === "fixed";
@@ -717,7 +735,7 @@ function SizeField({ axis, label }) {
   const shown = mode === "relative" ? parseFloat(n.style[axis]) : box ? Math.round(box[axis]) : undefined;
   const modes = n.parent ? SIZE_MODES : SIZE_MODES.filter((m) => m.value === "fixed" || m.value === "fit");
   return html`<div class="bd-size-field">
-    <${Num} label=${label} value=${mode === "mixed" || (list.length > 1 && mode !== "fixed") ? undefined : shown} placeholder=${mode === "mixed" || list.length > 1 ? "—" : "auto"} unit=${mode === "relative" ? "%" : ""}
+    <${Num} label=${label} token=${mode === "fixed" ? tokenFor(n, axis) : undefined} value=${mode === "mixed" || (list.length > 1 && mode !== "fixed") ? undefined : shown} placeholder=${mode === "mixed" || list.length > 1 ? "—" : "auto"} unit=${mode === "relative" ? "%" : ""}
       onChange=${(v, live) => v !== undefined && commit(list.map((x) => ({ op: "set", id: x, style: sizeStyle(x, axis, mode === "relative" ? "relative" : "fixed", v) })), { key: `size:${axis}:${list.join()}`, label: "Resize" })} />
     <${Dropdown} value=${mode} placeholder="Mixed" options=${modes} btnClass="dd-btn bd-mode" title="Fixed: a size in px. Fit: as big as what's inside. Fill: as big as the space it's in. Relative: a share of its frame." onChange=${(m) => commit(list.map((x) => ({ op: "set", id: x, style: sizeStyle(x, axis, m) })), { label: "Resize" })} />
   </div>`;
@@ -774,8 +792,9 @@ function ScaleSection() {
 }
 
 function rotationOf(n) {
-  return transformOf(n).deg;
+  return parseTransformFull(n.style).rot;
 }
+const isMatrix = (n) => /\bmatrix\(/i.test(n.style.transform ?? "");
 
 const OVERFLOW_OPTIONS = [
   { value: "visible", label: "Visible" },
@@ -945,7 +964,7 @@ function FocalControl({ value, onChange }) {
 
 function LayoutSection() {
   const list = ids();
-  const n = node(list[0]);
+  const n = seen(node(list[0]));
   const selKey = list.join();
   const free = list.every((id) => !inFlow(B.board, id));
   const edges = parsePositionEdges(n.style);
@@ -984,8 +1003,8 @@ function LayoutSection() {
   const x = pos("x");
   const y = pos("y");
   const rot = shared(rotationOf);
-  const flipX = shared((m) => transformOf(m).flipX);
-  const flipY = shared((m) => transformOf(m).flipY);
+  const flipX = shared((m) => (isMatrix(m) ? parseTransformFull(m.style).sx < 0 : transformOf(m).flipX));
+  const flipY = shared((m) => (isMatrix(m) ? parseTransformFull(m.style).sy < 0 : transformOf(m).flipY));
   const showPins = list.length === 1 && edges.hasOppositePins;
   const hoverPin = (side) => ({ onPointerEnter: () => setInspectHover({ id: n.id, kind: "pins", side }), onPointerLeave: clearInspectHover });
   return html`<${Section} title="Layout">
@@ -1012,7 +1031,7 @@ function LayoutSection() {
           commit(
             list.map((id) => {
               const tf = parseTransformFull(node(id).style);
-              return { op: "set", id, style: tf.hasAdvanced ? formatTransformFull({ ...tf, rot: v || 0 }) : { transform: formatTransform({ ...transformOf(node(id)), deg: v || 0 }) } };
+              return { op: "set", id, style: tf.hasAdvanced || isMatrix(node(id)) ? formatTransformFull({ ...tf, rot: v || 0 }) : { transform: formatTransform({ ...transformOf(node(id)), deg: v || 0 }) } };
             }),
             { key: `rot:${selKey}`, label: "Rotate" },
           )} />
@@ -1125,15 +1144,17 @@ function ChildSection() {
 // Flex
 
 const ALIGN = ["flex-start", "center", "flex-end"];
-const alignIndex = (v) => (v === "center" ? 1 : v === "flex-end" || v === "end" ? 2 : 0);
+/** The token each side's padding comes from, if one does. */
+const padTokens = (n) => ["Top", "Right", "Bottom", "Left"].map((s, i) => tokenFor(n, `padding${s}`, i % 2 ? "paddingInline" : "paddingBlock", "padding"));
+const alignIndex = (v) => (/center$/.test(v) ? 1 : /end$|^right$/.test(v) ? 2 : 0);
 
 /** Four sides of a padding (or radius) from its shorthand and longhands. */
 function sides(style, base, keys) {
-  const parts = (style[base] ?? "").trim().split(/\s+/).filter(Boolean).map((v) => px(v) ?? 0);
+  const parts = (style[base] ?? "").trim().split(/\s+/).filter(Boolean).map((v) => round(px(v) ?? 0, 2));
   const [t = 0, r = t, b = t, l = r] = parts;
   const out = [t, r, b, l];
   keys.forEach((k, i) => {
-    if (style[k] !== undefined) out[i] = px(style[k]) ?? 0;
+    if (style[k] !== undefined) out[i] = round(px(style[k]) ?? 0, 2);
   });
   return out;
 }
@@ -1156,7 +1177,9 @@ const unevenSides = (v) => v[0] !== v[2] || v[1] !== v[3];
 
 function FlexSection() {
   const list = ids();
-  const n = node(list[0]);
+  const n = seen(node(list[0]));
+  const padToken = padTokens(n);
+  const gapToken = tokenFor(n, "gap", "rowGap", "columnGap");
   const padNow = sides(n.style, "padding", PAD_KEYS);
   const [four, toggleFour] = useEach(unevenSides(padNow), list.join());
   const flex = isFlex(n);
@@ -1166,9 +1189,9 @@ function FlexSection() {
   const padSides = ["top", "right", "bottom", "left"];
   const padRow = html`<div class="bd-pads ${four ? "four" : ""}" onPointerLeave=${clearInspectHover}>
     ${four
-      ? ["Top", "Right", "Bottom", "Left"].map((s, i) => html`<div class="bd-hwrap" ...${hoverPad(padSides[i])}><${Num} label=${s[0]} title=${`${s} padding`} value=${padNow[i]} min=${0} onChange=${(v) => set(padStyle(padNow.map((x, j) => (j === i ? v ?? 0 : x))), `pad${i}`)} /></div>`)
-      : html`<div class="bd-hwrap" ...${hoverPad("x")}><${Num} label=${html`<${Icon} n="padX" s=${13} />`} title="Padding left and right" value=${padNow[1] === padNow[3] ? padNow[1] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([padNow[0], v ?? 0, padNow[2], v ?? 0]), "padx")} /></div>
-        <div class="bd-hwrap" ...${hoverPad("y")}><${Num} label=${html`<${Icon} n="padY" s=${13} />`} title="Padding top and bottom" value=${padNow[0] === padNow[2] ? padNow[0] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([v ?? 0, padNow[1], v ?? 0, padNow[3]]), "pady")} /></div>`}
+      ? ["Top", "Right", "Bottom", "Left"].map((s, i) => html`<div class="bd-hwrap" ...${hoverPad(padSides[i])}><${Num} label=${s[0]} title=${`${s} padding`} token=${padToken[i]} digits=${2} value=${padNow[i]} min=${0} onChange=${(v) => set(padStyle(padNow.map((x, j) => (j === i ? v ?? 0 : x))), `pad${i}`)} /></div>`)
+      : html`<div class="bd-hwrap" ...${hoverPad("x")}><${Num} label=${html`<${Icon} n="padX" s=${13} />`} title="Padding left and right" token=${padToken[1]} digits=${2} value=${padNow[1] === padNow[3] ? padNow[1] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([padNow[0], v ?? 0, padNow[2], v ?? 0]), "padx")} /></div>
+        <div class="bd-hwrap" ...${hoverPad("y")}><${Num} label=${html`<${Icon} n="padY" s=${13} />`} title="Padding top and bottom" token=${padToken[0]} digits=${2} value=${padNow[0] === padNow[2] ? padNow[0] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([v ?? 0, padNow[1], v ?? 0, padNow[3]]), "pady")} /></div>`}
     <button class="icon-btn sm ${four ? "on" : ""}" title="Each side" onClick=${toggleFour}><${Icon} n="sides" s=${14} /></button>
   </div>`;
   if (!flex) {
@@ -1208,10 +1231,10 @@ function FlexSection() {
         <${Seg} value=${column ? "column" : "row"} options=${[{ value: "column", icon: "flexCol", label: "", title: "Column" }, { value: "row", icon: "flexRow", label: "", title: "Row" }]} onChange=${(v) => setDir(v, reversed)} />
         ${splitGap
           ? html`<div class="bd-gap-pair" data-split-gap="1">
-              <${Num} label=${html`<${Icon} n="gapCols" s=${12} />`} title="Column gap (column-gap)" value=${g.col} min=${0} onChange=${(v) => set(gapsToStyle(g.row, v ?? 0), "cgap")} />
-              <${Num} label=${html`<${Icon} n="gapRows" s=${12} />`} title="Row gap (row-gap)" value=${g.row} min=${0} onChange=${(v) => set(gapsToStyle(v ?? 0, g.col), "rgap")} />
+              <${Num} label=${html`<${Icon} n="gapCols" s=${12} />`} title="Column gap (column-gap)" token=${gapToken} digits=${2} value=${g.col} min=${0} onChange=${(v) => set(gapsToStyle(g.row, v ?? 0), "cgap")} />
+              <${Num} label=${html`<${Icon} n="gapRows" s=${12} />`} title="Row gap (row-gap)" token=${gapToken} digits=${2} value=${g.row} min=${0} onChange=${(v) => set(gapsToStyle(v ?? 0, g.col), "rgap")} />
             </div>`
-          : html`<${Num} label=${html`<${Icon} n=${column ? "gapRows" : "gapCols"} s=${13} />`} title="Gap" value=${column ? g.row : g.col} min=${0} onChange=${(v) => set(gapsToStyle(v ?? 0, v ?? 0), "gap")} />`}
+          : html`<${Num} label=${html`<${Icon} n=${column ? "gapRows" : "gapCols"} s=${13} />`} title="Gap" token=${gapToken} digits=${2} value=${column ? g.row : g.col} min=${0} onChange=${(v) => set(gapsToStyle(v ?? 0, v ?? 0), "gap")} />`}
       </div>
     </div>
     <div class="bd-flex-opts">
@@ -1227,27 +1250,29 @@ function FlexSection() {
 
 const BLENDS = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"].map((v) => ({ value: v, label: v === "normal" ? "Normal" : v.replace(/-/g, " ").replace(/^./, (c) => c.toUpperCase()) }));
 
+const opacityOf = (v) => (v === undefined ? 1 : /%\s*$/.test(v) ? parseFloat(v) / 100 : Number(v));
 function LookSection() {
   const list = ids();
-  const n = node(list[0]);
+  const n = seen(node(list[0]));
+  const radToken = tokenFor(n, "borderRadius", ...RADIUS_KEYS);
   const rad = parseRadii(n.style);
   const [four, toggleFour] = useEach(!rad.uniform, list.join());
-  const opacity = shared((m) => (m.style.opacity === undefined ? 1 : Number(m.style.opacity)));
+  const opacity = shared((m) => opacityOf(m.style.opacity));
   const blend = shared((m) => m.style.mixBlendMode ?? "normal");
   const r = rad.values;
   const u = rad.unit;
   const setRad = (vals, unit = u, key = "radius") => setStyle(radiiToStyle(vals, unit), key);
   return html`<${Section} title="Appearance">
     <div class="grid2">
-      <${Num} label=${html`<${Icon} n="eye" s=${12} />`} title="Opacity" unit="%" value=${opacity === "mixed" ? undefined : Math.round(opacity * 100)} placeholder="—" min=${0} max=${100}
+      <${Num} label=${html`<${Icon} n="eye" s=${12} />`} title="Opacity" unit="%" token=${tokenFor(n, "opacity")} value=${opacity === "mixed" ? undefined : Math.round(opacity * 100)} placeholder="—" min=${0} max=${100}
         onChange=${(v) => v !== undefined && setStyle({ opacity: v >= 100 ? null : String(round(v / 100, 3)) }, "opacity")} />
       <${Dropdown} value=${blend === "mixed" ? null : blend} placeholder="Mixed" options=${BLENDS} onChange=${(v) => setStyle({ mixBlendMode: v === "normal" ? null : v })} />
     </div>
     ${n.type !== "text" &&
     html`<div class="bd-radius ${four ? "four" : ""}">
       ${four
-        ? r.map((x, i) => html`<${Num} label=${["↖", "↗", "↘", "↙"][i]} title="Corner radius" unit=${u === "%" ? "%" : ""} value=${x} min=${0} max=${u === "%" ? 100 : Infinity} onChange=${(v) => setRad(r.map((y, j) => (j === i ? v ?? 0 : y)), u, `r${i}`)} />`)
-        : html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" unit=${u === "%" ? "%" : ""} value=${rad.uniform ? r[0] : undefined} placeholder="—" min=${0} max=${u === "%" ? 100 : Infinity} onChange=${(v) => setRad([v ?? 0, v ?? 0, v ?? 0, v ?? 0], u, "radius")} />
+        ? r.map((x, i) => html`<${Num} label=${["↖", "↗", "↘", "↙"][i]} title="Corner radius" token=${radToken} digits=${2} unit=${u === "%" ? "%" : ""} value=${x} min=${0} max=${u === "%" ? 100 : Infinity} onChange=${(v) => setRad(r.map((y, j) => (j === i ? v ?? 0 : y)), u, `r${i}`)} />`)
+        : html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" token=${radToken} digits=${2} unit=${u === "%" ? "%" : ""} value=${rad.uniform ? r[0] : undefined} placeholder="—" min=${0} max=${u === "%" ? 100 : Infinity} onChange=${(v) => setRad([v ?? 0, v ?? 0, v ?? 0, v ?? 0], u, "radius")} />
           <${Seg} class="bd-rad-unit" value=${u} options=${[{ value: "px", label: "px", title: "Radius in pixels" }, { value: "%", label: "%", title: "Radius as percent (e.g. 50% circle)" }]} onChange=${(nextU) => nextU !== u && setRad(r.some((v) => v > 0) ? r.map((v) => (nextU === "%" ? Math.min(50, v) : v)) : [nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8], nextU, "rad-u")} />`}
       <button class="icon-btn sm ${four ? "on" : ""}" title="Each corner" onClick=${toggleFour}><${Icon} n="corners" s=${14} /></button>
     </div>`}
@@ -1296,123 +1321,9 @@ function MaskSection() {
 // ---------------------------------------------------------------------------------------------
 // Fill, border, shadow
 
-// Fills are the CSS background's layers, top first: a solid colour (the bottom one is the
-// background-color; any above it are a one-colour gradient), a linear, radial or conic gradient, or
-// a picture. Anything the panel can't take apart stays as CSS.
-
-const COLOR = /^(#|rgb|hsl|oklch|oklab|lab\(|lch\(|color\(|color-mix\(|var\(|transparent$|currentcolor$|[a-z]+$)/i;
-
-/** A list split at its top-level commas (not the ones inside brackets). */
-function splitTop(v) {
-  const out = [];
-  let depth = 0;
-  let cur = "";
-  for (const ch of v ?? "") {
-    if (ch === "(") depth++;
-    if (ch === ")") depth--;
-    if (ch === "," && depth === 0) {
-      out.push(cur.trim());
-      cur = "";
-    } else cur += ch;
-  }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
-}
-
-const SIDES = { top: 0, right: 90, bottom: 180, left: 270, "top right": 45, "right top": 45, "bottom right": 135, "right bottom": 135, "bottom left": 225, "left bottom": 225, "top left": 315, "left top": 315 };
-
-function parseStops(parts) {
-  return parts.map((p) => {
-    const m = /^(.*?)(?:\s+(-?[\d.]+)%)?(?:\s+(-?[\d.]+)%)?$/.exec(p.trim());
-    return { color: (m?.[1] ?? p).trim(), pos: m?.[2] !== undefined ? Number(m[2]) : undefined };
-  });
-}
-
-function parseFill(css) {
-  const t = String(css ?? "").trim();
-  const url = /^url\((.*)\)$/i.exec(t);
-  if (url) return { kind: "image", url: url[1].replace(/^["']|["']$/g, "") };
-  const g = /^(linear|radial|conic)-gradient\((.*)\)$/is.exec(t);
-  if (!g) return COLOR.test(t) ? { kind: "solid", color: t } : { kind: "css", css: t };
-  const args = splitTop(g[2]);
-  if (!args.length) return { kind: "css", css: t };
-  const kind = g[1].toLowerCase();
-  let cfg = args[0].replace(/\bin\s+[a-z-]+(\s+(shorter|longer|increasing|decreasing)\s+hue)?/i, "").trim();
-  const isCfg = (a) => /^(to\s|from\s|at\s|circle|ellipse|closest|farthest|-?[\d.]+(deg|turn|rad|grad)\b)/i.test(a) || a === "";
-  const out = { kind, angle: 180, x: 50, y: 50, shape: "circle" };
-  let rest = args;
-  if (isCfg(cfg)) {
-    rest = args.slice(1);
-    const deg = /(-?[\d.]+)(deg|turn|rad|grad)/i.exec(cfg);
-    if (deg) out.angle = round(Number(deg[1]) * { deg: 1, turn: 360, rad: 57.2958, grad: 0.9 }[deg[2].toLowerCase()], 1);
-    const to = /\bto\s+([a-z ]+)/i.exec(cfg);
-    if (to && SIDES[to[1].trim()] !== undefined) out.angle = SIDES[to[1].trim()];
-    const at = /\bat\s+(-?[\d.]+)%\s+(-?[\d.]+)%/i.exec(cfg);
-    if (at) Object.assign(out, { x: Number(at[1]), y: Number(at[2]) });
-    if (/\bellipse\b/i.test(cfg)) out.shape = "ellipse";
-    if (kind === "conic" && !deg) out.angle = 0;
-    // A gradient the panel can't show (a size, a named position) stays as CSS.
-    if (/closest|farthest|\d+px/i.test(cfg) || (/\bat\b/i.test(cfg) && !at)) return { kind: "css", css: t };
-  } else if (kind === "conic") out.angle = 0;
-  out.stops = parseStops(rest).filter((x) => x.color);
-  if (out.stops.length < 2) return { kind: "css", css: t };
-  // A one-colour gradient is a solid fill drawn above others.
-  if (kind === "linear" && out.stops.length === 2 && out.stops[0].color === out.stops[1].color && out.stops.every((x) => x.pos === undefined)) return { kind: "solid", color: out.stops[0].color };
-  return out;
-}
-
-function fillCss(f, under) {
-  const stops = () => f.stops.map((x) => (x.pos === undefined ? x.color : `${x.color} ${round(x.pos, 1)}%`)).join(", ");
-  if (f.kind === "solid") return under ? `linear-gradient(${f.color}, ${f.color})` : f.color;
-  if (f.kind === "linear") return `linear-gradient(${round(f.angle, 1)}deg, ${stops()})`;
-  if (f.kind === "radial") return `radial-gradient(${f.shape} at ${round(f.x, 1)}% ${round(f.y, 1)}%, ${stops()})`;
-  if (f.kind === "conic") return `conic-gradient(from ${round(f.angle, 1)}deg at ${round(f.x, 1)}% ${round(f.y, 1)}%, ${stops()})`;
-  if (f.kind === "image") return `url("${f.url}")`;
-  return f.css;
-}
-
-/** A layer's fills, top first. */
-function fillsOf(style) {
-  const fills = [];
-  let layers = splitTop(style.backgroundImage ?? "");
-  let color = style.backgroundColor;
-  if (style.background && !style.backgroundImage) {
-    const parts = splitTop(style.background);
-    const last = parts[parts.length - 1];
-    if (last && COLOR.test(last.trim()) && !/gradient|url\(/i.test(last)) {
-      if (!color) color = last.trim();
-      parts.pop();
-    }
-    layers = parts;
-  }
-  for (const l of layers) if (l && l !== "none") fills.push(parseFill(l));
-  if (color && color !== "transparent") fills.push({ kind: "solid", color });
-  const sizes = splitTop(style.backgroundSize ?? "");
-  const positions = splitTop(style.backgroundPosition ?? "");
-  const repeats = splitTop(style.backgroundRepeat ?? "");
-  fills.forEach((f, i) => {
-    if (f.kind !== "image") return;
-    f.size = (sizes.length ? sizes[i % sizes.length] : "") || "cover";
-    f.pos = (positions.length ? positions[i % positions.length] : "") || "center";
-    f.repeat = (repeats.length ? repeats[i % repeats.length] : "") || (f.size === "auto" ? "repeat" : "no-repeat");
-  });
-  return fills;
-}
-
-function fillsStyle(fills) {
-  const bottom = fills[fills.length - 1];
-  const solidBottom = bottom?.kind === "solid";
-  const layers = solidBottom ? fills.slice(0, -1) : fills;
-  const images = layers.some((f) => f.kind === "image");
-  return {
-    background: null,
-    backgroundColor: solidBottom ? bottom.color : null,
-    backgroundImage: layers.length ? layers.map((f) => fillCss(f, true)).join(", ") : null,
-    backgroundSize: images ? layers.map((f) => (f.kind === "image" ? f.size || "cover" : "auto")).join(", ") : null,
-    backgroundPosition: images ? layers.map((f) => (f.kind === "image" ? f.pos || "center" : "center")).join(", ") : null,
-    backgroundRepeat: images ? layers.map((f) => (f.kind === "image" ? f.repeat || (f.size === "auto" ? "repeat" : "no-repeat") : "no-repeat")).join(", ") : null,
-  };
-}
+// Fills are the CSS background's layers, top first (board-fills.js takes them apart): a solid colour
+// (the bottom one is the background-color; any above it are a one-colour gradient), a linear, radial or
+// conic gradient, a picture, or a token that holds some of those. Anything else stays as CSS.
 
 const FILL_KINDS = [
   { value: "solid", label: "Solid" },
@@ -1427,11 +1338,14 @@ function asKind(f, kind) {
   const colors = f.kind === "solid" ? [f.color, "transparent"] : f.stops ? f.stops.map((x) => x.color) : ["#ffffff", "#000000"];
   if (kind === "solid") return { kind, color: f.kind === "solid" ? f.color : colors[0] };
   if (kind === "image") return { kind, url: f.url ?? "", size: "cover" };
+  const tile = f.kind !== "image" && f.kind !== "solid" ? { size: f.size, pos: f.pos, repeat: f.repeat } : {};
   // From a solid colour: that colour fading out (a token's can't take an alpha, so it fades to transparent).
   const fade = (c) => (/^#[0-9a-f]{6}$/i.test(c) ? `${c}00` : "transparent");
   const stops = f.stops ?? [{ color: colors[0], pos: 0 }, { color: colors[1] === "transparent" && f.kind === "solid" ? fade(colors[0]) : colors[1], pos: 100 }];
-  return { kind, angle: kind === "conic" ? 0 : f.angle ?? 180, x: f.x ?? 50, y: f.y ?? 50, shape: f.shape ?? "circle", stops };
+  return { kind, angle: kind === "conic" ? 0 : f.angle ?? 180, x: f.x ?? 50, y: f.y ?? 50, shape: f.shape ?? "circle", stops, ...tile };
 }
+/** A changed fill: no longer as it was written, unless only where it sits changed. */
+const changeFill = (f, patch) => ({ ...f, ...(Object.keys(patch).every((k) => ["size", "pos", "repeat"].includes(k)) && f.kind !== "image" ? {} : { raw: undefined }), ...("angle" in patch ? { to: undefined } : {}), ...patch });
 
 // Each fill, shadow and filter is one short row; its details open in a popover.
 
@@ -1439,10 +1353,10 @@ function asKind(f, kind) {
 const CHECK = "var(--check-sm)";
 
 /** A row that opens its editor in a popover: a swatch, a summary, and a remove button. */
-function PopRow({ swatch, label, sub, onRemove, children, width = 264, removeTitle = "Remove", title = "Edit" }) {
+function PopRow({ swatch, label, sub, onRemove, children, width = 264, removeTitle = "Remove", title = "Edit", data }) {
   const ref = useRef();
   const [open, setOpen] = useState(false);
-  return html`<div class="bd-prow ${open ? "open" : ""}">
+  return html`<div class="bd-prow ${open ? "open" : ""}" ...${data}>
     <button class="bd-prow-main" ref=${ref} onClick=${() => setOpen(!open)} title=${title}>
       ${swatch !== undefined && html`<span class="bd-swatch" style=${{ background: swatch ? `${swatch}, ${CHECK}` : CHECK }}></span>`}
       <span class="lbl">${label}</span>
@@ -1454,9 +1368,39 @@ function PopRow({ swatch, label, sub, onRemove, children, width = 264, removeTit
 }
 
 const solidSwatch = (c) => `linear-gradient(${c}, ${c})`;
+const kindName = (f) => `${f.repeating ? "Repeating " : ""}${f.kind}`.replace(/^./, (c) => c.toUpperCase());
+const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 const fillLabel = (f) =>
-  f.kind === "solid" ? tokenTag(f.color) ?? f.color : f.kind === "image" ? (f.url ?? "").split("/").pop() || "Picture" : f.kind === "css" ? "CSS" : `${f.kind[0].toUpperCase()}${f.kind.slice(1)}`;
-const fillSub = (f) => (f.kind === "linear" ? `${round(f.angle, 1)}°` : f.kind === "image" ? { cover: "Fill", contain: "Fit", auto: "Tile" }[f.size ?? "cover"] : f.stops ? `${f.stops.length} colours` : "");
+  f.kind === "solid" ? tokenTag(f.color) ?? f.color : f.kind === "token" ? html`<span class="cb-token">${f.token.slice(2)}</span>` : f.kind === "image" ? (f.url ?? "").split("/").pop() || "Picture" : f.kind === "css" ? f.name ?? "CSS" : kindName(f);
+/** What a token's fills are: "4 gradients", "Picture". */
+const tokenHolds = (layers) => (layers.every((l) => l.kind === "image") ? (layers.length === 1 ? "Picture" : count(layers.length, "picture")) : layers.length === 1 ? (layers[0].kind === "css" ? layers[0].name ?? "CSS" : kindName(layers[0])) : layers.some((l) => l.kind === "image") ? count(layers.length, "layer") : count(layers.length, "gradient"));
+const fillSub = (f) =>
+  f.kind === "token" ? tokenHolds(f.layers) : f.kind === "image" ? { cover: "Fill", contain: "Fit", auto: "Tile" }[f.size ?? "cover"] ?? "Tile" : f.kind !== "solid" && !covers(f) ? "Tile" : f.kind === "linear" ? `${round(f.angle, 1)}°` : f.kind === "css" ? (f.name ? "CSS" : "") : f.stops ? `${f.stops.length} colours` : "";
+
+/**
+ * A row's popover for a value that comes whole from a token (a background of gradients, a shadow): what
+ * it draws, the token's own value to change everywhere, and a way to give this layer its own copy.
+ */
+function FromToken({ token, swatch, box, onDetach, children }) {
+  const id = ids()[0];
+  const owner = variableOwner(B.board, id, token);
+  const value = owner ? node(owner).style[token] : B.board.tokens.find((t) => t.name === token)?.value ?? "";
+  const uses = tokenUses(B.board).get(token)?.length ?? 1;
+  const [draft, setDraft] = useState(null);
+  const save = () => {
+    const v = (draft ?? "").trim();
+    setDraft(null);
+    if (!v || v === value) return;
+    commit([owner ? { op: "set", id: owner, style: { [token]: v } } : { op: "token", name: token, value: v }], { label: "Token" });
+  };
+  return html`<div class="bd-from-token" data-from-token=${token}>
+    ${box ?? html`<div class="bd-token-draws" style=${{ background: `${swatch}, ${CHECK}` }}></div>`}
+    <div class="bd-token-says"><span class="cb-token">${token.slice(2)}</span><span>${owner ? (owner === id ? "Set on this layer" : `Set on ${node(owner).name}`) : "Board token"}, ${uses === 1 ? "used once" : `used ${uses}×`}</span></div>
+    <textarea class="textarea bd-mono" rows="4" spellcheck=${false} aria-label=${`Value of ${token}`} title="Changes every layer that uses the token" value=${draft ?? value} onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => (e.stopPropagation(), e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.blur())} onBlur=${() => draft !== null && save()}></textarea>
+    ${children}
+    <button class="btn sm" data-detach-token title="Copy the token's value onto this layer, to change here without changing the token" onClick=${onDetach}>Detach from token</button>
+  </div>`;
+}
 
 /**
  * A layer's fills, top first. A frame's shader is drawn over its CSS fills (and behind its layers),
@@ -1465,7 +1409,8 @@ const fillSub = (f) => (f.kind === "linear" ? `${round(f.angle, 1)}°` : f.kind 
 function FillSection() {
   const list = ids();
   const n = node(list[0]);
-  const fills = fillsOf(n.style);
+  const vars = scopeOf(B.board, n.id);
+  const fills = fillsOf(n.style, vars);
   const put = (next, key) => setStyle(fillsStyle(next), key);
   const add = () => put([fills.length ? { kind: "linear", angle: 180, stops: [{ color: "rgba(0,0,0,0)", pos: 0 }, { color: "rgba(0,0,0,0.4)", pos: 100 }] } : { kind: "solid", color: "#ffffff" }, ...fills]);
   // A shader is one frame's at a time.
@@ -1480,19 +1425,64 @@ function FillSection() {
     ${shaders && n.shader && html`<${ShaderFill} id=${n.id} Color=${BoardColor} commit=${commit} onChoose=${(el) => setChoosing(choosing ? null : el)} />`}
     ${shaders && choosing && html`<${ShaderChooser} id=${n.id} anchor=${choosing} commit=${commit} onClose=${() => setChoosing(null)} />`}
     ${fills.map((f, i) => {
-      const set = (patch, key) => put(fills.map((x, j) => (j === i ? { ...x, ...patch } : x)), key && `fill${i}:${key}`);
+      const set = (patch, key) => put(fills.map((x, j) => (j === i ? changeFill(x, patch) : x)), key && `fill${i}:${key}`);
       // Swatches are drawn through the board's tokens, as the canvas draws the fill.
-      const swatch = f.kind === "image" ? (f.url ? `url("${srcUrl(f.url)}") center / cover` : "") : f.kind === "solid" ? solidSwatch(paint(f.color)) : f.stops ? fillCss({ ...f, stops: f.stops.map((x) => ({ ...x, color: paint(x.color) })) }, true) : resolveVars(fillCss(f, true), B.board.tokens);
+      const swatch = fillSwatch(f, vars, srcUrl);
       return html`<${PopRow} key=${i} swatch=${swatch} label=${fillLabel(f)} sub=${fillSub(f)} removeTitle="Remove this fill" onRemove=${() => put(fills.filter((_, j) => j !== i))}>
-        ${f.kind === "css"
-          ? html`<textarea class="textarea bd-mono" rows="3" onKeyDown=${(e) => e.stopPropagation()} onChange=${(e) => set({ css: e.target.value.trim() })}>${f.css}</textarea>`
-          : html`<${Seg} value=${f.kind} options=${FILL_KINDS} onChange=${(kind) => put(fills.map((x, j) => (j === i ? asKind(x, kind) : x)))} />
-            ${f.kind === "solid" && html`<${BoardPicker} value=${f.color} onChange=${(c) => c && set({ color: c }, "c")} />`}
-            ${f.stops && html`<${Gradient} f=${f} set=${set} />`}
-            ${f.kind === "image" && html`<${ImageFill} f=${f} set=${set} targetId=${n.id} />`}`}
+        ${f.kind === "token"
+          ? html`<${FromToken} token=${f.token} swatch=${swatch} onDetach=${() => put(fills.flatMap((x, j) => (j === i ? detachFill(x) : [x])))} />`
+          : f.kind === "css"
+            ? html`<textarea class="textarea bd-mono" rows="3" onKeyDown=${(e) => e.stopPropagation()} onChange=${(e) => set({ css: e.target.value.trim() })}>${f.css}</textarea>`
+            : html`<${Seg} value=${f.kind} options=${FILL_KINDS} onChange=${(kind) => put(fills.map((x, j) => (j === i ? asKind(x, kind) : x)))} />
+              ${f.kind === "solid" && html`<${BoardPicker} value=${f.color} onChange=${(c) => c && set({ color: c }, "c")} />`}
+              ${f.stops && html`<${Gradient} f=${f} set=${set} />`}
+              ${f.kind === "image" && html`<${ImageFill} f=${f} set=${set} targetId=${n.id} />`}`}
+        ${f.kind !== "token" && f.kind !== "image" && !covers(f) && html`<${TileFields} f=${f} set=${set} />`}
       <//>`;
     })}
   <//>`;
+}
+
+const BG_REPEATS = [
+  { value: "no-repeat", label: "No repeat" },
+  { value: "repeat", label: "Tile" },
+  { value: "repeat-x", label: "Repeat X" },
+  { value: "repeat-y", label: "Repeat Y" },
+];
+/** A gradient drawn at its own size (a dot grid, a hairline): how big it is, where, and whether it repeats. */
+function TileFields({ f, set }) {
+  const repeats = BG_REPEATS.some((o) => o.value === f.repeat) ? BG_REPEATS : [...BG_REPEATS, { value: f.repeat, label: f.repeat }];
+  return html`<div class="bd-sub">Tile</div>
+    <div class="grid2">
+      <${CssInput} label="Size" title="How big one tile is (background-size): across, then down" value=${f.size} prop="backgroundSize" hint="Try 24px 24px, 50% 1px or auto." onChange=${(v) => set({ size: v || "auto" })} />
+      <${CssInput} label="At" title="Where the tiles start (background-position)" value=${f.pos} prop="backgroundPosition" hint="Try 0 0, center or 12px 50%." onChange=${(v) => set({ pos: v || "0% 0%" })} />
+    </div>
+    <${Dropdown} value=${f.repeat} options=${repeats} title="Whether it repeats (background-repeat)" onChange=${(v) => set({ repeat: v })} />`;
+}
+
+const EXTENTS = [
+  { value: "farthest-corner", label: "To the far corner" },
+  { value: "farthest-side", label: "To the far side" },
+  { value: "closest-side", label: "To the near side" },
+  { value: "closest-corner", label: "To the near corner" },
+  { value: "size", label: "Its own size" },
+];
+/** How far a radial gradient reaches: to an edge of its layer, or a size of its own. */
+function RadialSize({ f, set }) {
+  const own = f.shape === "circle" ? f.r !== undefined : f.w !== undefined;
+  const reach = (v) => {
+    const clear = { extent: undefined, w: undefined, h: undefined, r: undefined };
+    if (v !== "size") return set({ ...clear, extent: v === "farthest-corner" ? undefined : v });
+    set(f.shape === "circle" ? { ...clear, r: 200 } : { ...clear, w: 50, h: 50 });
+  };
+  return html`<${Dropdown} value=${own ? "size" : f.extent ?? "farthest-corner"} options=${EXTENTS} title="How far the gradient reaches" onChange=${reach} />
+    ${own &&
+    html`<div class="grid2">
+      ${f.shape === "circle"
+        ? html`<${Num} label="R" title="Radius" unit="px" value=${f.r} min=${0} onChange=${(v) => set({ r: v ?? 0 }, "r")} />`
+        : html`<${Num} label="W" title="How far it reaches across, of the layer's width" unit="%" digits=${1} value=${f.w} min=${0} onChange=${(v) => set({ w: v ?? 0, h: f.h ?? f.w }, "w")} />
+            <${Num} label="H" title="How far it reaches down, of the layer's height" unit="%" digits=${1} value=${f.h ?? f.w} min=${0} onChange=${(v) => set({ h: v ?? 0 }, "h")} />`}
+    </div>`}`;
 }
 
 function Gradient({ f, set }) {
@@ -1523,11 +1513,15 @@ function Gradient({ f, set }) {
     <div class="bd-grad-bar" ref=${bar} style=${{ background: `linear-gradient(90deg, ${stops.map((x, i) => `${paint(x.color)} ${at(i)}%`).join(", ")}), ${CHECK}` }} onPointerDown=${addAt} title="Click to add a colour">
       ${stops.map((x, i) => html`<i class=${i === cur ? "on" : ""} style=${{ left: `${at(i)}%`, background: paint(x.color) }} onPointerDown=${dragStop(i)}></i>`)}
     </div>
-    <div class="grid2">
-      ${f.kind !== "radial" && html`<${Num} label=${html`<${Icon} n="rotate" s=${12} />`} title=${f.kind === "conic" ? "Starts at" : "Angle"} unit="°" value=${f.angle} onChange=${(v) => set({ angle: v ?? 0 }, "a")} />`}
-      ${f.kind === "radial" && html`<${Seg} value=${f.shape} options=${[{ value: "circle", label: "Circle" }, { value: "ellipse", label: "Ellipse" }]} onChange=${(v) => set({ shape: v })} />`}
-      ${f.kind !== "linear" && html`<div class="bd-xy"><${Num} label="X" unit="%" value=${f.x} onChange=${(v) => set({ x: v ?? 50 }, "x")} /><${Num} label="Y" unit="%" value=${f.y} onChange=${(v) => set({ y: v ?? 50 }, "y")} /></div>`}
-    </div>
+    ${f.kind === "radial"
+      ? html`<${Seg} value=${f.shape} options=${[{ value: "circle", label: "Circle" }, { value: "ellipse", label: "Ellipse" }]} onChange=${(v) => set({ shape: v, w: undefined, h: undefined, r: undefined })} />`
+      : html`<div class="grid2"><${Num} label=${html`<${Icon} n="rotate" s=${12} />`} title=${f.kind === "conic" ? "Starts at" : "Angle"} unit="°" value=${f.angle} onChange=${(v) => set({ angle: v ?? 0 }, "a")} /></div>`}
+    ${f.kind !== "linear" &&
+    html`<div class="grid2">
+      <${Num} label="X" title="Where its centre is, across the layer" unit="%" digits=${1} value=${f.x} onChange=${(v) => set({ x: v ?? 50 }, "x")} />
+      <${Num} label="Y" title="Where its centre is, down the layer" unit="%" digits=${1} value=${f.y} onChange=${(v) => set({ y: v ?? 50 }, "y")} />
+    </div>`}
+    ${f.kind === "radial" && html`<${RadialSize} f=${f} set=${set} />`}
     <div class="bd-stop-head"><span>Colour ${cur + 1} of ${stops.length}</span>
       <${Num} label="" unit="%" title="Where it sits along the gradient" value=${at(cur)} min=${0} max=${100} onChange=${(v) => setStop(cur, { pos: v ?? 0 }, "p")} />
       <button class="icon-btn sm" title="Remove this colour" disabled=${stops.length <= 2} onClick=${() => (set({ stops: stops.filter((_, j) => j !== cur) }), setActive(0))}><${Icon} n="trash" s=${12} /></button>
@@ -1553,12 +1547,6 @@ function ImageFill({ f, set, targetId }) {
     };
     input.click();
   };
-  const BG_REPEATS = [
-    { value: "no-repeat", label: "No repeat" },
-    { value: "repeat", label: "Tile" },
-    { value: "repeat-x", label: "Repeat X" },
-    { value: "repeat-y", label: "Repeat Y" },
-  ];
   const stdSize = ["cover", "contain", "auto"].includes(f.size ?? "cover");
   return html`<div class="bd-src"><span title=${f.url}>${(f.url ?? "").split("/").pop() || "No picture"}</span><button class="btn sm" onClick=${pick}>Choose…</button><button class="btn sm" title="Generate a fill image with AI" onClick=${() => openGenerateImage({ mode: "fill", targetId, onApply: (img) => set({ url: img.path }) })}><${Icon} n="wand" s=${12} />Generate</button></div>
     <${Seg} value=${stdSize ? f.size ?? "cover" : "auto"} options=${[{ value: "cover", label: "Fill" }, { value: "contain", label: "Fit" }, { value: "auto", label: "Auto" }]} onChange=${(v) => set({ size: v, repeat: v === "auto" ? f.repeat || "repeat" : "no-repeat" })} />
@@ -1575,7 +1563,7 @@ const borderStyleOpts = (cur) => {
 /** Border (all 4 sides or individual top/right/bottom/left edges) or outline. */
 function LineSection({ kind }) {
   const list = ids();
-  const n = node(list[0]);
+  const n = seen(node(list[0]));
   const outline = kind === "outline";
   if (outline) {
     const b = parseOutline(n.style);
@@ -1653,7 +1641,7 @@ function LineSection({ kind }) {
     ${hasAny && !showSeparate && refB &&
     html`<div class="bd-line">
         <${BoardColor} value=${refB.color === "currentColor" ? undefined : refB.color} auto="Text colour" onChange=${(c) => setActiveSides({ color: c ?? "currentColor" }, "borderc")} />
-        <${Num} label="W" title="Width" value=${refB.width} min=${0} step=${0.5} digits=${1} onChange=${(v) => (v === 0 ? removeAll() : setActiveSides({ width: v ?? 1 }, "borderw"))} />
+        <${Num} label="W" title="Width" token=${tokenFor(n, "border", "borderWidth", ...BORDER_SIDES.map((x) => `border${BORDER_SIDE_LABELS[x]}`))} value=${refB.width} min=${0} step=${0.5} digits=${1} onChange=${(v) => (v === 0 ? removeAll() : setActiveSides({ width: v ?? 1 }, "borderw"))} />
       </div>
       <div class="grid2">
         <${Dropdown} value=${refB.style} options=${borderStyleOpts(refB.style)} onChange=${(v) => setActiveSides({ style: v })} />
@@ -1688,23 +1676,26 @@ function splitSpaceBalanced(s) {
   return out;
 }
 
-function parseShadow(one) {
+function parseShadow(one, fontSize) {
   const tokens = splitSpaceBalanced(one.trim());
   let inset = false;
   let color = null;
   const nums = [];
   for (const tok of tokens) {
-    if (/^inset$/i.test(tok)) {
-      inset = true;
-    } else if (/^-?(?:\d+\.?\d*|\.\d+)(?:px|rem|em)?$/i.test(tok)) {
-      nums.push(px(tok) ?? parseFloat(tok) ?? 0);
-    } else if (!color) {
-      color = tok;
-    }
+    if (/^inset$/i.test(tok)) inset = true;
+    else if (lengthPx(tok, fontSize) !== undefined) nums.push(lengthPx(tok, fontSize));
+    else if (!color) color = tok;
   }
-  return { x: nums[0] ?? 0, y: nums[1] ?? 0, blur: nums[2] ?? 0, spread: nums[3] ?? 0, color: color ?? "rgba(0,0,0,0.2)", inset };
+  return { x: nums[0] ?? 0, y: nums[1] ?? 0, blur: nums[2] ?? 0, spread: nums[3] ?? 0, color: color ?? "currentColor", inset };
 }
-const shadowsOf = (v) => (!v || v === "none" ? [] : splitTop(v).map(parseShadow));
+/** A layer's shadows, as written: one that's a token keeps it, with the shadows it comes to. */
+const shadowsOf = (v, vars, fontSize) =>
+  !v || v === "none"
+    ? []
+    : splitTop(v).map((one) => {
+        const parts = tokenRef(one) && splitTop(resolveVars(one, vars)).filter((x) => x && x !== "none").map((x) => parseShadow(x, fontSize));
+        return parts ? { token: tokenRef(one), raw: one, parts } : { ...parseShadow(inlineSizes(one, vars), fontSize), raw: one };
+      });
 
 /** Shadows: a list, each outside the layer or inside it. Text gets text shadows. */
 function ShadowSection() {
@@ -1712,13 +1703,19 @@ function ShadowSection() {
   const n = node(list[0]);
   const text = n.type === "text";
   const prop = text ? "textShadow" : "boxShadow";
-  const all = shadowsOf(n.style[prop]);
-  const css = (s) => (text ? `${s.x}px ${s.y}px ${s.blur}px ${s.color}` : `${s.inset ? "inset " : ""}${s.x}px ${s.y}px ${s.blur}px ${s.spread}px ${s.color}`);
+  const all = shadowsOf(n.style[prop], scope(), px(readStyle(B.board, n).fontSize) ?? px(inheritedStyle(B.board, n).fontSize?.value));
+  const css = (s) => s.raw ?? (text ? `${s.x}px ${s.y}px ${s.blur}px ${s.color}` : `${s.inset ? "inset " : ""}${s.x}px ${s.y}px ${s.blur}px ${s.spread}px ${s.color}`);
   const put = (next, key) => setStyle({ [prop]: next.length ? next.map(css).join(", ") : null }, key);
   const add = () => put([...all, all.length ? { x: 0, y: 1, blur: 2, spread: 0, color: "rgba(0,0,0,0.08)", inset: false } : { x: 0, y: 8, blur: 24, spread: 0, color: "rgba(0,0,0,0.12)", inset: false }]);
   return html`<${Section} title="Shadow" right=${html`<button class="icon-btn sm" title="Add a shadow" onClick=${add}><${Icon} n="plus" s=${14} /></button>`}>
     ${all.map((s, i) => {
-      const set = (patch, key) => put(all.map((x, j) => (j === i ? { ...x, ...patch } : x)), key && `sh${i}${key}`);
+      const set = (patch, key) => put(all.map((x, j) => (j === i ? { ...x, ...patch, raw: undefined } : x)), key && `sh${i}${key}`);
+      if (s.token) {
+        const drawn = s.parts.map((p) => css({ ...p, color: paint(p.color) })).join(", ");
+        return html`<${PopRow} key=${i} swatch=${s.parts[0] ? solidSwatch(paint(s.parts[0].color)) : ""} label=${html`<span class="cb-token">${s.token.slice(2)}</span>`} sub=${s.parts.length === 1 ? `${s.parts[0].x}, ${s.parts[0].y}, ${s.parts[0].blur}` : s.parts.length ? count(s.parts.length, "shadow") : "None"} title=${drawn || "No shadow"} data=${{ "data-shadows": s.parts.length }} removeTitle="Remove this shadow" onRemove=${() => put(all.filter((_, j) => j !== i))}>
+          <${FromToken} token=${s.token} box=${html`<div class="bd-token-draws bd-token-shadow"><i style=${text ? { textShadow: drawn } : { boxShadow: drawn }}>${text ? "Ag" : ""}</i></div>`} onDetach=${() => put(all.flatMap((x, j) => (j === i ? x.parts : [x])))} />
+        <//>`;
+      }
       // A token's name says more than the numbers (which are in the popover), and both don't fit.
       return html`<${PopRow} key=${i} swatch=${solidSwatch(paint(s.color))} label=${text ? "Text shadow" : s.inset ? "Inner shadow" : "Drop shadow"} sub=${tokenTag(s.color) ?? `${s.x}, ${s.y}, ${s.blur}`} title=${`${s.x}, ${s.y}, ${s.blur} ${s.color}`} removeTitle="Remove this shadow" onRemove=${() => put(all.filter((_, j) => j !== i))}>
         ${!text && html`<${Seg} value=${s.inset ? "in" : "out"} options=${[{ value: "out", label: "Outside" }, { value: "in", label: "Inside" }]} onChange=${(v) => set({ inset: v === "in" })} />`}
@@ -1795,7 +1792,7 @@ const filterCss = (list) =>
 
 function FiltersSection() {
   const list = ids();
-  const n = node(list[0]);
+  const n = seen(node(list[0]));
   const layer = parseFilters(n.style.filter);
   const back = parseFilters(n.style.backdropFilter ?? n.style.WebkitBackdropFilter ?? n.style.webkitBackdropFilter);
   const all = [...layer.map((f) => ({ ...f, on: "layer" })), ...back.map((f) => ({ ...f, on: "backdrop" }))];
@@ -1849,14 +1846,14 @@ function SelectionColors() {
     found.set(key, [...(found.get(key) ?? []), use]);
   };
   const COLOR_STYLE_PROP = /color|background|border|outline|shadow|fill|stroke|filter|accent|caret|columnRule/i;
-  const isColorToken = (varExpr, styleProp) => {
-    const resolved = resolveVars(varExpr, B.board.tokens).trim();
-    if (resolved && resolved !== varExpr && (/^(#|rgb|hsl|oklch|oklab|lab\(|lch\(|color\(|color-mix\(|transparent$|currentcolor$)/i.test(resolved) || normalizeColor(resolved))) return true;
-    return Boolean(styleProp && COLOR_STYLE_PROP.test(styleProp));
+  // A token counts by what it comes to on the layer that uses it (a background's can be a gradient); a missing one, by where it's used.
+  const isColorToken = (varExpr, styleProp, id) => {
+    const resolved = resolveVars(varExpr, scopeOf(B.board, id)).trim();
+    return resolved ? isColorValue(resolved) : Boolean(styleProp && COLOR_STYLE_PROP.test(styleProp));
   };
   const scan = (v, use, styleProp) => {
     for (const m of String(v ?? "").matchAll(COLOR_RE)) {
-      if (isVar(m[0]) && !isColorToken(m[0], styleProp)) continue;
+      if (isVar(m[0]) && !isColorToken(m[0], styleProp, use.id)) continue;
       add(m[0], use);
     }
   };
@@ -1891,7 +1888,7 @@ function SelectionColors() {
     commit([...ops.values()], { key: `selcolor:${key}`, label: "Colour" });
   };
   return html`<${Section} title="Selection colours" count=${found.size} collapsible open=${false} id="board-selcolors">
-    ${[...found.entries()].slice(0, 12).map(([c, uses]) => html`<div class="bd-selcolor" key=${c}><${BoardColor} value=${c} allowAuto=${false} onChange=${(to) => to && replace(c, to, c)} /><span class="n">${uses.length}×</span></div>`)}
+    ${[...found.entries()].slice(0, 12).map(([c, uses]) => html`<div class="bd-selcolor" key=${c}><${BoardColor} value=${c} tokens=${scopeOf(B.board, uses[0].id)} allowAuto=${false} onChange=${(to) => to && replace(c, to, c)} /><span class="n">${uses.length}×</span></div>`)}
   <//>`;
 }
 
@@ -1949,7 +1946,7 @@ function VectorSection() {
   const count = subtree(B.board, n.id).length - 1;
   return html`<${Section} title="Vector">
     ${tintable
-      ? html`<div class="row"><label>Colour</label><${BoardColor} value=${n.style.color} auto="Inherited" onChange=${(c) => setStyle({ color: c ?? null }, "vc")} /></div>`
+      ? html`<div class="row"><label>Colour</label><${BoardColor} value=${n.style.color} auto=${inheritedColor(n).label} autoColor=${inheritedColor(n).color} onChange=${(c) => setStyle({ color: c ?? null }, "vc")} /></div>`
       : html`<p class="bd-note">${inParts ? `In ${count} part${count === 1 ? "" : "s"}: double-click or press Enter to edit paths.` : "Drawn in its own colours, as one piece. Double-click or press Enter to edit paths."}</p>`}
     ${list.length === 1 && html`<div class="bd-vec-actions">
       <button class="btn sm" title="Edit vector paths and Bezier handles (Enter)" onClick=${() => enterVectorEdit(n.id)}><${Icon} n="penNib" s=${13} />Edit vector</button>
@@ -1966,12 +1963,12 @@ function VectorSection() {
 const WEIGHTS = [
   [100, "Thin"], [200, "Extra light"], [300, "Light"], [400, "Regular"], [500, "Medium"], [600, "Semibold"], [700, "Bold"], [800, "Extra bold"], [900, "Black"],
 ].map(([v, l]) => ({ value: String(v), label: l, hint: String(v) }));
-const FONTS = ["Inter", "SF Pro", "Geist", "Manrope", "DM Sans", "Plus Jakarta Sans", "Space Grotesk", "IBM Plex Sans", "Work Sans", "Poppins", "Montserrat", "Playfair Display", "Fraunces", "Instrument Serif", "Newsreader", "Lora", "Gloria Hallelujah", "JetBrains Mono", "Geist Mono", "IBM Plex Mono"];
-
 const WRAP_MODES = [
   { value: "normal", label: "Normal" },
   { value: "nowrap", label: "No wrap" },
+  { value: "pre", label: "Pre" },
   { value: "pre-wrap", label: "Pre-wrap" },
+  { value: "pre-line", label: "Pre-line" },
   { value: "balance", label: "Balance" },
   { value: "pretty", label: "Pretty" },
   { value: "break-all", label: "Break all" },
@@ -1998,8 +1995,7 @@ const CAPS_VARIANTS = [
 
 function wrapModeOf(style) {
   if (style.wordBreak === "break-all") return "break-all";
-  if (style.whiteSpace === "nowrap") return "nowrap";
-  if (style.whiteSpace === "pre-wrap") return "pre-wrap";
+  if (["nowrap", "pre", "pre-wrap", "pre-line"].includes(style.whiteSpace)) return style.whiteSpace;
   if (style.textWrap === "balance") return "balance";
   if (style.textWrap === "pretty") return "pretty";
   return "normal";
@@ -2007,78 +2003,116 @@ function wrapModeOf(style) {
 
 function wrapModeStyle(v) {
   return {
-    whiteSpace: v === "nowrap" || v === "pre-wrap" ? v : null,
+    whiteSpace: ["nowrap", "pre", "pre-wrap", "pre-line"].includes(v) ? v : null,
     textWrap: v === "balance" || v === "pretty" ? v : null,
     wordBreak: v === "break-all" ? "break-all" : null,
   };
 }
 
+const WEIGHT_WORDS = { normal: "400", bold: "700" };
+const weightOf = (v) => (v === undefined ? undefined : WEIGHT_WORDS[v] ?? v);
+const ALIGN_WORDS = { start: "left", end: "right", "-webkit-auto": "left" };
+const textAlignOf = (v) => ALIGN_WORDS[v] ?? v;
+
+/** The colour a layer takes from round it, to show in its field while it has none of its own. */
+function inheritedColor(n) {
+  const inh = inheritedStyle(B.board, n);
+  const fill = inh.webkitTextFillColor?.value;
+  const from = fill && !/^currentcolor$/i.test(fill) ? inh.webkitTextFillColor : inh.color;
+  const name = from?.token ? html`<span class="cb-token">${from.token.slice(2)}</span>` : normalizeColor(from?.value) ?? from?.value;
+  return { color: from?.value, label: name, from: from?.from };
+}
+/** The colour a text is drawn in: the fill colour a website's computed CSS sets goes over its own colour. */
+const textColorOf = (m) => {
+  const fill = m.style.webkitTextFillColor ?? m.style.WebkitTextFillColor;
+  if (hasTextGradient(m.style)) return m.style.color;
+  if (fill) return /^currentcolor$/i.test(fill) ? m.style.color : fill;
+  // One set on a frame round the text goes over the text's own colour too.
+  const over = inheritedStyle(B.board, m).webkitTextFillColor?.value;
+  return over && !/^currentcolor$/i.test(over) ? undefined : m.style.color;
+};
+
 function TypeSection() {
   const list = ids();
-  const n = node(list[0]);
-  const family = shared((m) => (m.style.fontFamily ?? "").split(",")[0].replace(/["']/g, "").trim());
-  const [draft, setDraft] = useState(null);
-  const weight = shared((m) => m.style.fontWeight ?? "");
-  const italic = shared((m) => m.style.fontStyle === "italic" || m.style.fontStyle === "oblique");
+  const n = seen(node(list[0]));
+  // What the text takes from the frames round it shows in grey, where its own value would be.
+  const inh = inheritedStyle(B.board, n);
+  const from = (k) => (inh[k]?.from ? `, from ${node(inh[k].from).name}` : "");
+  const around = (id, k, start) => inheritedStyle(B.board, node(id))[k]?.value ?? start;
+  /** Set a text property, or leave it to what's round the layer when that says the same. */
+  const setText = (k, v, start, read = (x) => x) => setStyle((m) => ({ [k]: read(around(m.id, k, start)) === v ? null : v }));
+  const familyToken = tokenFor(n, "fontFamily");
+  const family = shared((m) => (tokenFor(m, "fontFamily") ? `var(${tokenFor(m, "fontFamily")})` : shownFamily(m.style.fontFamily)));
+  const weight = shared((m) => weightOf(m.style.fontWeight) ?? weightOf(around(m.id, "fontWeight", "400")));
+  const ownWeight = n.style.fontWeight !== undefined;
+  const italic = shared((m) => /^(italic|oblique)/.test(m.style.fontStyle ?? around(m.id, "fontStyle", "")));
   const size = shared((m) => px(m.style.fontSize));
-  const fs = px(n.style.fontSize) ?? 16;
-  const lh = parseLineHeight(n.style.lineHeight);
-  const ls = parseLetterSpacing(n.style.letterSpacing);
-  const align = shared((m) => m.style.textAlign ?? "left");
-  const color = shared((m) => m.style.color);
+  const fs = px(n.style.fontSize) ?? px(inh.fontSize?.value) ?? 16;
+  const ownLh = parseLineHeight(n.style.lineHeight);
+  const inhLh = parseLineHeight(inh.lineHeight?.value);
+  const lhSet = n.style.lineHeight !== undefined;
+  const lh = lhSet ? ownLh : { ...inhLh, value: undefined };
+  const ownLs = parseLetterSpacing(n.style.letterSpacing);
+  const inhLs = parseLetterSpacing(inh.letterSpacing?.value);
+  const lsSet = n.style.letterSpacing !== undefined || !inhLs.value;
+  const ls = lsSet ? ownLs : { ...inhLs, value: undefined };
+  const align = shared((m) => textAlignOf(m.style.textAlign ?? around(m.id, "textAlign", "left")));
+  const color = shared(textColorOf);
+  const inColor = inheritedColor(n);
+  const textCase = shared((m) => m.style.textTransform ?? around(m.id, "textTransform", "none"));
   const decoLine = parseTextDecorationLine(n.style);
+  const weights = weight === "mixed" || WEIGHTS.some((w) => w.value === weight) ? WEIGHTS : [...WEIGHTS, { value: weight, label: weight, hint: "" }].sort((a, c) => a.value - c.value);
+  const setColor = (c) =>
+    setStyle((m) => {
+      const fills = m.style.webkitTextFillColor !== undefined || m.style.WebkitTextFillColor !== undefined;
+      const over = inheritedStyle(B.board, m).webkitTextFillColor?.value;
+      // A fill colour from round the text goes over any colour it has: it's told to use its own.
+      return { color: c ?? null, ...(fills && !hasTextGradient(m.style) ? { webkitTextFillColor: null, WebkitTextFillColor: null } : {}), ...(c && over && !/^currentcolor$/i.test(over) ? { webkitTextFillColor: "currentcolor" } : {}) };
+    }, "tc");
 
   const cycleLhUnit = () => {
     const order = ["unitless", "px", "%"];
     const next = order[(order.indexOf(lh.unit) + 1) % order.length];
-    const curPx = lh.value === undefined ? Math.round(fs * 1.4) : lh.unit === "px" ? lh.value : lh.unit === "%" ? (lh.value / 100) * fs : lh.value * fs;
+    const at = lh.value ?? inhLh.value;
+    const curPx = at === undefined ? Math.round(fs * 1.4) : lh.unit === "px" ? at : lh.unit === "%" ? (at / 100) * fs : at * fs;
     const val = next === "px" ? Math.round(curPx) : next === "%" ? Math.round((curPx / fs) * 100) : round(curPx / fs, 2);
     setStyle({ lineHeight: formatLineHeight(val, next) }, "lhu");
   };
   const toggleLsUnit = () => {
     const next = ls.unit === "em" ? "px" : "em";
-    const val = next === "px" ? round(ls.value * fs, 1) : round(ls.value / fs, 3);
+    const at = ls.value ?? inhLs.value;
+    const val = next === "px" ? round(at * fs, 1) : round(at / fs, 3);
     setStyle({ letterSpacing: formatLetterSpacing(val, next) }, "lsu");
   };
 
   // A handwriting face falls back to a hand, not to a plain sans.
-  const HANDS = ["Gloria Hallelujah"];
-  const fontValue = (name) => (!name ? null : name === "SF Pro" ? "-apple-system, 'SF Pro Text', system-ui, sans-serif" : `${/\s/.test(name) ? `'${name}'` : name}, ${HANDS.includes(name) ? "'Bradley Hand', cursive" : "system-ui, sans-serif"}`);
   const typing = B.editing && list.includes(B.editing);
 
   return html`<${Section} title="Text">
     ${typing && html`<${WordBar} />`}
-    <div class="bd-font">
-      <input class="input" list="bd-fonts" placeholder=${family === "mixed" ? "Mixed" : "Inherited"} value=${draft ?? (family === "mixed" ? "" : family)} spellcheck=${false}
-        onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => (e.stopPropagation(), e.key === "Enter" && e.target.blur())}
-        onBlur=${() => {
-          if (draft === null) return;
-          setStyle({ fontFamily: fontValue(draft.trim()) });
-          setDraft(null);
-        }} />
-      <datalist id="bd-fonts">${FONTS.map((f) => html`<option value=${f} />`)}</datalist>
-    </div>
+    <${FontField} of=${n.id} board=${B.board} scope=${scopeOf(B.board, n.id)} value=${family} token=${family !== "mixed" && familyToken} inherited=${shownFamily(inh.fontFamily?.value) || "Inter"}
+      title=${family === "mixed" ? "Font" : familyToken ? `Font, from the token ${familyToken}` : family ? "Font" : `Font${from("fontFamily") || ": the board's own"}`} onChange=${(v) => setStyle({ fontFamily: v })} />
     <div class="grid2">
-      <${Dropdown} value=${weight === "mixed" ? null : weight === "bold" ? "700" : weight === "normal" ? "400" : weight || "400"} placeholder="Mixed" options=${WEIGHTS} onChange=${(v) => setStyle({ fontWeight: v === "400" ? null : v })} />
-      <${Num} label="Size" value=${size === "mixed" ? undefined : size} placeholder=${size === "mixed" ? "—" : "16"} min=${1} onChange=${(v) => v && setStyle({ fontSize: `${v}px` }, "fs")} />
+      <${Dropdown} value=${weight === "mixed" ? null : weight} placeholder="Mixed" options=${weights} btnClass=${`dd-btn ${ownWeight ? "" : "inherited"}`} title=${`Weight${ownWeight ? "" : from("fontWeight")}`} onChange=${(v) => setText("fontWeight", v, "400", weightOf)} />
+      <${Num} label="Size" title=${`Font size${size === undefined ? from("fontSize") : ""}`} token=${tokenFor(n, "fontSize", "font")} digits=${2} from=${fs} value=${size === "mixed" ? undefined : size} placeholder=${size === "mixed" ? "—" : String(round(fs, 2))} min=${1} onChange=${(v) => v && setStyle({ fontSize: `${v}px` }, "fs")} />
       <div class="bd-unit-field">
-        <${Num} label="Line" title=${`Line height (${lh.unit === "unitless" ? "multiplier" : lh.unit})`} value=${lh.value} placeholder="auto" min=${0} step=${lh.unit === "unitless" ? 0.05 : 1} digits=${lh.unit === "unitless" ? 2 : 1}
+        <${Num} label="Line" title=${`Line height (${lh.unit === "unitless" ? "multiplier" : lh.unit})${lhSet ? "" : from("lineHeight")}`} token=${tokenFor(n, "lineHeight")} from=${inhLh.value} value=${lh.value} placeholder=${lhSet || inhLh.value === undefined ? "auto" : String(inhLh.value)} min=${0} step=${lh.unit === "unitless" ? 0.05 : 1} digits=${lh.unit === "unitless" ? 2 : 1}
           onChange=${(v) => setStyle({ lineHeight: formatLineHeight(v, lh.unit) }, "lh")} />
         <button type="button" class="bd-unit-btn" data-lh-unit="1" title="Switch line-height unit (× / px / %)" onClick=${cycleLhUnit}>${lh.unit === "unitless" ? "×" : lh.unit}</button>
       </div>
       <div class="bd-unit-field">
-        <${Num} label="Letter" title=${`Letter spacing (${ls.unit})`} digits=${ls.unit === "em" ? 3 : 1} step=${ls.unit === "em" ? 0.005 : 0.2} value=${ls.value}
-          onChange=${(v) => setStyle({ letterSpacing: formatLetterSpacing(v, ls.unit) }, "ls")} />
+        <${Num} label="Letter" title=${`Letter spacing (${ls.unit})${lsSet ? "" : from("letterSpacing")}`} token=${tokenFor(n, "letterSpacing")} from=${inhLs.value} placeholder=${String(inhLs.value)} digits=${ls.unit === "em" ? 3 : 2} step=${ls.unit === "em" ? 0.005 : 0.2} value=${ls.value}
+          onChange=${(v) => setStyle({ letterSpacing: v === 0 && inhLs.value ? "0px" : formatLetterSpacing(v, ls.unit) }, "ls")} />
         <button type="button" class="bd-unit-btn" data-ls-unit="1" title="Switch letter-spacing unit (em / px)" onClick=${toggleLsUnit}>${ls.unit}</button>
       </div>
     </div>
     <div class="bd-type-align-row">
-      <${Seg} value=${align} options=${[{ value: "left", icon: "alignL", label: "", title: "Left" }, { value: "center", icon: "alignC", label: "", title: "Centre" }, { value: "right", icon: "alignR", label: "", title: "Right" }, { value: "justify", icon: "alignJ", label: "", title: "Justify" }]} onChange=${(v) => setStyle({ textAlign: v === "left" ? null : v })} />
-      <button type="button" class="icon-btn sm bd-italic-btn ${italic === true ? "on" : ""}" data-font-italic="1" aria-pressed=${italic === true} title="Italic (font-style)" onClick=${() => setStyle({ fontStyle: italic === true ? null : "italic" })}><${Icon} n="italic" s=${13} /></button>
+      <${Seg} value=${align} options=${[{ value: "left", icon: "alignL", label: "", title: "Left" }, { value: "center", icon: "alignC", label: "", title: "Centre" }, { value: "right", icon: "alignR", label: "", title: "Right" }, { value: "justify", icon: "alignJ", label: "", title: "Justify" }]} onChange=${(v) => setText("textAlign", v, "left", textAlignOf)} />
+      <button type="button" class="icon-btn sm bd-italic-btn ${italic === true ? "on" : ""}" data-font-italic="1" aria-pressed=${italic === true} title="Italic (font-style)" onClick=${() => setText("fontStyle", italic === true ? "normal" : "italic", "normal")}><${Icon} n="italic" s=${13} /></button>
     </div>
-    <${BoardColor} value=${color === "mixed" ? undefined : color} auto=${color === "mixed" ? "Mixed" : "Inherited"} onChange=${(c) => setStyle({ color: c ?? null }, "tc")} />
+    <${BoardColor} value=${color === "mixed" ? undefined : color} auto=${color === "mixed" ? "Mixed" : inColor.label} autoColor=${color === "mixed" ? undefined : inColor.color} onChange=${setColor} />
     <div class="grid2">
-      <${Dropdown} value=${n.style.textTransform ?? "none"} options=${[{ value: "none", label: "As typed" }, { value: "uppercase", label: "UPPERCASE" }, { value: "lowercase", label: "lowercase" }, { value: "capitalize", label: "Title Case" }]} onChange=${(v) => setStyle({ textTransform: v === "none" ? null : v })} />
+      <${Dropdown} value=${textCase === "mixed" ? null : textCase} placeholder="Mixed" btnClass=${`dd-btn ${n.style.textTransform === undefined && textCase !== "none" ? "inherited" : ""}`} options=${[{ value: "none", label: "As typed" }, { value: "uppercase", label: "UPPERCASE" }, { value: "lowercase", label: "lowercase" }, { value: "capitalize", label: "Title Case" }]} onChange=${(v) => setText("textTransform", v, "none")} />
       <${Dropdown} value=${decoLine} options=${[{ value: "none", label: "No line" }, { value: "underline", label: "Underline" }, { value: "line-through", label: "Strikethrough" }, { value: "overline", label: "Overline" }]} onChange=${(v) => setStyle(textDecorationLineToStyle(n.style, v))} />
     </div>
   <//>`;
@@ -2140,7 +2174,8 @@ const OBJECT_FITS = [
   { value: "scale-down", label: "Scale down" },
 ];
 
-function MediaFitControls({ n }) {
+function MediaFitControls({ n: layer }) {
+  const n = seen(layer);
   const fit = n.style.objectFit ?? "fill";
   const pos = n.style.objectPosition;
   const focalRef = useRef();
@@ -2304,7 +2339,7 @@ const USER_SELECT_OPTS = [
 
 function AdvancedSection() {
   const id = ids()[0];
-  const n = node(id);
+  const n = seen(node(id));
   const s = n?.style ?? {};
   const [open, setOpen] = useState(false);
   const [added, setAdded] = useState({});
@@ -2340,11 +2375,11 @@ function AdvancedSection() {
   const hasFlexItem = Boolean(
     !abs &&
       inFlex &&
-      (s.flexShrink !== undefined ||
+      ((s.flexShrink !== undefined && s.flexShrink !== "1") ||
         s.order !== undefined ||
         (s.alignSelf && s.alignSelf !== "auto" && s.alignSelf !== "stretch") ||
         (s.flexGrow && s.flexGrow !== "1") ||
-        (s.flexBasis && s.flexBasis !== "0px" && s.flexBasis !== "0")),
+        (s.flexBasis && !["0px", "0", "0%", "auto"].includes(s.flexBasis))),
   );
   const dir = s.flexDirection ?? "row";
   const column = dir.startsWith("column");
@@ -2361,7 +2396,9 @@ function AdvancedSection() {
   // Text-only advanced groups
   const textGrad = isText && hasTextGradient(s);
   const textStroke = isText ? parseTextStroke(s) : null;
-  const hasTextBg = Boolean(isText && s.backgroundColor && s.backgroundColor !== "transparent");
+  const textFills = isText ? fillsOf(node(id).style, scopeOf(B.board, id)) : [];
+  const textBg = textGrad ? undefined : textFills.find((f) => f.base)?.color;
+  const hasTextBg = Boolean(textBg);
   const decoLine = parseTextDecorationLine(s);
   const hasDeco = Boolean(isText && (s.textDecorationColor || s.textDecorationStyle || s.textDecorationThickness || s.textUnderlineOffset));
   const trunc = parseTextTruncation(s);
@@ -2475,10 +2512,10 @@ function AdvancedSection() {
   const setDir = (base, rev) => set({ flexDirection: rev ? `${base}-reverse` : base === "row" ? null : "column" });
 
   // Gradient text parsed into FillSection's gradient editor format
-  const gradFill = textGrad ? parseFill(s.backgroundImage) : null;
+  const gradFill = textGrad ? textFills.find((f) => !f.base) : null;
   const setGradFill = (patch, key) => {
-    const next = { ...(gradFill?.stops ? gradFill : { kind: "linear", angle: 90, stops: [{ color: "#4c8dff", pos: 0 }, { color: "#d7ff3f", pos: 100 }] }), ...patch };
-    set({ backgroundImage: fillCss(next, true), backgroundClip: "text", WebkitBackgroundClip: "text", webkitBackgroundClip: null, WebkitTextFillColor: "transparent", webkitTextFillColor: null }, key);
+    const next = { ...(gradFill?.stops ? gradFill : { kind: "linear", angle: 90, stops: [{ color: "#4c8dff", pos: 0 }, { color: "#d7ff3f", pos: 100 }] }), raw: undefined, ...("angle" in patch ? { to: undefined } : {}), ...patch };
+    set({ background: null, backgroundImage: imageCss(next), backgroundClip: "text", WebkitBackgroundClip: "text", webkitBackgroundClip: null, WebkitTextFillColor: "transparent", webkitTextFillColor: null }, key);
   };
 
   const anyShown = Object.values(show).some(Boolean);
@@ -2574,6 +2611,7 @@ function AdvancedSection() {
         <div class="grid2">
           <${Num} label="Persp" title="3D perspective distance (px)" value=${tf.perspective} min=${0} step=${50} placeholder="none" onChange=${(v) => setTf({ perspective: v ?? 0 }, "persp")} />
         </div>
+        ${tf.extra && html`<${CssInput} label="Also" title="The rest of its transform, as CSS" value=${tf.extra} prop="transform" hint="Try translate(-50%, -50%)." onChange=${(v) => setTf({ extra: v })} />`}
       </div>`}
 
       ${show.flexItem &&
@@ -2671,10 +2709,14 @@ function AdvancedSection() {
 
       ${isText && show.textGrad &&
       html`<div class="bd-opt-block" data-opt-textgrad="1">
-        <div class="bd-opt-head"><span>Gradient text</span><button type="button" class="icon-btn sm" title="Remove gradient text" onClick=${() => (closeBlock("textGrad"), set({ backgroundImage: null, backgroundClip: null, WebkitBackgroundClip: null, webkitBackgroundClip: null, WebkitTextFillColor: null, webkitTextFillColor: null }))}><${Icon} n="x" s=${11} /></button></div>
-        ${gradFill?.stops &&
-        html`<${PopRow} swatch=${fillCss({ ...gradFill, stops: gradFill.stops.map((x) => ({ ...x, color: paint(x.color) })) }, true)} label="Gradient fill" sub=${`${round(gradFill.angle ?? 90, 0)}°`} removeTitle="Remove gradient text" onRemove=${() => (closeBlock("textGrad"), set({ backgroundImage: null, backgroundClip: null, WebkitBackgroundClip: null, webkitBackgroundClip: null, WebkitTextFillColor: null, webkitTextFillColor: null }))}>
-          <${Gradient} f=${gradFill} set=${setGradFill} />
+        <div class="bd-opt-head"><span>Gradient text</span><button type="button" class="icon-btn sm" title="Remove gradient text" onClick=${() => (closeBlock("textGrad"), set({ background: null, backgroundImage: null, backgroundClip: null, WebkitBackgroundClip: null, webkitBackgroundClip: null, WebkitTextFillColor: null, webkitTextFillColor: null }))}><${Icon} n="x" s=${11} /></button></div>
+        ${gradFill &&
+        html`<${PopRow} swatch=${fillSwatch(gradFill, scopeOf(B.board, id), srcUrl)} label=${gradFill.kind === "token" ? fillLabel(gradFill) : "Gradient fill"} sub=${fillSub(gradFill)} removeTitle="Remove gradient text" onRemove=${() => (closeBlock("textGrad"), set({ background: null, backgroundImage: null, backgroundClip: null, WebkitBackgroundClip: null, webkitBackgroundClip: null, WebkitTextFillColor: null, webkitTextFillColor: null }))}>
+          ${gradFill.kind === "token"
+            ? html`<${FromToken} token=${gradFill.token} swatch=${fillSwatch(gradFill, scopeOf(B.board, id), srcUrl)} onDetach=${() => setGradFill({ ...gradFill.layers[0] })} />`
+            : gradFill.stops
+              ? html`<${Gradient} f=${gradFill} set=${setGradFill} />`
+              : html`<p class="bd-note bd-mono">${imageCss(gradFill)}</p>`}
         <//>`}
       </div>`}
 
@@ -2692,8 +2734,8 @@ function AdvancedSection() {
 
       ${isText && show.textBg &&
       html`<div class="bd-opt-block" data-opt-textbg="1">
-        <div class="bd-opt-head"><span>Text background</span><button type="button" class="icon-btn sm" title="Remove text background" onClick=${() => (closeBlock("textBg"), set({ backgroundColor: null }))}><${Icon} n="x" s=${11} /></button></div>
-        <${BoardColor} value=${s.backgroundColor} auto="None" onChange=${(c) => set({ backgroundColor: c ?? null }, "tbg")} />
+        <div class="bd-opt-head"><span>Text background</span><button type="button" class="icon-btn sm" title="Remove text background" onClick=${() => (closeBlock("textBg"), set({ background: null, backgroundColor: null }))}><${Icon} n="x" s=${11} /></button></div>
+        <${BoardColor} value=${textBg} auto="None" onChange=${(c) => set({ background: null, backgroundColor: c ?? null }, "tbg")} />
       </div>`}
 
       ${isText && show.deco &&
@@ -2808,7 +2850,9 @@ function CssPropRow({ propKey, value, onChange, onRemove }) {
 function OtherStylesSection() {
   const id = ids()[0];
   const n = node(id);
-  const entries = unclaimedStyleEntries(n, B.board);
+  // A text's plain background is under Advanced, however it's written.
+  const shown = n.type === "text" && fillsOf(n.style, scopeOf(B.board, id)).every((f) => f.base) ? ["background"] : [];
+  const entries = unclaimedStyleEntries(n, B.board, shown);
   if (!entries.length) return null;
   return html`<${Section} title="Other styles" count=${entries.length} id="board-other-styles">
     <div class="bd-other-list" data-other-styles="1">
@@ -2897,7 +2941,7 @@ function BoardPanel() {
       <//>
       <${Section} title="Shortcuts" collapsible open=${false} id="board-keys">
         <dl class="bd-keys">
-          ${[["V K F R T H", "Move, scale, frame, rectangle, text, pan"], ["⌘↩", "Ask agent about selection on canvas"], ["⇧A", "Wrap in a flex frame (or add flex)"], ["⇧G", "Wrap in a grid (or make the frame one)"], ["⌥⌘G", "Wrap in a frame"], ["⇧⌘G", "Ungroup"], ["Esc / Enter", "Select the parent / the children"], ["Double-click", "The deepest layer under the pointer (and into its words)"], ["⌘ held", "Point at the deepest layer; click to select it"], ["Right-click", "Select layer…: any layer under the pointer"], ["⌘\\", "Hide or show both panels"], ["⇧0 ⇧1 ⇧2", "100%, fit, zoom to selection"], ["⌥⌘C / ⌥⌘V", "Copy / paste styles"]].map(
+          ${[["V K F R T H", "Move, scale, frame, rectangle, text, pan"], ["⌘↩", "Ask agent about selection on canvas"], ["⇧A", "Wrap in a flex frame (or add flex)"], ["⇧G", "Wrap in a grid (or make the frame one)"], ["⌥⌘G", "Wrap in a frame"], ["⇧⌘G", "Ungroup"], ["Esc / Enter", "Select the parent / the children"], ["Click again", "One layer further in, toward the pointer"], ["Double-click", "Type in words, or edit an icon's points"], ["⌘ held", "Point at the deepest layer; click to select it"], ["Right-click", "Select layer…: any layer under the pointer"], ["⌘\\", "Hide or show both panels"], ["⇧0 ⇧1 ⇧2", "100%, fit, zoom to selection"], ["⌥⌘C / ⌥⌘V", "Copy / paste styles"]].map(
             ([k, d]) => html`<dt>${k}</dt><dd>${d}</dd>`,
           )}
         </dl>
@@ -3046,13 +3090,13 @@ function CellPad({ justify, align, onPick, label }) {
 }
 
 /** A CSS value typed in (a track size, say): kept on Enter or leaving the field, if CSS takes it for `prop`. */
-function CssInput({ label, value, placeholder, prop, onChange, title }) {
+function CssInput({ label, value, placeholder, prop, onChange, title, hint = "Try 1fr, 240px, auto, min-content or minmax(120px, 1fr)." }) {
   const [draft, setDraft] = useState(null);
   const done = (text) => {
     setDraft(null);
     const v = text.trim();
     if (v === (value ?? "")) return;
-    if (v && globalThis.CSS?.supports && !CSS.supports(kebabProp(prop), v)) return toast({ kind: "info", title: `“${v}” isn't a size CSS knows here`, text: "Try 1fr, 240px, auto, min-content or minmax(120px, 1fr).", timeout: 3600 });
+    if (v && globalThis.CSS?.supports && !CSS.supports(kebabProp(prop), v)) return toast({ kind: "info", title: `“${v}” isn't a size CSS knows here`, text: hint, timeout: 3600 });
     onChange(v);
   };
   return html`<label class="num bd-css-in" title=${title}>
@@ -3270,8 +3314,9 @@ function AreasEditor({ list }) {
 function GridSection() {
   const list = ids().filter((id) => isGrid(node(id)));
   const id = list[0];
-  const n = node(id);
+  const n = seen(node(id));
   const g = gridOf(n.style);
+  const padToken = padTokens(n);
   const [four, toggleFour] = useEach(unevenSides(sides(n.style, "padding", PAD_KEYS)), list.join());
   const [more, setMore] = useState(false);
   const [presets, setPresets] = useState(false);
@@ -3292,16 +3337,16 @@ function GridSection() {
     <div class="bd-flex">
       <${CellPad} label="Where layers sit in their cells" justify=${n.style.justifyItems} align=${n.style.alignItems} onPick=${(j, a) => set({ justifyItems: j, alignItems: a })} />
       <div class="bd-flex-side">
-        <${Num} label=${html`<${Icon} n="gapCols" s=${13} />`} title="Gap between columns" value=${px(g.columnGap) ?? 0} min=${0} onChange=${(v) => gaps({ columnGap: v ? `${v}px` : "" }, "cgap")} />
-        <${Num} label=${html`<${Icon} n="gapRows" s=${13} />`} title="Gap between rows" value=${px(g.rowGap) ?? 0} min=${0} onChange=${(v) => gaps({ rowGap: v ? `${v}px` : "" }, "rgap")} />
+        <${Num} label=${html`<${Icon} n="gapCols" s=${13} />`} title="Gap between columns" token=${tokenFor(n, "columnGap", "gap")} digits=${2} value=${px(g.columnGap) ?? 0} min=${0} onChange=${(v) => gaps({ columnGap: v ? `${v}px` : "" }, "cgap")} />
+        <${Num} label=${html`<${Icon} n="gapRows" s=${13} />`} title="Gap between rows" token=${tokenFor(n, "rowGap", "gap")} digits=${2} value=${px(g.rowGap) ?? 0} min=${0} onChange=${(v) => gaps({ rowGap: v ? `${v}px` : "" }, "rgap")} />
         <label class="bd-check" title="Layers without a size of their own fill their cells"><input type="checkbox" checked=${stretchAll} onChange=${(e) => set(e.target.checked ? { justifyItems: null, alignItems: null } : { justifyItems: "start", alignItems: "start" })} />Fill cells</label>
       </div>
     </div>
     <div class="bd-pads ${four ? "four" : ""}">
       ${four
-        ? ["Top", "Right", "Bottom", "Left"].map((s, i) => html`<${Num} label=${s[0]} title=${`${s} padding`} value=${pad[i]} min=${0} onChange=${(v) => set(padStyle(pad.map((x, j) => (j === i ? v ?? 0 : x))), `pad${i}`)} />`)
-        : html`<${Num} label=${html`<${Icon} n="padX" s=${13} />`} title="Padding left and right" value=${pad[1] === pad[3] ? pad[1] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([pad[0], v ?? 0, pad[2], v ?? 0]), "padx")} />
-          <${Num} label=${html`<${Icon} n="padY" s=${13} />`} title="Padding top and bottom" value=${pad[0] === pad[2] ? pad[0] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([v ?? 0, pad[1], v ?? 0, pad[3]]), "pady")} />`}
+        ? ["Top", "Right", "Bottom", "Left"].map((s, i) => html`<${Num} label=${s[0]} title=${`${s} padding`} token=${padToken[i]} digits=${2} value=${pad[i]} min=${0} onChange=${(v) => set(padStyle(pad.map((x, j) => (j === i ? v ?? 0 : x))), `pad${i}`)} />`)
+        : html`<${Num} label=${html`<${Icon} n="padX" s=${13} />`} title="Padding left and right" token=${padToken[1]} digits=${2} value=${pad[1] === pad[3] ? pad[1] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([pad[0], v ?? 0, pad[2], v ?? 0]), "padx")} />
+          <${Num} label=${html`<${Icon} n="padY" s=${13} />`} title="Padding top and bottom" token=${padToken[0]} digits=${2} value=${pad[0] === pad[2] ? pad[0] : undefined} placeholder="—" min=${0} onChange=${(v) => set(padStyle([v ?? 0, pad[1], v ?? 0, pad[3]]), "pady")} />`}
       <button class="icon-btn sm ${four ? "on" : ""}" title="Each side" onClick=${toggleFour}><${Icon} n="sides" s=${14} /></button>
     </div>
     <button class="bd-more ${more ? "open" : ""}" onClick=${() => setMore(!more)} aria-expanded=${more}><${Icon} n="right" s=${11} w=${2} />Flow, new tracks and areas</button>
@@ -3331,8 +3376,8 @@ function GridChildSection() {
   const list = ids().filter((id) => inGrid(id));
   const all = ids();
   const id = list[0] ?? all[0];
-  const n = node(id);
-  const p = node(n.parent);
+  const n = seen(node(id));
+  const p = seen(node(n.parent));
   if (!list.length) return null;
   const pg = gridOf(p.style);
   const geo = gridGeometry(p.id);

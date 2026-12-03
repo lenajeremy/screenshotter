@@ -1183,7 +1183,6 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-pads.four .num .scrub, .bd-radius.four .num .scrub { width: 18px; }
 .bd-mono { font: 11.5px var(--mono); }
 .bd-css { min-height: 90px; white-space: pre; overflow-x: auto; }
-.bd-font .input { font-size: 12.5px; }
 .bd-src { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); }
 .bd-src span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bd-token { display: grid; grid-template-columns: minmax(0, 1fr) 118px 26px 26px; gap: 4px; align-items: center; }
@@ -1267,8 +1266,6 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 
 .bd-swatch { flex: 1; height: 32px; border-radius: var(--r-ctl); box-shadow: inset 0 0 0 1px var(--line-2); background-color: var(--panel-3); }
 .bd-grad { display: flex; flex-direction: column; gap: 6px; }
-.bd-xy { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
-.bd-xy .num .scrub { min-width: 18px; padding: 0 3px 0 6px; }
 
 .bd-words { display: flex; align-items: center; gap: 4px; padding: 4px 4px 4px 10px; border-radius: var(--r-ctl); background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); }
 .bd-words .lbl { flex: 1; font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
@@ -1291,6 +1288,21 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-prow-main .bd-swatch { flex: none; width: 20px; height: 20px; border-radius: 5px; }
 .bd-pop-edit { display: flex; flex-direction: column; gap: 10px; padding: 12px; }
 .bd-pop-edit .seg button { flex: 1; }
+/* The font menu: one size whatever is searched for, so the search box stays where it is. */
+.pop.bd-font-menu { width: 252px; height: min(420px, calc(100vh - 40px)); }
+.bd-font-menu .menu-item .muted { flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-font-menu .cb-token { flex: 0 1 auto; min-width: 0; }
+.bd-font-word { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Each font's name is in its own typeface, whose height mustn't change the row's. */
+.bd-font-name { flex: 1; min-width: 0; height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
+/* What a token draws, over its name, its value and Detach. */
+.bd-from-token { display: flex; flex-direction: column; gap: 10px; }
+.bd-token-draws { height: 84px; border-radius: 6px; box-shadow: inset 0 0 0 1px var(--line-2); }
+.bd-token-shadow { display: grid; place-items: center; background: #f4f4f6; overflow: hidden; }
+.bd-token-shadow i { display: grid; place-items: center; width: 88px; height: 40px; border-radius: 8px; background: #fff; color: #111; font: 600 22px var(--sans); }
+.bd-token-says { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-3); font-size: 11px; }
+.bd-token-says span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-token-says .cb-token { flex: none; max-width: 60%; }
 .bd-grad-bar { position: relative; height: 22px; margin: 4px 7px 6px; border-radius: 6px; box-shadow: inset 0 0 0 1px var(--line-2); cursor: copy; }
 .bd-grad-bar i { position: absolute; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; box-shadow: 0 0 0 2px #fff, 0 1px 4px rgb(0 0 0 / calc(0.5 * var(--shade))); cursor: ew-resize; }
 .bd-grad-bar i.on { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--iris), 0 1px 4px rgb(0 0 0 / calc(0.5 * var(--shade))); }
@@ -2571,6 +2583,8 @@ input.bd-token-name { margin-left: 0; height: 28px; font-size: 11.5px; padding: 
 /* What sat on the blue with white words: a quiet highlight with the panel's own ink instead. */
 .menu-item:hover, .menu-item.active, .cp-tool.on { background: rgb(var(--ink) / 0.1); color: var(--text); }
 .menu-item:hover .hint, .menu-item.active .hint { color: var(--text-3); }
+.menu-item:hover .muted, .menu-item.active .muted, .menu-item:hover svg, .menu-item.active svg { color: var(--text-3); }
+.menu-item:hover .check, .menu-item.active .check, .menu-item:hover .check svg, .menu-item.active .check svg { color: var(--text); }
 /* A field inside a field (the address box, the code box): only the outer one shows focus. */
 .wi-url .input, .wi-url .input:focus, .bd-code-box textarea:focus, .home-search input:focus { box-shadow: none; outline: none; background: transparent; }
 .wi-url:focus-within { box-shadow: inset 0 0 0 1px var(--focus), 0 0 0 3px rgb(var(--accent-rgb) / 0.14); }
@@ -2763,6 +2777,9 @@ input:focus-visible, textarea:focus-visible { outline: none; }
 .bd-app .bd-right .num .unit { padding-right: 8px; font: 11px/16px var(--sans); color: var(--text-3); }
 .bd-app .bd-right .dd-btn { padding: 0 6px 0 8px; gap: 4px; }
 .bd-app .bd-right .dd-btn svg { width: 10px; height: 10px; }
+/* A value that comes from a token is dotted under, and one taken from the frames round the layer is grey. */
+.bd-app .bd-right .from-token input, .bd-app .bd-right .dd-btn.from-token .label { text-decoration: underline dotted; text-decoration-color: var(--text-3); text-decoration-thickness: 1px; text-underline-offset: 1px; }
+.bd-app .bd-right .dd-btn.inherited, .bd-app .bd-right .dd-btn.inherited .muted { color: var(--text-3); }
 .bd-app .bd-right .bd-size-field .num .scrub { width: 22px; padding: 0 0 0 8px; justify-items: start; }
 .bd-app .bd-right .bd-mode { width: 46px; padding: 0 4px 0 6px; }
 .bd-app .bd-right .seg { height: 24px; padding: 1px; border-radius: var(--r); background: var(--fill); box-shadow: none; }
@@ -2836,7 +2853,6 @@ input:focus-visible, textarea:focus-visible { outline: none; }
 .bd-app .bd-right .slider { grid-template-columns: 1fr 36px; gap: 8px; }
 .bd-app .bd-right .slider .val { font: 11px/16px var(--sans); font-variant-numeric: tabular-nums; }
 .bd-app .bd-src { font-size: 11px; color: var(--text-2); }
-.bd-app .bd-font .input { font-size: 11px; }
 .bd-app .bd-track { height: 24px; border-radius: var(--r); background: var(--fill); box-shadow: none; font: 11px/16px var(--sans); }
 .bd-app .bd-track-raw { border-radius: var(--r); background: var(--fill); box-shadow: none; }
 .bd-app .bd-selcolor .n { font: 11px/16px var(--sans); }

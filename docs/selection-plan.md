@@ -88,3 +88,23 @@ Asked 2026-11-23: make clicking, dragging and dropping layers easy to understand
   - **Arrow-key flex reorder:** Pressing `←`/`→` (row) or `↑`/`↓` (column) on a single selected Flex child reorders it along the flex axis.
   - **Multi-layer snapping:** Dragging or resizing multiple selected layers snaps their combined bounding box to container edges, container centre, siblings, and equal spacing with the same bounded red guides & anchor dots as single-layer drags.
   - **Sticky tools:** Selected drawing & scale tools (`F`, `R`, `T`, `K`) stay active until you switch back (`V`, `Escape`, or the bottom toolbar).
+
+## Done (2026-12-03): one click a layer
+
+The user: "you have to click twice for each layer you want to go down… sometimes you click and it just
+doesn't move." Measured with a real mouse on clones of five of their boards (149 layers): up to 25 clicks to
+a layer, 24 double-clicks that did nothing, 34 that moved to a layer of the same size, 10 layers never reached.
+This replaces "Click again on it: stays" and "Double-click: one level deeper" above.
+
+- **Each click goes one layer further in**, toward the pointer (`clickFor`). A press still takes hold of what's
+  selected (`pickFor`), so a drag from inside a selected card moves the card. A double-click is two clicks;
+  on words it types, on a vector the clicks had reached it goes into its points.
+- **Clicks go past layers that would look like nothing happened** (`clickedPast`): the same size as the one
+  they're in, or drawing nothing and all but filling it (body > main > div > div), or filling the view. They're
+  still picked by the layer list, right-click → Select layer, ⇧Enter, or a click on their own empty space.
+- **Clicks stop at an icon**, not the path in it.
+- **The hover outline shows what the next click picks**, inside the selected layer too (not with ⌥, which measures).
+- **Handles let clicks through** (`clickThrough`): a resize strip, padding or gap bar or corner dot let go without
+  dragging is a click on the layer under it. Strips keep 2 px inside the layer, so its edges stay clickable.
+- A click that ends typing (on the canvas or in a panel's field) only does that.
+- After: at most 9 clicks, none that do nothing; only paths inside icons aren't reached by clicking.

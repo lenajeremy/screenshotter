@@ -123,6 +123,8 @@ export function parseLetterSpacing(v) {
   if (/px$/i.test(t)) return { value: round(parseFloat(t), 2), unit: "px" };
   if (/rem$/i.test(t)) return { value: round(parseFloat(t) * 16, 2), unit: "px" };
   if (/^-?[\d.]+em$/i.test(t)) return { value: round(parseFloat(t), 3), unit: "em" };
+  // A percentage is of the font size, as an em is.
+  if (/^-?[\d.]+%$/.test(t)) return { value: round(parseFloat(t) / 100, 4), unit: "em" };
   const n = pxValue(t);
   return { value: n ?? 0, unit: "px" };
 }
@@ -140,7 +142,7 @@ export function parseTextTruncation(style = {}) {
   const s = style ?? {};
   const clampLines = Number(s.WebkitLineClamp ?? s.webkitLineClamp ?? 0) || 0;
   if (clampLines > 0) return { mode: "clamp", lines: clampLines };
-  if (s.textOverflow === "ellipsis" && s.whiteSpace === "nowrap") return { mode: "ellipsis", lines: 1 };
+  if (s.textOverflow === "ellipsis" && (s.whiteSpace === "nowrap" || s.whiteSpace === "pre")) return { mode: "ellipsis", lines: 1 };
   return { mode: "none", lines: 2 };
 }
 
@@ -241,12 +243,31 @@ export function parseTransformFull(style = {}) {
     cssPerspective: s.perspective && !/\bperspective\(/i.test(t) ? s.perspective : null,
     hasAdvanced: false,
   };
+  // A 2D matrix (how a website's computed CSS has every transform) is a move, a turn, a slant and a scale.
+  const mat = /^\s*matrix\(([^)]*)\)\s*$/i.exec(t)?.[1].split(",").map(Number);
+  if (mat?.length === 6 && mat.every(Number.isFinite)) {
+    const [a, b, c, d, e, f] = mat;
+    const rad = a || b ? Math.atan2(b, a) : 0;
+    // A mirrored layer reads as flipped, not as turned half way round and flipped the other way.
+    const half = Math.abs(Math.abs(rad) - Math.PI) < 1e-6 && d > 0;
+    const turn = half ? 0 : rad;
+    const [cos, sin] = [Math.cos(turn), Math.sin(turn)];
+    const sy = cos * d - sin * c;
+    Object.assign(out, {
+      tx: round(e, 1),
+      ty: round(f, 1),
+      rot: round((turn * 180) / Math.PI, 1),
+      sx: round(Math.hypot(a, b) * (half ? -1 : 1), 3),
+      sy: round(sy, 3),
+      skewX: sy ? round((Math.atan((cos * c + sin * d) / sy) * 180) / Math.PI, 1) : 0,
+    });
+  }
   const numOf = (re, str = t) => {
     const m = re.exec(str);
     return m ? Number(m[1]) : undefined;
   };
   // Preserve any transform functions this structured UI doesn't model (e.g. translate(-50%, -50%), matrix(...), rotate3d(...)).
-  let rest = t;
+  let rest = mat?.length === 6 && mat.every(Number.isFinite) ? "" : t;
   const consume = (re) => {
     rest = rest.replace(re, " ");
   };
@@ -496,7 +517,8 @@ export function textStrokeToStyle(ts) {
 
 export function hasTextGradient(style = {}) {
   const clip = String(style.backgroundClip ?? style.WebkitBackgroundClip ?? style.webkitBackgroundClip ?? "").trim().toLowerCase();
-  return clip === "text" && Boolean(style.backgroundImage && style.backgroundImage !== "none");
+  const image = style.backgroundImage ?? style.background;
+  return (clip === "text" || /(^|\s)text(\s|$)/i.test(String(style.background ?? "").replace(/\([^()]*(\([^()]*\)[^()]*)*\)/g, ""))) && Boolean(image && image !== "none");
 }
 
 /** Convert camelCase JS style key to CSS kebab-case (preserving --custom-properties and vendor prefixes). */
@@ -551,11 +573,9 @@ function parseBorderWidth(v) {
   return pxValue(t);
 }
 
-/** Parse one CSS border/outline shorthand (e.g. "1px solid #BACBDB" or "none"). */
-export function parseBorderShorthand(v) {
-  if (v === undefined || v === null) return null;
+/** A line's width, style and colour from its shorthand, with CSS's own defaults for what it leaves out. */
+function lineParts(v) {
   const raw = String(v).trim();
-  if (!raw || raw === "none" || raw === "0" || raw === "0px") return null;
   const tokens = splitSpace(raw);
   let width;
   let style;
@@ -575,14 +595,14 @@ export function parseBorderShorthand(v) {
     }
     colorParts.push(tok);
   }
-  if (style === "none" || style === "hidden") return null;
-  const w = width ?? 1;
-  if (w <= 0) return null;
-  return {
-    width: round(w, 2),
-    style: style ?? "solid",
-    color: colorParts.join(" ").trim() || "currentColor",
-  };
+  return { width: round(width ?? WIDTH_WORDS.medium, 2), style: style ?? "none", color: colorParts.join(" ").trim() || "currentColor" };
+}
+
+/** Parse one CSS border/outline shorthand (e.g. "1px solid #BACBDB" or "none"): null when it draws no line. */
+export function parseBorderShorthand(v) {
+  if (v === undefined || v === null || !String(v).trim()) return null;
+  const line = lineParts(v);
+  return line.style === "none" || line.style === "hidden" || line.width <= 0 ? null : line;
 }
 
 const CAP = { top: "Top", right: "Right", bottom: "Bottom", left: "Left" };
@@ -593,91 +613,33 @@ const CAP = { top: "Top", right: "Right", bottom: "Bottom", left: "Left" };
  */
 export function parseBorders(style = {}) {
   const s = style ?? {};
-  const init = () => ({ width: 0, style: "none", color: "currentColor", touched: false });
+  const init = () => ({ width: WIDTH_WORDS.medium, style: "none", color: "currentColor" });
   const sides = { top: init(), right: init(), bottom: init(), left: init() };
 
-  const applyOne = (side, parsed) => {
-    if (!parsed) {
-      sides[side] = { width: 0, style: "none", color: "currentColor", touched: true };
-    } else {
-      sides[side] = { width: parsed.width, style: parsed.style, color: parsed.color, touched: true };
-    }
+  // In the order the CSS has them: each property sets its own part, over what came before it.
+  const LINE = { Width: "width", Style: "style", Color: "color" };
+  const setPart = (side, part, v) => {
+    if (v === undefined) return;
+    const val = part === "width" ? parseBorderWidth(v) : part === "style" ? String(v).trim().toLowerCase() : String(v).trim();
+    if (val === undefined || val === "") return;
+    sides[side][part] = part === "width" ? round(val, 2) : val;
   };
-
-  // 1. Shorthand `border`
-  if (s.border !== undefined) {
-    const b = parseBorderShorthand(s.border);
-    for (const side of BORDER_SIDES) applyOne(side, b);
-  }
-
-  // 2. Multi-value `borderWidth`, `borderStyle`, `borderColor`
-  if (s.borderWidth !== undefined) {
-    const vals = expandBox(splitSpace(s.borderWidth));
-    BORDER_SIDES.forEach((side, i) => {
-      const w = parseBorderWidth(vals[i]);
-      if (w !== undefined) {
-        sides[side].width = round(w, 2);
-        sides[side].touched = true;
-      }
-    });
-  }
-  if (s.borderStyle !== undefined) {
-    const vals = expandBox(splitSpace(s.borderStyle));
-    BORDER_SIDES.forEach((side, i) => {
-      if (vals[i]) {
-        sides[side].style = vals[i].toLowerCase();
-        sides[side].touched = true;
-      }
-    });
-  }
-  if (s.borderColor !== undefined) {
-    const vals = expandBox(splitSpace(s.borderColor));
-    BORDER_SIDES.forEach((side, i) => {
-      if (vals[i]) {
-        sides[side].color = vals[i];
-        sides[side].touched = true;
-      }
-    });
-  }
-
-  // 3. Per-side shorthands (`borderTop`, `borderRight`, `borderBottom`, `borderLeft`)
-  for (const side of BORDER_SIDES) {
-    const k = `border${CAP[side]}`;
-    if (s[k] !== undefined) applyOne(side, parseBorderShorthand(s[k]));
-  }
-
-  // 4. Per-side longhands (`borderTopWidth`, `borderTopStyle`, `borderTopColor`, ...)
-  for (const side of BORDER_SIDES) {
-    const p = `border${CAP[side]}`;
-    if (s[`${p}Width`] !== undefined) {
-      const w = parseBorderWidth(s[`${p}Width`]);
-      if (w !== undefined) {
-        sides[side].width = round(w, 2);
-        sides[side].touched = true;
-      }
-    }
-    if (s[`${p}Style`] !== undefined) {
-      sides[side].style = String(s[`${p}Style`]).trim().toLowerCase();
-      sides[side].touched = true;
-    }
-    if (s[`${p}Color`] !== undefined) {
-      sides[side].color = String(s[`${p}Color`]).trim();
-      sides[side].touched = true;
-    }
-  }
-
-  // 5. Materialize active sides (in CSS, border-style: none or width 0 paints nothing;
-  //    however if only borderWidth or borderTopWidth > 0 was set without style, treat style as solid if borderStyle wasn't explicitly none).
-  const out = {};
-  for (const side of BORDER_SIDES) {
-    const b = sides[side];
-    if (!b.touched || b.width <= 0 || b.style === "none" || b.style === "hidden") {
-      out[side] = null;
+  for (const k of Object.keys(s)) {
+    if (s[k] === undefined || s[k] === null) continue;
+    const m = /^border(Top|Right|Bottom|Left)?(Width|Style|Color)?$/.exec(k);
+    if (!m) continue;
+    const on = m[1] ? [m[1].toLowerCase()] : BORDER_SIDES;
+    if (!m[2]) {
+      for (const side of on) sides[side] = lineParts(s[k]);
     } else {
-      out[side] = { width: round(b.width, 2), style: b.style || "solid", color: b.color || "currentColor" };
+      const vals = m[1] ? [s[k], s[k], s[k], s[k]] : expandBox(splitSpace(s[k]));
+      for (const side of on) setPart(side, LINE[m[2]], vals[BORDER_SIDES.indexOf(side)]);
     }
   }
-  return out;
+
+  // A side with no style, or no width, draws no line.
+  const draws = (b) => b.width > 0 && b.style !== "none" && b.style !== "hidden";
+  return Object.fromEntries(BORDER_SIDES.map((side) => [side, draws(sides[side]) ? sides[side] : null]));
 }
 
 const sameColor = (a, b) => (a.startsWith("var(") || b.startsWith("var(") ? a === b : a.toLowerCase() === b.toLowerCase());
@@ -708,14 +670,15 @@ export function bordersToStyle(sides) {
 /** Parse CSS outline shorthand and longhands. */
 export function parseOutline(style = {}) {
   const s = style ?? {};
-  let base = s.outline !== undefined ? parseBorderShorthand(s.outline) : null;
-  const hasLong = s.outlineWidth !== undefined || s.outlineStyle !== undefined || s.outlineColor !== undefined;
-  if (!base && !hasLong) return null;
-  const width = s.outlineWidth !== undefined ? parseBorderWidth(s.outlineWidth) ?? 0 : base?.width ?? 1;
-  const st = s.outlineStyle !== undefined ? String(s.outlineStyle).trim().toLowerCase() : base?.style ?? "solid";
-  const color = s.outlineColor !== undefined ? String(s.outlineColor).trim() : base?.color ?? "currentColor";
-  if (width <= 0 || st === "none" || st === "hidden") return null;
-  return { width: round(width, 2), style: st, color };
+  let line = lineParts("");
+  for (const k of Object.keys(s)) {
+    if (s[k] === undefined || s[k] === null) continue;
+    if (k === "outline") line = lineParts(s[k]);
+    else if (k === "outlineWidth") line.width = round(parseBorderWidth(s[k]) ?? line.width, 2);
+    else if (k === "outlineStyle") line.style = String(s[k]).trim().toLowerCase();
+    else if (k === "outlineColor") line.color = String(s[k]).trim();
+  }
+  return line.width > 0 && line.style !== "none" && line.style !== "hidden" ? line : null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -723,7 +686,8 @@ export function parseOutline(style = {}) {
 
 function parseLenUnit(v) {
   if (v === undefined || v === null) return null;
-  const t = String(v).trim().split("/")[0].trim();
+  // A corner's two radii (across, then down) are shown by the first.
+  const t = splitSpace(String(v).split("/")[0])[0];
   if (!t || t === "0") return { num: 0, unit: null };
   const pct = /^(-?[\d.]+)%$/.exec(t);
   if (pct) return { num: Number(pct[1]), unit: "%" };
@@ -924,6 +888,21 @@ function isSimpleTransform(t) {
   return rest === "";
 }
 
+/** Shorthands the panel shows as their parts, and the parts that have to be on show for that. */
+const SHOWN_AS = {
+  font: ["fontSize", "fontWeight", "fontFamily", "lineHeight"],
+  flex: ["flexGrow", "flexShrink", "flexBasis"],
+  flexFlow: ["flexDirection", "flexWrap"],
+  placeItems: ["alignItems", "justifyItems"],
+  placeContent: ["alignContent", "justifyContent"],
+  placeSelf: ["alignSelf", "justifySelf"],
+  ...Object.fromEntries(["padding", "margin"].flatMap((p) => [["Inline", ["Left", "Right"]], ["Block", ["Top", "Bottom"]]].flatMap(([axis, [a, b]]) => [[`${p}${axis}`, [`${p}${a}`, `${p}${b}`]], [`${p}${axis}Start`, [`${p}${a}`]], [`${p}${axis}End`, [`${p}${b}`]]]))),
+  insetInline: ["left", "right"],
+  insetBlock: ["top", "bottom"],
+  inlineSize: ["width"],
+  blockSize: ["height"],
+};
+
 /**
  * Return the Set of camelCase `node.style` keys that currently have a dedicated visual control
  * shown in the inspector for `n`. Any remaining key surfaces in "Other styles" so nothing is invisible.
@@ -1075,6 +1054,11 @@ export function claimedStyleKeys(n, board) {
       "whiteSpace",
       "textOverflow",
       "textWrap",
+      "textWrapMode",
+      "textWrapStyle",
+      "whiteSpaceCollapse",
+      "webkitTextFillColor",
+      "WebkitTextFillColor",
       "wordBreak",
       "overflowWrap",
       "WebkitLineClamp",
@@ -1093,7 +1077,7 @@ export function claimedStyleKeys(n, board) {
     ])
       claimed.add(k);
     if (hasTextGradient(s)) {
-      for (const k of ["backgroundImage", "backgroundClip", "WebkitBackgroundClip", "webkitBackgroundClip", "WebkitTextFillColor", "webkitTextFillColor"])
+      for (const k of ["background", "backgroundImage", "backgroundClip", "WebkitBackgroundClip", "webkitBackgroundClip", "WebkitTextFillColor", "webkitTextFillColor"])
         claimed.add(k);
     }
     if (s.WebkitLineClamp || s.webkitLineClamp || s.textOverflow === "ellipsis") {
@@ -1108,6 +1092,9 @@ export function claimedStyleKeys(n, board) {
     claimed.add("objectPosition");
   }
 
+  // A shorthand is shown by the sections that show its parts.
+  for (const [k, parts] of Object.entries(SHOWN_AS)) if (s[k] !== undefined && parts.every((p) => claimed.has(p))) claimed.add(k);
+
   // Vector tint
   if (n.type === "svg" && s.color !== undefined) claimed.add("color");
 
@@ -1115,9 +1102,10 @@ export function claimedStyleKeys(n, board) {
 }
 
 /** Return `[key, value]` entries on `n.style` that aren't visually controlled by another section. */
-export function unclaimedStyleEntries(n, board) {
+export function unclaimedStyleEntries(n, board, shown = []) {
   if (!n?.style) return [];
   const claimed = claimedStyleKeys(n, board);
+  for (const k of shown) claimed.add(k);
   return Object.entries(n.style).filter(([k, v]) => v !== undefined && v !== null && v !== "" && !claimed.has(k));
 }
 

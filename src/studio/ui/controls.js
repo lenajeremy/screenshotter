@@ -250,7 +250,7 @@ export function sliderValue(typed, { min, max, step = 0.01, format }) {
 // ---------------------------------------------------------------------------------------------
 // Number field with a scrubbable label (drag the letter left/right)
 
-export function Num({ label, value, onChange, step = 1, min = -Infinity, max = Infinity, unit = "", digits = 0, placeholder = "auto", title, scale = 1 }) {
+export function Num({ label, value, onChange, step = 1, min = -Infinity, max = Infinity, unit = "", digits = 0, placeholder = "auto", title, scale = 1, from, token }) {
   const [draft, setDraft] = useState(null);
   // Enter and Escape are done with the field before the blur they cause: that blur mustn't commit (again).
   const settled = useRef(false);
@@ -267,7 +267,7 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
     ev.preventDefault();
     const start = ev.clientX;
     const was = Number.isFinite(numVal) ? numVal : undefined;
-    const v0 = was ?? 0;
+    const v0 = was ?? from ?? 0;
     let moved = false;
     document.body.classList.add("scrubbing");
     const end = () => document.body.classList.remove("scrubbing");
@@ -286,7 +286,7 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
       },
     });
   };
-  return html`<div class="num ${value === undefined ? "auto" : ""}" title=${title}>
+  return html`<div class="num ${value === undefined ? "auto" : ""} ${token ? "from-token" : ""}" title=${token ? `${title ? `${title}. ` : ""}From the token ${token}: a number here gives this layer its own` : title}>
     <span class="scrub" onPointerDown=${scrub}>${label}</span>
     <input value=${draft ?? shown} placeholder=${placeholder}
       onFocus=${(e) => e.target.select()}
@@ -300,7 +300,7 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
         } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
           e.preventDefault();
           const d = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? step * 10 : step);
-          onChange(clamp((value ?? 0) + d / scale, min, max));
+          onChange(clamp((value ?? from ?? 0) + d / scale, min, max));
           setDraft(null);
         } else if (e.key === "Escape") {
           setDraft(null);
@@ -478,9 +478,17 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
 // Dropdown: options [{value, label, hint, group}] with optional search.
 
 /** A menu of options to pick one from. `trigger` replaces the button's contents (a bare icon button, say). */
-export function Dropdown({ value, options, onChange, placeholder = "Choose…", search = false, selectedFirst = false, icon, render, trigger, btnClass = "dd-btn", title }) {
+/**
+ * A select. `options` can be a function, for a list that takes work: it's called as the menu opens, with
+ * `trigger` to show what's chosen. `search` gives it a search box (a string is what the box says), and
+ * `other` an option for words that match nothing; `item` draws a row's label.
+ */
+export function Dropdown({ value, options: given, onChange, placeholder = "Choose…", search = false, onSearch, other, item, menuClass, selectedFirst = false, icon, render, trigger, btnClass = "dd-btn", title }) {
   const btn = useRef();
   const [open, setOpen] = useState(false);
+  const made = useRef(null);
+  if (!open) made.current = null;
+  const options = typeof given !== "function" ? given : open ? (made.current ??= given()) : [];
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
   const field = useRef();
@@ -513,7 +521,9 @@ export function Dropdown({ value, options, onChange, placeholder = "Choose…", 
       })()
     : options;
   const current = options.find((o) => o.value === value);
-  const filtered = q ? ordered.filter((o) => `${o.label} ${o.hint ?? ""} ${o.group ?? ""}`.toLowerCase().includes(q.toLowerCase())) : ordered;
+  const matches = q ? ordered.filter((o) => `${o.label} ${o.hint ?? ""} ${o.group ?? ""}`.toLowerCase().includes(q.trim().toLowerCase())) : ordered;
+  const extra = q && other?.(q, options);
+  const filtered = extra ? [...matches, extra] : matches;
   /** Scroll the highlighted row into sight, in the menu's own scroll. */
   const showActive = () => {
     const item = list.current?.querySelector(".menu-item.active");
@@ -578,12 +588,15 @@ export function Dropdown({ value, options, onChange, placeholder = "Choose…", 
         <${Icon} n="down" s=${13} />`}
     </button>
     ${open &&
-    html`<${Popover} anchor=${btn.current} onClose=${() => setOpen(false)}>
+    html`<${Popover} anchor=${btn.current} class=${menuClass} onClose=${() => setOpen(false)}>
       <div onKeyDown=${key} ref=${list}>
         ${search &&
-        html`<div class="menu-search"><div class="input-wrap"><${Icon} n="search" s=${13} /><input class="input sm" ref=${field} placeholder="Search" value=${q}
+        html`<div class="menu-search"><div class="input-wrap"><${Icon} n="search" s=${13} /><input class="input sm" ref=${field} placeholder=${search === true ? "Search" : search} value=${q}
           onInput=${(e) => {
             setQ(e.target.value);
+            onSearch?.(e.target.value);
+            // What's found starts at the top, wherever the list was scrolled to.
+            e.target.closest(".pop").scrollTop = 0;
             setActive(0);
           }} /></div></div>`}
         ${filtered.map((o, i) => {
@@ -592,7 +605,7 @@ export function Dropdown({ value, options, onChange, placeholder = "Choose…", 
           return html`${g}<button class="menu-item ${i === active ? "active" : ""}" onMouseEnter=${() => setActive(i)} onClick=${() => pick(o)}>
             <span class="check">${o.value === value ? html`<${Icon} n="check" s=${13} w=${2.2} />` : null}</span>
             ${o.swatch && html`<span class="chip-color" style=${{ width: "14px", height: "14px", borderRadius: "4px", background: o.swatch, boxShadow: "inset 0 0 0 1px rgb(var(--ink) / 0.2)" }}></span>`}
-            <span style=${o.font ? { fontFamily: o.font } : null}>${o.label}</span>
+            ${item ? item(o) : html`<span style=${o.font ? { fontFamily: o.font } : null}>${o.label}</span>`}
             ${o.hint && html`<span class="muted">${o.hint}</span>`}
           </button>`;
         })}

@@ -5,7 +5,7 @@ import { Presence, PresenceBar, agentArtboards, colourOf } from "./board-presenc
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { addVariantOps, ancestors, applyOps, cleanAttrs, parseVariantName, variantsOf, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, instanceRootOf, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
 import { loadMaskFonts, maskActive, maskCss, maskOf, maskRuns, onMaskFonts, styleText } from "./board-core.js";
-import { mapSvgImages, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
+import { mapSvgImages, propertiesToReset, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
 import { CANVAS_ONLY } from "./board-state.js";
 import { B, bset, clearNudge, commit, currentPage, flashDrop, node, notify, onBoard, preview, recordSelectionUndo, saving, select, sendLivePresence, setHistoryStepHook, setUndoCue, useBoard, useMeasure } from "./board-state.js";
 import { QuickAiOverlay } from "./board-quick-ai.js";
@@ -1542,6 +1542,9 @@ const svgProps = (attrs) => Object.fromEntries(cleanAttrs(attrs));
 class Layer extends Component {
   el = null;
   mipInfo = null;
+  /** The style it's drawn with now, and the one its element had at the last update. */
+  drawn = null;
+  settled = null;
   setRef = (el) => {
     const id = this.props.n?.id;
     if (this.el && this.el !== el) {
@@ -1572,7 +1575,21 @@ class Layer extends Component {
     }
     mipNodes.set(id, { el: this.el, kind: this.mipInfo.kind, orig: this.mipInfo.orig, mip: this.mipInfo.mip, fit: this.mipInfo.fit, size: this.mipInfo.size, upgrading: null });
   }
+  /** Preact sets only the properties that changed, so a shorthand that changes or goes takes the parts set after it along. */
+  resetParts() {
+    const was = this.settled;
+    const now = this.drawn;
+    this.settled = now;
+    if (was === now || !now) return;
+    const el = nodeEls.get(this.props.n?.id) ?? this.el;
+    if (!el?.style) return;
+    for (const k of propertiesToReset(was, now)) if (now[k] != null) el.style[k] = now[k];
+  }
+  componentDidMount() {
+    this.settled = this.drawn;
+  }
   componentDidUpdate() {
+    this.resetParts();
     this.syncMip();
     if (this.el) syncElementEffects(this.el, this.props.n, B.board);
   }
@@ -1618,6 +1635,7 @@ class Layer extends Component {
     if (root) style.position = "absolute";
     // A mask isn't drawn (its look masks the layers above it), but it's still there to pick; its words show faintly while typed.
     if (n.mask && maskActive(B.board, id)) style.opacity = editing === id ? "0.4" : "0";
+    this.drawn = style;
     const attrs = { "data-bid": id, ...(n.isComponentSet ? { "data-comp-set": "1" } : {}), style, ref: this.setRef };
     if (n.type === "text") {
       if (editing === id) return html`<${EditableText} id=${id} style=${style} />`;
@@ -2221,24 +2239,29 @@ function handleStyle(boxOrObb, h) {
     };
   }
   const box = boxOrObb?.aabb ?? boxOrObb;
+  // How far each 8 px handle moves out from the edge it's on, so clicks inside the layer reach what's in it:
+  // the strips along the edges leave 2 px inside, the corner squares sit on the corner unless the layer is small.
+  const out = (side) => 4 - Math.min(isCorner(h) ? 4 : 2, Math.max(1, side / 6));
+  const ox = out(box.width);
+  const oy = out(box.height);
   if (isCorner(h)) {
     return {
-      left: box.x + (h.includes("w") ? 0 : box.width) + "px",
-      top: box.y + (h.includes("n") ? 0 : box.height) + "px",
+      left: box.x + (h.includes("w") ? -ox : box.width + ox) + "px",
+      top: box.y + (h.includes("n") ? -oy : box.height + oy) + "px",
     };
   }
   if (h === "n" || h === "s") {
     const w = Math.max(8, box.width - 10);
     return {
       left: box.x + (box.width - w) / 2 + "px",
-      top: box.y + (h === "n" ? 0 : box.height) - 4 + "px",
+      top: box.y + (h === "n" ? -oy : box.height + oy) - 4 + "px",
       width: w + "px",
       height: "8px",
     };
   }
   const hh = Math.max(8, box.height - 10);
   return {
-    left: box.x + (h === "w" ? 0 : box.width) - 4 + "px",
+    left: box.x + (h === "w" ? -ox : box.width + ox) - 4 + "px",
     top: box.y + (box.height - hh) / 2 + "px",
     width: "8px",
     height: hh + "px",
@@ -2777,6 +2800,7 @@ function smartReorderDrag(e, ids, draggedId) {
  */
 function hugOrFitHandle(e, id, h) {
   e.stopPropagation();
+  clearTimeout(throughTimer);
   const n = node(id);
   if (!n || n.locked || isVector(id)) return;
   const doX = h.includes("e") || h.includes("w");
@@ -3187,12 +3211,14 @@ let cmdDown = false;
 addEventListener("keydown", (e) => {
   if (e.key === "Alt" && !altDown && B.id) {
     altDown = true;
+    if (picking() && pointer && !B.dragging) hoverAt(pointer.x, pointer.y, cmdDown);
     notify();
   }
 });
 addEventListener("keyup", (e) => {
   if (e.key === "Alt" && altDown) {
     altDown = false;
+    if (B.id && picking() && pointer && !B.dragging) hoverAt(pointer.x, pointer.y, cmdDown);
     notify();
   }
 });
@@ -3234,30 +3260,127 @@ export function layersAt(clientX, clientY) {
 /** The deepest layer a press on `id` can pick (a locked one passes it to what holds it). */
 const deepestFor = (id) => [id, ...ancestors(B.board, id)].find((x) => !node(x)?.locked) ?? null;
 
+/** Whether a frame draws anything itself: a fill, a border, a shadow, a shader, a blur of what's behind it. */
+function paintsItself(id) {
+  const n = node(id);
+  if (n.type !== "frame" || n.shader || n.effects?.length || n.mask) return true;
+  const el = elOf(id);
+  if (!(el instanceof Element)) return true;
+  const cs = getComputedStyle(el);
+  const seen = (c) => c && c !== "transparent" && !/^rgba\(.*,\s*0\)$|\/\s*0\)$/.test(c);
+  if (seen(cs.backgroundColor) || cs.backgroundImage !== "none" || cs.boxShadow !== "none") return true;
+  if (cs.backdropFilter && cs.backdropFilter !== "none") return true;
+  return ["Top", "Right", "Bottom", "Left"].some((k) => parseFloat(cs[`border${k}Width`]) > 0 && cs[`border${k}Style`] !== "none" && seen(cs[`border${k}Color`]));
+}
+
 /**
- * The layer a hover or click on `id` (the deepest one hit) means, following Paper & Figma's
+ * Whether a click goes past `id` to what's in it under the pointer, because picking it would look like
+ * nothing happened: it's the same size as `outer` (the layer it's in), or it only holds other layers and
+ * all but fills `outer`, or it fills the view, so its edges are off screen. Pages made of HTML have many
+ * of these (body > main > div > div > section). Components are never passed by for being wrappers.
+ */
+function clickedPast(id, outer) {
+  const r = screenBox(id);
+  if (!r) return false;
+  const cr = getCanvasRect();
+  const seenW = Math.min(r.x + r.width, cr.width) - Math.max(r.x, 0);
+  const seenH = Math.min(r.y + r.height, cr.height) - Math.max(r.y, 0);
+  if (seenW > 0 && seenH > 0 && seenW * seenH >= cr.width * cr.height * 0.85) return true;
+  const n = node(id);
+  if (n.type !== "frame" || n.isComponent || n.isComponentSet || n.instanceOf) return false;
+  const o = outer && screenBox(outer);
+  if (!o) return false;
+  if (Math.abs(r.x - o.x) <= 1.5 && Math.abs(r.y - o.y) <= 1.5 && Math.abs(r.width - o.width) <= 1.5 && Math.abs(r.height - o.height) <= 1.5) return true;
+  return r.width * r.height >= o.width * o.height * 0.9 && !paintsItself(id);
+}
+
+/** The unlocked layers under a press on `id`, deepest first. A vector's parts are for a double-click, unless one is being worked on. */
+function clickChain(id) {
+  const chain = [id, ...ancestors(B.board, id)].filter((x) => node(x) && !node(x).locked);
+  const svg = chain.findLastIndex((x) => node(x).type === "svg");
+  if (svg <= 0 || B.sel.some((s) => ancestors(B.board, s).includes(chain[svg]))) return chain;
+  return chain.slice(svg);
+}
+
+/** From the layer at `i` in a chain (deepest first), the first one at or below it that a click stops at. */
+function stopAt(chain, i, outer) {
+  while (i > 0 && clickedPast(chain[i], outer)) i--;
+  return chain[i];
+}
+
+/**
+ * The layer a press on `id` (the deepest one hit) takes hold of, following Paper & Figma's
  * ancestor-scope rule: every artboard root and every ancestor of the current selection is an
  * "open" container, so siblings AND ancestors' siblings (uncles) are directly reachable in one
- * click, while clicking inside a selected container keeps that container targeted for dragging.
+ * click, while a press inside a selected container keeps that container, to drag it.
  */
 export function pickFor(e, id) {
-  const board = B.board;
-  const fullChain = [id, ...ancestors(board, id)];
-  const unlocked = fullChain.filter((x) => board.nodes[x] && !board.nodes[x].locked);
-  if (!unlocked.length) return null;
-  if (e?.metaKey || e?.ctrlKey) return unlocked[0];
+  if (e?.metaKey || e?.ctrlKey) return deepestFor(id);
+  const chain = clickChain(id);
+  if (!chain.length) return null;
   const scopes = new Set();
-  const root = unlocked[unlocked.length - 1];
-  if (root && node(root)?.type === "frame" && !node(root)?.parent) scopes.add(root);
-  for (const s of B.sel) {
-    for (const a of ancestors(board, s)) scopes.add(a);
+  const root = chain[chain.length - 1];
+  if (node(root).type === "frame" && !node(root).parent) scopes.add(root);
+  for (const s of B.sel) for (const a of ancestors(B.board, s)) scopes.add(a);
+  let i = chain.findIndex((x) => node(x).parent && scopes.has(node(x).parent));
+  if (i < 0) i = Math.max(0, chain.length - 2);
+  return B.sel.includes(chain[i]) ? chain[i] : stopAt(chain, i, node(chain[i]).parent);
+}
+
+/**
+ * The layer a click on `id` (the deepest one hit) selects. Same as a press, except on the layer already
+ * selected, where each click goes one layer further in, toward the pointer: no double-clicks, no ⌘.
+ */
+function clickFor(e, id) {
+  const at = pickFor(e, id);
+  if (!at || e?.metaKey || e?.ctrlKey || e?.shiftKey || e?.altKey || B.sel.length !== 1 || B.sel[0] !== at) return at;
+  const chain = clickChain(id);
+  const i = chain.indexOf(at);
+  return i > 0 ? stopAt(chain, i - 1, at) : at;
+}
+
+/** The deepest layer at a point on screen, under any handles and labels drawn over it. */
+function layerUnder(clientX, clientY) {
+  for (const el of document.elementsFromPoint(clientX, clientY)) {
+    const h = el.closest?.(".bd-world [data-bid]");
+    if (h) return h.dataset.bid;
   }
-  for (const x of unlocked) {
-    const xn = node(x);
-    if (!xn || xn.locked) continue;
-    if (xn.parent && scopes.has(xn.parent)) return x;
-  }
-  return unlocked.length >= 2 ? unlocked[unlocked.length - 2] : unlocked[0];
+  return null;
+}
+
+/**
+ * The selection's handles lie over the layers in it. One that's pressed and let go without dragging is a
+ * click on the layer under it. `waits`: a double-click on this handle fits the layer to what's in it, so
+ * a click waits to see if it's that, unless it's on something inside the layer, which it's surely after.
+ */
+let throughTimer = 0;
+function clickThrough(e, waits) {
+  const sel = B.sel;
+  const { clientX, clientY, pointerId } = e;
+  const inside = layerUnder(clientX, clientY);
+  if (inside && ancestors(B.board, clickFor(e, inside) ?? inside).includes(sel[0])) waits = false;
+  let moved = false;
+  const move = (ev) => (moved ||= Math.hypot(ev.clientX - clientX, ev.clientY - clientY) >= 3);
+  const off = () => {
+    removeEventListener("pointermove", move);
+    removeEventListener("pointerup", up);
+    removeEventListener("pointercancel", off);
+  };
+  const go = () => {
+    const under = B.sel === sel && layerUnder(clientX, clientY);
+    const id = under && clickFor(e, under);
+    if (id && !B.sel.includes(id)) select(id);
+  };
+  const up = (ev) => {
+    if (ev.pointerId !== pointerId) return;
+    off();
+    if (moved || e.shiftKey || e.altKey) return;
+    if (waits) throughTimer = setTimeout(go, 300);
+    else go();
+  };
+  addEventListener("pointermove", move);
+  addEventListener("pointerup", up);
+  addEventListener("pointercancel", off);
 }
 
 // Where the pointer last was, so holding ⌘ or changing selection updates hover immediately without a move.
@@ -3266,7 +3389,7 @@ function hoverAt(clientX, clientY, deep) {
   const el = document.elementFromPoint(clientX, clientY);
   if (!el?.closest?.(".bd-canvas") || el.closest("[data-label]")) return;
   const hit = el.closest("[data-bid]");
-  const id = hit ? (deep ? deepestFor(hit.dataset.bid) : pickFor({}, hit.dataset.bid)) : null;
+  const id = hit ? (deep ? deepestFor(hit.dataset.bid) : clickFor({ altKey: altDown }, hit.dataset.bid)) : null;
   if (id !== B.hover) bset({ hover: id });
 }
 for (const [type, deep] of [["keydown", true], ["keyup", false]])
@@ -3301,7 +3424,7 @@ function hoverMove(e) {
   const hit = e.target.closest?.("[data-bid]");
   const label = e.target.closest?.("[data-label]");
   // With the comment tool, the layer a click would pin a comment to (until one is being written).
-  const id = B.tool === "comment" ? (hit && !B.draft && !B.thread ? commentTarget(hit.dataset.bid) : null) : label ? label.dataset.label : hit ? pickFor(e, hit.dataset.bid) : null;
+  const id = B.tool === "comment" ? (hit && !B.draft && !B.thread ? commentTarget(hit.dataset.bid) : null) : label ? label.dataset.label : hit ? clickFor(e, hit.dataset.bid) : null;
   if (id !== B.hover) bset({ hover: id });
 }
 
@@ -3483,10 +3606,17 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null, autoPan = kind 
   addEventListener("keydown", onKey, true);
 }
 
+/** What was selected at each of the last two presses: a double-click looks at what its second click did. */
+let presses = [[], []];
+
 function down(e) {
   clearNudge();
+  clearTimeout(throughTimer);
   if (e.button === 2) return;
+  if (e.button === 0) presses = [presses[1], B.sel];
   const c = canvasEl.current;
+  // A click that ends typing (words on the canvas, a field in a panel) only does that: it doesn't also go a layer in.
+  const typing = Boolean(B.editing) || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? "") || Boolean(document.activeElement?.isContentEditable);
   if (B.editing && e.target.closest?.(`[data-bid="${B.editing}"]`)) return;
   if (B.editing) {
     finishText(B.editing, elOf(B.editing));
@@ -3523,7 +3653,7 @@ function down(e) {
     }
     const hit = e.target.closest?.("[data-bid]");
     if (!hit) return marquee(e, null, false);
-    const id = pickFor(e, hit.dataset.bid);
+    const id = clickFor(e, hit.dataset.bid);
     if (!id) return select([]);
     select(id, { toggle: e.shiftKey });
     return;
@@ -3533,9 +3663,15 @@ function down(e) {
   if (B.tool === "pencil") return startPencil(e);
   if (["frame", "rect", "ellipse", "line", "arrow", "star", "text"].includes(B.tool)) return create(e);
   const space = e.target.closest?.("[data-space]");
-  if (space && B.sel.length === 1) return spaceDrag(e, B.sel[0], space.dataset.space);
+  if (space && B.sel.length === 1) {
+    clickThrough(e, false);
+    return spaceDrag(e, B.sel[0], space.dataset.space);
+  }
   const rad = e.target.closest?.("[data-radius]");
-  if (rad && B.sel.length === 1) return radiusDrag(e, B.sel[0], rad.dataset.radius);
+  if (rad && B.sel.length === 1) {
+    clickThrough(e, false);
+    return radiusDrag(e, B.sel[0], rad.dataset.radius);
+  }
   const smartGap = e.target.closest?.("[data-smart-gap]");
   if (smartGap && B.sel.length > 1) return smartSpaceDrag(e, B.sel.filter((id) => !node(id)?.locked), Number(smartGap.dataset.smartGap));
   const smartDot = e.target.closest?.("[data-smart-dot]");
@@ -3543,7 +3679,10 @@ function down(e) {
   const handle = e.target.closest?.("[data-handle]");
   if (handle && B.tool === "scale") return scaleDrag(e, handle.dataset.group ? B.sel.filter((id) => !node(id)?.locked) : B.sel.slice(0, 1), handle.dataset.handle);
   if (handle && handle.dataset.group) return resizeMany(e, B.sel.filter((id) => !node(id)?.locked), handle.dataset.handle);
-  if (handle && B.sel.length === 1) return resize(e, B.sel[0], handle.dataset.handle);
+  if (handle && B.sel.length === 1) {
+    clickThrough(e, true);
+    return resize(e, B.sel[0], handle.dataset.handle);
+  }
   const label = e.target.closest?.("[data-label]");
   if (label) {
     const id = label.dataset.label;
@@ -3609,9 +3748,11 @@ function down(e) {
     return;
   }
   const narrowOnClick = B.sel.length > 1 && B.sel.includes(id);
+  // Pressed where it's already selected: a drag moves it, a click goes one layer further in.
+  const next = typing ? id : clickFor(e, hit.dataset.bid);
   if (!B.sel.includes(id)) select(id);
   if (n.locked) return;
-  moveLayers(e, B.sel.filter((x) => !node(x)?.locked), { onClickNoDrag: narrowOnClick ? () => select(id) : null });
+  moveLayers(e, B.sel.filter((x) => !node(x)?.locked), { onClickNoDrag: narrowOnClick ? () => select(id) : next && next !== id ? () => select(next) : null });
 }
 
 function marquee(e, root, selectOnClick = false, { onClickNoDrag = null } = {}) {
@@ -5564,7 +5705,10 @@ function dblclick(e) {
   const hit = e.target.closest?.("[data-bid]");
   const label = e.target.closest?.("[data-label]");
   if (label) return bset({ renaming: label.dataset.label });
-  if (!hit) return;
+  if (!hit) {
+    const under = e.target.closest?.("[data-space]") && layerUnder(e.clientX, e.clientY);
+    return under ? goDeeper(e, under) : undefined;
+  }
   if (hit.dataset.lod === "1") {
     const cx = e.clientX, cy = e.clientY;
     const ev = { metaKey: e.metaKey, ctrlKey: e.ctrlKey };
@@ -5579,9 +5723,9 @@ function dblclick(e) {
 }
 
 /**
- * A double-click goes one level deeper, toward the layer under the pointer: from a card to the row in
- * it, then to the button in the row, so you always know where you are. Words are the exception: a
- * double-click on text goes straight into them, however deep they sit. ⌘ goes to the deepest layer.
+ * What a double-click does beyond its two clicks, which have each gone a layer in already: on words it
+ * starts typing in them, however deep they sit; on a vector the clicks had reached, it goes into its
+ * parts or its points. ⌘ goes to the deepest layer.
  */
 function goDeeper(e, hitId) {
   const deepest = deepestFor(hitId);
@@ -5603,12 +5747,11 @@ function goDeeper(e, hitId) {
     select(id);
   };
   if (e.metaKey || e.ctrlKey || node(deepest).type === "text") return into(deepest);
+  // The second click went a layer in: that was its step.
+  if (presses[1].join() !== B.sel.join()) return;
   const chain = [deepest, ...ancestors(B.board, deepest)].filter((x) => x === deepest || !node(x)?.locked);
-  const sel = B.sel.length === 1 ? B.sel[0] : null;
-  const at = sel ? chain.indexOf(sel) : -1;
-  // From what's selected, one step toward the pointer; with nothing on the way, what a click picks.
-  const target = at > 0 ? chain[at - 1] : at === 0 ? chain[0] : pickFor({}, hitId) ?? deepest;
-  into(target);
+  const at = B.sel.length === 1 ? chain.indexOf(B.sel[0]) : -1;
+  into(at > 0 ? stopAt(chain, at - 1, chain[at]) : at === 0 ? chain[0] : pickFor({}, hitId) ?? deepest);
 }
 
 function contextMenu(e) {

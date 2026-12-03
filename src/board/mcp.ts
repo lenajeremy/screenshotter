@@ -63,7 +63,7 @@ import { drawLayers } from "./render.js";
 import { builtinSvg, stickerNames, artNames } from "../render/images.js";
 import { NOTE_ATTACH, SHAPE_TYPES, shapeInBox } from "../render/shapes.js";
 import { cacheDir } from "../util/files.js";
-import { htmlToNodes, normalizeGridStyle, type BoardNode } from "./core.js";
+import { htmlToNodes, normalizeGridStyle, settleStyle, type BoardNode, type Style } from "./core.js";
 import { cssWithPhotos, dynamicPicture, isDynamicPicture, placePhotos } from "./photos.js";
 import { adoptCssPictures, adoptImage, adoptImages, changeBoard, createBoard, findBoard, getBoard, isSyncedBoard, listBoards, scratchPage, setBoardChangeHook, summarizeBoard, workingNow } from "./store.js";
 import { addVideoStills } from "./video.js";
@@ -1270,7 +1270,7 @@ export function registerBoardTools(server: McpServer) {
               if (!b.pages.some((p) => p.id === pid)) throw new Error(`There's no page ${pid} on this board.`);
               const spot = c.x !== undefined || c.y !== undefined ? { left: c.x ?? 0, top: c.y ?? 0 } : freeSpot(b, pid, c.width);
               const id = newId();
-              const style = { display: "flex", flexDirection: "column", backgroundColor: "#ffffff", overflow: "hidden", ...Object.fromEntries(Object.entries(normalizeGridStyle(styleOf(c.style ?? {}))).filter(([, v]) => v !== null)), width: `${c.width}px`, height: c.height === "fit-content" ? "fit-content" : `${c.height}px`, left: `${Math.round(spot.left)}px`, top: `${Math.round(spot.top)}px` } as Record<string, string>;
+              const style = settleStyle({ display: "flex", flexDirection: "column", backgroundColor: "#ffffff", overflow: "hidden", ...Object.fromEntries(Object.entries(normalizeGridStyle(styleOf(c.style ?? {}))).filter(([, v]) => v !== null)), width: `${c.width}px`, height: c.height === "fit-content" ? "fit-content" : `${c.height}px`, left: `${Math.round(spot.left)}px`, top: `${Math.round(spot.top)}px` } as Style) as Record<string, string>;
               ops.push({ op: "add", nodes: { [id]: { id, type: "frame", name: c.name, parent: null, style, children: [] } }, ids: [id], parent: null, page: pid, place: c.x === undefined && c.y === undefined });
               touched.push(id);
               results.push({ artboard: id, name: c.name, at: [spot.left, spot.top] });
