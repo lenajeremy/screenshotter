@@ -1,15 +1,15 @@
 {
   "app": "Glassine",
-  "version": "0.16.0",
-  "updatedAt": "2026-12-01T18:23:28.596Z",
+  "version": "0.17.0",
+  "updatedAt": "2026-12-03T12:52:28.898Z",
   "builds": {
     "arm64": {
       "file": "Glassine.dmg",
       "arch": "arm64",
       "label": "Apple Silicon",
-      "bytes": 113507950,
-      "sizeMB": 108.2,
-      "sha256": "c1a69c21ffda919e3c4b2656f5dfd31a035d711623e3bbc9b78c2ef0d92d5de1",
+      "bytes": 108750958,
+      "sizeMB": 103.7,
+      "sha256": "6c42bedb8c59acfa851be99fbfb7c8098cecf1e75b863f1c975cb335621b59b6",
       "minMacOS": "13.0",
       "signed": "signed and notarized"
     },
@@ -17,9 +17,9 @@
       "file": "Glassine-Intel.dmg",
       "arch": "x86_64",
       "label": "Intel Mac",
-      "bytes": 121595121,
-      "sizeMB": 116,
-      "sha256": "b83b6629f5a8f2cca5ac366e4c9738ab6307734cd82167a45d2aa56e3cea2b5d",
+      "bytes": 121859689,
+      "sizeMB": 116.2,
+      "sha256": "648faac8691910a926b42a4aaeef17ff874c5f2382a61b08514636a1c4dfc692",
       "minMacOS": "13.0",
       "signed": "signed and notarized"
     },
@@ -27,10 +27,10 @@
       "file": "Glassine-Setup.exe",
       "arch": "x64",
       "label": "Windows",
-      "version": "0.16.0",
-      "bytes": 115485043,
+      "version": "0.17.0",
+      "bytes": 115445961,
       "sizeMB": 110.1,
-      "sha256": "73d988328fc1b8104b0e0af6b5f828f65be53967fa336d8655f5481ce22388ff",
+      "sha256": "f81038539c52e27d05b071ba7b1db444d18b0d00cd1483d302f04d6a54ecf626",
       "minWindows": "10",
       "signed": "unsigned"
     }
