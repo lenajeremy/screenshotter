@@ -22,6 +22,11 @@ const WEB_MIME: Record<string, string> = {
   "icon.svg": "image/svg+xml; charset=utf-8",
   "web.css": "text/css; charset=utf-8",
   "render.js": "text/javascript; charset=utf-8",
+  "export.js": "text/javascript; charset=utf-8",
+  "board-html.js": "text/javascript; charset=utf-8",
+  "board-shader-runtime.js": "text/javascript; charset=utf-8",
+  "board-effects-runtime.js": "text/javascript; charset=utf-8",
+  "board-proto-player.js": "text/javascript; charset=utf-8",
   "dashboard.js": "text/javascript; charset=utf-8",
   "viewer.js": "text/javascript; charset=utf-8",
 };

@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { mapCssUrls, mapSvgImages, svgImageAttrs, type Board, type BoardNode, type Op } from "../board/core.js";
+import { mapCssUrls, mapSvgImages, settleStyle, svgImageAttrs, type Board, type BoardNode, type Op } from "../board/core.js";
 import { boardThumb, clearSyncMeta, deleteBoard, getBoard, getSyncMeta, linkOnlineBoard, listBoards, setSyncMeta, writeSyncedBoard } from "../board/store.js";
 import { cacheDir, ensureDir, libraryFolder, outputRoot, resolveUserPath } from "../util/files.js";
 import { LOCAL_REF, fromFileRef } from "../util/platform.js";
@@ -1027,7 +1027,8 @@ async function uploadForTarget(target: AssetUploadTarget, src: string, from?: Ma
  * a node (or style/SVG) and upload it once to `target`.
  */
 async function rewriteNodeAssets(target: AssetUploadTarget, n: BoardNode, map: Map<string, string>, from?: Map<string, string>): Promise<BoardNode> {
-  const out: BoardNode = { ...n, style: { ...n.style } };
+  // Settled, as the server won't keep the order of a style's properties (a board made before edits were).
+  const out: BoardNode = { ...n, style: { ...settleStyle(n.style ?? {}) } };
   const movable = (src: string) => isMovableRef(target, src, from);
   const resolve = async (src: string) => {
     if (!movable(src)) return src;

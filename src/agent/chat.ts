@@ -10,6 +10,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { libraryFolder } from "../util/files.js";
 import { getBoard } from "../board/store.js";
+import { componentWords, componentsOf } from "../board/components.js";
 import { saveBoardVersion } from "../cloud/board-versions.js";
 import { AGENTS, type AgentId, commandFor, findBin, launchFor, readLine, toolLabel } from "./agents.js";
 import { IS_WIN, THIS_COMPUTER } from "../util/platform.js";
@@ -147,13 +148,19 @@ function contextFor(board: string, page?: string, selection?: string[]): { full:
   const sel = (selection ?? []).filter((id) => b.nodes[id]).slice(0, 12);
   const appName = process.env.SCREENSHOTTER_PRODUCT_NAME || process.env.SCREENSHOTTER_APP_NAME || "Glassine";
   const selText = sel.length ? `Selected: ${sel.map((id) => `"${b.nodes[id].name ?? b.nodes[id].type}" (${id})`).join(", ")}.` : "Nothing is selected.";
+  const comps = componentsOf(b);
+  const compSummary = comps.length ? componentWords(b, 20) : "";
+  const compLine = comps.length
+    ? `This board already has ${comps.length} reusable component${comps.length === 1 ? "" : "s"} (${compSummary}). Always check board_components first and reuse them (<component name="…">…</component> in board_write_html, or board_edit copy/swap) instead of rebuilding existing UI elements from scratch. Edit a component directly to update all its copies.`
+    : 'Always check board_components before building on a board. For UI elements you\'ll repeat (buttons, cards, rows, badges, nav items), build one as a component (data-component in HTML or board_edit { do: "component" }) and place copies (<component name="…">…</component> or board_edit copy) instead of duplicating code.';
   const full = [
     `You're designing in ${appName}, a canvas of artboards made of real HTML and CSS. The person is looking at the board "${b.name}" (id ${b.id}), on its page "${pg?.name}" (id ${pg?.id}).`,
     sel.length ? `They've selected: ${sel.map((id) => `"${b.nodes[id].name ?? b.nodes[id].type}" (${id})`).join(", ")}. "This" or "it" most likely means that.` : "Nothing is selected.",
-    "Use the board MCP tools (board_read, board_write_html, board_edit, board_screenshot and the rest) to look at the board and change it: the person watches every change land on the canvas. Work on this board unless they ask for another. Don't change files on disk.",
+    compLine,
+    "Use the board MCP tools (board_components, board_tokens, board_read, board_write_html, board_edit, board_screenshot and the rest) to look at the board and change it: the person watches every change land on the canvas. Work on this board unless they ask for another. Don't change files on disk.",
     "Look at your work with board_screenshot before you finish, and fix what's off. When you're done, call board_done, then answer in one or two short plain sentences: what you changed, and anything they should decide.",
   ].join("\n\n");
-  const turn = `[Canvas context — board "${b.name}" (${b.id}), page "${pg?.name}" (${pg?.id}). ${selText}]`;
+  const turn = `[Canvas context — board "${b.name}" (${b.id}), page "${pg?.name}" (${pg?.id}). ${selText}${comps.length ? ` Components (${comps.length}): ${compSummary} — reuse via board_components.` : ""}]`;
   return { full, turn };
 }
 

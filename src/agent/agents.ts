@@ -439,6 +439,8 @@ export function toolLabel(name: string, input?: any): string {
       return input?.action === "delete" ? "Deleted a page" : input?.action === "rename" ? "Renamed a page" : "Added a page";
     case "board_tokens":
       return input?.tokens?.length ? "Updated design tokens" : "Read design tokens";
+    case "board_components":
+      return input?.component ? `Read component ${input.component}` : "Listed components";
     case "board_list":
       return "Listed the boards";
     case "board_comment":

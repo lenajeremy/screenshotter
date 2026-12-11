@@ -9,7 +9,7 @@
 // from there.
 import "./board-shader-runtime.js";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { SHADER_BLENDS, SHADER_PRESETS, cleanShaderSpec, newId, nodeHtml, parseShaderParams, presetOf, round, saveShaderPresetOps, shaderCode, shaderLabel, shaderPresetName, shaderUniforms, shaderUsers, shaderValues, subtree } from "./board-core.js";
+import { SHADER_BLENDS, SHADER_PRESETS, cleanShaderSpec, collectTokensForNodes, newId, nodeHtml, parseShaderParams, presetOf, round, saveShaderPresetOps, shaderCode, shaderLabel, shaderPresetName, shaderUniforms, shaderUsers, shaderValues, subtree, tokensStyleTag } from "./board-core.js";
 import { B, CANVAS_ONLY, node, onBoard, useBoard } from "./board-state.js";
 import { Dropdown, Num, Popover, Section, Seg, Slider, html, resolveVars } from "./controls.js";
 import { Icon } from "./icons.js";
@@ -52,9 +52,17 @@ BS.configure({
     }
   },
 });
-// The runtime sleeps when nothing plays; a change to the board (the view moving, above all) wakes
-// it, to redraw stills at the new zoom.
-onBoard(() => BS.wake());
+// The runtime sleeps when nothing plays; wake on board/selection/view changes without replanning on
+// transient pointer hover, guides, or drop overlays.
+const SHADER_SKIPS = ["hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt"];
+let lastWakeSel = null;
+let lastWakeBoard = null;
+onBoard(() => {
+  const replan = B.sel !== lastWakeSel || B.board !== lastWakeBoard;
+  lastWakeSel = B.sel;
+  lastWakeBoard = B.board;
+  BS.wake(replan);
+}, SHADER_SKIPS);
 
 /** A frame's shader state, kept up to date: { kind: "playing" | "paused" | "reduced" | "slow" | "error" | "nogl", ms, errors }. */
 export function useShaderState(id) {
@@ -112,15 +120,18 @@ fetch(new URL("./board-effects-runtime.js", import.meta.url))
   .then((t) => (effectsRuntimeText = t))
   .catch(() => undefined);
 
-/** Layers as HTML for a page of their own (Copy as HTML): with shaders or effects, their runtime goes first. */
+/** Layers as HTML for a page of their own (Copy as HTML): with shaders, effects or variables, their runtime/tokens go first. */
 export function pageHtml(board, ids) {
   const shaders = ids.some((id) => subtree(board, id).some((x) => board.nodes[x]?.shader));
   const effects = ids.some((id) => subtree(board, id).some((x) => board.nodes[x]?.effects?.some((e) => !e.disabled)));
+  const tokStyle = tokensStyleTag(collectTokensForNodes(board, ids));
   const body = ids.map((id) => nodeHtml(board, id, shaders ? { code: true } : {})).join("\n");
-  const scripts = [];
-  if (shaders && runtimeText) scripts.push(`<script data-board-shaders>${runtimeText.replace(/<\/script/gi, "<\\/script")}\nBoardShaders.auto();</script>`);
-  if (effects && effectsRuntimeText) scripts.push(`<script data-board-effects>${effectsRuntimeText.replace(/<\/script/gi, "<\\/script")}\nBoardEffects.auto();</script>`);
-  return scripts.length ? `${scripts.join("\n")}\n${body}` : body;
+  const parts = [];
+  if (shaders && runtimeText) parts.push(`<script data-board-shaders>${runtimeText.replace(/<\/script/gi, "<\\/script")}\nBoardShaders.auto();</script>`);
+  if (effects && effectsRuntimeText) parts.push(`<script data-board-effects>${effectsRuntimeText.replace(/<\/script/gi, "<\\/script")}\nBoardEffects.auto();</script>`);
+  if (tokStyle) parts.push(tokStyle);
+  parts.push(body);
+  return parts.join("\n");
 }
 
 // ---------------------------------------------------------------------------------------------

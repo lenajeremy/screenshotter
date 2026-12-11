@@ -17,11 +17,11 @@ import { ensureBoardTeamAssets } from "../cloud/client.js";
 import { newPage, scriptedDrawingReady, withBrowserLock } from "../render/browser.js";
 import { scaledImage } from "../studio/assets.js";
 import { cacheDir } from "../util/files.js";
-import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, mapCssUrls, nodeHtml, subtree, tokenCss, type Board } from "./core.js";
+import { BOARD_CSS, BOARD_TEXT, fontFaceCss, fontFamilies, fontLinks, mapCssUrls, nodeHtml, subtree, tokenCss, type Board } from "./core.js";
 import { effectsScript, maskFontsFor, shaderScript } from "./render.js";
 import { getBoard } from "./store.js";
 
-const LOD_VERSION = "v4";
+const LOD_VERSION = "v5";
 const LOD_BUCKETS = [256, 512, 768];
 // Single active capture worker prevents concurrent tabs from occluding each other during
 // Page.captureScreenshot (which triggers Chromium tile-wrapping corruption on tall artboards).
@@ -308,7 +308,7 @@ async function renderBatch(batch: PendingJob[]) {
     const slots = valid
       .map((j) => `<div class="lod-slot" data-lod-hash="${j.hash}"><div class="lod-inner">${nodeHtml(board, j.rootId, { ids: true, src: resolve, still: true, code: true })}</div></div>`)
       .join("");
-    const html = `<!doctype html><html><head><meta charset="utf-8">${shaderScript(board, roots, "still")}${effectsScript(board, roots)}${links}<style>${fontFaceCss(board, resolve)}${BOARD_CSS}html,body{margin:0;background:transparent}:root{${tokenCss(board)}}#bd-batch{position:relative}.lod-slot{position:relative;display:inline-block;vertical-align:top}.lod-inner>*{position:relative!important;left:auto!important;top:auto!important}</style></head><body><div id="bd-batch">${slots}</div></body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8">${shaderScript(board, roots, "still")}${effectsScript(board, roots)}${links}<style>${fontFaceCss(board, resolve)}${BOARD_CSS}html,body{margin:0;background:transparent}:root{${tokenCss(board)}}#bd-batch{position:relative}.lod-slot{position:relative;display:inline-block;vertical-align:top}.lod-inner{${BOARD_TEXT}}.lod-inner>*{position:relative!important;left:auto!important;top:auto!important}</style></head><body><div id="bd-batch">${slots}</div></body></html>`;
     await writeFile(file, html);
 
     await withBrowserLock(async () => {

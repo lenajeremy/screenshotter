@@ -1,10 +1,9 @@
 /**
- * Shared browser board renderer, board-scoped asset rewriter, WebP LOD support,
- * HTML/CSS inspect serializer, and owner-gated PNG/SVG export.
+ * Boards in the browser, for shared pages and the dashboard's previews: layers drawn with the app's
+ * own code (board-html.js), so a shared page looks as the board does in Glassine; their files from
+ * the board's address; live changes; and the HTML and CSS Inspect shows. Exports are in export.js.
  */
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-const UNSAFE_STYLE = /^(behavior|expression)$/i;
+import { BOARD_CSS, BOARD_TEXT, collectTokensForNodes, fontFaceCss, fontFamilies, fontLinks, loadMaskFonts, nodeHtml, tokenCss, tokensStyleTag } from "./board-html.js";
 
 export function kebab(k) {
   if (k.startsWith("--")) return k;
@@ -28,12 +27,37 @@ export function rewriteAssetUrl(url, boardId) {
   return url;
 }
 
-function rewriteCssUrls(val, boardId) {
-  if (typeof val !== "string" || !val.includes("/api/")) return val;
-  return val.replace(/url\((["']?)(\/api\/(?:assets\/[^/]+|boards\/[^/]+\/assets)\/[a-f0-9]{16,64})\1\)/gi, (_, q, u) => `url(${q}${rewriteAssetUrl(u, boardId)}${q})`);
+/** A board's document as the app's code takes it: its lists there, its tokens' names with their dashes. */
+export const boardOf = (doc) => ({
+  ...doc,
+  nodes: doc?.nodes ?? {},
+  pages: doc?.pages ?? [],
+  fonts: doc?.fonts ?? [],
+  shaders: doc?.shaders ?? [],
+  tokens: (doc?.tokens ?? []).filter((t) => t?.name && t?.value != null).map((t) => ({ ...t, name: t.name.startsWith("--") ? t.name : `--${t.name}`, value: String(t.value) })),
+});
+
+/** Every artboard of a document (or the one a preview has). */
+const rootsOf = (doc) => (doc?.pages?.length ? doc.pages.flatMap((p) => p.children ?? []) : doc?.rootId ? [doc.rootId] : []);
+
+/**
+ * The CSS a board's layers are drawn with, for layers under `scope`: its own fonts, its tokens, and
+ * the text style everything starts from. The same as the app's, kept to the board.
+ */
+export function boardCss(doc, boardId, scope) {
+  const b = boardOf(doc);
+  const src = (s) => rewriteAssetUrl(s, boardId);
+  const scoped = BOARD_CSS.replace(/([^{}]+)\{/g, (_, sel) => `${sel.split(",").map((x) => `${scope} ${x}`).join(",")}{`);
+  const tokens = tokenCss(b).replace(/url\((["']?)(\/api\/[^"')]+)\1\)/g, (_, q, u) => `url(${q}${src(u)}${q})`);
+  return `${fontFaceCss(b, src)}\n${scope}{${BOARD_TEXT}}\n${scope}{${tokens}}\n${scoped}`;
 }
 
-/** Apply board design tokens (`tokens`) and custom `@font-face` declarations (`fonts`) once per document. */
+/** The Google Fonts stylesheets a document's words need (the families the board doesn't carry itself). */
+export const boardFontLinks = (doc, ids = rootsOf(doc)) => fontLinks(fontFamilies(boardOf(doc), ids), doc?.fonts ?? []);
+
+const scopeOf = (boardId) => `.gl-board-scope[data-board="${CSS.escape(String(boardId))}"]`;
+
+/** Put a board's CSS and fonts in the page (again after they change). */
 export function applyBoardHead(doc, boardId, styleId = "gl-board-head") {
   let el = document.getElementById(styleId);
   if (!el) {
@@ -41,187 +65,134 @@ export function applyBoardHead(doc, boardId, styleId = "gl-board-head") {
     el.id = styleId;
     document.head.appendChild(el);
   }
-  const rules = [];
-  if (Array.isArray(doc?.tokens) && doc.tokens.length) {
-    const vars = doc.tokens
-      .filter((t) => t?.name && t?.value != null)
-      .map((t) => `  ${t.name.startsWith("--") ? t.name : `--${t.name}`}: ${rewriteCssUrls(String(t.value), boardId)};`)
-      .join("\n");
-    if (vars) rules.push(`.gl-board-scope {\n${vars}\n}`);
-  }
-  if (Array.isArray(doc?.fonts)) {
-    for (const f of doc.fonts) {
-      if (!f?.family || !f?.src) continue;
-      const src = rewriteAssetUrl(f.src, boardId);
-      rules.push(`@font-face { font-family: ${JSON.stringify(f.family)}; src: url(${JSON.stringify(src)}); font-weight: ${f.weight || "100 900"}; font-style: ${f.style || "normal"}; font-display: swap; }`);
-    }
-  }
-  el.textContent = rules.join("\n");
+  const css = boardCss(doc, boardId, scopeOf(boardId));
+  if (el.textContent !== css) el.textContent = css;
+  applyBoardFonts(doc);
 }
 
-function applyNodeStyle(el, style, boardId, isRoot = false) {
-  if (!style || typeof style !== "object") return;
-  for (const [k, raw] of Object.entries(style)) {
-    if (raw == null || raw === "" || UNSAFE_STYLE.test(k)) continue;
-    if (isRoot && (k === "left" || k === "top" || k === "position")) continue;
-    const val = rewriteCssUrls(String(raw), boardId);
-    if (k.startsWith("--")) el.style.setProperty(k, val);
-    else el.style.setProperty(kebab(k), val);
+const fontsAsked = new Set();
+/** Load the web fonts a document's words use, those not asked for yet. */
+export function applyBoardFonts(doc) {
+  for (const href of boardFontLinks(doc)) {
+    if (fontsAsked.has(href)) continue;
+    fontsAsked.add(href);
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = href;
+    document.head.appendChild(link);
   }
 }
 
-/** Render a safe subset of inline formatted text (`<b>`, `<i>`, `<span>`, `<br>`) with zero script execution. */
-function setSafeInlineText(el, htmlText) {
-  const s = String(htmlText ?? "");
-  if (!s.includes("<")) {
-    el.textContent = s;
-    return;
-  }
-  const tpl = document.createElement("template");
-  tpl.innerHTML = s;
-  const ALLOWED = new Set(["B", "STRONG", "I", "EM", "U", "S", "SPAN", "BR", "CODE", "SUB", "SUP"]);
-  const clean = (node) => {
-    if (node.nodeType === Node.TEXT_NODE) return document.createTextNode(node.textContent || "");
-    if (node.nodeType !== Node.ELEMENT_NODE) return document.createTextNode("");
-    const tag = node.tagName.toUpperCase();
-    if (!ALLOWED.has(tag)) {
-      const frag = document.createDocumentFragment();
-      for (const c of [...node.childNodes]) frag.appendChild(clean(c));
-      return frag;
-    }
-    const out = document.createElement(tag.toLowerCase());
-    if (tag === "SPAN" && node.getAttribute("style")) {
-      const st = node.getAttribute("style");
-      if (!/url\(|expression|javascript:/i.test(st)) out.setAttribute("style", st);
-    }
-    for (const c of [...node.childNodes]) out.appendChild(clean(c));
-    return out;
-  };
-  el.textContent = "";
-  for (const c of [...tpl.content.childNodes]) el.appendChild(clean(c));
-}
+/** Fonts for words used as masks, which go inside the mask's picture. True when some arrived: draw again. */
+export const applyMaskFonts = (doc) => (Object.values(doc?.nodes ?? {}).some((n) => n.mask && n.type === "text") ? loadMaskFonts(boardOf(doc)).catch(() => false) : Promise.resolve(false));
 
-function renderSvgNode(node, nodes, boardId) {
-  if (typeof node.svg === "string" && node.svg.trim()) {
-    const wrap = document.createElement("div");
-    wrap.dataset.nodeId = node.id;
-    applyNodeStyle(wrap, node.style, boardId, false);
-    const parser = new DOMParser();
-    const parsed = parser.parseFromString(node.svg, "image/svg+xml");
-    const svg = parsed.documentElement;
-    if (svg && svg.tagName.toLowerCase() === "svg") {
-      // Strip scripts / event attributes defensively.
-      svg.querySelectorAll("script,foreignObject").forEach((x) => x.remove());
-      for (const el of [svg, ...svg.querySelectorAll("*")]) {
-        for (const attr of [...el.attributes]) {
-          if (/^on/i.test(attr.name) || /javascript:/i.test(attr.value)) el.removeAttribute(attr.name);
-        }
+// What a layer's HTML may hold. The app writes only these; a board that came in some other way has
+// the rest taken out before it's put in the page: nothing in a board runs, goes anywhere or submits.
+const HTML_TAGS = new Set("DIV SPAN A B STRONG I EM U S DEL INS SMALL SUB SUP MARK CODE KBD ABBR Q TIME LABEL BR WBR FONT CITE VAR SAMP BDI DATA IMG VIDEO CANVAS".split(" "));
+const DROP_HTML = new Set("SCRIPT STYLE IFRAME OBJECT EMBED LINK META BASE FORM INPUT BUTTON TEXTAREA SELECT TEMPLATE NOSCRIPT FRAME FRAMESET PORTAL".split(" "));
+const DROP_SVG = new Set("script foreignobject iframe object embed audio video animate set animatemotion animatetransform handler listener".split(" "));
+
+export function cleanTree(root) {
+  for (const el of [...root.querySelectorAll("*")]) {
+    if (!root.contains(el)) continue;
+    if (el.namespaceURI === "http://www.w3.org/1999/xhtml") {
+      if (DROP_HTML.has(el.tagName)) {
+        el.remove();
+        continue;
       }
-      svg.style.width = "100%";
-      svg.style.height = "100%";
-      svg.style.display = "block";
-      wrap.appendChild(document.importNode(svg, true));
+      if (!HTML_TAGS.has(el.tagName)) {
+        el.replaceWith(...el.childNodes);
+        continue;
+      }
+    } else if (DROP_SVG.has(el.localName.toLowerCase())) {
+      el.remove();
+      continue;
     }
-    return wrap;
-  }
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.dataset.nodeId = node.id;
-  if (node.viewBox) svg.setAttribute("viewBox", node.viewBox);
-  if (node.attrs) {
-    for (const [k, v] of Object.entries(node.attrs)) if (v != null && !/^on/i.test(k)) svg.setAttribute(k, String(v));
-  }
-  applyNodeStyle(svg, node.style, boardId, false);
-  const appendVec = (parent, id) => {
-    const v = nodes[id];
-    if (!v || v.hidden) return;
-    const tag = (v.tag || "path").toLowerCase();
-    if (!/^(g|path|rect|circle|ellipse|line|polyline|polygon|text|tspan|defs|lineargradient|radialgradient|stop|clippath|mask)$/.test(tag)) return;
-    const el = document.createElementNS(SVG_NS, tag);
-    el.dataset.nodeId = v.id;
-    if (v.attrs) {
-      for (const [k, val] of Object.entries(v.attrs)) if (val != null && !/^on/i.test(k)) el.setAttribute(k, String(val));
+    const link = el.localName.toLowerCase() === "a";
+    for (const { name, value } of [...el.attributes]) {
+      if (/^on/i.test(name) || /^srcdoc$/i.test(name) || /^\s*(javascript|vbscript):/i.test(value) || (/^(xlink:)?href$/i.test(name) && (link || /^\s*data:text\//i.test(value)))) el.removeAttribute(name);
     }
-    if (v.text != null) el.textContent = String(v.text);
-    for (const cid of v.children ?? []) appendVec(el, cid);
-    parent.appendChild(el);
-  };
-  for (const cid of node.children ?? []) appendVec(svg, cid);
-  return svg;
+  }
 }
 
-/** Build a live DOM tree for any BoardNode subtree. */
-export function renderNodeTree(nodes, id, boardId, isRoot = false) {
-  const n = nodes?.[id];
-  if (!n || n.hidden) return null;
-
-  if (n.type === "svg") return renderSvgNode(n, nodes, boardId);
-
-  if (n.type === "image") {
-    const img = document.createElement("img");
-    img.dataset.nodeId = n.id;
-    img.src = rewriteAssetUrl(n.src || "", boardId);
-    img.alt = n.name || "";
-    img.draggable = false;
-    applyNodeStyle(img, n.style, boardId, isRoot);
-    return img;
+/**
+ * A layer and everything in it as elements, as the app draws them, each with its layer's id in
+ * data-node-id. `still`: videos as their first frame, for a picture.
+ */
+export function renderNodeTree(doc, id, boardId, isRoot = false, { still = false } = {}) {
+  const html = nodeHtml(boardOf(doc), id, { ids: true, code: true, still, src: (s) => rewriteAssetUrl(s, boardId) });
+  if (!html) return null;
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  cleanTree(tpl.content);
+  const el = tpl.content.firstElementChild;
+  if (!el) return null;
+  for (const x of tpl.content.querySelectorAll("[data-id]")) x.dataset.nodeId = x.dataset.id;
+  for (const v of tpl.content.querySelectorAll("video")) {
+    // As on the app's canvas: its first frame, not playing.
+    v.removeAttribute("autoplay");
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = "metadata";
   }
-
-  if (n.type === "video") {
-    const vid = document.createElement("video");
-    vid.dataset.nodeId = n.id;
-    vid.src = rewriteAssetUrl(n.src || "", boardId);
-    vid.muted = true;
-    vid.playsInline = true;
-    vid.preload = "metadata";
-    applyNodeStyle(vid, n.style, boardId, isRoot);
-    return vid;
+  for (const img of tpl.content.querySelectorAll("img")) img.draggable = false;
+  if (isRoot) {
+    el.classList.add("gl-board-scope");
+    el.dataset.board = boardId;
   }
-
-  const el = document.createElement("div");
-  el.dataset.nodeId = n.id;
-  if (n.isComponentSet) el.dataset.compSet = "1";
-  if (isRoot) el.className = "gl-board-scope";
-  applyNodeStyle(el, n.style, boardId, isRoot);
-  if (n.isComponentSet) {
-    el.style.outline = "1.5px dashed #9747ff";
-    el.style.outlineOffset = "-1px";
-    if (!n.style?.borderRadius) el.style.borderRadius = "6px";
-  }
-  if (n.type === "text") {
-    setSafeInlineText(el, n.text ?? "");
-    return el;
-  }
-  if (Array.isArray(n.children)) {
-    for (const cid of n.children) {
-      const child = renderNodeTree(nodes, cid, boardId, false);
-      if (child) el.appendChild(child);
-    }
-  }
-  return el;
+  return document.importNode(el, true);
 }
 
-/** Patch a single already-rendered DOM node in place (style, text, image/video src) with zero subtree rebuild. */
-export function patchNodeElement(el, node, boardId, isRoot = false) {
+const scripts = new Map();
+/** A script of ours, run once in `doc`. */
+export function runScript(src, doc = document) {
+  const key = doc === document ? src : null;
+  if (key && scripts.has(key)) return scripts.get(key);
+  const done = new Promise((ok, no) => {
+    const s = doc.createElement("script");
+    s.src = src;
+    s.onload = ok;
+    s.onerror = () => no(new Error(`${src} didn't load`));
+    doc.head.appendChild(s);
+  });
+  if (key) scripts.set(key, done);
+  return done;
+}
+
+/** Start the shaders and layer effects in elements already in the page. `o`: the shaders' settings (the zoom, the stage). */
+export async function playLayers(root, o) {
+  if (root.querySelector("[data-shader]") || root.matches?.("[data-shader]")) {
+    await runScript("/web/board-shader-runtime.js");
+    globalThis.BoardShaders.configure({ mode: "live", badges: false, ...o });
+    if (root.isConnected) globalThis.BoardShaders.scan(root.parentElement ?? root);
+  }
+  if (root.querySelector("[data-effects], [data-glass]") || root.matches?.("[data-effects], [data-glass]")) {
+    await runScript("/web/board-effects-runtime.js");
+    if (root.isConnected) globalThis.BoardEffects.scan(root.parentElement ?? root);
+  }
+}
+
+/** Let go of the effects in elements about to leave the page. (Shaders let go of theirs by themselves.) */
+export function stopLayers(root) {
+  if (!globalThis.BoardEffects) return;
+  for (const el of root.querySelectorAll("[data-effects], [data-glass]")) globalThis.BoardEffects.attach(el, []).detach();
+}
+
+/**
+ * Change one drawn layer in place (its styles, words, picture) without drawing what's in it again.
+ * False when more than that depends on it (a vector, a mask, a shader, an effect): draw its artboard.
+ */
+export function patchNodeElement(el, node, doc, boardId, isRoot = false) {
   if (!el || !node) return false;
-  if (node.type === "svg" || node.type === "vector") return false;
-  const keepDisplay = isRoot ? el.style.display : null;
-  el.style.cssText = "";
-  applyNodeStyle(el, node.style, boardId, isRoot);
-  if (node.isComponentSet) {
-    el.dataset.compSet = "1";
-    el.style.outline = "1.5px dashed #9747ff";
-    el.style.outlineOffset = "-1px";
-    if (!node.style?.borderRadius) el.style.borderRadius = "6px";
-  } else {
-    delete el.dataset.compSet;
-  }
-  if (isRoot && keepDisplay === "none") el.style.display = "none";
-  if (node.type === "text") {
-    setSafeInlineText(el, node.text ?? "");
-  } else if (node.type === "image" || node.type === "video") {
-    const nextSrc = rewriteAssetUrl(node.src || "", boardId);
-    if (el.getAttribute("src") !== nextSrc) el.src = nextSrc;
-  }
+  if (node.type === "svg" || node.type === "vector" || node.mask || node.shader || node.effects?.length) return false;
+  if (el.dataset.shader !== undefined || el.dataset.effects !== undefined || doc.nodes?.[node.parent]?.children?.some((c) => doc.nodes[c]?.mask)) return false;
+  // The layer by itself, as it would be drawn now.
+  const nodes = Object.assign(Object.create(doc.nodes), { [node.id]: { ...node, children: [] } });
+  const next = renderNodeTree({ ...doc, nodes }, node.id, boardId, isRoot);
+  if (!next || next.tagName !== el.tagName) return false;
+  for (const { name } of [...el.attributes]) if (name !== "class" && !next.hasAttribute(name)) el.removeAttribute(name);
+  for (const { name, value } of [...next.attributes]) if (name !== "class" && el.getAttribute(name) !== value) el.setAttribute(name, value);
+  if (node.type === "text") el.replaceChildren(...next.childNodes);
   return true;
 }
 
@@ -369,10 +340,11 @@ export function applyBoardOps(inputDoc, ops) {
           }
           structural = true;
         }
-        if (op.shader !== undefined || op.effects !== undefined || op.video !== undefined) {
+        if (op.shader !== undefined || op.effects !== undefined || op.video !== undefined || op.interactions !== undefined) {
           if (op.shader !== undefined) op.shader === null ? delete n.shader : (n.shader = op.shader);
           if (op.effects !== undefined) op.effects === null ? delete n.effects : (n.effects = op.effects);
           if (op.video !== undefined) op.video === null ? delete n.video : (n.video = op.video);
+          if (op.interactions !== undefined) op.interactions === null ? delete n.interactions : (n.interactions = op.interactions);
           structural = true;
         }
         for (const ck of ["isComponent", "isComponentSet", "variantProps", "variantOrder", "instanceOf", "master", "overrides"]) {
@@ -533,8 +505,8 @@ export function formatNodeCss(node) {
 
 const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-/** Format clean, copy-ready HTML + inline CSS for a node subtree. */
-export function formatNodeHtml(nodes, id, depth = 0) {
+/** Format clean, copy-ready HTML + inline CSS for a node subtree (including :root variables it uses). */
+export function formatNodeHtml(nodes, id, depth = 0, doc = null) {
   const n = nodes?.[id];
   if (!n || n.hidden) return "";
   const pad = "  ".repeat(depth);
@@ -543,62 +515,19 @@ export function formatNodeHtml(nodes, id, depth = 0) {
     .map(([k, v]) => `${kebab(k)}:${v}`)
     .join(";");
   const stAttr = stylePairs ? ` style="${escHtml(stylePairs)}"` : "";
-  if (n.type === "text") return `${pad}<p${stAttr}>${n.text ?? ""}</p>`;
-  if (n.type === "image") return `${pad}<img src="${escHtml(n.src || "")}" alt="${escHtml(n.name || "")}"${stAttr} />`;
-  if (n.type === "svg" && n.svg) return `${pad}${n.svg.trim()}`;
-  const kids = (n.children ?? []).map((c) => formatNodeHtml(nodes, c, depth + 1)).filter(Boolean);
-  if (!kids.length) return `${pad}<div${stAttr}></div>`;
-  return `${pad}<div${stAttr}>\n${kids.join("\n")}\n${pad}</div>`;
-}
-
-/** Export a rendered DOM node as SVG (or PNG @2x via canvas) strictly on the client when owner enables allowExport. */
-export async function exportNodeElement(domEl, name, format = "png") {
-  if (!domEl) throw new Error("Select a layer to export.");
-  const rect = domEl.getBoundingClientRect();
-  const w = Math.max(1, Math.round(domEl.offsetWidth || rect.width));
-  const h = Math.max(1, Math.round(domEl.offsetHeight || rect.height));
-  const clone = domEl.cloneNode(true);
-  clone.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
-  const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><foreignObject width="100%" height="100%">${new XMLSerializer().serializeToString(clone)}</foreignObject></svg>`;
-  const slug = (name || "layer").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "export";
-
-  const downloadBlob = (blob, ext) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${slug}.${ext}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
-  if (format === "svg") {
-    downloadBlob(new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" }), "svg");
-    return;
+  let body;
+  if (n.type === "text") body = `${pad}<p${stAttr}>${n.text ?? ""}</p>`;
+  else if (n.type === "image") body = `${pad}<img src="${escHtml(n.src || "")}" alt="${escHtml(n.name || "")}"${stAttr} />`;
+  else if (n.type === "svg" && n.svg) body = `${pad}${n.svg.trim()}`;
+  else {
+    const kids = (n.children ?? []).map((c) => formatNodeHtml(nodes, c, depth + 1)).filter(Boolean);
+    body = !kids.length ? `${pad}<div${stAttr}></div>` : `${pad}<div${stAttr}>\n${kids.join("\n")}\n${pad}</div>`;
   }
-
-  const img = new Image();
-  const svgUrl = URL.createObjectURL(new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" }));
-  try {
-    await new Promise((ok, no) => {
-      img.onload = ok;
-      img.onerror = () => no(new Error("Couldn't rasterize this layer as PNG."));
-      img.src = svgUrl;
-    });
-    const scale = 2;
-    const canvas = document.createElement("canvas");
-    canvas.width = w * scale;
-    canvas.height = h * scale;
-    const ctx = canvas.getContext("2d");
-    ctx.scale(scale, scale);
-    ctx.drawImage(img, 0, 0, w, h);
-    const blob = await new Promise((ok) => canvas.toBlob(ok, "image/png"));
-    if (!blob) throw new Error("PNG export failed.");
-    downloadBlob(blob, "png");
-  } finally {
-    URL.revokeObjectURL(svgUrl);
+  if (depth === 0 && doc) {
+    const tokStyle = tokensStyleTag(collectTokensForNodes(doc, [id]));
+    if (tokStyle) return `${tokStyle}\n${body}`;
   }
+  return body;
 }
 
 // ---------------------------------------------------------------------------------------------

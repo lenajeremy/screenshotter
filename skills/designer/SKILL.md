@@ -1,6 +1,6 @@
 ---
 name: designer
-description: How to design a website that looks like a strong creative director and designer made it, not a template or an AI. Built from two studies. The first measured about 100 landing pages on Mobbin and 24 live sites, which gives the interface rules. The second watched the full scroll recordings of 190 of the most popular sites across Mobbin's 17 styles, which gives the creative direction. Covers good design (the interface: type, layout, colour, components, copy) and creative design (the idea, the world, one rule held to the smallest part, a few set pieces, the page directed like a film, making real assets with GPT Image, Nano Banana, video generation, Blender and three.js). Includes the 17 styles as directions with the decisions each one asks for, samples and production plans, and the process from a brief to a finished, beautiful page. Use whenever you design, build or review a website, landing page or marketing page, in code or on a design canvas, alongside any process skill such as website-design.
+description: How to design a website that looks like a strong creative director and designer made it, not a template or an AI. Built from two studies. The first measured about 100 landing pages on Mobbin and 24 live sites, which gives the interface rules. The second watched the full scroll recordings of 190 of the most popular sites across Mobbin's 17 styles, which gives the creative direction. Covers good design (the interface: type, layout, colour, components, copy) and creative design (the idea, the world, one rule held to the smallest part, a few set pieces, the page directed like a film, using the product's own pictures and making new assets only when the idea needs them). Includes the 17 styles as directions with the decisions each one asks for, samples and production plans, and the process from a brief to a finished, beautiful page. Use whenever you design, build or review a website, landing page or marketing page, in code or on a design canvas, alongside any process skill such as website-design.
 ---
 
 # Designer
@@ -24,8 +24,7 @@ strip, stats, testimonials, pricing, and fade-ups on everything. It is assembled
 and nothing in it comes from the product.
 
 The real sites start somewhere else. **An agent starts from a list of sections and fills them.
-These designers start from an idea, build a world from it, make the assets for that world, and
-carry it to the footer.** Air (a tool for creative assets) is set in one sky: glass lettering,
+These designers start from an idea, build a world from it, and carry it to the footer.** Air (a tool for creative assets) is set in one sky: glass lettering,
 drifting clouds, frosted cards, and an ending on the same word over a meadow at night. Acctual (an
 invoicing tool) photographs its own invoice as paper on a desk, a workbench and in a meadow. GSAP's
 headline performs the animation it sells.
@@ -149,8 +148,8 @@ colour as story, motion) is Part 2, and it gets freedom these rules don't give.
   elevate). Never invent proof claims (awards, ratings, press). Logos are different: use real company
   logos in the customer row on a first pass, because it must look as real as possible; the person swaps
   in their own customers before launch.
-- **People are photos, brands are logos.** Quote authors and people in the UI get real or generated
-  photos, never initials in a circle. Every brand gets its real logo, never a name typed in a font.
+- **People are photos, brands are logos.** Quote authors and people in the UI get real
+  photos (the product's own, or Unsplash), never initials in a circle. Every brand gets its real logo, never a name typed in a font.
 - A real voice is allowed and often wins: a pun that is the idea ("Meet the night shift.", "Take
   Ctrl."), deadpan, a joke in the small copy, an honest FAQ. Match it to the brand and the stakes.
 
@@ -237,15 +236,17 @@ page's tone is playful. A reviewer: "Animation shouldn't be bouncy." On a smooth
 bounce "breaks the immersion and breaks the flow". Entrances use a soft ease-out (power2 or power3
 out, or `cubic-bezier(.16,1,.3,1)`); scrubbed motion is linear.
 
-**6. Make the assets.** See [production.md](references/production.md). Nearly every strong page has
-bespoke assets: rendered 3D (86 of 189), illustration (89), film (108), photography (68). You can
-make them: GPT Image and Nano Banana for photographs, paintings, textures, characters and product
-scenes; Veo or Sora for film; Blender, headless, for objects and type in clay, glass and metal;
-three.js for 3D the visitor can touch; SVG for a house illustration style. Art-direct them as one
-set: one light, one palette, one grade. Never fake a world with CSS gradients. **In Glassine, generate
-images with `board_generate_image`** (GPT Image or Nano Banana; production.md), and know early in the
-job whether it works. In testing, every page made without generated images looked flat; the same
-designers with them did not.
+**6. Use real assets, and make only what's missing.** Strong pages are carried by real pictures: rendered
+3D (86 of 189), illustration (89), film (108), photography (68). Start with what the product has, then
+what you can build (the product's interface in live HTML, type, colour, SVG, a chart, a shader), then
+free photos. **Generating an image is the last choice, not a step of the process:** do it only when the
+idea needs a specific picture nothing else can give. Never for an app screen, a dashboard, a component, a
+design system, a page that has its own pictures, or decoration, unless the person asked.
+[production.md](references/production.md) has the order to follow and how to make each kind (generated
+images and film, Blender, three.js). Whatever you use, art-direct it as one set: one light, one palette,
+one grade. Never fake a world with CSS gradients: in testing, landing pages built around a scene they
+didn't have looked flat. That's a reason to choose an idea you can make well, not to generate a picture
+for every page.
 
 **7. Choose a style as a direction, not a preset.** Each of the 17 styles is a decision about what
 carries the page, and the look follows:
@@ -302,10 +303,12 @@ this is what happens inside them.
 4. **The plan.** Write it down before making anything:
    - the interface system (type, palette, radius, spacing, one button, one card), carrying the rule;
    - the storyboard: the scenes in order, what is held, what changes, what hands off, how it ends;
-   - the asset list: each asset, how it will be made, its art direction (light, palette, material,
+   - the asset list: each asset, where it comes from (the product's own, built, stock, or made, and why), its art direction (light, palette, material,
      framing), and its treatment.
-5. **Make the assets.** A consistent set, following [production.md](references/production.md).
-   Look at each one at full size and remake anything that gives itself away as generated.
+5. **Gather the assets, and make only what's missing.** A consistent set, following
+   [production.md](references/production.md), which starts with whether a new picture is needed at all.
+   Look at each one at full size. If one gives itself away as generated, remake it once or replace it with
+   something real.
 6. **Build section by section, and look after each one.** Screenshot every section as you finish
    it: alignment, spacing, type, line breaks, contrast, anything clipped or empty. Fix it before the
    next. Never build two sections in a row without looking. On a board, `board_screenshot` the
@@ -344,8 +347,8 @@ screen and the page as a whole and answer honestly:
    storyboard if the board is static)?
 5. **The screenshot test:** would a designer screenshot this and send it to a friend?
 
-If the answer to most of these is no, the page is flat, however correct it is. Go back to the concept
-and the assets, not to the spacing: make the world bigger, closer, brighter or stranger.
+If the answer to most of these is no, the page is flat, however correct it is. Go back to the concept, not to the spacing: use the picture you have bigger and closer, the type larger,
+the colour with more commitment. A flat page is not by itself a reason to generate a picture.
 
 ## The tells, in brief
 

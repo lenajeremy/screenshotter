@@ -1,9 +1,39 @@
 # Production: making the assets
 
-The strongest pages are made of assets someone made for them: rendered 3D (86 of the 190 studied),
-illustration (89), film (108), photography (68). An agent that can only write CSS fakes a world with
-gradients, which is a tell in itself. You can make real assets. This file covers how, and how to keep
-them looking like one art-directed set instead of a pile of AI images.
+Strong pages are carried by real pictures, film and drawings, most of which the company already had or
+shot for the job. A world faked with CSS gradients is a tell. This file covers when a design needs a new asset, how to make it,
+and how to keep the set looking art-directed instead of like a pile of AI images.
+
+## First: does it need a new picture?
+
+Most jobs don't. Generating is the last choice, not the first: it's slow, it costs money, and a picture
+nobody asked for is the first thing a person throws out. Go down this list and stop at the first one that
+does the job:
+
+1. **What's already there.** The product's screenshots, photos, logo and illustrations, on the page, on
+   the board or in the repo. On a redesign, the page's own pictures stay unless the person says otherwise.
+2. **What you can build.** The product's interface as live HTML, type at a size that carries the screen,
+   committed colour, SVG shapes and drawings, a chart, a shader.
+3. **A free photo** (`unsplash:`) for people, places and things that don't have to be this exact one.
+4. **Make one**, by generating it or rendering it in Blender, only when the idea needs a specific picture
+   that the first three can't give, and the page would lose its point without it. Film and 3D the visitor
+   can touch follow the same rule: only when the idea needs the movement.
+
+**A physical product nobody has photographed yet** is the usual case for step 4. Use the closest stock photo
+if one is convincing. Otherwise make one plain picture of the product, put its label or name on in HTML or
+SVG, and say on the board that it's a stand-in for a real photo before launch.
+
+**Don't generate unless the person asked** for:
+- an app screen, a dashboard, a component or a design system;
+- a change to a page that has its own pictures, or one section of it;
+- decoration: a mascot, a texture, a background, a 3D object to fill a space.
+
+If an idea only works with pictures you'd have to generate, look for an idea that doesn't need them before
+you decide it's worth it. Never fake a missing picture with CSS gradients and blobs.
+
+**When you do generate:** say in one line in chat what the picture is and why nothing else does the job,
+before you make it. Make the one that matters most, put it in the design, and make more only if the
+design still needs them. If it fails twice, stop: use the list above, and say so.
 
 ## Art direction first
 
@@ -19,10 +49,9 @@ Before generating or rendering anything, write one art-direction brief for the w
 - **Era and finish:** a grade, a period, a print process (risograph, one-ink engraving, halftone).
 - **What never appears:** text in images, logos of real brands, real people's likenesses.
 
-Generate or render the **hero asset first**, get it right, then use it as the reference for every other
-asset in the set (as an image reference for the models, or as the lighting setup in Blender).
+Make the **hero asset first** and get it right. If the design needs more, use it as the reference for each (as an image reference for the models, or as the lighting setup in Blender).
 
-## The easiest route: Glassine's own image generation
+## Generating in Glassine
 
 Glassine generates images itself, with GPT Image (OpenAI) or Nano Banana (Gemini), straight onto the
 board and into its library, so no API key is needed when the person is signed in to Glassine:
@@ -30,7 +59,6 @@ board and into its library, so no API key is needed when the person is signed in
 ```
 board_generate_image { board, prompt: "<the full art-direction brief>", provider: "openai", aspect: "16:9", quality: "best", into: "<frame>", width: 1440 }
 board_generate_image { board, prompt: "same light, palette and lens; the object on a workbench", reference: "<the hero image layer>", provider: "gemini" }
-board_generate_image { board, prompt: "<a prop>", background: "transparent", into: "<frame>" }      # a cut-out (GPT Image)
 board_generate_image { board, prompt: "warmer light, lower sun", target: "<an image layer>" }       # replace a picture in place
 ```
 
@@ -40,8 +68,9 @@ code later.
 
 Write the prompt as fully as a photographer's or illustrator's brief: subject, setting, light, lens,
 material, palette, mood, composition, where text will sit, the finish, and what must not appear. Long,
-exact prompts give far better images than short ones. Make the rest of a set by editing from the hero
+exact prompts give far better images than short ones. If the design needs more than one, make the others by editing from the first
 (`reference`), so it keeps one light, palette and lens. Ask for one image per call.
+The default model refuses see-through backgrounds: for a cut-out, put the object on the page's own colour.
 
 ## Other routes
 
@@ -66,11 +95,10 @@ photos, SVG, or a treated photograph.
 
 ## Images: GPT Image and Nano Banana
 
-Use them for photographs, paintings, textures, characters, product scenes, still lifes, landscapes and
-3D-looking renders.
+For the picture you decided has to be made: a photograph, a painting, a product scene or a still life.
 
-- **GPT Image (OpenAI)** is strong at following a long art-direction prompt, at transparent backgrounds
-  (cut-out objects and props) and at editing with reference images.
+- **GPT Image (OpenAI)** is strong at following a long art-direction prompt and at editing with
+  reference images.
 - **Nano Banana (Gemini image)** is strong at editing and at keeping a subject consistent across a set:
   give it the hero image and ask for the same object, character or light in a new scene.
 
@@ -111,7 +139,8 @@ real screenshot into the scene afterwards.
 
 ## Video: Veo and Sora
 
-Use generated film for a hero loop, a section's living background, or a short scene in a held section.
+Only when the idea needs the movement and the product has no film of its own: a hero loop or a short scene
+in a held section, never a background for its own sake.
 
 ```bash
 # Sora (OpenAI): create, poll, download
@@ -187,14 +216,15 @@ For pointer-driven or scroll-driven 3D, load a glTF exported from Blender:
 - **Simple marks, icons, shapes, diagrams and characters built from the logo:** draw them yourself in SVG,
   on one grid, at one stroke width. A shape kit (Fauna's arches and rings, Base's squares) can make icons,
   layout and the closing illustration.
-- **Rich scenes** (a painted landscape, a pixel park, an engraving): generate them with an image model
+- **Rich scenes** (a painted landscape, a pixel park, an engraving), when the idea is that scene: generate them with an image model
   from a style reference, then treat the whole set the same way so it reads as one hand.
-- **A mascot:** design it once as a character sheet (front, side, three expressions) and generate or draw
+- **A mascot**, when the person asks for one or the brand already has one. Start from the brand's own
+  drawing, and draw its poses in SVG from the logo's shapes when it's a flat mark. Otherwise design it once as a character sheet (front, side, three expressions) and generate or draw
   every later pose from that sheet.
 
 ## Photography and stock
 
-- **Unsplash is the first fallback when generation isn't available.** On a board, set an image layer
+- **Unsplash comes before generating.** On a board, set an image layer
   with `board_edit { do: "image", id, src: "unsplash:<words>" }` (add `#2`, `#3` for the next results).
   Searches are limited to about 50 an hour, shared by every agent, so search with care.
 - Stock photos and film (Unsplash, or the product's own) are fine when they're art-directed: one grade, consistent light, tight crops on hands, objects and faces, never a
@@ -239,4 +269,4 @@ At full size, before it goes in the page:
 - Is it light enough for the web (WebP or AVIF for images, under about 400 KB for a hero; H.264 MP4 under
   about 3 MB for a loop, with a poster)?
 
-Remake anything that fails. One weak asset breaks the world.
+Remake what fails, twice at most. Then use something real instead: one weak asset breaks the world.

@@ -3,7 +3,7 @@
 import { Component } from "preact";
 import { Presence, PresenceBar, agentArtboards, colourOf } from "./board-presence.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { addVariantOps, ancestors, applyOps, cleanAttrs, parseVariantName, variantsOf, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, instanceRootOf, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
+import { addVariantOps, ancestors, applyOps, cleanAttrs, parseVariantName, variantsOf, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, instanceRootOf, instancesOf, instancesOfSet, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
 import { loadMaskFonts, maskActive, maskCss, maskOf, maskRuns, onMaskFonts, styleText } from "./board-core.js";
 import { mapSvgImages, propertiesToReset, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
 import { CANVAS_ONLY } from "./board-state.js";
@@ -17,6 +17,7 @@ import { CommentLayer, closeThread, layersIn, startDraft } from "./board-comment
 import { GridOverlay, gridAddPlace, gridDrop, gridDropOps, gridManyDrop, inGrid, intoGridStyle, leaveGridOps, patchStyle, resizeInGrid } from "./board-grid.js";
 import { ShaderCanvas } from "./board-shaders.js";
 import { detachElementEffects, syncElementEffects } from "./board-effects.js";
+import { InteractionLines } from "./board-interactions.js";
 import { VectorOverlay, createVectorShape, enterVectorEdit, isVectorEditable, openVectorMenu, registerCanvasBridge, startPen, startPencil, vecDblClick, vecPointerDown, vecPointerMove } from "./board-vector.js";
 
 export const canvasEl = { current: null };
@@ -222,16 +223,21 @@ function getCanvasRect() {
   return canvasRect ?? refreshCanvasRect() ?? { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
 }
 
-/** World-space boxes cached after layout so pan/zoom overlays do zero DOM reads. */
+/** World-space boxes & un-transformed border-box sizes cached after layout so pan/zoom/select do zero DOM reads. */
 const worldRects = new Map();
+const localSizeCache = new Map();
 let rootsDirty = true;
 
 function invalidateWorldCache(onlyIds) {
   if (onlyIds) {
-    for (const id of onlyIds) worldRects.delete(id);
+    for (const id of onlyIds) {
+      worldRects.delete(id);
+      localSizeCache.delete(id);
+    }
     return;
   }
   worldRects.clear();
+  localSizeCache.clear();
   rootsDirty = true;
 }
 
@@ -420,6 +426,11 @@ function countSubtree(nodes, id) {
 }
 function getPageVirtInfo(board, page) {
   if (pageVirtCache && pageVirtCache.board === board && pageVirtCache.page === page) return pageVirtCache;
+  // Mid-drag previews only tweak layout/style of existing nodes — reuse the cached subtree count
+  // instead of re-walking 5,000+ nodes every drag frame.
+  if (B.dragging && pageVirtCache && pageVirtCache.page?.id === page?.id && pageVirtCache.page?.children.length === page?.children.length) {
+    return pageVirtCache;
+  }
   const descCount = new Map();
   let totalNodes = 0;
   if (board && page) {
@@ -945,16 +956,27 @@ function afterDrag() {
   wasDragging = Boolean(B.dragging);
 }
 
+/** Active GPU shift-drag world boxes (id -> { x, y, width, height }) so drag reads zero DOM layout. */
+const dragShiftBoxes = new Map();
+/** Cached cumulative 2x2 linear matrices keyed by board.nodes reference so pan/zoom/hover do zero getComputedStyle. */
+const IDENTITY_MAT = Object.freeze({ a: 1, b: 0, c: 0, d: 1 });
+let matrixCacheNodes = null;
+const worldMatrixCache = new Map();
+
 /** A layer's box in board units (as drawn), or null if it isn't drawn. */
 export function worldBox(id) {
   afterDrag();
+  if (dragShiftBoxes.size) {
+    const sb = dragShiftBoxes.get(id);
+    if (sb) return sb;
+  }
   const n = node(id);
   const el = elOf(id);
   if (n && !n.parent && (!el || el.dataset.virtual === "1" || el.dataset.lod === "1")) {
     const rb = rootBoxOf(B.board, id);
     return rb ? { x: rb.x, y: rb.y, width: rb.width, height: rb.height } : null;
   }
-  if (!B.dragging && B.editing !== id) {
+  if ((!B.dragging || (dragShiftBoxes.size > 0 && !isUnderShiftDrag(id))) && B.editing !== id) {
     const cached = worldRects.get(id);
     if (cached) return cached;
   }
@@ -967,11 +989,27 @@ export function worldBox(id) {
   return box;
 }
 
+function isUnderShiftDrag(id) {
+  let cur = id;
+  while (cur) {
+    if (dragShiftBoxes.has(cur)) return true;
+    cur = node(cur)?.parent ?? null;
+  }
+  return false;
+}
+
 useMeasure((id) => worldBox(id));
 
 /** A layer's box on screen, relative to the canvas. */
 export function screenBox(id) {
   afterDrag();
+  if (dragShiftBoxes.size) {
+    const sb = dragShiftBoxes.get(id);
+    if (sb) {
+      const { x, y, z } = B.view;
+      return { x: sb.x * z + x, y: sb.y * z + y, width: sb.width * z, height: sb.height * z };
+    }
+  }
   const n = node(id);
   const el = elOf(id);
   if (n && !n.parent && (!el || el.dataset.virtual === "1" || el.dataset.lod === "1")) {
@@ -980,7 +1018,7 @@ export function screenBox(id) {
     const { x, y, z } = B.view;
     return { x: rb.x * z + x, y: rb.y * z + y, width: rb.width * z, height: rb.height * z };
   }
-  if (!B.dragging && B.editing !== id) {
+  if ((!B.dragging || (dragShiftBoxes.size > 0 && !isUnderShiftDrag(id))) && B.editing !== id) {
     const wb = worldRects.get(id);
     if (wb) {
       const { x, y, z } = B.view;
@@ -1068,24 +1106,53 @@ function nodeStyleLinearMatrix(n) {
   return m;
 }
 
-/** Cumulative 2×2 linear matrix from `.bd-world` down to `id` (inclusive). */
+function hasStyleLinearTransform(n) {
+  const st = n?.style;
+  if (!st) return false;
+  return Boolean(
+    (st.transform && st.transform !== "none") ||
+    (st.rotate && st.rotate !== "none") ||
+    (st.scale && st.scale !== "none"),
+  );
+}
+
+/** Cumulative 2×2 linear matrix from `.bd-world` down to `id` (inclusive), cached per board.nodes ref. */
 export function worldMatrixOf(id) {
-  const n = node(id);
-  if (!n || n.type === "vector") return new DOMMatrix();
+  const nodes = B.board?.nodes;
+  if (nodes !== matrixCacheNodes) {
+    matrixCacheNodes = nodes;
+    worldMatrixCache.clear();
+  }
+  const hit = worldMatrixCache.get(id);
+  if (hit) return hit;
+  const n = nodes?.[id];
+  if (!n || n.type === "vector") return IDENTITY_MAT;
   const chain = [];
   let cur = id;
+  let anyXform = false;
   while (cur) {
+    const cn = nodes[cur];
+    if (!cn) break;
     chain.push(cur);
-    cur = node(cur)?.parent ?? null;
+    if (hasStyleLinearTransform(cn)) anyXform = true;
+    cur = cn.parent ?? null;
+  }
+  if (!anyXform) {
+    for (let i = 0; i < chain.length; i++) worldMatrixCache.set(chain[i], IDENTITY_MAT);
+    return IDENTITY_MAT;
   }
   chain.reverse();
   let m = new DOMMatrix();
   for (const cid of chain) {
+    const cn = nodes[cid];
+    if (!hasStyleLinearTransform(cn)) continue;
     const el = elOf(cid);
-    const lm = el && el.dataset.lod !== "1" && el.dataset.virtual !== "1" ? elementLinearMatrix(el) : nodeStyleLinearMatrix(node(cid));
+    const lm = !dragShiftBoxes.has(cid) && el && el.dataset.lod !== "1" && el.dataset.virtual !== "1" ? elementLinearMatrix(el) : nodeStyleLinearMatrix(cn);
     if (!isIdentityLinear(lm)) m = m.multiply(lm);
   }
-  return m;
+  const out = isIdentityLinear(m) ? IDENTITY_MAT : m;
+  worldMatrixCache.set(id, out);
+  return out;
 }
 
 /** Cumulative 2×2 linear matrix of `id`'s parent chain (identity for root artboards). */
@@ -1131,7 +1198,7 @@ function transformOriginEval(n) {
   return (w, h) => ({ ox: ex(w), oy: ey(h) });
 }
 
-/** True un-transformed CSS border-box size `{ width, height }` in board units (immune to rotation/scale/zoom). */
+/** True un-transformed CSS border-box size `{ width, height }` in board units (cached per layout, zero reflow on pinch/select). */
 export function localSize(id) {
   const n = node(id);
   if (!n) return null;
@@ -1139,22 +1206,33 @@ export function localSize(id) {
     const wb = worldBox(id);
     return wb ? { width: wb.width, height: wb.height } : null;
   }
+  const canCache = (!B.dragging || (dragShiftBoxes.size > 0 && !isUnderShiftDrag(id))) && B.editing !== id;
+  if (canCache) {
+    const hit = localSizeCache.get(id);
+    if (hit) return hit;
+  }
+  let res = null;
   const el = elOf(id);
   if (el && el.dataset.lod !== "1" && el.dataset.virtual !== "1") {
     if (el instanceof HTMLElement && (el.offsetWidth > 0 || el.offsetHeight > 0)) {
-      return { width: el.offsetWidth, height: el.offsetHeight };
+      res = { width: el.offsetWidth, height: el.offsetHeight };
+    } else {
+      const cs = getComputedStyle(el);
+      const w = parseFloat(cs.width);
+      const h = parseFloat(cs.height);
+      if (Number.isFinite(w) && Number.isFinite(h) && (w > 0 || h > 0)) res = { width: w, height: h };
     }
-    const cs = getComputedStyle(el);
-    const w = parseFloat(cs.width);
-    const h = parseFloat(cs.height);
-    if (Number.isFinite(w) && Number.isFinite(h) && (w > 0 || h > 0)) return { width: w, height: h };
   }
-  const wb = worldBox(id);
-  if (!wb) return null;
-  return {
-    width: pxValue(n.style.width) ?? wb.width,
-    height: pxValue(n.style.height) ?? wb.height,
-  };
+  if (!res) {
+    const wb = worldBox(id);
+    if (!wb) return null;
+    res = {
+      width: pxValue(n.style.width) ?? wb.width,
+      height: pxValue(n.style.height) ?? wb.height,
+    };
+  }
+  if (canCache) localSizeCache.set(id, res);
+  return res;
 }
 
 /** Oriented Bounding Box (OBB) of a layer on screen (relative to canvas top-left). */
@@ -1291,13 +1369,20 @@ function setView(to, animate, ms = 220) {
 const MIN_ZOOM = 0.002;
 const MAX_ZOOM = 2560;
 
-/** The camera, world and pixel grid elements. */
-const cam = { el: null, world: null, grid: null };
+/** The camera, world, pixel grid, and GPU-translated overlay elements. */
+const cam = { el: null, world: null, grid: null, overlay: null, hoverEl: null };
 /** The view .bd-world is currently drawn at. */
 let drawn = null;
 /** The view last put on screen. */
 let shown = null;
+/** The view Overlay() last rendered at (for zero-render pure-pan GPU translate3d & pinch DOM sync). */
+let overlayDrawnView = null;
+let overlayPanTimer = 0;
+let overlayZoomSnap = null;
+let zoomGestureActive = false;
 let sharpenSoon = 0;
+let tokensCacheRef = null;
+let tokensCacheObj = {};
 /** How far .bd-camera scales the drawn world mid-pinch before re-rasterizing .bd-world. */
 const SOFTEST = 4.0;
 const SMALLEST = 0.25;
@@ -1366,8 +1451,10 @@ export function applyView() {
   clearTimeout(sharpenSoon);
   clearTimeout(virtSoon);
   // Only re-rasterize .bd-world when the zoom actually changed (s !== 1), never after a pure pan.
-  if (s !== 1) sharpenSoon = setTimeout(sharpen, 150);
-  else {
+  if (s !== 1) {
+    zoomGestureActive = true;
+    sharpenSoon = setTimeout(sharpen, 150);
+  } else {
     sharpenSoon = setTimeout(() => {
       upgradeVisibleImages();
       if (B.id && picking() && pointer && !B.dragging) hoverAt(pointer.x, pointer.y, cmdDown);
@@ -1390,6 +1477,155 @@ export function applyView() {
   }
   return true;
 }
+
+/**
+ * Pure-pan GPU fast path: translates .bd-camera and .bd-overlay directly via translate3d without
+ * triggering Preact Overlay re-renders, DOM layout, or style recalculations on every wheel tick.
+ * Falls back to normal `notify(["view"])` when crossing the label overscan margin or on settle.
+ */
+function panViewFast(nx, ny) {
+  B.view = { x: nx, y: ny, z: B.view.z };
+  applyView();
+  const ov = cam.overlay;
+  const canShiftOverlay =
+    ov?.isConnected &&
+    overlayDrawnView &&
+    overlayDrawnView.z === B.view.z &&
+    !B.vecEdit &&
+    !B.pencilDraft &&
+    !B.following &&
+    !B.peers?.length &&
+    !B.aiPrompt &&
+    Math.abs(nx - overlayDrawnView.x) < 560 &&
+    Math.abs(ny - overlayDrawnView.y) < 560;
+  if (canShiftOverlay) {
+    const tf = `translate3d(${nx - overlayDrawnView.x}px, ${ny - overlayDrawnView.y}px, 0)`;
+    ov.style.transform = tf;
+    if (cam.hoverEl?.isConnected) cam.hoverEl.style.transform = tf;
+    clearTimeout(overlayPanTimer);
+    overlayPanTimer = setTimeout(() => {
+      overlayPanTimer = 0;
+      if (cam.overlay?.isConnected) cam.overlay.style.transform = "";
+      if (cam.hoverEl?.isConnected) cam.hoverEl.style.transform = "";
+      overlayListener?.();
+    }, 150);
+    return;
+  }
+  clearTimeout(overlayPanTimer);
+  overlayPanTimer = 0;
+  if (ov?.isConnected && ov.style.transform) ov.style.transform = "";
+  if (cam.hoverEl?.isConnected && cam.hoverEl.style.transform) cam.hoverEl.style.transform = "";
+  notify(["view"]);
+}
+
+function formatZoomText(z) {
+  const pct = z * 100;
+  return pct < 1 ? `${Math.round(pct * 10) / 10}%` : `${Math.round(pct)}%`;
+}
+
+/**
+ * Pinch-zoom fast path: moves labels, selection boxes, handles, size pills, and the zoom % label
+ * directly via cached world boxes with zero Preact Overlay reconciliation or localSize reflows.
+ * Full Overlay reconciles once cleanly on sharpen().
+ */
+function pinchViewFast(k, at) {
+  const c = getCanvasRect();
+  if (!c.width) return;
+  const { x, y, z: oz } = B.view;
+  const nz = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, oz * k));
+  if (nz === oz) return;
+  const p = at ?? { x: c.width / 2, y: c.height / 2 };
+  const nx = p.x - ((p.x - x) / oz) * nz;
+  const ny = p.y - ((p.y - y) / oz) * nz;
+  B.view = { x: nx, y: ny, z: nz };
+  applyView();
+  const snap = overlayZoomSnap;
+  const ov = cam.overlay;
+  const hEl = cam.hoverEl;
+  const hoverItems = [];
+  let hoverAxisAligned = true;
+  if (hEl?.isConnected && hEl.childElementCount > 0) {
+    for (let i = 0; i < hEl.children.length; i++) {
+      const ch = hEl.children[i];
+      const hid = ch.dataset?.hid;
+      if (!hid) { hoverAxisAligned = false; break; }
+      const wb = worldBox(hid);
+      if (!wb) { hoverAxisAligned = false; break; }
+      hoverItems.push({ el: ch, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
+    }
+  }
+  const canFast =
+    ov?.isConnected &&
+    snap &&
+    overlayDrawnView &&
+    !B.vecEdit &&
+    !B.pencilDraft &&
+    !B.following &&
+    !B.peers?.length &&
+    !B.dragging &&
+    !B.aiPrompt &&
+    snap.axisAligned &&
+    hoverAxisAligned &&
+    snap.decor.length === 0 &&
+    !snap.ixSvg &&
+    Math.abs(Math.log(nz / overlayDrawnView.z)) < 1.8;
+  if (!canFast) {
+    if (ov?.isConnected && ov.style.transform) ov.style.transform = "";
+    if (hEl?.isConnected && hEl.style.transform) hEl.style.transform = "";
+    notify(["view"]);
+    return;
+  }
+  if (ov.style.transform) ov.style.transform = "";
+  if (hEl?.isConnected && hEl.style.transform) hEl.style.transform = "";
+  for (let i = 0; i < hoverItems.length; i++) {
+    const it = hoverItems[i];
+    it.el.style.width = `${it.w * nz}px`;
+    it.el.style.height = `${it.h * nz}px`;
+    it.el.style.transform = `translate3d(${it.x * nz + nx}px, ${it.y * nz + ny}px, 0)`;
+  }
+  for (let i = 0; i < snap.labels.length; i++) {
+    const it = snap.labels[i];
+    it.el.style.transform = `translate3d(${it.x * nz + nx}px, ${it.y * nz + ny - 22}px, 0)`;
+    it.el.style.maxWidth = `${Math.max(40, it.w * nz)}px`;
+  }
+  for (let i = 0; i < snap.boxes.length; i++) {
+    const it = snap.boxes[i];
+    const sx = it.x * nz + nx;
+    const sy = it.y * nz + ny;
+    it.el.style.left = `${sx}px`;
+    it.el.style.top = `${sy}px`;
+    it.el.style.width = `${it.w * nz}px`;
+    it.el.style.height = `${it.h * nz}px`;
+  }
+  if (snap.handles.length && snap.hBox) {
+    const bx = snap.hBox.x * nz + nx;
+    const by = snap.hBox.y * nz + ny;
+    const bw = snap.hBox.w * nz;
+    const bh = snap.hBox.h * nz;
+    for (let i = 0; i < snap.handles.length; i++) {
+      const { el, h } = snap.handles[i];
+      if (h.length === 2) {
+        el.style.left = `${h.includes("w") ? bx : bx + bw}px`;
+        el.style.top = `${h.includes("n") ? by : by + bh}px`;
+      } else if (h === "n" || h === "s") {
+        el.style.left = `${bx + 5}px`;
+        el.style.top = `${(h === "n" ? by : by + bh) - 4}px`;
+        el.style.width = `${Math.max(0, bw - 10)}px`;
+      } else {
+        el.style.left = `${(h === "w" ? bx : bx + bw) - 4}px`;
+        el.style.top = `${by + 5}px`;
+        el.style.height = `${Math.max(0, bh - 10)}px`;
+      }
+    }
+  }
+  if (snap.size && snap.sizeBox) {
+    snap.size.style.left = `${(snap.sizeBox.x + snap.sizeBox.w / 2) * nz + nx}px`;
+    snap.size.style.top = `${(snap.sizeBox.y + snap.sizeBox.h) * nz + ny + 8}px`;
+  }
+  const zEl = document.querySelector("[data-zoom-text]");
+  if (zEl) zEl.textContent = formatZoomText(nz);
+}
+
 const camRef = (el) => {
   if (cam.el !== el) (cam.el = el), (shown = null);
 };
@@ -1402,10 +1638,18 @@ const gridRef = (el) => {
 
 function sharpen() {
   drawn = null;
+  const wasZooming = zoomGestureActive;
+  zoomGestureActive = false;
   applyView();
   clearTimeout(sharpenSoon);
   gestureUntil = 0;
   upgradeVisibleImages();
+  // Sharpen visible WebGL Liquid Glass elements that were previously rasterized at a lower zoom.
+  globalThis.BoardEffects?.onZoomSettled?.(B.view.z);
+  if (wasZooming) {
+    overlayListener?.();
+    notify(["view"]);
+  }
   if (B.id && picking() && pointer && !B.dragging) hoverAt(pointer.x, pointer.y, cmdDown);
   if (virtStats.active) {
     // Settling zoom commits cleanly: release temporary force-live pins and reconcile right away
@@ -1504,7 +1748,7 @@ export function fit(ids, { instant = false, extraBoxes = [], maxZoom = null } = 
 const loaded = new Set();
 function useFonts(board, page) {
   useEffect(() => {
-    if (!board || !page) return;
+    if (!board || !page || B.dragging) return;
     // The board's own typefaces (a website's, brought in with it), from the library.
     const faces = fontFaceCss(board, srcUrl);
     let own = document.getElementById("bd-fonts");
@@ -1808,7 +2052,8 @@ function MaskScope({ mask, ids, editing, vecSvg }) {
 /** Web fonts a text mask uses, fetched into its picture (an SVG drawn as an image can't load them itself). */
 function useMaskFonts(board) {
   useEffect(() => {
-    if (board && Object.values(board.nodes).some((n) => n.mask && n.type === "text")) loadMaskFonts(board).catch(() => undefined);
+    if (!board || B.dragging) return;
+    if (Object.values(board.nodes).some((n) => n.mask && n.type === "text")) loadMaskFonts(board).catch(() => undefined);
   }, [board?.nodes]);
 }
 
@@ -1983,13 +2228,50 @@ export function BoardCanvas() {
       ro.observe(el);
     }
     window.addEventListener("resize", onResize);
+    let wheelPanDx = 0;
+    let wheelPanDy = 0;
+    let wheelPanRaf = 0;
+    let wheelZoomLog = 0;
+    let wheelZoomAt = null;
+    let wheelZoomRaf = 0;
+    const flushWheelPan = () => {
+      wheelPanRaf = 0;
+      const dx = wheelPanDx;
+      const dy = wheelPanDy;
+      wheelPanDx = 0;
+      wheelPanDy = 0;
+      if (dx || dy) panViewFast(B.view.x - dx, B.view.y - dy);
+    };
+    const flushWheelZoom = () => {
+      wheelZoomRaf = 0;
+      const lg = wheelZoomLog;
+      const at = wheelZoomAt;
+      wheelZoomLog = 0;
+      if (lg) pinchViewFast(Math.exp(lg), at);
+    };
     const wheel = (e) => {
       e.preventDefault();
       cancelAnimationFrame(glide);
       gliding = null;
+      gestureUntil = performance.now() + 180;
       const r = getCanvasRect();
-      if (e.ctrlKey || e.metaKey) zoomBy(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), { x: e.clientX - r.left, y: e.clientY - r.top });
-      else bset({ view: { ...B.view, x: B.view.x - e.deltaX, y: B.view.y - e.deltaY } });
+      if (e.ctrlKey || e.metaKey) {
+        if (wheelPanRaf) {
+          cancelAnimationFrame(wheelPanRaf);
+          flushWheelPan();
+        }
+        wheelZoomLog += -e.deltaY * (e.ctrlKey ? 0.01 : 0.002);
+        wheelZoomAt = { x: e.clientX - r.left, y: e.clientY - r.top };
+        if (!wheelZoomRaf) wheelZoomRaf = requestAnimationFrame(flushWheelZoom);
+      } else {
+        if (wheelZoomRaf) {
+          cancelAnimationFrame(wheelZoomRaf);
+          flushWheelZoom();
+        }
+        wheelPanDx += e.deltaX;
+        wheelPanDy += e.deltaY;
+        if (!wheelPanRaf) wheelPanRaf = requestAnimationFrame(flushWheelPan);
+      }
     };
     // Safari's own pinch.
     let g0 = 1;
@@ -2119,6 +2401,9 @@ export function BoardCanvas() {
     });
     return () => {
       cancelAnimationFrame(historyCheckRaf);
+      cancelAnimationFrame(wheelPanRaf);
+      cancelAnimationFrame(wheelZoomRaf);
+      clearTimeout(overlayPanTimer);
       setHistoryStepHook(null);
       virtListener = null;
       el.removeEventListener("load", loaded, true);
@@ -2152,7 +2437,11 @@ export function BoardCanvas() {
     rootModes.clear();
     Object.assign(virtStats, { active: false, totalRoots: page.children.length, live: page.children.length, lod: 0, virtual: 0, totalNodes: virtInfo.totalNodes, liveNodes: virtInfo.totalNodes });
   }
-  const tokens = Object.fromEntries(b.board.tokens.map((t) => [t.name, t.value]));
+  if (b.board.tokens !== tokensCacheRef) {
+    tokensCacheRef = b.board.tokens;
+    tokensCacheObj = Object.fromEntries(b.board.tokens.map((t) => [t.name, t.value]));
+  }
+  const tokens = tokensCacheObj;
   return html`<div class="bd-canvas tool-${b.tool} ${b.vecEdit ? `vec-edit vec-${b.vecEdit.subTool}` : ""} ${spaceDown && (!b.dragging || b.dragging === "pan") ? "panning" : ""}" ref=${ref}
       onPointerDown=${down} onDblClick=${dblclick} onContextMenu=${contextMenu} onPointerMove=${hoverMove} onPointerLeave=${() => (B.hover && bset({ hover: null }), B.live && sendLivePresence({ cursor: null }, { immediate: true }))}
       onClickCapture=${(e) => e.target.closest("a") && e.preventDefault()}
@@ -2174,6 +2463,7 @@ export function BoardCanvas() {
     </div>
     <div class="bd-pxgrid" ref=${gridRef}></div>
     <${Overlay} />
+    <${HoverOverlay} />
     <${Presence} />
     <${PresenceBar} />
     ${!page.children.length && html`<div class="bd-empty">
@@ -2897,14 +3187,130 @@ function variantChrome(b, one, { busy, locked }) {
     onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), addVariant(one))}><${Icon} n="plus" s=${12} w=${2} /></button>`}`;
 }
 
+/**
+ * Isolated hover-outline overlay: gliding the pointer across layers updates only this tiny node
+ * (plus direct .hovered class toggle on artboard labels) without re-rendering Overlay().
+ */
+function HoverOverlay() {
+  const b = useBoard(["guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt"]);
+  const ref = useRef(null);
+  const lastLabelRef = useRef(null);
+  const lastHoverCompSet = useRef(false);
+  useLayoutEffect(() => {
+    cam.hoverEl = ref.current;
+    return () => {
+      if (cam.hoverEl === ref.current) cam.hoverEl = null;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const prev = lastLabelRef.current;
+    const next = b.hover && cam.overlay ? cam.overlay.querySelector(`.bd-label[data-label="${b.hover}"]`) : null;
+    if (prev && prev !== next && prev.isConnected) prev.classList.remove("hovered");
+    if (next) next.classList.add("hovered");
+    lastLabelRef.current = next;
+    // Notify full Overlay only when hover affects Option-measure distances or component-set variant chips.
+    const hn = b.hover ? node(b.hover) : null;
+    const isCompSetHover = Boolean(hn && (hn.isComponentSet || (hn.isComponent && hn.parent && node(hn.parent)?.isComponentSet)));
+    if (altDown || isCompSetHover || lastHoverCompSet.current) {
+      lastHoverCompSet.current = isCompSetHover;
+      overlayListener?.();
+    }
+  });
+  if (!canvasEl.current || b.vecEdit || b.dragging || altDown || !b.hover || b.sel.includes(b.hover)) {
+    return html`<div class="bd-overlay bd-hover-layer" ref=${ref}></div>`;
+  }
+  const hoverObb = screenOBB(b.hover);
+  const hover = hoverObb?.aabb ?? null;
+  if (!hover) return html`<div class="bd-overlay bd-hover-layer" ref=${ref}></div>`;
+  const hn = node(b.hover);
+  const hoverIsComp = Boolean(hn && (hn.isComponentSet || hn.isComponent || hn.instanceOf));
+  const hoverKids = [];
+  if (!cmdDown && hn?.type === "frame" && hn.parent && hn.children?.length) {
+    for (const cid of hn.children) {
+      if (hoverKids.length >= 32) break;
+      const cn = node(cid);
+      if (!cn || cn.hidden) continue;
+      const r = screenBox(cid);
+      if (r && r.width >= 3 && r.height >= 3) hoverKids.push([cid, r]);
+    }
+  }
+  const hoverStyle = hoverObb.isAxisAligned
+    ? { left: 0, top: 0, width: hover.width + "px", height: hover.height + "px", transform: `translate3d(${hover.x}px, ${hover.y}px, 0)` }
+    : obbBoxStyle(hoverObb);
+  return html`<div class="bd-overlay bd-hover-layer" ref=${ref}>
+    ${hoverKids.map(([id, r]) => html`<div key=${"hk" + id} data-hid=${id} class="bd-hover-child" style=${{ left: 0, top: 0, width: r.width + "px", height: r.height + "px", transform: `translate3d(${r.x}px, ${r.y}px, 0)` }}></div>`)}
+    <div class="bd-hover ${hoverIsComp ? "comp" : ""}" data-hid=${hoverObb.isAxisAligned ? b.hover : undefined} style=${hoverStyle}></div>
+  </div>`;
+}
+
 function Overlay() {
-  // It follows everything: the view, the pointer, the selection.
-  const b = useBoard();
+  // Ignores pointer hover (handled in HoverOverlay); re-syncs cleanly for view, sel, drag, guides.
+  const b = useBoard(["hover"]);
   const [, setOverlayTick] = useState(0);
+  const overlayRef = useRef(null);
+  useLayoutEffect(() => {
+    const ov = overlayRef.current;
+    cam.overlay = ov;
+    overlayDrawnView = { x: B.view.x, y: B.view.y, z: B.view.z };
+    clearTimeout(overlayPanTimer);
+    overlayPanTimer = 0;
+    if (ov && ov.style.transform) ov.style.transform = "";
+    if (cam.hoverEl && cam.hoverEl.style.transform) cam.hoverEl.style.transform = "";
+    // Capture lightweight world-box snapshot for zero-Preact direct DOM pinch zoom.
+    if (ov) {
+      const z = B.view.z || 1;
+      const vx = B.view.x;
+      const vy = B.view.y;
+      const labels = [];
+      for (const el of ov.querySelectorAll(".bd-label[data-label]")) {
+        const wb = worldBox(el.dataset.label);
+        if (wb) labels.push({ el, x: wb.x, y: wb.y, w: wb.width });
+      }
+      const boxes = [];
+      let axisAligned = true;
+      let hBox = null;
+      for (const el of ov.querySelectorAll(".bd-sel[data-sel-id]")) {
+        const id = el.dataset.selId;
+        if (!isIdentityLinear(worldMatrixOf(id))) { axisAligned = false; break; }
+        const wb = worldBox(id);
+        if (wb) {
+          boxes.push({ el, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
+          if (B.sel.length === 1 && B.sel[0] === id) hBox = { x: wb.x, y: wb.y, w: wb.width, h: wb.height };
+        }
+      }
+      for (const el of ov.querySelectorAll(".bd-parent-scope[data-scope-id]")) {
+        const wb = worldBox(el.dataset.scopeId);
+        if (wb) boxes.push({ el, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
+      }
+      const grpEl = ov.querySelector(".bd-group");
+      if (grpEl && B.sel.length > 1) {
+        const gw = parseFloat(grpEl.style.width) / z;
+        const gh = parseFloat(grpEl.style.height) / z;
+        const gx = (parseFloat(grpEl.style.left) - vx) / z;
+        const gy = (parseFloat(grpEl.style.top) - vy) / z;
+        if (Number.isFinite(gx) && Number.isFinite(gw)) {
+          hBox = { x: gx, y: gy, w: gw, h: gh };
+          boxes.push({ el: grpEl, x: gx, y: gy, w: gw, h: gh });
+        }
+      }
+      const handles = [];
+      for (const el of ov.querySelectorAll(".bd-handle[data-handle]")) {
+        handles.push({ el, h: el.dataset.handle });
+      }
+      const size = ov.querySelector(".bd-size");
+      const ixSvg = ov.querySelector(".bd-ix-svg");
+      const decor = [...ov.querySelectorAll(".bd-cpin, .bd-rad, .bd-space, .bd-ai-chip, .bd-var-tag, .bd-var-add, .bd-mask-svg, .bd-grid-ov")];
+      overlayZoomSnap = { labels, boxes, handles, hBox, size, sizeBox: hBox, ixSvg, decor, axisAligned };
+    } else {
+      overlayZoomSnap = null;
+    }
+  });
   useLayoutEffect(() => {
     overlayListener = () => setOverlayTick((t) => t + 1);
     return () => {
       overlayListener = null;
+      if (cam.overlay === overlayRef.current) cam.overlay = null;
+      overlayZoomSnap = null;
     };
   }, []);
   const page = currentPage();
@@ -2914,28 +3320,12 @@ function Overlay() {
   const one = b.sel.length === 1 ? b.sel[0] : null;
   // While something is being dragged, only what helps with it shows: the size while resizing.
   const busy = b.dragging;
-  const hoverObb = !busy && b.hover && !b.sel.includes(b.hover) ? screenOBB(b.hover) : null;
-  const hover = hoverObb?.aabb ?? null;
   const sel = b.sel.map((id) => [id, screenOBB(id)]).filter(([, r]) => r);
   const boxObb = one ? screenOBB(one) : null;
   const box = boxObb?.aabb ?? null;
   const locked = one && node(one)?.locked;
   const movable = b.sel.length > 1 && !b.editing ? b.sel.filter((id) => !node(id)?.locked) : [];
   const group = movable.length > 1 ? unionOf(movable.map(screenBox).filter(Boolean)) : null;
-  // Direct children of a hovered container frame: subtle dashed outlines show what a double-click enters.
-  const hoverKids = [];
-  if (hover && !altDown && !cmdDown) {
-    const hn = node(b.hover);
-    if (hn?.type === "frame" && hn.parent && hn.children?.length) {
-      for (const cid of hn.children) {
-        if (hoverKids.length >= 32) break;
-        const cn = node(cid);
-        if (!cn || cn.hidden) continue;
-        const r = screenBox(cid);
-        if (r && r.width >= 3 && r.height >= 3) hoverKids.push([cid, r]);
-      }
-    }
-  }
   // Immediate nested parent container of the current selection: dashed scope outline so nesting depth always reads.
   const parentScopes = [];
   if (!busy && !altDown && b.sel.length) {
@@ -2958,11 +3348,10 @@ function Overlay() {
     return Boolean(n && (n.isComponentSet || n.isComponent || n.instanceOf));
   };
   const oneIsComp = isCompNode(one);
-  const hoverIsComp = isCompNode(b.hover);
-  return html`<div class="bd-overlay ${b.nudging ? "nudging" : ""}">
+  return html`<div class="bd-overlay ${b.nudging ? "nudging" : ""}" ref=${overlayRef}>
     ${roots.map((id) => {
       const r = screenBox(id);
-      if (!r || r.x + r.width < -60 || r.x > cr.width + 60 || r.y + r.height < -60 || r.y - 26 > cr.height + 60) return null;
+      if (!r || r.x + r.width < -640 || r.x > cr.width + 640 || r.y + r.height < -640 || r.y - 26 > cr.height + 640) return null;
       const agent = onIt.get(id);
       const selected = b.sel.includes(id);
       const rn = b.board.nodes[id];
@@ -2970,19 +3359,18 @@ function Overlay() {
       // When dozens of artboards are zoomed tiny (< 28 px wide), skip unreadable overlapping labels unless selected/hovered/active.
       if (roots.length > 20 && r.width < 28 && !selected && b.hover !== id && !agent) return null;
       const writing = agent && !["look", "read"].includes(agent.doing);
-      return html`<div key=${id} class="bd-label ${selected ? "on" : ""} ${b.hover === id ? "hovered" : ""} ${agent ? "working" : ""} ${comp ? "comp" : ""}" style=${{ left: r.x + "px", top: r.y - 22 + "px", maxWidth: Math.max(40, r.width) + "px", "--c": agent ? colourOf(agent.key) : undefined }} data-label=${id}>
+      return html`<div key=${id} class="bd-label ${selected ? "on" : ""} ${b.hover === id ? "hovered" : ""} ${agent ? "working" : ""} ${comp ? "comp" : ""}" style=${{ left: 0, top: 0, transform: `translate3d(${r.x}px, ${r.y - 22}px, 0)`, maxWidth: Math.max(40, r.width) + "px", "--c": agent ? colourOf(agent.key) : undefined }} data-label=${id}>
         ${agent && html`<span class="bd-agent"><i></i>${agent.name}</span>`}
         ${comp && html`<${Icon} n=${rn.isComponentSet ? "componentSet" : rn.isComponent ? "component" : "instance"} s=${11} />`}
         <span class="t">${rn.name}</span></div>
         ${writing && html`<div class="bd-working" style=${{ left: r.x - 2 + "px", top: r.y - 2 + "px", width: r.width + 4 + "px", height: r.height + 4 + "px", "--c": colourOf(agent.key) }}></div>`}`;
     })}
     <${GridOverlay} />
-    ${!b.vecEdit && parentScopes.map(([id, r]) => html`<div key=${"ps" + id} class="bd-parent-scope" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
+    ${!b.vecEdit && parentScopes.map(([id, r]) => html`<div key=${"ps" + id} data-scope-id=${id} class="bd-parent-scope" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
     ${!b.vecEdit && box && !busy && !altDown && !b.editing && html`<${ParentPins} id=${one} box=${box} />`}
-    ${!b.vecEdit && hoverKids.map(([id, r]) => html`<div key=${"hk" + id} class="bd-hover-child" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`)}
-    ${!b.vecEdit && hoverObb && !altDown && html`<div class="bd-hover ${hoverIsComp ? "comp" : ""}" style=${obbBoxStyle(hoverObb)}></div>`}
-    ${!b.vecEdit && sel.map(([id, obb]) => html`<div key=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${isCompNode(id) ? "comp" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${obbBoxStyle(obb)}></div>`)}
+    ${!b.vecEdit && sel.map(([id, obb]) => html`<div key=${id} data-sel-id=${id} class="bd-sel ${node(id)?.locked ? "locked" : ""} ${isCompNode(id) ? "comp" : ""} ${altDown && one === id && !busy ? "measuring" : ""}" style=${obbBoxStyle(obb)}></div>`)}
     ${!b.vecEdit && !busy && html`<${MaskLines} />`}
+    ${!b.vecEdit && !busy && !b.editing && one && html`<${InteractionLines} one=${one} screenBox=${screenBox} />`}
     ${!b.vecEdit && !busy && b.inspectHover && html`<${InspectHoverOverlay} hover=${b.inspectHover} />`}
     ${!b.vecEdit && !b.versionPreview && box && boxObb?.isAxisAligned && !locked && !b.editing && picking() && (!busy || busy === "spacing") && isFlex(node(one)) && html`<${SpacingHandles} id=${one} box=${box} active=${b.spacing} />`}
     ${!b.vecEdit && !b.versionPreview && boxObb && !locked && !b.editing && picking() && (!busy || busy === "radius") && html`<${RadiusHandles} id=${one} obb=${boxObb} active=${b.radius} />`}
@@ -3023,9 +3411,9 @@ function Overlay() {
         : html`<div key=${"g" + i} class="bd-guide ${g.axis}" style=${g.axis === "x" ? { left: g.at + "px", top: g.from + "px", height: Math.max(1, g.to - g.from) + "px" } : { top: g.at + "px", left: g.from + "px", width: Math.max(1, g.to - g.from) + "px" }}></div>
             ${g.pts?.map(([px, py], j) => html`<div key=${"gp" + i + "-" + j} class="bd-guide-pt" style=${{ left: px + "px", top: py + "px" }}></div>`)}`
     )}
-    <${VectorOverlay} />
+    ${(b.vecEdit || b.pencilDraft) && html`<${VectorOverlay} />`}
     <${CommentLayer} />
-    <${QuickAiOverlay} selBox=${box || group} picking=${picking()} canvasRect=${cr} />
+    ${!busy && (box || group || b.aiPrompt) && html`<${QuickAiOverlay} selBox=${box || group} picking=${picking()} canvasRect=${cr} />`}
   </div>`;
 }
 
@@ -3557,8 +3945,21 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null, autoPan = kind 
       panRaf = requestAnimationFrame(tickPan);
     }
   };
+  let moveRaf = 0;
+  let pendingEv = null;
+  const flushMove = () => {
+    moveRaf = 0;
+    const ev = pendingEv;
+    pendingEv = null;
+    if (done || !live || !ev) return;
+    move(ev);
+    maybePan();
+  };
   const cleanup = () => {
     stopPan();
+    if (moveRaf) cancelAnimationFrame(moveRaf);
+    moveRaf = 0;
+    pendingEv = null;
     removeEventListener("pointermove", onMove);
     removeEventListener("pointerup", onUp);
     removeEventListener("pointercancel", onCancel);
@@ -3571,13 +3972,21 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null, autoPan = kind 
     if (!live && Math.hypot(ev.clientX - x0, ev.clientY - y0) < threshold) return;
     if (!live && kind) B.dragging = kind;
     live = true;
-    lastEv = { clientX: ev.clientX, clientY: ev.clientY, shiftKey: ev.shiftKey, altKey: ev.altKey, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey, pointerId: ev.pointerId };
-    move(ev);
-    maybePan();
+    const snap = { clientX: ev.clientX, clientY: ev.clientY, shiftKey: ev.shiftKey, altKey: ev.altKey, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey, pointerId: ev.pointerId };
+    lastEv = snap;
+    pendingEv = snap;
+    if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
   };
   const onUp = (ev) => {
     if (done) return;
     if (pid != null && ev.pointerId != null && ev.pointerId !== pid) return;
+    if (pendingEv && live) {
+      const p = pendingEv;
+      pendingEv = null;
+      if (moveRaf) cancelAnimationFrame(moveRaf);
+      moveRaf = 0;
+      move(p);
+    }
     done = true;
     cleanup();
     up(ev, live);
@@ -3633,7 +4042,7 @@ function down(e) {
     return drag(e, {
       threshold: 0,
       kind: "pan",
-      move: (ev) => bset({ view: { ...v0, x: v0.x + ev.clientX - e.clientX, y: v0.y + ev.clientY - e.clientY } }),
+      move: (ev) => panViewFast(v0.x + ev.clientX - e.clientX, v0.y + ev.clientY - e.clientY),
       up: () => c.classList.remove("grabbing"),
       cancel: () => c.classList.remove("grabbing"),
     });
@@ -4055,8 +4464,8 @@ function keepFillStyle(base, id, into) {
  * takes them after a brief pause over its middle (unless empty), so dragging along a row reorders it
  * cleanly rather than accidentally nesting.
  */
-function dropFrameAt(clientX, clientY, ids, held) {
-  const f = frameAt(clientX, clientY, ids);
+function dropFrameAt(clientX, clientY, ids, held, preHit) {
+  const f = preHit !== undefined ? preHit : frameAt(clientX, clientY, ids);
   if (!f) return null;
   const fn = node(f);
   const p = fn.parent ? node(fn.parent) : null;
@@ -4562,7 +4971,87 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
   };
   let plan = null;
   let previewed = false;
+  let gpuShifted = false;
   let last = null;
+  const parent0Mat = parent0 ? worldMatrixOf(parent0) : IDENTITY_MAT;
+  const origTransforms = new Map();
+  // Use zero-layout GPU translate3d during free shift drags unless dragging a child inside a
+  // component master with live copies (a root component/set's canvas left/top never propagates).
+  const canGpuShift = ids.every((id) => {
+    const el = elOf(id);
+    if (!el || el.dataset.virtual === "1") return false;
+    if (!base.nodes[id]?.parent) return true;
+    let cur = id;
+    while (cur) {
+      const cn = base.nodes[cur];
+      if (cn?.isComponent || cn?.isComponentSet) {
+        if (instancesOf(base, cur).length > 0 || (cn.isComponentSet && instancesOfSet(base, cur).length > 0)) return false;
+      }
+      cur = cn?.parent ?? null;
+    }
+    return true;
+  });
+  let glassDragTried = false;
+  let glassDragReady = false;
+  let inspX = null;
+  let inspY = null;
+  let origInspX = null;
+  let origInspY = null;
+  let inspQueried = false;
+  const applyGpuShift = (pdx, pdy) => {
+    const wdx = parent0Mat.a * pdx + parent0Mat.c * pdy;
+    const wdy = parent0Mat.b * pdx + parent0Mat.d * pdy;
+    if (!glassDragTried && (!artboards || els.some((e) => globalThis.BoardEffects?.isGlassEl?.(e))) && globalThis.BoardEffects?.hasGlass?.()) {
+      glassDragTried = true;
+      glassDragReady = Boolean(globalThis.BoardEffects.beginDrag?.(els));
+    }
+    for (const id of ids) {
+      const el = elOf(id);
+      if (el) {
+        if (!origTransforms.has(id)) origTransforms.set(id, el.style.transform || "");
+        const orig = origTransforms.get(id);
+        el.style.transform = orig ? `translate3d(${pdx}px, ${pdy}px, 0) ${orig}` : `translate3d(${pdx}px, ${pdy}px, 0)`;
+      }
+      const b = boxes[id];
+      if (b) dragShiftBoxes.set(id, { x: b.x + wdx, y: b.y + wdy, width: b.width, height: b.height });
+    }
+    if (ids.length === 1 && starts[ids[0]]) {
+      if (!inspQueried) {
+        inspQueried = true;
+        inspX = document.querySelector('[data-insp-pos="x"] input');
+        inspY = document.querySelector('[data-insp-pos="y"] input');
+        if (inspX) origInspX = inspX.value;
+        if (inspY) origInspY = inspY.value;
+      }
+      const st0 = starts[ids[0]];
+      if (inspX?.isConnected && document.activeElement !== inspX) inspX.value = String(st0.left + pdx);
+      if (inspY?.isConnected && document.activeElement !== inspY) inspY.value = String(st0.top + pdy);
+    }
+    if (glassDragReady) globalThis.BoardEffects.updateDrag?.(wdx, wdy);
+    gpuShifted = true;
+  };
+  const clearGpuShift = (refreshGlass = true, restoreInsp = false) => {
+    glassDragTried = false;
+    if (glassDragReady) {
+      glassDragReady = false;
+      globalThis.BoardEffects?.endDrag?.(refreshGlass);
+    }
+    if (restoreInsp) {
+      if (inspX?.isConnected && origInspX != null && document.activeElement !== inspX) inspX.value = origInspX;
+      if (inspY?.isConnected && origInspY != null && document.activeElement !== inspY) inspY.value = origInspY;
+    }
+    inspX = inspY = null;
+    origInspX = origInspY = null;
+    inspQueried = false;
+    if (!gpuShifted) return;
+    for (const [id, orig] of origTransforms) {
+      const el = elOf(id);
+      if (el) el.style.transform = orig;
+    }
+    origTransforms.clear();
+    dragShiftBoxes.clear();
+    gpuShifted = false;
+  };
   const cEl = canvasEl.current;
   // Constrain movement to horizontal, vertical, or 45° diagonal when Shift is held (as in Figma).
   const axisLock = (dx, dy) => {
@@ -4580,6 +5069,95 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
     if (!dragBox || into !== parent0) return baseRefs;
     return { parentBox: baseRefs.parentBox, sibs: [dragBox, ...baseRefs.sibs] };
   };
+  // Precompute lightweight world-space hit-test bounds once on drag start so pointermove skips
+  // document.elementsFromPoint() (and its forced Blink layout) whenever the pointer stays in clear space.
+  const ptIn = (b, px, py) => b && px >= b.x && px <= b.x + b.width && py >= b.y && py <= b.y + b.height;
+  const pageRoots = currentPage()?.children ?? [];
+  const dragRootId = parent0 ? rootOf(base, parent0) : null;
+  const biggerRootBoxes = [];
+  if (artboards && dragBox) {
+    for (let i = 0; i < pageRoots.length; i++) {
+      const rid = pageRoots[i];
+      if (ids.includes(rid)) continue;
+      const rn = base.nodes[rid];
+      if (!rn || rn.hidden || rn.locked || rn.type !== "frame" || rn.mask) continue;
+      const rb = rootBoxOf(base, rid);
+      if (rb && rb.width >= dragBox.width && rb.height >= dragBox.height) biggerRootBoxes.push(rb);
+    }
+  }
+  let fastParentBox = null;
+  let fastSibFrames = null;
+  let fastAboveRoots = null;
+  if (!artboards && allFree && oneParent && parent0 && isIdentityLinear(parent0Mat)) {
+    const pNode = base.nodes[parent0];
+    if (pNode && !pNode.locked && !pNode.mask) {
+      fastParentBox = worldBox(parent0);
+      if (fastParentBox) {
+        fastSibFrames = [];
+        for (const cid of pNode.children ?? []) {
+          if (ids.includes(cid)) continue;
+          const cn = base.nodes[cid];
+          if (!cn || cn.hidden || cn.type !== "frame" || cn.mask) continue;
+          const cb = worldBox(cid);
+          if (cb) fastSibFrames.push(cb);
+        }
+        // Also check any root artboard painted above dragRootId that could overlap parent0.
+        fastAboveRoots = [];
+        const myIdx = dragRootId ? pageRoots.indexOf(dragRootId) : -1;
+        for (let i = myIdx + 1; i < pageRoots.length; i++) {
+          const rid = pageRoots[i];
+          const rn = base.nodes[rid];
+          if (!rn || rn.hidden || rn.type !== "frame") continue;
+          const rb = rootBoxOf(base, rid);
+          if (rb && rb.x <= fastParentBox.x + fastParentBox.width && rb.x + rb.width >= fastParentBox.x && rb.y <= fastParentBox.y + fastParentBox.height && rb.y + rb.height >= fastParentBox.y) {
+            fastAboveRoots.push(rb);
+          }
+        }
+        // Check if any ancestor frame has later sibling frames painted on top of parent0.
+        let anc = parent0;
+        while (anc && anc !== dragRootId) {
+          const ap = base.nodes[anc]?.parent;
+          if (!ap) break;
+          const ak = base.nodes[ap]?.children ?? [];
+          const ai = ak.indexOf(anc);
+          for (let i = ai + 1; i < ak.length; i++) {
+            const sib = base.nodes[ak[i]];
+            if (!sib || sib.hidden || sib.type !== "frame") continue;
+            const sb = worldBox(ak[i]);
+            if (sb && sb.x <= fastParentBox.x + fastParentBox.width && sb.x + sb.width >= fastParentBox.x && sb.y <= fastParentBox.y + fastParentBox.height && sb.y + sb.height >= fastParentBox.y) {
+              fastAboveRoots.push(sb);
+            }
+          }
+          anc = ap;
+        }
+      }
+    }
+  }
+  const fastFrameAt = (ev, wx, wy) => {
+    if (artboards) {
+      let maybeBigger = false;
+      for (let i = 0; i < biggerRootBoxes.length; i++) {
+        if (ptIn(biggerRootBoxes[i], wx, wy)) { maybeBigger = true; break; }
+      }
+      if (!maybeBigger) return null;
+      return frameAt(ev.clientX, ev.clientY, ids);
+    }
+    if (fastParentBox && ptIn(fastParentBox, wx, wy)) {
+      let covered = false;
+      for (let i = 0; i < fastAboveRoots.length; i++) {
+        if (ptIn(fastAboveRoots[i], wx, wy)) { covered = true; break; }
+      }
+      if (!covered) {
+        let hitSib = false;
+        for (let i = 0; i < fastSibFrames.length; i++) {
+          if (ptIn(fastSibFrames[i], wx, wy)) { hitSib = true; break; }
+        }
+        if (!hitSib) return parent0;
+      }
+    }
+    return frameAt(ev.clientX, ev.clientY, ids);
+  };
+
   const decide = (ev) => {
     last = ev;
     const dup = Boolean(ev.altKey || altDown);
@@ -4591,13 +5169,13 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
     // Where it would land (holding Space mid-drag ignores auto-nesting and stays in current parent, as in Figma).
     let into = parent0;
     if (!spaceDown) {
-      const raw = frameAt(ev.clientX, ev.clientY, ids);
+      const raw = fastFrameAt(ev, w.x, w.y);
       if (raw !== resting.id) {
         resting = { id: raw, since: performance.now() };
         clearTimeout(restTimer);
         if (raw) restTimer = setTimeout(() => last && B.dragging && decide(last), 280);
       }
-      into = dropFrameAt(ev.clientX, ev.clientY, ids, held);
+      into = dropFrameAt(ev.clientX, ev.clientY, ids, held, raw);
       // When pulling a selected underneath layer out from behind an overlapping upper layer, don't accidentally nest into that covering layer.
       if (skipNestInto && into && (into === skipNestInto || ancestors(base, into).includes(skipNestInto))) into = parent0;
       // An explicitly absolute-positioned layer inside a flex/grid frame stays in that parent frame while
@@ -4644,10 +5222,15 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
       };
       B.guides = guides;
       B.drop = null;
+      if (canGpuShift) {
+        applyGpuShift(pdx, pdy);
+        return notify(["guides", "drop"]);
+      }
       previewed = true;
       return preview(base, plan.ops);
     }
     // Anywhere else (or Option-duplicating): float crisp unclipped overlay ghosts over all frames.
+    clearGpuShift(true, true);
     if (previewed) {
       B.board = base;
       previewed = false;
@@ -4703,6 +5286,7 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
   const reset = () => {
     cleanupMods();
     clearTimeout(restTimer);
+    clearGpuShift(true, true);
     dimOriginals(false);
     B.guides = [];
     bset({ drop: null });
@@ -4722,6 +5306,8 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
       const hadPreview = previewed;
       cleanupMods();
       clearTimeout(restTimer);
+      const willCommitShift = Boolean(moved && plan?.kind === "shift");
+      clearGpuShift(!willCommitShift, !(moved && plan));
       dimOriginals(false);
       B.guides = [];
       bset({ drop: null });

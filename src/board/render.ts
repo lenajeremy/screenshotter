@@ -6,13 +6,15 @@
  * inherited fonts and colours, a size that fills its parent), then cut out.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { newPage, scriptedDrawingReady, withBrowserLock } from "../render/browser.js";
 import { ensureBoardTeamAssets } from "../cloud/client.js";
-import { BOARD_CSS, fontFaceCss, fontFamilies, fontLinks, nodeHtml, pxValue, rootOf, styleText, tokenCss, type Board } from "./core.js";
+import { convertImage, longestSide } from "../util/imageops.js";
+import { joinPngs, type PngPiece } from "../util/png.js";
+import { BOARD_CSS, BOARD_TEXT, fontFaceCss, fontFamilies, fontLinks, nodeHtml, pxValue, rootOf, styleText, tokenCss, type Board } from "./core.js";
 import { loadMaskFonts, subtree } from "./core.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -93,7 +95,7 @@ export function artboardDocument(board: Board, rootId: string, teamAssets?: Map<
     .map((href) => `<link rel="stylesheet" href="${href}">`)
     .join("");
   const art = nodeHtml(board, rootId, { ids: true, src: resolve, still: true, code: true });
-  return `<!doctype html><html><head><meta charset="utf-8">${shaderScript(board, [rootId], "still")}${links}<style>${fontFaceCss(board, resolve)}${BOARD_CSS}html,body{margin:0;background:transparent}:root{${tokenCss(board)}}#bd-root{position:absolute;left:0;top:0}#bd-root>*{position:relative!important;left:auto!important;top:auto!important}</style></head><body><div id="bd-root">${art}</div></body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${shaderScript(board, [rootId], "still")}${links}<style>${fontFaceCss(board, resolve)}${BOARD_CSS}html,body{margin:0;background:transparent}:root{${tokenCss(board)}}#bd-root{position:absolute;left:0;top:0;${BOARD_TEXT}}#bd-root>*{position:relative!important;left:auto!important;top:auto!important}</style></head><body><div id="bd-root">${art}</div></body></html>`;
 }
 
 /** What a layer takes from the layers around it, so a frame previewed by itself still looks as it does in place. */
@@ -118,7 +120,7 @@ export function previewDocument(board: Board, id: string, opts: { width?: number
   const links = fontLinks(fontFamilies(board, [rootOf(board, id)]), board.fonts)
     .map((href) => `<link rel="stylesheet" href="${href}">`)
     .join("");
-  const body = nodeHtml(board, id, { src: opts.src, code: true });
+  const body = nodeHtml(board, id, { ids: true, hidden: true, src: opts.src, code: true });
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
   const page = (w ?? 0) >= PAGE_WIDTH;
   const css =
@@ -128,11 +130,50 @@ export function previewDocument(board: Board, id: string, opts: { width?: number
       : w
         ? `padding:clamp(0px,calc((100vw - ${w}px) / 2),48px) 0;}#bd-frame{width:${w}px;`
         : `padding:48px 0;}#bd-frame{width:fit-content;`) +
-    `max-width:100%;margin:0 auto;${styleText(inherit)}}#bd-frame>*{position:relative!important;left:auto!important;top:auto!important;max-width:100%${page ? ";width:100%!important;min-height:100vh" : ""}}`;
+    `max-width:100%;margin:0 auto;${BOARD_TEXT};${styleText(inherit)}}#bd-frame>*{position:relative!important;left:auto!important;top:auto!important;max-width:100%${page ? ";width:100%!important;min-height:100vh" : ""}}[data-gp-click]{cursor:pointer}video{cursor:pointer}.bd-pov{position:fixed;inset:0;z-index:999;display:flex}.bd-pov.center{align-items:center;justify-content:center}.bd-pov.top{align-items:flex-start;justify-content:center}.bd-pov.bottom{align-items:flex-end;justify-content:center}.bd-pov.left{align-items:stretch;justify-content:flex-start}.bd-pov.right{align-items:stretch;justify-content:flex-end}.bd-pov-bg{position:absolute;inset:0;background:#000}.bd-pov-body{position:relative;z-index:1;max-width:100%;max-height:100%;overflow:auto}.bd-pov-body>*{position:relative!important;left:auto!important;top:auto!important;margin:0!important}`;
   // Videos that autoplay with sound start without it when the browser won't allow sound before a click.
-  // Every second, while the tab shows: if the board changed, take the new frame from this same address.
-  const live = `<script>const play=()=>{for(const v of document.querySelectorAll("video[autoplay]"))v.play().catch(()=>{v.muted=true;v.play().catch(()=>{})})};play();let rev=${board.rev};setInterval(async()=>{if(document.hidden)return;try{const r=await(await fetch("/api/board/rev?id=${encodeURIComponent(board.id)}")).json();if(r.rev<=rev)return;rev=r.rev;const d=new DOMParser().parseFromString(await(await fetch(location.href,{cache:"no-store"})).text(),"text/html");const f=d.getElementById("bd-frame");if(!f){document.body.innerHTML=d.body.innerHTML;return}document.getElementById("bd-frame").replaceWith(f);document.getElementById("bd-css").textContent=d.getElementById("bd-css").textContent;document.title=d.title;play();shaders(d);effects(d)}catch{}},1000);const shaders=(d)=>{if(window.BoardShaders)return BoardShaders.scan(document);const s=d.querySelector("script[data-board-shaders]");if(s){const n=document.createElement("script");n.textContent=s.textContent;document.head.appendChild(n)}};const effects=(d)=>{if(window.BoardEffects)return BoardEffects.scan(document);const s=d.querySelector("script[data-board-effects]");if(s){const n=document.createElement("script");n.textContent=s.textContent;document.head.appendChild(n)}}</script>`;
+  // Supports structured prototype interactions (click, hover, press, enter) and live-reloads when the board changes.
+  const bid = encodeURIComponent(board.id);
+  const live = `<script>(()=>{const bid=${JSON.stringify(bid)};const safeUrl=(u)=>{if(!u||typeof u!=="string")return false;try{const p=new URL(u.trim()).protocol;return p==="http:"||p==="https:"||p==="mailto:"}catch{return false}};const ixOf=(el,tr)=>{const raw=el?.getAttribute?.("data-interactions");if(!raw)return[];try{return JSON.parse(raw).filter((x)=>x&&!x.disabled&&(!tr||x.trigger===tr))}catch{return[]}};const mark=(r)=>{for(const el of r.querySelectorAll("[data-interactions]")){if(ixOf(el).some((x)=>x.trigger==="click"||x.trigger==="press"))el.setAttribute("data-gp-click","1")}};const play=(r=document)=>{for(const v of r.querySelectorAll("video[autoplay]"))if(v.offsetParent!==null)v.play().catch(()=>{v.muted=true;v.play().catch(()=>{})})};const shaders=(d,r=document)=>{if(window.BoardShaders)return BoardShaders.scan(r);const s=d?.querySelector("script[data-board-shaders]");if(s){const n=document.createElement("script");n.textContent=s.textContent;document.head.appendChild(n)}};const effects=(d,r=document)=>{if(window.BoardEffects)return BoardEffects.scan(r);const s=d?.querySelector("script[data-board-effects]");if(s){const n=document.createElement("script");n.textContent=s.textContent;document.head.appendChild(n)}};let timers=[],ovs=[],hovers=new Map(),presses=new Map(),protoDoc=null,coreMod=null;const clearT=()=>{timers.forEach(clearTimeout);timers=[]};const closeOv=()=>{const o=ovs.pop();if(!o)return false;o.remove();return true};const swapFrame=async(url,push)=>{try{const res=await fetch(url,{cache:"no-store"});if(!res.ok)return;const d=new DOMParser().parseFromString(await res.text(),"text/html");const f=d.getElementById("bd-frame");if(!f)return;while(ovs.length)ovs.pop().remove();clearT();hovers.clear();presses.clear();document.getElementById("bd-frame").replaceWith(f);const c=d.getElementById("bd-css");if(c)document.getElementById("bd-css").textContent=c.textContent;document.title=d.title;if(push)history.pushState({},"",url);window.scrollTo(0,0);boot(f,d)}catch{}};const ensureCore=async()=>{if(!coreMod)coreMod=await import("/ui/board-core.js");if(!protoDoc){const r=await fetch("/api/board?id="+bid,{cache:"no-store"});if(r.ok)protoDoc=await r.json()}return coreMod&&protoDoc};const runVar=async(tid,ix)=>{if(!await ensureCore())return null;const findInst=(id)=>{let c=id;for(let i=0;i<64&&c;i++){const n=protoDoc.nodes?.[c];if(!n)return null;if(n.instanceOf)return c;c=n.parent}return null};const instId=ix.target&&protoDoc.nodes?.[ix.target]?.instanceOf?ix.target:findInst(tid);if(!instId)return null;const prev=protoDoc.nodes[instId].instanceOf;let next=ix.variantId;if(!next&&ix.variant){const sid=coreMod.componentSetOf(protoDoc,prev);if(!sid)return null;const cur={...coreMod.variantPropsOf(protoDoc,prev),...ix.variant};next=coreMod.findVariant(protoDoc,sid,cur)?.id}if(!next||next===prev)return null;const swap=(to)=>{const ops=coreMod.swapVariantOps(protoDoc,instId,to);protoDoc=coreMod.applyOps(protoDoc,ops).board;const h=coreMod.nodeHtml(protoDoc,instId,{ids:true,hidden:true,code:true,src:(s)=>/^(https?:|data:|blob:|\\/)/.test(s)?s:"/file?path="+encodeURIComponent(s)});const t=document.createElement("template");t.innerHTML=h.trim();const old=document.querySelector('[data-id="'+CSS.escape(instId)+'"]');if(old&&t.content.firstElementChild){const ne=t.content.firstElementChild;old.replaceWith(ne);mark(ne.parentElement||document);play(ne);shaders(null,ne);effects(null,ne)}};swap(next);return()=>{if(protoDoc.nodes?.[instId]?.instanceOf===next)swap(prev)}};const tog=(id,mode)=>{const el=document.querySelector('[data-id="'+CSS.escape(id)+'"]');if(!el)return null;const was=getComputedStyle(el).display==="none";const hide=mode==="hide"?true:mode==="show"?false:!was;if(hide===was)return null;if(hide){if(el.dataset.gpDisp===undefined)el.dataset.gpDisp=el.style.display;el.style.display="none"}else{el.style.display=el.dataset.gpDisp||"";play(el);shaders(null,el);effects(null,el)}return()=>{const cur=getComputedStyle(el).display==="none";if(cur===hide)tog(id,was?"hide":"show")}};const run=async(id,ix)=>{if(ix.action==="navigate"&&ix.target){const u=new URL(location.href);u.searchParams.set("board",decodeURIComponent(bid));u.searchParams.set("node",ix.target);u.searchParams.delete("w");swapFrame(u.toString(),true)}else if(ix.action==="back"){if(!closeOv())history.back()}else if(ix.action==="overlay"&&ix.target){const u="/board/preview?board="+bid+"&node="+encodeURIComponent(ix.target);const res=await fetch(u,{cache:"no-store"});if(!res.ok)return;const d=new DOMParser().parseFromString(await res.text(),"text/html");const inner=d.querySelector("#bd-frame>*");if(!inner)return;const ov=document.createElement("div");ov.className="bd-pov "+(ix.position||"center");const bg=document.createElement("div");bg.className="bd-pov-bg";bg.style.opacity=String(ix.backdrop??0.45);if(ix.closeOutside!==false)bg.onclick=()=>closeOv();const bd=document.createElement("div");bd.className="bd-pov-body";bd.appendChild(inner);ov.append(bg,bd);document.body.appendChild(ov);ovs.push(ov);boot(bd,d)}else if(ix.action==="closeOverlay"){closeOv()}else if(ix.action==="toggle"){return tog(ix.target||id,ix.mode||"toggle")}else if(ix.action==="scroll"&&ix.target){document.querySelector('[data-id="'+CSS.escape(ix.target)+'"]')?.scrollIntoView({behavior:"smooth",block:"start"})}else if(ix.action==="url"&&safeUrl(ix.url)){window.open(ix.url,"_blank","noopener,noreferrer")}else if(ix.action==="variant"){return await runVar(id,ix)}return null};const boot=(r,d)=>{mark(r);play(r);if(d){shaders(d,r);effects(d,r)}for(const el of r.querySelectorAll("[data-interactions]")){const id=el.getAttribute("data-id");for(const ix of ixOf(el,"enter"))timers.push(setTimeout(()=>{if(el.isConnected)run(id,ix)},Math.max(0,Number(ix.delay)||0)))}};const chain=(t)=>{const a=[];let el=t instanceof Element?t.closest("[data-id]"):null;while(el){a.push(el);el=el.parentElement?.closest("[data-id]")}return a};document.addEventListener("click",(e)=>{const els=chain(e.target);for(const el of els){const list=ixOf(el,"click");if(list.length){e.preventDefault();list.forEach((ix)=>run(el.getAttribute("data-id"),ix));return}}const v=e.target instanceof Element?e.target.closest("video"):null;if(v){if(v.paused)v.play().catch(()=>{v.muted=true;v.play().catch(()=>{})});else v.pause()}});document.addEventListener("pointermove",(e)=>{const els=chain(e.target);const set=new Set(els.map((x)=>x.getAttribute("data-id")));for(const[id,fns]of[...hovers.entries()])if(!set.has(id)){hovers.delete(id);fns.forEach((f)=>f())}for(const el of els){const id=el.getAttribute("data-id");if(!id||hovers.has(id))continue;const list=ixOf(el,"hover");if(!list.length)continue;const fns=[];hovers.set(id,fns);list.forEach((ix)=>{Promise.resolve(run(id,ix)).then((fn)=>{if(fn&&ix.revert!==false){if(hovers.has(id))fns.push(fn);else fn()}})})}});document.addEventListener("pointerdown",(e)=>{for(const el of chain(e.target)){const list=ixOf(el,"press");if(!list.length)continue;const id=el.getAttribute("data-id");const fns=[];presses.set(id,fns);list.forEach((ix)=>{Promise.resolve(run(id,ix)).then((fn)=>{if(fn&&ix.revert!==false){if(presses.has(id))fns.push(fn);else fn()}})});break}});const rel=()=>{for(const[,fns]of presses)fns.forEach((f)=>f());presses.clear()};addEventListener("pointerup",rel);addEventListener("pointercancel",rel);addEventListener("keydown",(e)=>{if(e.key==="Escape")closeOv()});addEventListener("popstate",()=>swapFrame(location.href,false));boot(document.getElementById("bd-frame"));let rev=${board.rev};setInterval(async()=>{if(document.hidden)return;try{const r=await(await fetch("/api/board/rev?id="+bid)).json();if(r.rev<=rev)return;rev=r.rev;protoDoc=null;await swapFrame(location.href,false)}catch{}},1000)})()</script>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(n.name)} · ${esc(board.name)}</title>${shaderScript(board, [id], "live")}${links}<style id="bd-css">${css}</style></head><body><div id="bd-frame">${body}</div>${live}</body></html>`;
+}
+
+/**
+ * The most pixels a side drawn at once. The browser draws a picture on one surface of the graphics
+ * card, and past the card's largest (16,384 px on most, 8,192 drawn in software) it starts again from
+ * the top without a word: a 7,283 px page at 3× came out as its first 5,461 px and then its top again.
+ */
+const MAX_SIDE = 8000;
+
+interface Piece {
+  /** What to draw, in CSS px from the start. */
+  from: number;
+  size: number;
+  /** The pixels of it to use: the rest is there for what's beside it to show through (below). */
+  skip: number;
+  keep?: number;
+}
+
+/**
+ * Cut a length of CSS px into pieces of no more than `most` pixels. Each is drawn with `around` CSS
+ * px of its neighbours at either end, to be trimmed off: a layer that blurs what's behind it
+ * (backdrop-filter) sees only what's drawn, so a piece cut exactly would show a line where it ends.
+ * Pieces start and meet on whole pixels.
+ */
+export function pieces(length: number, scale: number, most = MAX_SIDE, around = 0): Piece[] {
+  if (length * scale <= most) return [{ from: 0, size: length, skip: 0 }];
+  let unit = 1;
+  while (unit < 100 && Math.abs(unit * scale - Math.round(unit * scale)) > 1e-6) unit++;
+  const fits = Math.floor(most / scale / unit);
+  const edge = Math.min(Math.ceil(around / unit), Math.floor(fits / 4));
+  const step = Math.max(1, fits - 2 * edge) * unit;
+  const out: Piece[] = [];
+  for (let at = 0; at < length; at += step) {
+    const from = Math.max(0, at - edge * unit);
+    const last = at + step >= length;
+    out.push({ from, size: Math.min(length, at + step + edge * unit) - from, skip: Math.round((at - from) * scale), keep: last ? undefined : Math.round(step * scale) });
+  }
+  return out;
 }
 
 interface Drawn {
@@ -146,7 +187,7 @@ interface Drawn {
  * Draw an artboard and cut out the layers asked for (all on that artboard). `scale` is pixels per
  * CSS pixel; `maxEdge` shrinks it so no picture is longer than that on its longer side.
  */
-export async function drawArtboard(board: Board, rootId: string, ids: string[], opts: { scale?: number; maxEdge?: number; format?: "png" | "jpeg"; quality?: number; transparent?: boolean } = {}): Promise<Drawn> {
+export async function drawArtboard(board: Board, rootId: string, ids: string[], opts: { scale?: number; maxEdge?: number; format?: "png" | "jpeg"; quality?: number; transparent?: boolean; /** The most pixels a side drawn at once (tests make it small). */ maxSide?: number } = {}): Promise<Drawn> {
   const dir = await mkdtemp(path.join(tmpdir(), "screenshotter-board-"));
   const file = path.join(dir, "board.html");
   const teamAssets = await ensureBoardTeamAssets(board).catch(() => new Map<string, string>());
@@ -207,17 +248,41 @@ export async function drawArtboard(board: Board, rootId: string, ids: string[], 
         await settle();
         boxes = await measure();
         const images: Record<string, Buffer> = {};
+        // How far a layer sees past itself, for pictures drawn in pieces: a blur reaches three times its radius.
+        const around = await page.evaluate(() => Math.max(200, ...Array.from(document.querySelectorAll("[data-id]"), (el) => 3 * Math.max(0, ...Array.from(getComputedStyle(el).backdropFilter.matchAll(/blur\(([\d.]+)px\)/g), (m) => Number(m[1]))))));
         for (const id of ids) {
           const b = boxes[id];
           if (!b || b.width < 0.5 || b.height < 0.5) continue;
-          const data = await page.screenshot({
-            type: opts.format ?? "png",
-            quality: opts.format === "jpeg" ? opts.quality ?? 90 : undefined,
-            clip: { x: b.x, y: b.y, width: b.width, height: b.height },
-            omitBackground: opts.transparent ?? true,
-            captureBeyondViewport: true,
-          });
-          images[id] = Buffer.from(data);
+          const jpeg = opts.format === "jpeg";
+          const quality = opts.quality ?? 90;
+          // Whole CSS px, as page.screenshot rounds a clip itself.
+          const x = Math.round(b.x);
+          const y = Math.round(b.y);
+          const across = pieces(Math.round(b.x + b.width - x), scale, opts.maxSide, around);
+          const down = pieces(Math.round(b.y + b.height - y), scale, opts.maxSide, around);
+          const shot = async (h: Piece, v: Piece, type: "png" | "jpeg") =>
+            Buffer.from(
+              await page.screenshot({
+                type,
+                quality: type === "jpeg" ? quality : undefined,
+                clip: { x: x + h.from, y: y + v.from, width: h.size, height: v.size },
+                omitBackground: opts.transparent ?? true,
+                captureBeyondViewport: true,
+              }),
+            );
+          if (across.length === 1 && down.length === 1) {
+            images[id] = await shot(across[0], down[0], jpeg ? "jpeg" : "png");
+            continue;
+          }
+          const longest = Math.round(Math.max(b.width, b.height) * scale);
+          if (jpeg && longest > longestSide()) throw new Error(`"${board.nodes[id]?.name ?? id}" would be ${longest.toLocaleString("en")} px long, and a JPEG made here can't be over ${longestSide().toLocaleString("en")}. Export it as a PNG, or at a smaller size.`);
+          const rows: PngPiece[][] = [];
+          for (const v of down) {
+            const row: PngPiece[] = [];
+            for (const h of across) row.push({ png: await shot(h, v, "png"), left: h.skip, width: h.keep, top: v.skip, height: v.keep });
+            rows.push(row);
+          }
+          images[id] = jpeg ? await jpegOf(await joinPngs(rows, { level: 1 }), quality, dir) : await joinPngs(rows);
         }
         return { boxes, images };
       } finally {
@@ -227,6 +292,15 @@ export async function drawArtboard(board: Board, rootId: string, ids: string[], 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+/** A PNG as a JPEG, by way of files in `dir`. */
+async function jpegOf(png: Buffer, quality: number, dir: string): Promise<Buffer> {
+  const from = path.join(dir, "joined.png");
+  const to = path.join(dir, "joined.jpg");
+  await writeFile(from, png);
+  await convertImage(from, to, { format: "jpeg", quality });
+  return readFile(to);
 }
 
 /** Draw layers that may be on different artboards. */

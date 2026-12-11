@@ -419,6 +419,7 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
     place();
     const ro = new ResizeObserver(place);
     ro.observe(ref.current);
+    const openedAt = performance.now();
     // Something round the anchor scrolled (a panel, the page): follow it, or close once it's out of sight.
     const scrolled = (e) => {
       if (!anchor || ref.current?.contains(e.target)) return;
@@ -427,7 +428,8 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
       const a = anchor.getBoundingClientRect();
       const view = box ?? { top: 0, left: 0, bottom: window.innerHeight, right: window.innerWidth };
       const gone = !anchor.isConnected || a.bottom <= view.top || a.top >= view.bottom || a.right <= view.left || a.left >= view.right;
-      if (gone) close.current();
+      // Ignore residual trackpad inertia / scrollIntoView right after opening so popovers near the panel edge stay open.
+      if (gone && performance.now() - openedAt > 250) close.current();
       else place();
     };
     window.addEventListener("resize", place);
@@ -446,13 +448,13 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
   useEffect(() => {
     const down = (e) => {
       if (ref.current?.contains(e.target) || anchor?.contains(e.target)) return;
-      onClose();
+      close.current();
     };
     const key = (e) => {
       // One Escape closes one popover: the newest (a colour picker opened from a menu goes first).
       if (e.key === "Escape" && openPopovers[openPopovers.length - 1] === mine.current) {
         e.stopPropagation();
-        onClose();
+        close.current();
       }
     };
     window.addEventListener("pointerdown", down, true);
@@ -461,7 +463,7 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
       window.removeEventListener("pointerdown", down, true);
       window.removeEventListener("keydown", key, true);
     };
-  }, [anchor, onClose]);
+  }, [anchor]);
   return html`<div class="pop ${cls}" data-side=${pos?.side ?? "bottom"} ref=${ref} style=${{
     left: (pos?.left ?? -9999) + "px",
     top: (pos?.top ?? -9999) + "px",

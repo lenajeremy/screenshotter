@@ -22,6 +22,9 @@ export interface ConvertOptions {
 /** The backend in use: `SCREENSHOTTER_IMAGE_BACKEND=browser` tries the browser's on a Mac. */
 const useSips = () => IS_MAC && process.env.SCREENSHOTTER_IMAGE_BACKEND !== "browser";
 
+/** The longest side a picture made here can have: what a JPEG can hold, or a browser's canvas where that does it. */
+export const longestSide = () => (useSips() ? 65_500 : 32_767);
+
 /** Write `file` as `out`, in the format and size asked for. */
 export async function convertImage(file: string, out: string, o: ConvertOptions): Promise<void> {
   if (useSips()) {

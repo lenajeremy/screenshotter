@@ -1,4 +1,6 @@
-import { crc32, deflateSync, inflateSync } from "node:zlib";
+import { once } from "node:events";
+import { promisify } from "node:util";
+import { crc32, createDeflate, deflateSync, inflate, inflateSync } from "node:zlib";
 
 /** A decoded image: width × height RGBA pixels, rows top to bottom. */
 export interface Frame {
@@ -88,11 +90,8 @@ export function encodePng(frame: Frame): Buffer {
   ]);
 }
 
-/**
- * Decode an 8-bit, non-interlaced PNG (RGB, RGBA, grey or grey+alpha: what browsers' screenshots
- * and encodePng write) into RGBA pixels. For tests that check what was drawn, pixel by pixel.
- */
-export function decodePng(buf: Buffer): Frame {
+/** A PNG's size, its channels and its pixels, still compressed. 8-bit, non-interlaced ones: what browsers' screenshots and encodePng write. */
+function readPng(buf: Buffer): { width: number; height: number; channels: number; idat: Buffer } {
   let p = 8;
   let width = 0;
   let height = 0;
@@ -113,39 +112,138 @@ export function decodePng(buf: Buffer): Frame {
   }
   const channels = ({ 0: 1, 2: 3, 4: 2, 6: 4 } as Record<number, number>)[type];
   if (!channels) throw new Error(`PNG colour type ${type} isn't read here.`);
-  const raw = inflateSync(Buffer.concat(idat));
+  return { width, height, channels, idat: Buffer.concat(idat) };
+}
+
+const paeth = (a: number, b: number, c: number) => {
+  const pa = Math.abs(b - c);
+  const pb = Math.abs(a - c);
+  const pc = Math.abs(a + b - c - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+};
+
+/** Turn row `y` of a PNG's rows (each a filter byte, then `stride` bytes) into plain pixels, in place. The row above must be plain already. */
+function plainRow(raw: Buffer, y: number, stride: number, channels: number) {
+  const at = y * (stride + 1) + 1;
+  const up = at - stride - 1;
+  const filter = raw[at - 1];
+  raw[at - 1] = 0;
+  if (!filter) return;
+  for (let i = 0; i < stride; i++) {
+    const a = i >= channels ? raw[at + i - channels] : 0;
+    const b = y ? raw[up + i] : 0;
+    if (filter === 1) raw[at + i] += a;
+    else if (filter === 2) raw[at + i] += b;
+    else if (filter === 3) raw[at + i] += (a + b) >> 1;
+    else raw[at + i] += paeth(a, b, y && i >= channels ? raw[up + i - channels] : 0);
+  }
+}
+
+/**
+ * Decode an 8-bit, non-interlaced PNG (RGB, RGBA, grey or grey+alpha: what browsers' screenshots
+ * and encodePng write) into RGBA pixels. For tests that check what was drawn, pixel by pixel.
+ */
+export function decodePng(buf: Buffer): Frame {
+  const { width, height, channels, idat } = readPng(buf);
+  const raw = inflateSync(idat);
   const stride = width * channels;
   const rgba = Buffer.alloc(width * height * 4);
-  let prev = Buffer.alloc(stride);
   for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)];
-    const line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
-    for (let i = 0; i < stride; i++) {
-      const a = i >= channels ? line[i - channels] : 0;
-      const b = prev[i];
-      const c = i >= channels ? prev[i - channels] : 0;
-      let v = line[i];
-      if (filter === 1) v += a;
-      else if (filter === 2) v += b;
-      else if (filter === 3) v += (a + b) >> 1;
-      else if (filter === 4) {
-        const pp = a + b - c;
-        const pa = Math.abs(pp - a);
-        const pb = Math.abs(pp - b);
-        const pc = Math.abs(pp - c);
-        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      }
-      line[i] = v & 0xff;
+    plainRow(raw, y, stride, channels);
+    let s = y * (stride + 1) + 1;
+    for (let o = y * width * 4, end = o + width * 4; o < end; o += 4, s += channels) {
+      rgba[o] = raw[s];
+      rgba[o + 1] = raw[channels >= 3 ? s + 1 : s];
+      rgba[o + 2] = raw[channels >= 3 ? s + 2 : s];
+      rgba[o + 3] = channels === 4 ? raw[s + 3] : channels === 2 ? raw[s + 1] : 255;
     }
-    for (let x = 0; x < width; x++) {
-      const s = x * channels;
-      const o = (y * width + x) * 4;
-      if (channels >= 3) rgba.set([line[s], line[s + 1], line[s + 2], channels === 4 ? line[s + 3] : 255], o);
-      else rgba.set([line[s], line[s], line[s], channels === 2 ? line[s + 1] : 255], o);
-    }
-    prev = line;
   }
   return { width, height, rgba };
+}
+
+/** A piece of a picture: a PNG, and the part of it to use (to its right and bottom edges unless it says). */
+export interface PngPiece {
+  png: Buffer;
+  left?: number;
+  top?: number;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * One PNG from a picture taken in pieces: rows of pieces, top to bottom, each row's pieces left to
+ * right, all RGB or RGBA (a browser leaves the alpha out of a piece that has no see-through pixels,
+ * so one picture's pieces can be both). No pixel changes. One row is unpacked at a time, so a
+ * picture of a hundred million pixels is joined without holding them all.
+ */
+export async function joinPngs(rows: PngPiece[][], o: { level?: number } = {}): Promise<Buffer> {
+  const read = rows.map((r) =>
+    r.map((t) => {
+      const p = readPng(t.png);
+      const left = t.left ?? 0;
+      const top = t.top ?? 0;
+      return { ...p, left, top, w: t.width ?? p.width - left, h: t.height ?? p.height - top };
+    }),
+  );
+  const width = read[0].reduce((w, t) => w + t.w, 0);
+  const height = read.reduce((h, r) => h + r[0].h, 0);
+  const fits = (r: (typeof read)[number]) => r.reduce((w, t) => w + t.w, 0) === width && r.every((t) => t.h === r[0].h && t.top === r[0].top && t.h > 0 && t.w > 0 && t.left + t.w <= t.width && t.top + t.h <= t.height && t.channels >= 3);
+  if (!read.every(fits)) throw new Error("The picture's pieces don't fit together.");
+  const channels = read.some((r) => r.some((t) => t.channels === 4)) ? 4 : 3;
+  const stride = width * channels;
+  const z = createDeflate({ level: o.level ?? 6, chunkSize: 1 << 18 });
+  const packed: Buffer[] = [];
+  z.on("data", (d: Buffer) => packed.push(d));
+  const done = once(z, "end");
+  for (const r of read) {
+    const raws = await Promise.all(r.map((t) => promisify(inflate)(t.idat)));
+    const t = r[0];
+    let out: Buffer;
+    if (r.length === 1 && t.channels === channels && t.w === t.width) {
+      // Its rows can stay packed as they are, but the first one used: that can't lean on a row above.
+      for (let y = 0; y <= t.top; y++) plainRow(raws[0], y, stride, channels);
+      out = raws[0].subarray(t.top * (stride + 1), (t.top + t.h) * (stride + 1));
+    } else {
+      out = Buffer.allocUnsafe((stride + 1) * t.h);
+      const line = Buffer.alloc(stride);
+      const above = Buffer.alloc(stride);
+      // (A row's pieces are cut alike, so they all start at the same row.)
+      for (let y = 0; y < t.top + t.h; y++) {
+        let d = 0;
+        r.forEach((p, i) => {
+          const raw = raws[i];
+          const own = p.width * p.channels;
+          plainRow(raw, y, own, p.channels);
+          if (y < t.top) return;
+          const s = y * (own + 1) + 1 + p.left * p.channels;
+          const end = s + p.w * p.channels;
+          if (p.channels === channels) d += raw.copy(line, d, s, end);
+          else
+            for (let q = s; q < end; q += 3, d += 4) {
+              line[d] = raw[q];
+              line[d + 1] = raw[q + 1];
+              line[d + 2] = raw[q + 2];
+              line[d + 3] = 255;
+            }
+        });
+        if (y < t.top) continue;
+        const at = (y - t.top) * (stride + 1);
+        out[at] = y > t.top ? 4 : 0;
+        if (y > t.top) for (let i = 0; i < stride; i++) out[at + 1 + i] = line[i] - (i >= channels ? paeth(line[i - channels], above[i], above[i - channels]) : above[i]);
+        else line.copy(out, at + 1);
+        line.copy(above);
+      }
+    }
+    if (!z.write(out)) await once(z, "drain");
+  }
+  z.end();
+  await done;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = channels === 4 ? 6 : 2;
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", Buffer.concat(packed)), chunk("IEND", Buffer.alloc(0))]);
 }
 
 /** The RGBA of one pixel of a frame. */

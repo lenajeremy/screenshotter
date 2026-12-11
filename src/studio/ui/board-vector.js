@@ -1,7 +1,7 @@
 // Figma-style Vector Editing, Pen (P), Pencil (⇧P), Bend (⇧B), Paint Bucket (B),
 // Convert-to-Path, and PathKit Boolean Operations for Glassine's board editor.
 import { ancestors, newId, pxValue, round, splitSvgOps, subtree } from "./board-core.js";
-import { B, bset, commit, currentPage, node, notify, onBoard, preview, select, useBoard } from "./board-state.js";
+import { B, CANVAS_ONLY, bset, commit, currentPage, node, notify, onBoard, preview, select, useBoard } from "./board-state.js";
 import {
   addSegment,
   addVertex,
@@ -1924,7 +1924,7 @@ function vecHintFor(ve) {
 }
 
 export function VectorDock() {
-  const b = useBoard();
+  const b = useBoard(CANVAS_ONLY);
   const ve = b.vecEdit;
   if (!ve) return null;
   const hint = vecHintFor(ve);

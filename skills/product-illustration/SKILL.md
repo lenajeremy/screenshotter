@@ -137,8 +137,8 @@ Before any HTML, write the scenario (template in [content.md](references/content
 - **one invented company**, fitted to the buyer: a coffee roaster for a payments product, "Acme" when the
   viewer is the tool's own user;
 - **one or two people**, written the way each surface writes them (full names in records, handles in
-  chat), from several cultures, **each with a photo**: generate one consistent set of portraits with
-  GPT Image (same light, same crop), or use Unsplash. Never initials in a circle;
+  chat), from several cultures, **each with a photo**: the ones the product already has, or a
+  consistent set from Unsplash (same light, same crop). Never initials in a circle;
 - **the real brands in the story**: every integration, vendor and tool it names (Slack, NetSuite,
   Figma, AWS, Gmail) gets its real logo, SVG from simple-icons or the brand's press kit. Never a letter
   circle;
@@ -206,7 +206,7 @@ ellipsis. Use `font-variant-numeric: tabular-nums` on stacked numbers.
   story's own company (the one whose data runs through the illustrations) stays invented.
 - **Real photos for people:** avatars, quote authors, chat members. Never initials.
 - **The object a claim is about is real.** A receipt has a merchant, items, tax and a total; an invoice
-  has its lines. Make it a generated photo or build it in HTML. Never grey bars standing in for it.
+  has its lines. Build it in HTML, or use a real photo. Never grey bars standing in for it.
 - **Show the screen the data lives in,** not the data alone. A list of call sites is the pull request
   with the code at each call site, the service icons and the owners, not a bare table on a photo.
 

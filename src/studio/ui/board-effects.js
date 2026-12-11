@@ -3,7 +3,7 @@
 // Bokeh blur, Gradient map, Color adjust, CRT screen, Outlines and Chromatic metal).
 import "./board-effects-runtime.js";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { EFFECT_CATEGORIES, EFFECT_DEFS, cleanEffects, defaultEffect, effectDefOf, newId, round } from "./board-core.js";
+import { EFFECT_CATEGORIES, EFFECT_DEFS, GLASS_PRESETS, cleanEffects, defaultEffect, effectDefOf, round } from "./board-core.js";
 import { B, CANVAS_ONLY, node, onBoard, useBoard } from "./board-state.js";
 import { Dropdown, Num, Popover, Section, Seg, Slider, html } from "./controls.js";
 import { Icon } from "./icons.js";
@@ -11,41 +11,93 @@ import { Icon } from "./icons.js";
 const BE = globalThis.BoardEffects;
 const frameEl = (id) => document.querySelector(`.bd-canvas [data-bid="${id}"]`);
 
+BE?.configure?.({
+  zoom: () => B.view?.z ?? 1,
+});
+
+const POS_ONLY_KEYS = new Set(["left", "top", "right", "bottom"]);
+function styleOnlyMoved(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i];
+    if (!POS_ONLY_KEYS.has(k) && a[k] !== b[k]) return false;
+  }
+  for (let i = 0; i < kb.length; i++) {
+    const k = kb[i];
+    if (!POS_ONLY_KEYS.has(k) && a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 // When any non-glass-param layer change lands on the board (e.g. moving/editing layers underneath
-// a Glass lens), refresh WebGL Liquid Glass backdrops cleanly on the next frame. When ONLY a glass
-// layer's own `effects` sliders change, skip backdrop re-capture so sliders run at 0.3ms GPU speed!
+// a Glass lens), refresh WebGL Liquid Glass backdrops cleanly on the next frame. Skip completely
+// when no glass layers are mounted, when only glass sliders change, or when only root artboards
+// translate (moving an entire artboard never changes what's behind glass inside it).
 let lastNodesRef = null;
 let lastTokensRef = null;
 let lastShadersRef = null;
+
+function affectedGlassRoots(prev, cur) {
+  if (!prev) return null; // null => refresh all
+  const curKeys = Object.keys(cur);
+  if (curKeys.length !== Object.keys(prev).length) return null;
+  const hasRootGlass = Object.values(cur).some((n) => !n.parent && n.effects?.some((e) => !e.disabled && e.type === "glass"));
+  const rootIds = new Set();
+  for (let i = 0; i < curKeys.length; i++) {
+    const k = curKeys[i];
+    const a = prev[k], b = cur[k];
+    if (a === b) continue;
+    if (!a || !b) return null;
+    const sameStruct = a.text === b.text && a.children === b.children && a.hidden === b.hidden && a.shader === b.shader && a.src === b.src && a.svg === b.svg && a.shape === b.shape && a.vector === b.vector;
+    if (sameStruct) {
+      const onlyGlassFx = b.effects?.some((e) => e.type === "glass") && a.style === b.style;
+      const onlyRootShift = !hasRootGlass && !a.parent && !b.parent && a.effects === b.effects && styleOnlyMoved(a.style, b.style);
+      if (onlyGlassFx || onlyRootShift) continue;
+    }
+    if (hasRootGlass) return null;
+    let r = k;
+    while (cur[r]?.parent) r = cur[r].parent;
+    rootIds.add(r);
+  }
+  return rootIds;
+}
+
 onBoard(() => {
   if (!BE?.refreshGlass || !B.board) return;
   const cur = B.board.nodes;
   const curTok = B.board.tokens;
   const curSh = B.board.shaders;
   const globalsChanged = curTok !== lastTokensRef || curSh !== lastShadersRef;
+  const prev = lastNodesRef;
   lastTokensRef = curTok;
   lastShadersRef = curSh;
-  if (cur === lastNodesRef && !globalsChanged) return;
-  const prev = lastNodesRef;
   lastNodesRef = cur;
-  if (!globalsChanged && prev) {
-    const curKeys = Object.keys(cur);
-    if (curKeys.length === Object.keys(prev).length) {
-      let onlyGlassParams = true;
-      for (let i = 0; i < curKeys.length; i++) {
-        const k = curKeys[i];
-        const a = prev[k], b = cur[k];
-        if (a === b) continue;
-        if (!a || !b || !b.effects?.some((e) => e.type === "glass") || a.style !== b.style || a.text !== b.text || a.children !== b.children || a.hidden !== b.hidden) {
-          onlyGlassParams = false;
-          break;
-        }
-      }
-      if (onlyGlassParams) return;
-    }
+  if (cur === prev && !globalsChanged) return;
+  if (BE.hasGlass && !BE.hasGlass()) return;
+  if (globalsChanged) {
+    BE.refreshGlass();
+    return;
   }
-  BE.refreshGlass();
-});
+  const roots = affectedGlassRoots(prev, cur);
+  if (roots === null) {
+    BE.refreshGlass();
+    return;
+  }
+  if (!roots.size) return;
+  if (BE.refreshGlassForRoots) {
+    const els = [];
+    for (const rid of roots) {
+      const el = document.querySelector(`.bd-world > [data-bid="${rid}"]`);
+      if (el) els.push(el);
+    }
+    if (els.length) BE.refreshGlassForRoots(els);
+  } else {
+    BE.refreshGlass();
+  }
+}, CANVAS_ONLY);
 
 // ---------------------------------------------------------------------------------------------
 // Canvas element hook: attaches/updates/detaches BoardEffects on any mounted layer with effects.
@@ -65,11 +117,12 @@ export function syncElementEffects(el, n, board) {
   }
   const tokenKey = board?.tokens?.map((t) => `${t.name}=${t.value}`).join("|") ?? "";
   const st = n.style || {};
-  const styleHint = `${st.width || ""}|${st.height || ""}|${st.borderRadius || ""}|${st.borderTopLeftRadius || ""}|${st.borderTopRightRadius || ""}|${st.borderBottomRightRadius || ""}|${st.borderBottomLeftRadius || ""}|${st.background || ""}|${st.backgroundColor || ""}`;
+  const styleHint = `${st.width || ""}|${st.height || ""}|${st.borderRadius || ""}|${st.borderTopLeftRadius || ""}|${st.borderTopRightRadius || ""}|${st.borderBottomRightRadius || ""}|${st.borderBottomLeftRadius || ""}|${st.background || ""}|${st.backgroundColor || ""}|${st.boxShadow || ""}`;
   const posHint = `${st.left || ""}|${st.top || ""}|${st.right || ""}|${st.bottom || ""}|${st.transform || ""}`;
   const opts = {
     baseBackdropFilter: st.backdropFilter ?? st.WebkitBackdropFilter ?? "",
     baseFilter: st.filter ?? "",
+    hasUserShadow: Boolean(st.boxShadow && st.boxShadow !== "none"),
     tokenKey,
     styleHint,
     posHint,
@@ -152,7 +205,11 @@ function EffectPopover({ id, index, fx, list, anchor, Color, commit, onClose }) 
   const patch = (changes, key) => putAll(curList.map((e, j) => (j === index ? { ...e, ...changes } : e)), key);
   const switchType = (nextType) => putAll(curList.map((e, j) => (j === index ? defaultEffect(nextType) : e)), null, "Change effect");
 
-  const otherParams = def.type === "glass" ? def.params.filter((p) => p.key !== "lightAngle" && p.key !== "lightIntensity") : def.params;
+  const otherParams = def.type === "glass" ? def.params.filter((p) => p.key !== "style" && p.key !== "lightAngle" && p.key !== "lightIntensity") : def.params;
+  const applyGlassStyle = (nextStyle) => {
+    const preset = GLASS_PRESETS[nextStyle];
+    patch(preset ? { ...preset, style: nextStyle } : { style: nextStyle }, null);
+  };
 
   return html`<${Popover} anchor=${anchor} onClose=${onClose} width=${278} align="end" avoid=${frameEl(id)} class="bd-fx-pop">
     <div class="bd-fx-head">
@@ -163,7 +220,8 @@ function EffectPopover({ id, index, fx, list, anchor, Color, commit, onClose }) 
       ${def.switchableTarget &&
       html`<div class="row"><label>Apply to</label><${Seg} value=${fx.target ?? def.defaultTarget} options=${[{ value: "behind", label: "Behind" }, { value: "layer", label: "Layer" }]} onChange=${(t) => patch({ target: t }, null)} /></div>`}
       ${def.type === "glass" &&
-      html`<${LightPad} angle=${fx.lightAngle ?? -60} intensity=${fx.lightIntensity ?? 80} onChange=${(c, key) => patch(c, key)} />`}
+      html`<div class="row" data-fx-param="style"><label>Style</label><${Seg} value=${fx.style ?? "clear"} options=${[{ value: "clear", label: "Clear" }, { value: "frosted", label: "Frosted" }, { value: "tinted", label: "Tinted" }]} onChange=${applyGlassStyle} /></div>
+        <${LightPad} angle=${fx.lightAngle ?? -55} intensity=${fx.lightIntensity ?? 85} onChange=${(c, key) => patch(c, key)} />`}
       ${otherParams.map((p) => {
         const val = fx[p.key] ?? p.default;
         if (p.kind === "color") {
@@ -184,7 +242,7 @@ function EffectPopover({ id, index, fx, list, anchor, Color, commit, onClose }) 
           <${Slider} value=${Number(val)} min=${p.min} max=${p.max} step=${p.step ?? 1} reset=${p.default} format=${fmt} onChange=${(v) => patch({ [p.key]: v ?? p.default }, p.key)} />
         </div>`;
       })}
-      ${def.type === "glass" && html`<p class="bd-note">Refracts layers behind this frame. Give it a see-through fill (e.g. 15–25% opacity) and rounded corners.</p>`}
+      ${def.type === "glass" && html`<p class="bd-note">Works on frames, rectangles, ellipses, shapes, and loose layers over artboards. Switch Clear, Frosted, or Tinted above.</p>`}
       ${def.type === "gooey-merge" && html`<p class="bd-note">Place shapes or text inside this frame to melt them together where they meet.</p>`}
     </div>
   <//>`;
@@ -223,7 +281,10 @@ function EffectChooser({ anchor, onPick, onClose }) {
 // Inspector Section: Effects (Liquid Glass, Pattern refraction, Lens distortion, Bloom, etc.)
 
 function effectSub(fx) {
-  if (fx.type === "glass") return `${Math.round(fx.refraction ?? 80)} · ${Math.round(fx.dispersion ?? 50)}`;
+  if (fx.type === "glass") {
+    const st = fx.style === "frosted" ? "Frosted" : fx.style === "tinted" ? "Tinted" : "Clear";
+    return `${st} · ${Math.round(fx.refraction ?? 82)}`;
+  }
   if (fx.type === "pattern-refraction") return `${fx.pattern || "lenticular"} · ${Math.round(fx.strength ?? 55)}`;
   if (fx.type === "lens-distortion") return `${round(fx.distortion ?? 0.5, 2)} · ${fx.mode || "lateral"}`;
   if (fx.type === "warp") return `${fx.style || "ripple"} · ${Math.round(fx.strength ?? 55)}`;
@@ -232,6 +293,75 @@ function effectSub(fx) {
   if (fx.type === "bokeh-blur") return `${round(fx.radius ?? 10, 1)}px`;
   if (fx.type === "gooey-merge") return `${round(fx.blur ?? 10, 1)}px`;
   return fx.target === "behind" ? "Behind" : "Layer";
+}
+
+function parseStaticColor(raw) {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s || /gradient|url\(|var\(/i.test(s)) return null;
+  const hx = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(s);
+  if (hx) {
+    let h = hx[1];
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+    return { r, g, b, a };
+  }
+  const rgb = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(s);
+  if (rgb) return { r: Number(rgb[1]), g: Number(rgb[2]), b: Number(rgb[3]), a: rgb[4] !== undefined ? Number(rgb[4]) : 1 };
+  return null;
+}
+
+function autoGlassPrepOps(ids, baseEffects, addFx) {
+  const ops = [];
+  for (const x of ids) {
+    const nd = node(x);
+    let fxToAdd = addFx;
+    let stylePatch = null;
+    if (nd?.type === "frame") {
+      const st = nd.style || {};
+      const bgRaw = st.backgroundColor || st.background || "";
+      const col = parseStaticColor(bgRaw);
+      if (!bgRaw) {
+        stylePatch = { backgroundColor: "rgba(255, 255, 255, 0.12)" };
+      } else if (col && col.a >= 0.85) {
+        const chroma = Math.max(col.r, col.g, col.b) - Math.min(col.r, col.g, col.b);
+        const lum = (col.r * 0.2126 + col.g * 0.7152 + col.b * 0.0722) / 255;
+        if (chroma >= 24) {
+          // Opaque user-coloured box -> vibrant Tinted crystal glass keeping their exact colour and corner radius.
+          fxToAdd = defaultEffect("glass", GLASS_PRESETS.tinted);
+          stylePatch = {
+            backgroundColor: `rgba(${Math.round(col.r)}, ${Math.round(col.g)}, ${Math.round(col.b)}, 0.48)`,
+            ...(st.background ? { background: null } : {}),
+          };
+        } else if (lum > 0.5) {
+          // Default opaque grey/white rectangle -> clean Clear liquid glass keeping its exact corner radius.
+          stylePatch = {
+            backgroundColor: "rgba(255, 255, 255, 0.14)",
+            ...(st.background ? { background: null } : {}),
+          };
+        } else {
+          // Dark opaque box -> sleek dark smoked liquid glass keeping its exact corner radius.
+          stylePatch = {
+            backgroundColor: `rgba(${Math.round(col.r)}, ${Math.round(col.g)}, ${Math.round(col.b)}, 0.42)`,
+            ...(st.background ? { background: null } : {}),
+          };
+        }
+      }
+    } else if (nd?.type === "svg" && nd.children?.length) {
+      const firstPath = node(nd.children[0]);
+      const col = parseStaticColor(firstPath?.attrs?.fill || "");
+      if (col && Math.max(col.r, col.g, col.b) - Math.min(col.r, col.g, col.b) >= 24) {
+        fxToAdd = defaultEffect("glass", GLASS_PRESETS.tinted);
+      }
+    }
+    const existing = x === ids[0] ? baseEffects : (nd?.effects ?? []);
+    const cleaned = cleanEffects([...existing, fxToAdd]);
+    ops.push({ op: "set", id: x, effects: cleaned ?? null, ...(stylePatch ? { style: stylePatch } : {}) });
+  }
+  return ops;
 }
 
 export function EffectsSection({ list, Color, commit }) {
@@ -258,10 +388,14 @@ export function EffectsSection({ list, Color, commit }) {
 
   const addEffect = (type) => {
     const fx = defaultEffect(type);
-    const next = [...effects, fx];
-    setEffects(next, `Add ${effectDefOf(type)?.name ?? type}`);
+    const label = `Add ${effectDefOf(type)?.name ?? type}`;
+    if (type === "glass") {
+      commit(autoGlassPrepOps(list, effects, fx), { label });
+    } else {
+      setEffects([...effects, fx], label);
+    }
     setChoosing(false);
-    setTimeout(() => setOpenIdx(next.length - 1), 30);
+    setTimeout(() => setOpenIdx(effects.length), 30);
   };
 
   const toggleDisabled = (i) => {
@@ -289,81 +423,5 @@ export function EffectsSection({ list, Color, commit }) {
     })}
     ${choosing && html`<${EffectChooser} anchor=${addBtn.current} onPick=${addEffect} onClose=${() => setChoosing(false)} />`}
     ${openIdx !== null && effects[openIdx] && html`<${EffectPopover} id=${id} index=${openIdx} fx=${effects[openIdx]} list=${list} anchor=${rowRefs.current[openIdx] ?? addBtn.current} Color=${Color} commit=${commit} onClose=${() => setOpenIdx(null)} />`}
-  <//>`;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Assets panel quick-drop Liquid Glass & Optical Lens presets
-
-const GLASS_ASSETS = [
-  {
-    id: "glass-globe",
-    name: "Glass lens",
-    blurb: "Refractive crystal sphere with rainbow dispersion and directional rim light.",
-    w: 240,
-    h: 240,
-    style: { borderRadius: "999px", background: "rgba(169, 165, 252, 0.22)", overflow: "hidden" },
-    effects: [defaultEffect("glass", { refraction: 100, depth: 100, dispersion: 100, frost: 0, splay: 0, lightAngle: -60, lightIntensity: 80 })],
-  },
-  {
-    id: "glass-pill",
-    name: "Liquid glass",
-    blurb: "Apple/Figma-style frosted liquid glass card ready for text and icons.",
-    w: 280,
-    h: 96,
-    style: { borderRadius: "32px", background: "rgba(255, 255, 255, 0.16)", overflow: "hidden" },
-    effects: [defaultEffect("glass", { refraction: 75, depth: 55, dispersion: 40, frost: 14, splay: 15, lightAngle: -55, lightIntensity: 85 })],
-  },
-  {
-    id: "fluted-glass",
-    name: "Fluted glass",
-    blurb: "Lenticular & ribbed optical glass refracting anything behind it.",
-    w: 280,
-    h: 200,
-    style: { borderRadius: "20px", background: "rgba(255, 255, 255, 0.08)", overflow: "hidden" },
-    effects: [defaultEffect("pattern-refraction", { pattern: "waves", strength: 60, smoothness: 12, frost: 4, dispersion: 35, scale: 10, angle: 45 })],
-  },
-  {
-    id: "lens-prism",
-    name: "Prism lens",
-    blurb: "Fisheye optical distortion with lateral chromatic aberration.",
-    w: 240,
-    h: 240,
-    style: { borderRadius: "28px", background: "rgba(255, 255, 255, 0.04)", overflow: "hidden" },
-    effects: [defaultEffect("lens-distortion", { distortion: 0.55, aberration: 0.35, centerX: 50, centerY: 50, mode: "lateral" })],
-  },
-];
-
-export function glassAssetLayers(a) {
-  const g = GLASS_ASSETS.find((x) => x.id === a.id) ?? GLASS_ASSETS[0];
-  return [
-    {
-      id: newId(),
-      type: "frame",
-      name: g.name,
-      parent: null,
-      children: [],
-      effects: g.effects,
-      style: { width: `${g.w}px`, height: `${g.h}px`, flexShrink: "0", ...g.style },
-    },
-  ];
-}
-
-export function GlassAssets() {
-  return html`<${Section} title="Glass & lenses" count=${GLASS_ASSETS.length} collapsible id="bd-a-glass">
-    <p class="bd-note">Drop over photos, illustrations or UI to refract them live. Tune every optical slider in Effects.</p>
-    <div class="bd-asset-grid shaders">
-      ${GLASS_ASSETS.map(
-        (g) => html`<button class="bd-asset shader" key=${g.id} data-glass-tile=${g.id} title=${`${g.name}: ${g.blurb} Click to add, or drag onto the canvas.`} draggable="true"
-          onDragStart=${(e) => {
-            e.dataTransfer.setData("text/x-board-asset", JSON.stringify({ kind: "glass-asset", id: g.id }));
-            e.dataTransfer.effectAllowed = "copy";
-          }}
-          onClick=${() => import("./board-assets.js").then((m) => m.addAsset({ kind: "glass-asset", id: g.id }))}>
-          <span class="art bd-glass-art ${g.id}"></span>
-          <span class="nm">${g.name}</span>
-        </button>`,
-      )}
-    </div>
   <//>`;
 }

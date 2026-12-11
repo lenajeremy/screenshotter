@@ -215,6 +215,7 @@ check(svgs.every((x) => !x.includes("<mask")), "joined shapes are one path each 
     // Text node with stored glyph outline for OpenType synthesis test
     {
       guid: G(78), type: "TEXT", name: "SynthSample", size: { x: 100, y: 40 }, transform: T(20, 200), fontSize: 32, fontName: { family: "CustomSynth", style: "Compact Dark" },
+      paragraphIndent: 10, opentypeFlags: { TNUM: 1 }, fontVariantPosition: "SUPER",
       fillPaints: solid(C(255, 255, 255)), textData: { characters: "AAA" },
       derivedTextData: {
         fontMetaData: [{ key: { family: "CustomSynth", style: "Compact Dark" }, fontWeight: 800, fontStyle: "NORMAL", fontLineHeight: 1.2 }],
@@ -223,6 +224,18 @@ check(svgs.every((x) => !x.includes("<mask")), "joined shapes are one path each 
       },
       parentIndex: at(70, "e"),
     },
+    // Grid auto-layout frame + progressive blur + noise + invisible SLICE + empty-HUG avatar
+    {
+      guid: G(79), type: "FRAME", name: "GridBox", size: { x: 200, y: 100 }, transform: T(20, 260), stackMode: "GRID", gridColumnsSizing: "1fr 1fr", gridColumnGap: 8, gridRowGap: 6,
+      effects: [
+        { type: "BACKGROUND_BLUR", blurOpType: "PROGRESSIVE", startRadius: 0, radius: 16, startOffset: { x: 0.5, y: 0 }, endOffset: { x: 0.5, y: 1 } },
+        { type: "NOISE", noiseType: "MONOTONE", color: C(0, 0, 0, 0.5), noiseSize: 2, density: 0.4 },
+      ],
+      parentIndex: at(70, "f"),
+    },
+    { guid: G(80), type: "RECTANGLE", name: "GridCell", size: { x: 80, y: 40 }, transform: T(0, 0), gridColumnAnchorIndex: 1, gridColumnSpan: 2, gridChildHorizontalAlign: "CENTER", fillPaints: solid(C(80, 140, 255)), parentIndex: at(79, "a") },
+    { guid: G(81), type: "SLICE", name: "SkippedSlice", size: { x: 50, y: 50 }, transform: T(0, 0), parentIndex: at(70, "g") },
+    { guid: G(82), type: "FRAME", name: "EmptyHugAvatar", size: { x: 30, y: 30 }, transform: T(240, 260), stackMode: "HORIZONTAL", stackPrimarySizing: "RESIZE_TO_FIT", stackCounterSizing: "RESIZE_TO_FIT", fillPaints: solid(C(200, 200, 200)), parentIndex: at(70, "h") },
   ];
   const rd = figDoc({ message: { nodeChanges: rNodes, blobs: [{ bytes: glyphBlob }] }, images: new Map([[posterHex, tinyPng]]) } as never);
   const rctx = newCtx(rd);
@@ -242,6 +255,11 @@ check(svgs.every((x) => !x.includes("<mask")), "joined shapes are one path each 
   check(stageHtml.includes("mix-blend-mode:plus-lighter") && stageHtml.includes('data-name="BlendGroup" style="position:absolute;left:0px;top:0px;width:0px;height:0px;overflow:visible"'), "rotated pass-through group pushes transform onto LINEAR_DODGE children without isolating blend");
   check(stageHtml.includes(posterHex.slice(0, 20)), "VIDEO paint extracts and renders its poster image hash");
   check(stageHtml.includes("radial-gradient(400px 100px") && stageHtml.includes("mask-image:radial-gradient"), "90°-rotated radial gradient keeps true axes (400x100, not swapped 100x400) and masks BACKGROUND_BLUR where center alpha is 0");
+  check(stageHtml.includes("display:grid") && stageHtml.includes("grid-template-columns:1fr 1fr") && stageHtml.includes("grid-column:2 / span 2") && stageHtml.includes("justify-self:center"), "GRID auto-layout maps tracks, gaps, 0-to-1-based anchors, spans and child alignment");
+  check(stageHtml.includes('data-name="Progressive blur"') && stageHtml.includes('data-name="Noise"'), "PROGRESSIVE background blur and NOISE effects emit non-interactive overlays");
+  check(stageHtml.includes("text-indent:10px") && stageHtml.includes("font-feature-settings:'tnum' 1") && stageHtml.includes("vertical-align:super"), "paragraphIndent, opentypeFlags and fontVariantPosition map cleanly to CSS");
+  check(!stageHtml.includes('data-name="SkippedSlice"'), "SLICE export markers are skipped");
+  check(/data-name="EmptyHugAvatar"[^>]*width:30px;height:30px/.test(stageHtml), "empty HUG auto-layout frames keep their explicit size instead of collapsing");
 
   // Synthesize .otf font from derivedTextData.glyphs and verify Chrome's OTS sanitizer loads it cleanly
   const synthFonts = synthesizeFigFonts(rd, new Set(["CustomSynth"]));

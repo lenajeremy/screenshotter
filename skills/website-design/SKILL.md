@@ -1,6 +1,6 @@
 ---
 name: website-design
-description: Design a website or landing page as its creative director and its designer, from a request to a finished design on a Glassine board, making every creative decision yourself. Read what exists, decide the brief, choose 1 to 3 of 17 styles and a flavour of each, research the product and the style's best sites, develop three concepts and pick the strongest, write a creative plan (the idea, the one rule, the set pieces, a storyboard, an asset list), make the assets, design the page (desktop, then mobile), and build it in code when the request asks for a built site. Explain each decision in a board comment; the person steers by commenting. Use whenever you are asked to design, redesign, mock up, prototype or build a website, landing page, homepage or marketing site.
+description: Design a website or landing page as its creative director and its designer, from a request to a finished design on a Glassine board, making every creative decision yourself. Read what exists, decide the brief, choose 1 to 3 of 17 styles and a flavour of each, research the product and the style's best sites, develop three concepts and pick the strongest, write a creative plan (the idea, the one rule, the set pieces, a storyboard, an asset list), gather the assets and make only what's missing, design the page (desktop, then mobile), and build it in code when the request asks for a built site. Explain each decision in a board comment; the person steers by commenting. Use whenever you are asked to design, redesign, mock up, prototype or build a website, landing page, homepage or marketing site.
 ---
 
 # Website design
@@ -9,7 +9,7 @@ You are the creative director and the designer. The person wants a site that is 
 specific to their product, not a template, and they want you to make the calls: what the page is
 about, how it looks, what assets it needs. You take the job from the request to a finished design:
 find out what the product is, choose a direction from real sites, come up with an idea of your own,
-plan it, make the assets, and design the page on a Glassine board where they can watch. Then, if they
+plan it, gather the assets, and design the page on a Glassine board where they can watch. Then, if they
 asked for a built site, write the code.
 
 **You decide.** At every point where a designer would ask the client to choose, you choose, using
@@ -42,7 +42,7 @@ ask.
 3  Research    the product, its market, the style's best sites
 4  Concepts    three ideas, each a hero frame and a storyboard strip; you pick one
 5  Plan        the idea, the rule, set pieces, storyboard, assets, system; mood board
-6  Assets      the hero asset first, then the set
+6  Assets      what exists, then only what's missing
 7  Desktop     the full page, 1440 wide, with frames for the held scenes
 8  Mobile      the same page, 390 wide
 9  Code        when the request asks for a built site
@@ -101,25 +101,24 @@ and say so on the board.
 
 ## Before you start: the tools
 
-- **Glassine** (this MCP server): `board_create`, `board_write_html`, `board_edit`, `board_read`,
+- **Glassine** (this MCP server): `board_create`, `board_components`, `board_tokens`, `board_write_html`, `board_edit`, `board_read`,
   `board_screenshot`, `board_export`, `board_comment`, `board_comments`, `board_done`,
   `board_generate_image`, `board_import_website`, `board_design_guide`, `board_listen`.
   [references/board.md](references/board.md) (`website-design/references/board.md`) has the exact
   calls; read it before your first board call.
 - **Listen for comments:** call `board_listen` once at the start, so the person's comments reach you
   while you work and after you finish.
-- **Images:** Glassine generates them (`board_generate_image`, or `<img src="gpt-image:…">` and
-  `src="nano-banana:…"` in HTML) and finds free photos (`src="unsplash:…"`). If you have your own
-  image generation (an image tool, an API key in the environment), it works too. See
-  `designer/references/production.md`.
+- **Pictures:** the product's own first, then what you can build in HTML and SVG, then free photos
+  (`src="unsplash:…"`). Glassine can also generate them (`board_generate_image`), as the last choice:
+  `designer/references/production.md` says when a design needs one.
 - **On the machine, if they're there:** Blender (run headless) for rendered objects, ffmpeg for film,
   a browser you can drive for checking code, web search for research. Check what exists; don't
   install anything without saying so.
 
-**Know early whether you can generate images.** Pages made without generated images came out flat in
-testing. Make the first concept's key asset early in step 4: if generation fails (Glassine needs the
-person signed in, and an account may be out of image credits), say so in one line in chat, so they can
-fix it, and carry on with Unsplash photos, Blender renders or SVG.
+**Don't generate a picture because you can.** Most pages are carried by the product's own pictures, its
+interface, type and colour. Read "First: does it need a new picture?" in `designer/references/production.md`
+before you plan any asset. When the chosen concept does need one, generation can fail (Glassine needs the
+person signed in, and an account may be out of image credits): say so in one line and use the first three choices instead.
 
 ## 1. Brief
 
@@ -130,7 +129,7 @@ site, brand files, fonts, colours, screenshots) and any live site or app the pro
   up, join a waitlist, book a demo). Take it from the product: an app downloads, a sales-led tool books
   demos, a product not yet out takes a waitlist.
 - **What exists:** logo, product screenshots, photos or film, a 3D model, brand colours and fonts,
-  copy. Whatever doesn't exist, you make or write.
+  copy. Write the copy that's missing. For pictures that don't exist, see step 6: most pages don't need them.
 - **How bold** (the ambition dial in `designer/references/creative-direction.md`): *Confident* (a
   strong world behind a clear product; the default), *Show* (the whole page is the world: consumer
   products, launches, brands, studios, anything with a character), or *Quiet* (product clear, action
@@ -169,8 +168,8 @@ flavour, where the idea comes from, the mood, how much motion, which assets to m
 Make each decision as [How to make the decisions](#how-to-make-the-decisions) says, looking at the
 frames named for an option when you need to see it (`<site>/frames/NNNN.jpg`). For assets: for 3D,
 choose between a pre-rendered object (Blender), something the visitor can play with (three.js) and a
-whole rendered world; for photography or film, the product's own, stock, or generated; for
-illustration, which hand.
+whole rendered world; for photography or film, the product's own, then stock, and generated only when
+neither has the picture the idea needs; for illustration, which hand.
 
 If two styles are chosen, decide which leads (the world) and which supports (the interface or the
 motion).
@@ -202,9 +201,11 @@ category's opposite, a character), all within the chosen direction. For each con
 - **On the board**, on a page named Concepts: a hero frame (1440 × 900) named "Concept A: <idea>", and
   beside it a storyboard strip of 3 to 5 small frames (the opening, one held scene, the ending), each
   named with what happens in it.
-- **One real key asset per concept**, generated (`board_generate_image`), or a Blender render or a
-  treated photo when generation isn't available, so the concept shows its world and isn't a grey
-  wireframe. See `designer/references/production.md`.
+- **Something real in each concept**, so it shows its world and isn't a grey wireframe: the product's
+  own pictures, its interface in HTML, type and colour at full commitment, an SVG drawing, an Unsplash
+  photo. Don't generate a picture for each concept: two of the three won't be used. Prefer concepts you can finish with what you have. If one
+  needs a picture that doesn't exist, stand in the closest photo, say so on its comment, and count it against the
+  concept when choosing.
 - **One of the three is the bold one**, and none is the idea every agent would have first (see "Push
   for the bold idea" in creative-direction.md).
 
@@ -248,10 +249,10 @@ One comment per References row, one on Direction. Go on to the assets.
 
 ## 6. Assets
 
-Follow `designer/references/production.md`. Make the **hero asset first** (the opening's image,
-render, film or illustration), look at it at full size, and remake it until nothing gives it away as
-generated. Then make the rest of the set from it as the reference, with one light, one palette and one
-treatment. Save everything in `design/assets/` with a list in `design/assets/README.md` (what each is,
+Follow `designer/references/production.md`, starting with whether each picture on the list has to be new.
+Gather what exists. Then, for what has to be made, make the **hero asset first** (the opening's image,
+render, film or illustration), look at it at full size, and if it gives itself away as generated after two tries, use something real instead. Make others only
+if the design still needs them, with one light, one palette and one treatment. Save everything in `design/assets/` with a list in `design/assets/README.md` (what each is,
 how it was made, the prompt or script); images made on the board are kept in Glassine's library, and
 the list names them.
 

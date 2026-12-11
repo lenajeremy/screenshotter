@@ -181,6 +181,9 @@ function rgba(c: Color | undefined, opacity = 1): string {
   const a = Math.round((c.a ?? 1) * opacity * 1000) / 1000;
   return a >= 1 ? `rgb(${byte(c.r)}, ${byte(c.g)}, ${byte(c.b)})` : `rgba(${byte(c.r)}, ${byte(c.g)}, ${byte(c.b)}, ${a})`;
 }
+const svgDataUri = (svg: string) =>
+  `data:image/svg+xml,${svg.replace(/[^\x20-\x7e]|[%#"'<>(){}|\\^`[\]]/gu, (c) => (c.length === 1 && c.charCodeAt(0) < 128 ? `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}` : encodeURIComponent(c)))}`;
+const safeLinkUrl = (url?: string) => (url && /^(https?:|mailto:)/i.test(url.trim()) ? url.trim() : undefined);
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const attr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 const shown = (xs: any[] | undefined): any[] => (xs ?? []).filter((x) => x && x.visible !== false);
@@ -330,16 +333,21 @@ function fillCss(c: Ctx, list: any[], w: number, h: number, out: Record<string, 
       }
     } else if (p.type === "IMAGE" || p.type === "VIDEO") {
       const hex = hashHexOf(p.image?.hash) || hashHexOf(p.imageThumbnail?.hash);
-      const adj = paintAdjustOf(p);
-      const file = (adj && hex ? c.filteredPictures.get(filteredImageKey(hex, adj)) : undefined) ?? picture(c, p.image?.hash ?? p.imageThumbnail?.hash);
+      const adj = paintAdjustOf(p, w, h);
+      const baked = adj && hex ? c.filteredPictures.get(filteredImageKey(hex, adj)) : undefined;
+      const file = baked ?? picture(c, p.image?.hash ?? p.imageThumbnail?.hash);
       if (!file) return;
       layers.push(`url("${file}")`);
       const mode = p.imageScaleMode ?? "FILL";
       const t: M = p.transform ?? ID;
-      if (mode === "STRETCH" && p.transform) {
+      if (baked && adj?.crop) {
+        sizes.push("100% 100%");
+        places.push("0 0");
+        repeats.push("no-repeat");
+      } else if (mode === "STRETCH" && p.transform) {
         // A crop: the paint transform says which part of the picture shows.
-        const sx = 1 / (t.m00 || 1);
-        const sy = 1 / (t.m11 || 1);
+        const sx = 1 / (Math.abs(t.m00) || 1);
+        const sy = 1 / (Math.abs(t.m11) || 1);
         sizes.push(`${px(sx * w)} ${px(sy * h)}`);
         places.push(`${px(-t.m02 * sx * w)} ${px(-t.m12 * sy * h)}`);
         repeats.push("no-repeat");
@@ -392,40 +400,54 @@ function lookCss(c: Ctx, n: FNode, out: Record<string, string>, text = false, w 
     out.WebkitTextStroke = `${px(outside ? sw * 2 : sw)} ${col}`;
     if (outside) out.paintOrder = "stroke fill";
   } else if (!text && sp.length && (sw > 0 || n.borderStrokeWeightsIndependent)) {
-    const col = rgba(sp[sp.length - 1].color, sp[sp.length - 1].opacity ?? 1);
-    if (n.dashPattern?.length) out.outline = `${px(sw)} dashed ${col}`;
-    else if (n.borderStrokeWeightsIndependent) {
-      const t = n.borderTopWeight ?? 0;
-      const r = n.borderRightWeight ?? 0;
-      const b = n.borderBottomWeight ?? 0;
-      const l = n.borderLeftWeight ?? 0;
-      if (t) shadows.push(`inset 0 ${px(t)} 0 0 ${col}`);
-      if (b) shadows.push(`inset 0 ${px(-b)} 0 0 ${col}`);
-      if (l) shadows.push(`inset ${px(l)} 0 0 0 ${col}`);
-      if (r) shadows.push(`inset ${px(-r)} 0 0 0 ${col}`);
-    } else if (n.strokeAlign === "OUTSIDE") shadows.push(`0 0 0 ${px(sw)} ${col}`);
-    else if (n.strokeAlign === "CENTER") shadows.push(`inset 0 0 0 ${px(sw / 2)} ${col}`, `0 0 0 ${px(sw / 2)} ${col}`);
-    else shadows.push(`inset 0 0 0 ${px(sw)} ${col}`);
+    for (let i = sp.length - 1; i >= 0; i--) {
+      const col = rgba(sp[i].color, sp[i].opacity ?? 1);
+      if (n.dashPattern?.length && i === sp.length - 1) out.outline = `${px(sw)} dashed ${col}`;
+      else if (n.borderStrokeWeightsIndependent) {
+        const t = n.borderTopWeight ?? 0;
+        const r = n.borderRightWeight ?? 0;
+        const b = n.borderBottomWeight ?? 0;
+        const l = n.borderLeftWeight ?? 0;
+        if (t) shadows.push(`inset 0 ${px(t)} 0 0 ${col}`);
+        if (b) shadows.push(`inset 0 ${px(-b)} 0 0 ${col}`);
+        if (l) shadows.push(`inset ${px(l)} 0 0 0 ${col}`);
+        if (r) shadows.push(`inset ${px(-r)} 0 0 0 ${col}`);
+      } else if (n.strokeAlign === "OUTSIDE") shadows.push(`0 0 0 ${px(sw)} ${col}`);
+      else if (n.strokeAlign === "CENTER") shadows.push(`inset 0 0 0 ${px(sw / 2)} ${col}`, `0 0 0 ${px(sw / 2)} ${col}`);
+      else shadows.push(`inset 0 0 0 ${px(sw)} ${col}`);
+    }
   }
   const fx: any[] = shown((styleNode(c, n.styleIdForEffect)?.effects ?? n.effects) as any[]);
+  const fillsNow = shown(paints(c, n, "fill"));
+  const clipped = BOXES.has(n.type) && n.frameMaskDisabled === false && !n.resizeToFit;
+  const alphaShadowHost = !text && !fillsNow.length && !sp.length && !clipped && (n.children ?? []).some((k) => k.visible !== false);
+  const filters: string[] = [];
   let hasBgBlur = false;
   let fgBlur = 0;
   for (const e of [...fx].reverse()) {
     if (e.type === "DROP_SHADOW" || e.type === "INNER_SHADOW") {
-      const s = `${e.type === "INNER_SHADOW" ? "inset " : ""}${px(e.offset?.x ?? 0)} ${px(e.offset?.y ?? 0)} ${px(e.radius ?? 0)}${text ? "" : ` ${px(e.spread ?? 0)}`} ${rgba(e.color)}`;
-      if (!(text && e.type === "INNER_SHADOW")) shadows.push(s);
-    } else if (e.type === "FOREGROUND_BLUR") fgBlur = e.radius ?? 0;
-    else if (e.type === "BACKGROUND_BLUR") {
-      hasBgBlur = true;
-      out.backdropFilter = `blur(${px((e.radius ?? 0) / 2)})`;
+      if (e.type === "DROP_SHADOW" && alphaShadowHost) {
+        filters.push(`drop-shadow(${px(e.offset?.x ?? 0)} ${px(e.offset?.y ?? 0)} ${px((e.radius ?? 0) / 2)} ${rgba(e.color)})`);
+      } else {
+        const s = `${e.type === "INNER_SHADOW" ? "inset " : ""}${px(e.offset?.x ?? 0)} ${px(e.offset?.y ?? 0)} ${px(e.radius ?? 0)}${text ? "" : ` ${px(e.spread ?? 0)}`} ${rgba(e.color)}`;
+        if (!(text && e.type === "INNER_SHADOW")) shadows.push(s);
+      }
+    } else if (e.type === "FOREGROUND_BLUR" || e.type === "LAYER_BLUR") {
+      fgBlur = e.blurOpType === "PROGRESSIVE" || e.blurType === "PROGRESSIVE" ? ((e.startRadius ?? 0) + (e.radius ?? 0)) / 2 : (e.radius ?? 0);
+    } else if (e.type === "BACKGROUND_BLUR") {
+      if (e.blurOpType === "PROGRESSIVE" || e.blurType === "PROGRESSIVE") {
+        if ((e.startRadius ?? 0) > 0) out.backdropFilter = `blur(${px((e.startRadius ?? 0) / 2)})`;
+      } else {
+        hasBgBlur = true;
+        out.backdropFilter = `blur(${px((e.radius ?? 0) / 2)})`;
+      }
     }
   }
   // In Figma, BACKGROUND_BLUR is weighted by the fill's alpha mask: a radial/linear gradient with
   // alpha=0 stops leaves the transparent zone crisp instead of blurring the entire bounding box.
   let maskedBgBlur = false;
   if (!text && hasBgBlur && !(n.children?.length) && w > 0 && h > 0) {
-    const fills = shown(paints(c, n, "fill"));
-    const grad = fills.length === 1 && fills[0].type?.startsWith("GRADIENT") ? fills[0] : null;
+    const grad = fillsNow.length === 1 && fillsNow[0].type?.startsWith("GRADIENT") ? fillsNow[0] : null;
     if (grad?.stops?.length) {
       const alphas = grad.stops.map((s: any) => (s.color?.a ?? 1) * (grad.opacity ?? 1));
       if (Math.min(...alphas) < 0.05 && Math.max(...alphas) > 0.2) {
@@ -438,7 +460,8 @@ function lookCss(c: Ctx, n: FNode, out: Record<string, string>, text = false, w 
       }
     }
   }
-  if (fgBlur > 0 && !maskedBgBlur) out.filter = `blur(${px(fgBlur / 2)})`;
+  if (fgBlur > 0 && !maskedBgBlur) filters.unshift(`blur(${px(fgBlur / 2)})`);
+  if (filters.length) out.filter = filters.join(" ");
   if (shadows.length) out[text ? "textShadow" : "boxShadow"] = shadows.join(", ");
   if (!text) {
     if (n.rectangleCornerRadiiIndependent) {
@@ -783,11 +806,14 @@ const VECTORISH = new Set(["VECTOR", "STAR", "LINE", "REGULAR_POLYGON", "BOOLEAN
 const BOXES = new Set(["FRAME", "SYMBOL", "INSTANCE", "SECTION"]);
 const hasImage = (c: Ctx, n: FNode) => shown(paints(c, n, "fill")).some((p) => p.type === "IMAGE" || p.type === "VIDEO");
 const autoLayout = (n: FNode) => n.stackMode === "HORIZONTAL" || n.stackMode === "VERTICAL";
+const gridLayout = (n: FNode) => n.stackMode === "GRID";
+const anyLayout = (n: FNode) => autoLayout(n) || gridLayout(n);
 
 /** A group made only of shapes (an icon, a logo): drawn as one SVG. */
 function onlyShapes(c: Ctx, n: FNode): boolean {
-  const kids = n.children.filter((k) => k.visible !== false);
-  if (!kids.length || autoLayout(n) || hasImage(c, n)) return false;
+  const kids = n.children.filter((k) => k.visible !== false && k.type !== "SLICE");
+  const fx: any[] = shown((styleNode(c, n.styleIdForEffect)?.effects ?? n.effects) as any[]);
+  if (!kids.length || anyLayout(n) || hasImage(c, n) || fx.some((e) => e.type === "BACKGROUND_BLUR" || e.type === "GLASS" || e.type === "NOISE" || e.type === "TEXTURE")) return false;
   return kids.every((k) => VECTORISH.has(k.type) || ((k.type === "ELLIPSE" || k.type === "ROUNDED_RECTANGLE" || k.type === "RECTANGLE") && !hasImage(c, k)) || (BOXES.has(k.type) && onlyShapes(c, k)));
 }
 
@@ -881,6 +907,26 @@ function textStyleCss(c: Ctx, s0: any, out: Record<string, string>, base?: any) 
   if (s.textDecoration === "UNDERLINE") out.textDecoration = "underline";
   else if (s.textDecoration === "STRIKETHROUGH") out.textDecoration = "line-through";
   else if (base && s.textDecoration === "NONE") out.textDecoration = "none";
+  if (s.paragraphIndent) out.textIndent = px(s.paragraphIndent);
+  const pos = s.fontVariantPosition ?? s.textPosition;
+  if (pos === "SUPER" || pos === "SUPERSCRIPT") {
+    out.verticalAlign = "super";
+    if (!s.fontSize) out.fontSize = "0.75em";
+  } else if (pos === "SUB" || pos === "SUBSCRIPT") {
+    out.verticalAlign = "sub";
+    if (!s.fontSize) out.fontSize = "0.75em";
+  }
+  const otFeats: string[] = [];
+  if (s.opentypeFlags && typeof s.opentypeFlags === "object") {
+    for (const [k, v] of Object.entries(s.opentypeFlags)) if (/^[A-Za-z0-9]{4}$/.test(k)) otFeats.push(`"${k.toLowerCase()}" ${v ? 1 : 0}`);
+  }
+  if (Array.isArray(s.toggledOnOTFeatures)) {
+    for (const k of s.toggledOnOTFeatures) if (typeof k === "string" && /^[A-Za-z0-9]{4}$/.test(k)) otFeats.push(`"${k.toLowerCase()}" 1`);
+  }
+  if (Array.isArray(s.toggledOffOTFeatures)) {
+    for (const k of s.toggledOffOTFeatures) if (typeof k === "string" && /^[A-Za-z0-9]{4}$/.test(k)) otFeats.push(`"${k.toLowerCase()}" 0`);
+  }
+  if (otFeats.length) out.fontFeatureSettings = otFeats.join(", ");
 }
 
 /** A text layer's paint: a colour, or a gradient or picture through the letters. */
@@ -923,6 +969,7 @@ function textHtml(c: Ctx, n: FNode, lines: ReturnType<typeof lineHeights> = null
   const ids: number[] = td.characterStyleIDs ?? [];
   const table = new Map<number, any>((td.styleOverrideTable ?? []).map((s: any) => [s.styleID, s]));
   const paraGap = n.paragraphSpacing ?? 0;
+  const listGap = n.listSpacing ?? 0;
   const tdLines: any[] = td.lines ?? [];
   const hasLists = tdLines.some((l) => l.lineType === "UNORDERED_LIST" || l.lineType === "ORDERED_LIST");
 
@@ -946,12 +993,15 @@ function textHtml(c: Ctx, n: FNode, lines: ReturnType<typeof lineHeights> = null
           if (sp) textPaintCss(c, sp, n.size?.x ?? 0, n.size?.y ?? 0, o);
         }
         if (r.lh) o.lineHeight = px(r.lh);
-        return Object.keys(o).length ? `<span style="${attr(css(o))}">${words(r.text)}</span>` : words(r.text);
+        const href = safeLinkUrl(s?.hyperlink?.url);
+        let out = Object.keys(o).length ? `<span style="${attr(css(o))}">${words(r.text)}</span>` : words(r.text);
+        if (href) out = `<a href="${attr(href)}" style="color:inherit;text-decoration:inherit">${out}</a>`;
+        return out;
       })
       .join("");
   };
 
-  if ((paraGap > 0 && chars.includes("\n")) || hasLists) {
+  if ((paraGap > 0 && chars.includes("\n")) || (listGap > 0 && hasLists) || hasLists) {
     const parts: string[] = [];
     let start = 0;
     let lineIdx = 0;
@@ -959,7 +1009,9 @@ function textHtml(c: Ctx, n: FNode, lines: ReturnType<typeof lineHeights> = null
     for (let i = 0; i <= chars.length; i++) {
       if (i < chars.length && chars[i] !== "\n") continue;
       const li = tdLines[lineIdx];
+      const nextLi = tdLines[lineIdx + 1];
       const lt = li?.lineType;
+      const nextLt = nextLi?.lineType;
       const indent = (li?.indentationLevel ?? 0) * 18;
       let prefix = "";
       if (lt === "UNORDERED_LIST") {
@@ -974,7 +1026,10 @@ function textHtml(c: Ctx, n: FNode, lines: ReturnType<typeof lineHeights> = null
       const isLast = i === chars.length;
       const body = renderRange(start, i) || "&nbsp;";
       const st: Record<string, string> = { display: "block" };
-      if (!isLast && paraGap > 0) st.marginBottom = px(paraGap);
+      const isListItem = lt === "UNORDERED_LIST" || lt === "ORDERED_LIST";
+      const nextIsList = nextLt === "UNORDERED_LIST" || nextLt === "ORDERED_LIST";
+      const gap = isListItem && nextIsList && listGap > 0 ? listGap : paraGap;
+      if (!isLast && gap > 0) st.marginBottom = px(gap);
       if (indent > 0) st.paddingLeft = px(indent);
       parts.push(`<span style="${attr(css(st))}">${prefix}${body}</span>`);
       start = i + 1;
@@ -983,7 +1038,9 @@ function textHtml(c: Ctx, n: FNode, lines: ReturnType<typeof lineHeights> = null
     return parts.join("");
   }
 
-  return renderRange(0, chars.length);
+  const baseHref = safeLinkUrl(n.hyperlink?.url);
+  const inner = renderRange(0, chars.length);
+  return baseHref ? `<a href="${attr(baseHref)}" style="color:inherit;text-decoration:inherit">${inner}</a>` : inner;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1005,17 +1062,142 @@ function glassAttrOf(c: Ctx, n: FNode): string {
   const specRaw = glassFx.specularIntensity ?? glassFx.lightIntensity ?? 0.8;
   let angle = Math.round(glassFx.specularAngle ?? glassFx.lightAngle ?? -60);
   if (angle > 180) angle -= 360;
+  const frost = Math.round(Math.min(100, (glassFx.radius ?? glassFx.frost ?? 0) * 2));
+  const hasDrop = fxList.some((e) => e.type === "DROP_SHADOW");
   return ` data-glass="${attr(
     JSON.stringify({
       refraction: Math.round(refrRaw * (refrRaw > 1 ? 1 : 100)),
       depth: depthRaw,
       dispersion: Math.round(dispRaw * (dispRaw > 1 ? 1 : 100)),
-      frost: Math.round(Math.min(100, (glassFx.radius ?? glassFx.frost ?? 0) * 2)),
+      frost,
       splay: Math.round(splayRaw * (splayRaw > 1 ? 1 : 100)),
       lightAngle: angle,
       lightIntensity: Math.round(specRaw * (specRaw > 1 ? 1 : 100)),
+      ...(frost > 15 ? { style: "frosted" } : {}),
+      ...(hasDrop ? { shadow: 0 } : {}),
     }),
   )}"`;
+}
+
+const GRID_ALIGN: Record<string, string> = { MIN: "start", CENTER: "center", MAX: "end" };
+
+/** Convert kiwi grid track specs (or CSS sizing string / count) into a CSS grid-template string. */
+function gridTracksCss(sizing?: string, tracks?: any[], count?: number): string {
+  if (sizing) return sizing;
+  if (Array.isArray(tracks) && tracks.length) {
+    return tracks
+      .map((t: any) => {
+        if (typeof t === "string") return t;
+        const type = t?.type ?? t?.sizing;
+        const val = t?.value ?? t?.size ?? 1;
+        if (type === "FIXED" || type === "PIXELS") return px(val);
+        if (type === "HUG" || type === "AUTO") return "auto";
+        return `minmax(0, ${num(val || 1)}fr)`;
+      })
+      .join(" ");
+  }
+  return count ? `repeat(${count}, minmax(0, 1fr))` : "";
+}
+
+/** Stepped masked backdrop-blur overlays for Figma's `PROGRESSIVE` background blur. */
+function progressiveBlurOverlays(c: Ctx, n: FNode, w: number, h: number): string {
+  const fx: any[] = shown((styleNode(c, n.styleIdForEffect)?.effects ?? n.effects) as any[]);
+  const out: string[] = [];
+  for (const e of fx) {
+    if (e.type !== "BACKGROUND_BLUR" || (e.blurOpType !== "PROGRESSIVE" && e.blurType !== "PROGRESSIVE")) continue;
+    const endR = e.radius ?? 0;
+    const startR = e.startRadius ?? 0;
+    if (!(endR > 0 || startR > 0)) continue;
+    const a = e.startOffset ?? { x: 0.5, y: 0 };
+    const b = e.endOffset ?? { x: 0.5, y: 1 };
+    const sx0 = a.x * w;
+    const sy0 = a.y * h;
+    const dx = (b.x - a.x) * w;
+    const dy = (b.y - a.y) * h;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    const L = Math.abs(w * ux) + Math.abs(h * uy) || 1;
+    const ox = w / 2 - (ux * L) / 2;
+    const oy = h / 2 - (uy * L) / 2;
+    const map = (t: number) => (w > 0 && h > 0 ? ((sx0 + t * dx - ox) * ux + (sy0 + t * dy - oy) * uy) / L : t);
+    const deg = w > 0 && h > 0 ? Math.round(((Math.atan2(uy, ux) * 180) / Math.PI + 90) * 100) / 100 : 180;
+    for (let i = 0; i < 4; i++) {
+      const f0 = i / 4;
+      const f1 = (i + 1) / 4;
+      const r = startR + (endR - startR) * f1;
+      if (r <= 0.1) continue;
+      const p0 = Math.round(map(Math.max(0, f0 - 0.12)) * 10000) / 100;
+      const p1 = Math.round(map(f1) * 10000) / 100;
+      const mask = `linear-gradient(${deg}deg, rgba(0, 0, 0, 0) ${p0}%, rgba(0, 0, 0, 1) ${p1}%)`;
+      const ov: Record<string, string> = {
+        position: "absolute",
+        inset: "0px",
+        borderRadius: "inherit",
+        backdropFilter: `blur(${px(r / 2)})`,
+        WebkitMaskImage: mask,
+        maskImage: mask,
+        pointerEvents: "none",
+      };
+      out.push(`<div data-name="Progressive blur" style="${attr(css(ov))}"></div>`);
+    }
+  }
+  return out.join("");
+}
+
+/** Inline SVG fractalNoise overlays for Figma's `NOISE` and `TEXTURE` effects. */
+function noiseTextureOverlays(c: Ctx, n: FNode): string {
+  const fx: any[] = shown((styleNode(c, n.styleIdForEffect)?.effects ?? n.effects) as any[]);
+  const out: string[] = [];
+  for (const e of fx) {
+    if (e.type === "NOISE") {
+      const size = Math.max(1, e.noiseSize ?? 1);
+      const freq = Math.max(0.05, Math.min(1.5, 0.85 / Math.sqrt(size)));
+      const dens = Math.max(0.05, Math.min(1, e.density ?? 0.5));
+      const c1 = e.color ?? { r: 0, g: 0, b: 0, a: 1 };
+      const c2 = e.secondaryColor ?? { r: 1, g: 1, b: 1, a: 1 };
+      let filterBody = `<feTurbulence type="fractalNoise" baseFrequency="${num(freq)}" numOctaves="3" stitchTiles="stitch" result="n"/>`;
+      if (e.noiseType === "MULTITONE") {
+        const op = Math.max(0.05, Math.min(1, (e.opacity ?? 1) * dens));
+        filterBody += `<feColorMatrix in="n" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 ${num(op)} 0"/>`;
+      } else if (e.noiseType === "DUOTONE") {
+        const op = Math.max(0.05, Math.min(1, Math.max(c1.a ?? 1, c2.a ?? 1) * dens));
+        filterBody += `<feColorMatrix in="n" type="matrix" values="${num(c2.r - c1.r)} 0 0 0 ${num(c1.r)}  ${num(c2.g - c1.g)} 0 0 0 ${num(c1.g)}  ${num(c2.b - c1.b)} 0 0 0 ${num(c1.b)}  0 0 0 ${num(op)} 0"/>`;
+      } else {
+        const op = Math.max(0.05, Math.min(1, (c1.a ?? 1) * dens));
+        filterBody += `<feColorMatrix in="n" type="matrix" values="0 0 0 0 ${num(c1.r)}  0 0 0 0 ${num(c1.g)}  0 0 0 0 ${num(c1.b)}  0 0 0 ${num(op)} 0"/>`;
+      }
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><filter id="f">${filterBody}</filter><rect width="160" height="160" filter="url(#f)"/></svg>`;
+      const ov: Record<string, string> = {
+        position: "absolute",
+        inset: "0px",
+        borderRadius: "inherit",
+        backgroundImage: `url("${svgDataUri(svg)}")`,
+        backgroundRepeat: "repeat",
+        backgroundSize: "160px 160px",
+        pointerEvents: "none",
+      };
+      if (e.blendMode && BLEND[e.blendMode]) ov.mixBlendMode = BLEND[e.blendMode];
+      out.push(`<div data-name="Noise" style="${attr(css(ov))}"></div>`);
+    } else if (e.type === "TEXTURE") {
+      const size = Math.max(1, e.noiseSize ?? 4);
+      const freq = Math.max(0.03, Math.min(1, 0.5 / Math.sqrt(size)));
+      const strength = Math.max(0.08, Math.min(0.45, ((e.radius ?? 2) / 24) * 0.35));
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><filter id="t"><feTurbulence type="fractalNoise" baseFrequency="${num(freq)}" numOctaves="4" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="160" height="160" filter="url(#t)" opacity="${num(strength)}"/></svg>`;
+      const ov: Record<string, string> = {
+        position: "absolute",
+        inset: "0px",
+        borderRadius: "inherit",
+        backgroundImage: `url("${svgDataUri(svg)}")`,
+        backgroundRepeat: "repeat",
+        backgroundSize: "160px 160px",
+        mixBlendMode: "overlay",
+        pointerEvents: "none",
+      };
+      out.push(`<div data-name="Texture" style="${attr(css(ov))}"></div>`);
+    }
+  }
+  return out.join("");
 }
 
 /** Non-interactive CSS gradient stroke ring overlay for boxes with GRADIENT stroke paints. */
@@ -1075,13 +1257,27 @@ function hasBlendedChild(n: FNode): boolean {
 
 /** One node (and what's in it) as HTML. `parent` is the node it sits in (null for an artboard). */
 export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: Record<string, string>): string {
-  if (n0.visible === false) return "";
+  if (n0.visible === false || n0.type === "SLICE") return "";
   const n = parent === null ? normalizeRoot(n0) : n0;
   const w = n.size?.x ?? 0;
   const h = n.size?.y ?? 0;
   const t: M = n.transform ?? ID;
   const st: Record<string, string> = extraStyle ? { ...extraStyle } : {};
-  const inFlow = Boolean(parent && autoLayout(parent) && n.stackPositioning !== "ABSOLUTE");
+  const inFlex = Boolean(parent && autoLayout(parent) && n.stackPositioning !== "ABSOLUTE");
+  const inGrid = Boolean(parent && gridLayout(parent) && n.stackPositioning !== "ABSOLUTE");
+  const inFlow = inFlex || inGrid;
+  if (inGrid) {
+    if (n.gridColumnAnchorIndex !== undefined) {
+      const start = n.gridColumnAnchorIndex + 1;
+      st.gridColumn = n.gridColumnSpan > 1 ? `${start} / span ${n.gridColumnSpan}` : String(start);
+    } else if (n.gridColumnSpan > 1) st.gridColumn = `span ${n.gridColumnSpan}`;
+    if (n.gridRowAnchorIndex !== undefined) {
+      const start = n.gridRowAnchorIndex + 1;
+      st.gridRow = n.gridRowSpan > 1 ? `${start} / span ${n.gridRowSpan}` : String(start);
+    } else if (n.gridRowSpan > 1) st.gridRow = `span ${n.gridRowSpan}`;
+    if (n.gridChildHorizontalAlign && GRID_ALIGN[n.gridChildHorizontalAlign]) st.justifySelf = GRID_ALIGN[n.gridChildHorizontalAlign];
+    if (n.gridChildVerticalAlign && GRID_ALIGN[n.gridChildVerticalAlign]) st.alignSelf = GRID_ALIGN[n.gridChildVerticalAlign];
+  }
   // Turned or flipped: where its box lands once turned (Figma lays a turned layer out by that box).
   const turned = Boolean(parent) && (Math.abs(t.m01) > 1e-4 || Math.abs(t.m10) > 1e-4 || t.m00 < 0 || t.m11 < 0);
   const bounds = turnedBounds(t, w, h);
@@ -1117,7 +1313,7 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
       st.left = px(t.m02 + bounds.x);
       st.top = px(t.m12 + bounds.y);
     }
-    return svgHtml(c, n, parent, st, inFlow, bounds, t);
+    return svgHtml(c, n, parent, st, inFlex, bounds, t);
   }
   if (parent && !inFlow) {
     st.position = "absolute";
@@ -1139,14 +1335,26 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
     // Placed so its centre is the holder's (turned about its centre, its turned box is the holder).
     const centred = { ...t, m02: bounds.w / 2 - (t.m00 * w + t.m01 * h) / 2, m12: bounds.h / 2 - (t.m10 * w + t.m11 * h) / 2 };
     const inner = nodeHtml(c, { ...n, transform: centred, stackChildPrimaryGrow: undefined, stackChildAlignSelf: undefined, stackPositioning: "ABSOLUTE" }, { ...(parent as FNode), stackMode: "NONE" });
-    const hold: Record<string, string> = { position: "relative", width: px(bounds.w), height: px(bounds.h), flexShrink: "0", ...(extraStyle ?? {}) };
+    const hold: Record<string, string> = {
+      position: "relative",
+      width: px(bounds.w),
+      height: px(bounds.h),
+      ...(inFlex ? { flexShrink: "0" } : {}),
+      ...(st.gridColumn ? { gridColumn: st.gridColumn } : {}),
+      ...(st.gridRow ? { gridRow: st.gridRow } : {}),
+      ...(st.justifySelf ? { justifySelf: st.justifySelf } : {}),
+      ...(st.alignSelf ? { alignSelf: st.alignSelf } : {}),
+      ...(extraStyle ?? {}),
+    };
     return `<div data-name="${attr(n.name ?? n.type)}" style="${attr(css(hold))}">${inner}</div>`;
   }
   // Size: fixed, hugging what's in it, or filling its auto layout frame.
   let fixW = true;
   let fixH = true;
   const isText = n.type === "TEXT";
-  if (autoLayout(n)) {
+  const kidsVisible = n.type === "SECTION" && n.sectionContentsHidden ? [] : n.children.filter((k) => k.visible !== false && k.type !== "SLICE");
+  const hasFlowKids = kidsVisible.some((k) => k.stackPositioning !== "ABSOLUTE");
+  if (autoLayout(n) && hasFlowKids) {
     const row = n.stackMode === "HORIZONTAL";
     // Left out, the main axis hugs (as Figma makes new auto layout); the cross axis is fixed.
     const primaryHug = n.stackPrimarySizing === undefined || hugs(n.stackPrimarySizing);
@@ -1158,11 +1366,16 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
     if (auto === "WIDTH_AND_HEIGHT") (fixW = false), (fixH = false), (st.whiteSpace = "nowrap");
     else if (auto === "HEIGHT") fixH = false;
   }
-  if (inFlow && parent) {
+  if (inGrid) {
+    if (n.stackChildAlignSelf === "STRETCH" || n.layoutSizingHorizontal === "FILL") (st.justifySelf = "stretch"), (fixW = false);
+    if (n.stackChildPrimaryGrow === 1 || n.layoutSizingVertical === "FILL") (st.alignSelf = "stretch"), (fixH = false);
+  } else if (inFlex && parent) {
     const row = parent.stackMode === "HORIZONTAL";
+    const parentHasFlow = parent.children.some((k) => k.visible !== false && k.type !== "SLICE" && k.stackPositioning !== "ABSOLUTE");
+    const parentHugsMain = parentHasFlow && (parent.stackPrimarySizing === undefined || hugs(parent.stackPrimarySizing));
     // A negative gap (layers overlapping in auto layout), which CSS's gap can't be: a negative margin.
     if (parent.stackSpacing < 0 && !isSpaceBetween(parent.stackPrimaryAlignItems)) {
-      const flow = parent.children.filter((k) => k.visible !== false && k.stackPositioning !== "ABSOLUTE");
+      const flow = parent.children.filter((k) => k.visible !== false && k.type !== "SLICE" && k.stackPositioning !== "ABSOLUTE");
       const i = flow.findIndex((k) => k.id === n.id);
       if (i > 0) {
         // Figma never pulls a layer back by more than the smaller of the two layers.
@@ -1171,7 +1384,7 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
         st[row ? "marginLeft" : "marginTop"] = px(-overlap);
       }
     }
-    if (n.stackChildPrimaryGrow === 1) {
+    if (n.stackChildPrimaryGrow === 1 && !parentHugsMain) {
       // Fill: exactly the room left, as in Figma (CSS would keep it at least as wide as its content).
       st.flexGrow = "1";
       st.flexBasis = "0";
@@ -1199,7 +1412,7 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
   const mask = n.mask ? ` data-mask="${maskKind}"` : "";
 
   // Shapes and icons: SVG from Figma's own geometry.
-  if (drawnAsSvg) return svgHtml(c, n, parent, st, inFlow, { x: 0, y: 0, w, h }, null);
+  if (drawnAsSvg) return svgHtml(c, n, parent, st, inFlex, { x: 0, y: 0, w, h }, null);
 
   if (isText) {
     let perLine: ReturnType<typeof lineHeights> = null;
@@ -1260,6 +1473,7 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
       st.flexWrap = "wrap";
       if (n.stackCounterSpacing) st.rowGap = px(n.stackCounterSpacing);
       if (n.stackSpacing > 0 && !isSpaceBetween(n.stackPrimaryAlignItems)) st.columnGap = px(n.stackSpacing);
+      if (n.stackCounterAlignContent === "SPACE_BETWEEN") st.alignContent = "space-between";
     } else if (n.stackSpacing > 0 && !isSpaceBetween(n.stackPrimaryAlignItems)) st.gap = px(n.stackSpacing);
     const jc = ALIGN[n.stackPrimaryAlignItems ?? "MIN"];
     if (jc && jc !== "flex-start") st.justifyContent = jc;
@@ -1273,15 +1487,33 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
     if (pad.some((v) => v)) st.padding = pad.map(px).join(" ");
     st.boxSizing = "border-box";
     if (n.stackReverseZIndex) st.isolation = "isolate";
+  } else if (gridLayout(n)) {
+    st.display = "grid";
+    const cols = gridTracksCss(n.gridColumnsSizing, n.gridColumnSizes, n.gridColumnCount);
+    const rows = gridTracksCss(n.gridRowsSizing, n.gridRowSizes, n.gridRowCount);
+    if (cols) st.gridTemplateColumns = cols;
+    if (rows) st.gridTemplateRows = rows;
+    if (n.gridRowGap) st.rowGap = px(n.gridRowGap);
+    if (n.gridColumnGap) st.columnGap = px(n.gridColumnGap);
+    const padT = n.stackVerticalPadding ?? 0;
+    const padL = n.stackHorizontalPadding ?? 0;
+    const padR = n.stackPaddingRight ?? padL;
+    const padB = n.stackPaddingBottom ?? padT;
+    const pad = [padT, padR, padB, padL];
+    if (pad.some((v) => v)) st.padding = pad.map(px).join(" ");
+    st.boxSizing = "border-box";
+    if (n.stackReverseZIndex) st.isolation = "isolate";
   }
-  const kids = n.children.filter((k) => k.visible !== false);
+  const kids = kidsVisible;
   const gradStroke = gradientStrokeOverlay(c, n, w, h);
-  if (gradStroke || kids.some((k) => !autoLayout(n) || k.stackPositioning === "ABSOLUTE")) st.position ||= "relative";
+  const progBlur = progressiveBlurOverlays(c, n, w, h);
+  const noiseTex = noiseTextureOverlays(c, n);
+  if (gradStroke || progBlur || noiseTex || kids.some((k) => !anyLayout(n) || k.stackPositioning === "ABSOLUTE")) st.position ||= "relative";
   const glassAttr = glassAttrOf(c, n);
-  const revZ = Boolean(autoLayout(n) && n.stackReverseZIndex);
+  const revZ = Boolean(anyLayout(n) && n.stackReverseZIndex);
   const inner = kids.map((k, idx) => nodeHtml(c, k, n, revZ ? { zIndex: String(kids.length - idx) } : undefined)).join("");
   const compAttr = n.isStateGroup ? " data-component-set" : n.type === "SYMBOL" && parent?.isStateGroup ? " data-component" : "";
-  return `<div${name}${compAttr}${mask}${glassAttr} style="${attr(css(st))}">${inner}${gradStroke}</div>`;
+  return `<div${name}${compAttr}${mask}${glassAttr} style="${attr(css(st))}">${progBlur}${inner}${noiseTex}${gradStroke}</div>`;
 }
 
 /** The box a w×h layer covers once its transform's turn (no move) is applied. */

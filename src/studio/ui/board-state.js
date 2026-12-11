@@ -86,6 +86,8 @@ export const B = {
   nudging: false,
   /** Active on-canvas selection AI prompt ({ ids, anchor }) or null. */
   aiPrompt: null,
+  /** Active in-app interactive Play Mode session ({ startId, openedAt }) or null. */
+  play: null,
   /** Brief drop-settle confirmation highlight on a frame receiving reparented layers ({ id, at }). */
   dropFlash: null,
   /** Contextual cue when undo/redo modifies layers currently off-screen ({ kind, label, ids, pageId, pageName, at }). */
@@ -325,7 +327,7 @@ function scheduleIdleAutoVersion() {
 export function preview(base, ops) {
   try {
     B.board = applyOps(base, expandOps(base, withShapes(base, ops))).board;
-    notify();
+    notify(["board", "guides", "drop"]);
   } catch {
     // A move that isn't possible yet (into itself): keep showing the last good one.
   }
@@ -980,6 +982,7 @@ function hydrateBoard(board, teamInfo) {
     versionPreview: null,
     nudging: false,
     aiPrompt: null,
+    play: null,
   });
   if (remembered?.view) B.view = remembered.view;
   else B.view = { ...B.view, fitPending: true };
@@ -1104,7 +1107,7 @@ export function closeBoard({ toLibrary = true, keepScreen = false } = {}) {
   clearInterval(poll);
   stopLiveStream();
   if (closingId && wasLive) api("/api/cloud/boards/close", { id: closingId }).catch(() => undefined);
-  Object.assign(B, { id: null, board: null, sel: [], editing: null, vecEdit: null, pencilDraft: null, historyOpen: false, historySaving: false, versionPreview: null, nudging: false, aiPrompt: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
+  Object.assign(B, { id: null, board: null, sel: [], editing: null, vecEdit: null, pencilDraft: null, historyOpen: false, historySaving: false, versionPreview: null, nudging: false, aiPrompt: null, play: null, past: [], future: [], thread: null, draft: null, comments: { rev: 0, threads: [], agents: {} }, live: null, peers: [] });
   // keepScreen: another board takes its place straight away (switchBoard), so Home never shows.
   if (keepScreen) return;
   try {

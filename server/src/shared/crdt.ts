@@ -67,6 +67,7 @@ const SET_FIELD_KEYS = [
   "mask",
   "shader",
   "effects",
+  "interactions",
 ] as const;
 
 /** Total order on HLC stamps: returns > 0 if `a` wins over `b`, < 0 if `b` wins, 0 if identical. */

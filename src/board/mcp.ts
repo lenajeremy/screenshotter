@@ -46,6 +46,7 @@ import {
   isGrid,
   cssValue,
   freeSpot,
+  PLACEMENT,
   newId,
   nodeHtml,
   pageOf,
@@ -54,11 +55,26 @@ import {
   scaleOps,
   siblingsOf,
   sizeWord,
+  subtree,
+  cleanInteractions,
   treeText,
   type Board,
   type Op,
   type AgentTouch,
 } from "./core.js";
+import {
+  componentDetails,
+  componentHints,
+  componentList,
+  componentPlacer,
+  componentWords,
+  componentsOf,
+  findComponent,
+  partChanges,
+  pickVariant,
+  repointCopies,
+  type PartChange,
+} from "./components.js";
 import { drawLayers } from "./render.js";
 import { builtinSvg, stickerNames, artNames } from "../render/images.js";
 import { NOTE_ATTACH, SHAPE_TYPES, shapeInBox } from "../render/shapes.js";
@@ -150,6 +166,8 @@ async function guard(fn: () => Promise<Content>, finishing = false, designing = 
 }
 let nudged = false;
 let guideNudged = false;
+/** Boards whose components this agent has already inspected or placed. */
+const componentsChecked = new Set<string>();
 
 /** Boards this agent changed since it last saved a version of them (board_done saves one). */
 const editedSinceVersion = new Set<string>();
@@ -173,28 +191,16 @@ async function saveAgentVersion(boardId: string, v: { kind: "manual" | "agent"; 
   return { entry: saveVersion(boardId, { ...v, force: v.kind === "manual" }) };
 }
 
-export const BOARD_INSTRUCTIONS = `Boards (design and prototype UI before it's built): a board is a design made of real HTML and CSS, on pages of artboards, that the person watches you build live in the Studio and can edit after you. Use it to show a screen, a flow or a component before writing the code.
-- board_create (or board_list to find one), then board_write_html to add an artboard: one top-level element with an explicit width and height (e.g. 390×844 for a phone screen, 1440×900 for desktop; height "fit-content" to grow with its content), styled inline. Then add to it piece by piece: target the artboard (or a frame in it) and write one visual group per call (a header, a card, a row), so the person sees it come together.
-- Make it beautiful: before you design a site, page, screen or illustration, read the design guide (board_design_guide). It shows what makes design good rather than generic and runs the whole job: you make the creative decisions and explain them in comments.
-- Only inline styles count (style="…"): no classes, no <style> blocks, no scripts. Lay out with flexbox for one direction (a row of buttons, a stack of sections: display:flex, flex-direction, gap, padding, align-items) and CSS grid for two (cards in rows and columns, galleries, dashboards, bento layouts, a sidebar beside the main column, a form's labels and fields lined up): display:grid with grid-template-columns (repeat(3, 1fr); 240px 1fr; repeat(auto-fill, minmax(200px, 1fr)) for cards that wrap), gap, and on a child grid-column / grid-row (span 2, 1 / -1, 2 / span 3) or grid-template-areas with grid-area names. Grids are first-class: the person edits their tracks, gaps and cells in the panel and on the canvas, and board_read's tree describes them; shorthands (grid, grid-template, grid-area with slashes, place-*) are kept as their longhands. Elements that flow as blocks become flex columns. Words go in text elements (p, h1–h6, span); <img src> takes a file path or URL; inline <svg> for icons.
-- The scratchpad: the person keeps one board, "scratchpad", for trying things out. When they say to use their scratchpad (or it's a quick experiment, not a design to keep), call board_create with scratchpad: true: it adds a page named for the try to the scratchpad instead of making a board. Pass that page's id as \`page\` when you write artboards.
-- board_edit changes layers in place (styles, words, names, order, duplicates, deletes, tokens, scale: a layer bigger or smaller with its type and spacing) without rewriting them; board_read shows the layer tree with ids (tree), the HTML (html) or the tokens.
-- Look before you call it done: board_screenshot an artboard (or one layer) after each meaningful change. Fix overflow and alignment it shows. When you've finished, call board_done.
-- Comments: the person pins comments to layers or regions of a board and sends them to the agents that worked on it. One for you arrives as a message starting "(From Glassine)", with the board's and the comment's ids and the layers it's on. To receive them while you're idle, call board_listen once when you start working on boards: in Claude Code and Antigravity it runs in the background and returns when a comment comes, even if you were waiting for the person; handle it, then call board_listen again. Comments sent while you're busy come with your next Glassine tool's result. The person usually sends several at once, as one numbered list: make every change it asks for, then answer each in its thread (board_comment's \`replies\` answers them all in one call); the person sees your reply by the comment and resolves it when they're happy. board_comments lists the open ones for you.
-- Version history: board_done saves a version of the board in its history when you changed it (\`summary\` names it), so the person can go back to any round of your work. Before a big change (a redesign, a cleanup, deleting work), save one first: board_edit { do: "checkpoint", label, note }. board_read what: "versions" lists them; board_edit { do: "restore", version } goes back to one (the current state is kept as a version first).
-- Inline <svg> comes in as a vector layer with a layer for each part (groups, rects, circles, paths, lines, words), each with its SVG attributes; board_read tree lists them. board_edit vector sets a part's attributes (fill, stroke, d, stroke-linecap, stroke-linejoin, fill-rule…), text retypes an SVG <text>, and board_write_html with an svg layer (or a group in one) as the target adds SVG elements to it. split and flatten turn a vector drawn as one piece into parts and back.
-- Vector paths & booleans (Figma-style): board_edit { do: "path" } creates or updates an editable vector path layer from either an SVG \`d\` string or structured Bezier \`points\` ([{ x, y, handleIn, handleOut, radius }], closed), with automatic tight viewBox fitting and full stroke cap/join/dash & fill-rule controls (or pass \`convert: id\` to convert a frame/shape into an editable vector path). board_edit { do: "boolean", op: "union"|"subtract"|"intersect"|"exclude", ids } combines 2+ frames, shapes, SVGs, or paths using Skia PathKit into a single editable vector layer. board_edit { do: "transform", ids, rotate, rotateBy, flip } rotates or flips layers cleanly.
-- Optical & layer effects: any layer can carry live GPU/SVG optical effects via board_edit { do: "effects", id, add: { type: "glass", ... } } (glass, pattern-refraction, lens-distortion, warp, moving-blobs, slice-shift, pixel-stretch, gooey-merge, bloom, bokeh-blur, gradient-map, color-adjust, pixelate, crt-screen, outlines, chromatic-metal) or HTML attributes (<div data-glass> / <div data-effects='[...]'>). Call board_read with what: "effects" to inspect every effect's parameters.
-- A Figma design: board_import_figma brings a .fig file's frames (File › Save local copy in Figma), or a frame from a link, onto a board as layers.
-- An existing website: board_import_website brings a page onto a board as an artboard of ordinary layers (its layout, words, pictures and fonts, read as the browser draws it at the width you give), ready to change with board_edit like anything else. Use it to redesign or extend a real site from where it is, rather than rebuilding it by hand.
-- Tokens (board_edit token; rename renames one everywhere it's used) are CSS custom properties every layer can use as var(--name): set colours, radii and spacing once and use them everywhere.
-- Repeated pieces (a button, a list row, a card): build one, make it a component (board_edit component), and place copies of it (board_edit copy). Change the component to change them all; change a copy's words or colours for that copy alone.
-- Masks, as in Figma: a layer used as a mask isn't drawn; the layers above it in its frame (after it, up to the next mask) show only where it is. Write one with data-mask on the element, at the back, with the layers to mask after it: <div style="position:relative;width:320px;height:320px"><div data-mask style="position:absolute;left:0;top:0;width:320px;height:320px;border-radius:50%;background:#000"></div><img style="position:absolute;left:0;top:0;width:320px;height:320px;object-fit:cover" src="…"></div>. Any layer can be the mask: a frame (its corners and fills: a gradient to transparent fades what's above it), a picture (its see-through parts), an svg, or words (the photo shows through the letters). data-mask="vector" masks by its outline, data-mask="luminance" by its brightness (white shows, black hides); plain data-mask is alpha. A mask and what it masks are placed by hand (position:absolute, left, top, width, height): in a flex or grid frame they go in a frame of their own (a mask group), which is one item of the layout. board_edit mask makes one from existing layers (several ids: a new mask group, the one at the back masking the rest), changes its type, or removes it; board_read tree marks masks and what each masks; hiding a mask shows its layers whole.
-- Video: <video src="/path/to/clip.mp4" autoplay loop muted style="width:…;height:…"> puts in a video layer (MP4, MOV or WebM; the attributes are how it plays in Preview, as HTML has them). Like Figma, the canvas shows its first frame until the person presses play, and board_screenshot and exports show that frame too. The person's screen recordings and exported videos are in Screenshotter's library folder (recordings/ and videos/). board_edit image with a video file replaces a video layer's video.
-- Real photos & AI images: <img src="unsplash:ramen bowl"> (or url(unsplash:skatepark)) puts in the top free Unsplash photo shaped to the layer ("#2" for the second). <img src="gpt-image:minimalist ceramic mug on stone"> or <img src="nano-banana:isometric neon arcade"> generates an AI image shaped to the layer; use board_generate_image for full control over provider (openai / gemini), aspect ratio, quality, transparent cutouts, or iterative editing of an existing image layer (\`reference\`).
-- Screenshotter's own assets work here too: <img src="sticker:heart"> or "art:squiggle" for its stickers and illustrations; board_edit shape for its arrows, badges, laurels, ratings and sticky notes; board_edit device to show a screenshot, or one of the board's artboards, in Apple's device frame. Blur and filters are CSS (filter, backdrop-filter).
-- Sticky notes: board_edit shape with type "note" puts a handwritten note on the page, signed with your name. Leave one beside the work to say what you're doing or why ("Three hero variations below. B keeps the photo."), in a sentence or two. A note is a layer on the board, not a comment, and it stays until someone moves or deletes it: take yours away when it no longer applies. Answer the person's comments with board_comment, never with a note.
-- Shaders: live graphics drawn by the GPU (WebGL fragment shaders), as a frame's fill: a moving hero backdrop, a texture, or a finish laid over a picture. Any frame can have one, drawn over its CSS fills and behind its layers, so a shader frame lays out like any frame (a grid cell, an item in a stack) and holds words and pictures over its shader. Built-in presets: ${SHADER_PRESETS.map((p) => p.id).join(", ")} (film-grain is see-through: as a fill it blends as Overlay with the frame's fills under it, a photo say). In HTML: <section data-shader="aurora" data-params='{"intensity":1.3}' style="display:flex;flex-direction:column;justify-content:center;padding:64px;height:560px;border-radius:24px"><h1 style="color:#fff">…</h1></section>, or one with nothing in it as a layer of its own (<div data-shader="mesh-gradient" style="width:400px;height:300px"></div>; <canvas data-shader="…"> works too); data-blend="overlay" mixes it with the frame's own fills. board_edit { do: "shader", id: aFrame, preset: "mesh-gradient", params: { color1: "var(--brand)", warp: 1.2 } } gives a frame one (or changes it; remove: true takes it away); without id it adds a new frame with one (into, width, height). board_read what "shaders" lists every preset's params (numbers with their ranges, colours, choices). It plays on the canvas and in Preview; board_screenshot and exports show it frozen at its time (time / data-time, in seconds): pick a moment that looks good. Writing your own: board_edit { do: "shader", code } or <canvas data-shader="custom"><script type="x-shader/x-fragment">…</script></canvas>. It's GLSL ES 1.00 (or "#version 300 es" first): a main() that sets gl_FragColor (Shadertoy's mainImage, iTime and iResolution work too), given uniform float uTime (seconds), vec2 uRes (the size drawn, in pixels) and float uPx (pixels per design pixel: gl_FragCoord.xy / uPx is in the design's px); precision is set for you. Declare each parameter as a uniform with a comment and the person gets a slider, a colour picker (with the board's tokens) or a choice for it: "uniform float uWarp; // @param 0..2 = 1", "uniform float uSpacing; // @param 4..40 = 12 px" (a length in design px, given to you in drawn px), "uniform vec3 uTint; // @color = #ff5a1f", "uniform int uMode; // @choice soft|hard = soft"; its key in params is its name without the u (warp, tint). Your code is compiled as you write it and errors come back with their line numbers: fix them and send the code again (until then the layer shows the error). savePreset keeps a good one on the board to place again by name. Keep shaders light (a few noise octaves, short loops): one too slow to play is stopped at its still and says so.`;
+export const BOARD_INSTRUCTIONS = `Boards (live HTML/CSS UI design canvas watched in Glassine Studio):
+- Check what exists FIRST: on an existing board, call board_read, board_components, and board_tokens BEFORE writing UI. Always reuse existing components and tokens instead of rebuilding UI from scratch — it saves tokens and keeps designs consistent.
+- Components: board_components { board } lists all components (sizes, variants, editable text/image slots, copy counts); board_components { board, component } shows one in full with layer ids and placement syntax. Place copies inside board_write_html with <component name="Button" variant="Kind=Primary">Save</component> or <component name="Card"><set name="Title">Revenue</set><set name="Body">Up 14%</set><set name="Badge" hidden="true"></set></component>, or via board_edit { do: "copy", of: "Button", variant, into, set }. For repeated UI (buttons, rows, cards, badges, nav items), build one as a component (data-component / data-component-set in HTML, or board_edit component / componentSet / variant) and place copies. Edit a component directly via board_edit (using layer ids from board_components) or board_write_html { target, position: "replace" } — all copies update while keeping their own overrides; board_edit swap switches a copy's variant/component, detach detaches it, reset clears overrides.
+- Tokens (board_tokens or board_edit token; rename updates all var() refs): shared CSS custom properties (var(--name)) for colours, type, radii, spacing.
+- Build incrementally: board_create (scratchpad: true adds a page to the person's scratchpad), then board_write_html for an artboard (explicit width/height like 390×844 or 1440×900, or height:fit-content) and target frames one visual group per call.
+- Design quality: before designing a site, page, screen, component or illustration, read board_design_guide; make creative decisions yourself and explain them in comments.
+- HTML & CSS: inline styles only (style="…") — no classes, no <style>, no scripts. Flexbox for 1D, CSS Grid for 2D (grid-template-columns, gap, grid-column/row, grid-template-areas). Block elements become flex columns; text in p/h1–h6/span; <img> for images; inline <svg> for icons.
+- Edit, verify & finish: board_edit edits layers in place (style, text, rename, move, duplicate, delete, scale, tokens, components/variants/swap/copy, vector/path/boolean/transform, mask, shader, effects, interact, shape, checkpoint/restore). board_read returns overview, tree (measure: true for real boxes), html, tokens, components, shaders, effects or versions. Always board_screenshot after meaningful changes to fix overflow/alignment, then call board_done (saves a version in history named by \`summary\`; checkpoint before big edits).
+- Comments: call board_listen once when starting so comments reach you while idle (background task in Claude Code / Antigravity; handle, reply via board_comment / \`replies\`, then call board_listen again). Never resolve threads — only the user does.
+- Imports, vectors, masks, effects, media & shaders: board_import_website (live page → layers), board_import_figma (.fig or URL). Inline <svg> imports as editable vector parts (board_edit vector/split/flatten); path/boolean/transform for Bezier shapes & PathKit booleans. data-mask ("alpha"|"vector"|"luminance") or board_edit mask for Figma masks. 16 optical/layer effects via data-glass / data-effects / board_edit effects (board_read what: "effects"). <video src="…" autoplay loop muted>. <img src="unsplash:query"> (or "#2") for free photos; AI images (gpt-image:/nano-banana:/board_generate_image) last choice unless asked. Built-in assets: sticker:<name>, art:<name>, board_edit shape (type "note" = signed sticky note; remove when obsolete). GPU WebGL shaders: data-shader="preset" or board_edit shader (board_read what: "shaders" lists all ${SHADER_PRESETS.length} presets + params; custom GLSL with uTime/uRes/uPx and // @param/@color/@choice comments). Prototypes: data-link / data-interactions or board_edit interact (click/hover/press/enter → navigate/back/overlay/variant/toggle/scroll/url).`;
 
 const BoardRef = z.string().describe("The board's id (from board_list or board_create) or its name; \"scratchpad\" is the person's scratchpad.");
 
@@ -282,6 +288,25 @@ function writtenLayers(b: Board, roots: string[], max = 40): string[] {
 const StyleValue = z.union([z.string(), z.number(), z.null()]);
 const StyleMap = z.record(z.string(), StyleValue).describe('CSS properties in camelCase or kebab-case (backgroundColor or "background-color"), values as CSS ("12px", "#0a0a0b", "var(--brand)"). A bare number is px (except opacity, fontWeight, lineHeight, flexGrow, zIndex). null removes the property.');
 
+const InteractionInputSchema = z.object({
+  id: z.string().optional().describe("Optional interaction id (auto-generated if omitted)."),
+  trigger: z.enum(["click", "hover", "press", "enter"]).optional().describe('When it fires: "click" (default), "hover", "press", or "enter" (after delay).'),
+  action: z.enum(["navigate", "back", "overlay", "closeOverlay", "variant", "toggle", "scroll", "url"]).describe("Prototype action to run."),
+  target: z.string().optional().describe("Target artboard/layer/instance id (or unique name). Omit on variant to target the nearest enclosing component copy."),
+  variant: z.record(z.string(), z.string()).optional().describe('For action "variant": variant property updates e.g. { State: "Hover" }.'),
+  variantId: z.string().optional().describe('For action "variant": direct variant component id.'),
+  mode: z.enum(["toggle", "show", "hide"]).optional().describe('For action "toggle": "toggle" (default), "show", or "hide".'),
+  url: z.string().optional().describe('For action "url": external http://, https://, or mailto: link.'),
+  transition: z.enum(["instant", "dissolve", "slide-left", "slide-right", "slide-up", "slide-down", "push-left", "push-right", "scale"]).optional().describe("Screen/overlay transition animation."),
+  duration: z.number().min(0).max(2000).optional().describe("Transition duration in ms (0–2000)."),
+  position: z.enum(["center", "top", "bottom", "left", "right"]).optional().describe('For action "overlay": placement inside the viewport.'),
+  backdrop: z.number().min(0).max(1).optional().describe('For action "overlay": backdrop dim opacity (0–1, default 0.45).'),
+  closeOutside: z.boolean().optional().describe('For action "overlay": close when clicking outside (default true).'),
+  delay: z.number().min(0).max(30000).optional().describe('For trigger "enter": delay in ms before firing (0–30000).'),
+  revert: z.boolean().optional().describe('For trigger "hover"/"press" with variant/toggle: auto-revert on leave/release (default true).'),
+  disabled: z.boolean().optional().describe("Disable without removing."),
+});
+
 const ChangeSchema = z.discriminatedUnion("do", [
   z.object({ do: z.literal("style"), ids: z.array(z.string()).min(1).describe("Layers to restyle."), style: StyleMap }),
   z.object({ do: z.literal("text"), id: z.string(), text: z.string().describe("The words, as inline HTML: <b>, <i>, <span style=\"…\">, <br>. For an SVG <text> part: its words (and <tspan>s).") }),
@@ -341,7 +366,7 @@ const ChangeSchema = z.discriminatedUnion("do", [
   }),
   z.object({
     do: z.literal("variant"),
-    of: z.string().describe("A component, variant, or component set to add a new variant to."),
+    of: z.string().describe("A component, variant, or component set (name or id) to add a new variant to."),
     props: z.record(z.string(), z.string()).optional().describe('Variant properties for the new variant, e.g. { State: "Hover", Size: "lg" }.'),
   }),
   z.object({
@@ -360,13 +385,16 @@ const ChangeSchema = z.discriminatedUnion("do", [
   z.object({
     do: z.literal("swap"),
     id: z.string().describe("An instance (copy of a component) to switch to another variant or component while preserving overrides."),
-    to: z.string().optional().describe("Target variant or component id."),
-    variant: z.record(z.string(), z.string()).optional().describe('Variant property values to switch to within the same component set, e.g. { State: "Hover" }.'),
+    to: z.string().optional().describe("Target variant, component, or component set (name or id)."),
+    variant: z.record(z.string(), z.string()).optional().describe('Variant property values to switch to within the same component set (or target set), e.g. { State: "Hover" }.'),
   }),
   z.object({
     do: z.literal("copy"),
-    of: z.string().describe("The component or component set to make a copy of."),
+    of: z.string().describe("The component or component set to make a copy of (name or id)."),
     variant: z.record(z.string(), z.string()).optional().describe("When copying a component set, pick the variant matching these properties."),
+    set: z.record(z.string(), z.unknown()).optional().describe('Per-copy overrides by layer name or master id: string sets words (or image src), boolean shows/hides, or { text, src, hidden, style }.'),
+    style: StyleMap.optional().describe("Optional style overrides on the copy's root frame."),
+    name: z.string().optional().describe("Optional custom name for this copy."),
     into: z.string().optional().describe('A frame to put the copy in (at the end, or at `index`), or "page". Default: beside the component.'),
     before: z.string().optional(),
     after: z.string().optional(),
@@ -440,6 +468,15 @@ const ChangeSchema = z.discriminatedUnion("do", [
     effects: z.array(z.record(z.string(), z.unknown())).optional().describe("Full stack of effects to set on the layer (empty array clears them)."),
     add: z.record(z.string(), z.unknown()).optional().describe('Append one effect (e.g. { type: "glass", refraction: 100, depth: 100, dispersion: 100, frost: 0 }).'),
     remove: z.boolean().optional().describe("Remove all effects from this layer."),
+  }),
+  z.object({
+    do: z.literal("interact"),
+    id: z.string().describe("Layer to add, replace, or clear prototype interactions on."),
+    interactions: z.array(InteractionInputSchema).optional().describe("Full list of interactions to set on the layer (empty array clears them)."),
+    interaction: InteractionInputSchema.optional().describe("Append one interaction (alternative to `interactions`)."),
+    add: z.record(z.string(), z.unknown()).optional().describe("Alias for `interaction`: append one interaction object."),
+    removeId: z.string().optional().describe("Remove the interaction with this id."),
+    remove: z.boolean().optional().describe("Remove all interactions from this layer."),
   }),
   z.object({
     do: z.literal("path"),
@@ -537,6 +574,7 @@ const CHANGE_DO_VALUES = [
   "mask",
   "shader",
   "effects",
+  "interact",
   "path",
   "boolean",
   "transform",
@@ -547,7 +585,7 @@ const CHANGE_DO_VALUES = [
 ] as const;
 
 const ChangeInputSchema = z.object({
-  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "shape", "mask", "shader", "effects", "path", "boolean", "transform", "checkpoint", or "restore".'),
+  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "shape", "mask", "shader", "effects", "interact", "path", "boolean", "transform", "checkpoint", or "restore".'),
   id: z.string().optional().describe("Target layer, page, or component id."),
   ids: z.array(z.string()).optional().describe("Target layer ids (for style, vector, scale, delete, visibility, lock, mask, boolean, transform)."),
   name: z.string().optional().describe('Name for page, token ("--brand" or "brand"), artboard, rename, shape, shader, path, or boolean result.'),
@@ -572,10 +610,11 @@ const ChangeInputSchema = z.object({
   locked: z.boolean().optional().describe("For lock: true locks, false unlocks."),
   delete: z.boolean().optional().describe("For page: true deletes page `id`."),
   remove: z.boolean().optional().describe("Remove token, component status, mask, shader, or effects."),
-  of: z.string().optional().describe("For copy or variant: source component or component set id."),
-  to: z.string().optional().describe("For swap: target variant or component id."),
+  of: z.string().optional().describe("For copy or variant: source component or component set (name or id)."),
+  to: z.string().optional().describe("For swap: target variant, component, or component set (name or id)."),
   props: z.record(z.string(), z.string()).optional().describe("For variant / variantProps: variant property key-value map."),
   variant: z.record(z.string(), z.string()).optional().describe("For swap / copy: variant property key-value map to pick a variant in a component set."),
+  set: z.record(z.string(), z.union([z.string(), z.boolean(), z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))])).optional().describe("For copy: per-copy overrides by slot name or layer id (string sets text/src, boolean shows/hides, or { text, src, hidden, style })."),
   type: z.string().optional().describe('For shape: shape type (arrow, line, ellipse, box, star, badge, note, etc.). For mask: "alpha", "vector", or "luminance".'),
   op: z.string().optional().describe('For boolean: "union", "subtract", "intersect", or "exclude".'),
   keep: z.boolean().optional().describe("For boolean: keep original input layers."),
@@ -624,6 +663,9 @@ const ChangeInputSchema = z.object({
   deletePreset: z.string().optional().describe("For shader: delete a saved board preset."),
   effects: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean()]))).optional().describe("For effects: full effect stack (empty clears)."),
   add: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe('For effects: append one effect e.g. { type: "glass", refraction: 100 }.'),
+  interactions: z.array(InteractionInputSchema).optional().describe("For interact: full list of prototype interactions (empty clears)."),
+  interaction: InteractionInputSchema.optional().describe('For interact: append one interaction e.g. { trigger: "click", action: "navigate", target: "Pricing", transition: "slide-left" }.'),
+  removeId: z.string().optional().describe("For interact: remove one interaction by its id."),
   note: z.string().optional().describe("For checkpoint: longer description."),
   version: z.string().optional().describe('For restore: version id from board_read what: "versions".'),
 });
@@ -635,6 +677,56 @@ function styleOf(map: Record<string, string | number | null>): Record<string, st
     out[k] = v === null ? null : cssValue(k, v);
   }
   return out;
+}
+
+/** Turn component copy slot overrides (PartChange[]) into `set` ops, resolving photos/images/videos. */
+async function partChangeOps(b: Board, changes: PartChange[], ops: Op[], photos: string[], warnings: string[]) {
+  for (const ch of changes) {
+    const n = b.nodes[ch.id];
+    if (!n) continue;
+    const patch: Extract<Op, { op: "set" }> = { op: "set", id: ch.id };
+    if (ch.name !== undefined) patch.name = ch.name;
+    if (ch.hidden !== undefined) patch.hidden = ch.hidden ? true : null;
+    if (ch.text !== undefined) patch.text = ch.text;
+    if (ch.attrs && Object.keys(ch.attrs).length) patch.attrs = ch.attrs;
+    if (ch.style && Object.keys(ch.style).length) {
+      const st = normalizeGridStyle(styleOf(ch.style));
+      for (const [k, v] of Object.entries(st)) {
+        if (typeof v === "string" && v.includes("url(")) {
+          st[k] = await cssWithPhotos(v, { width: pxValue(n.style.width) ?? 1200, height: pxValue(n.style.height) ?? 800 }, warnings, photos);
+        }
+      }
+      adoptCssPictures(st, warnings);
+      patch.style = st;
+    }
+    if (ch.src !== undefined) {
+      if (n.type === "video") {
+        const got = adoptImage(ch.src);
+        if (got.warning) warnings.push(got.warning);
+        else {
+          const one: Record<string, BoardNode> = { [n.id]: { ...n, src: got.src, poster: undefined, style: { ...n.style } } };
+          await addVideoStills(one, warnings);
+          patch.src = got.src;
+          patch.poster = one[n.id].poster ?? null;
+        }
+      } else if (n.type === "image") {
+        if (isDynamicPicture(ch.src)) {
+          try {
+            const p = await dynamicPicture(ch.src, { width: pxValue(n.style.width) ?? 1200, height: pxValue(n.style.height) ?? 800 });
+            if (p.credit) photos.push(p.credit);
+            patch.src = p.src;
+          } catch (e) {
+            warnings.push(e instanceof Error ? e.message : String(e));
+          }
+        } else {
+          const got = adoptImage(ch.src);
+          if (got.warning) warnings.push(got.warning);
+          else patch.src = got.src;
+        }
+      }
+    }
+    if (Object.keys(patch).length > 2) ops.push(patch);
+  }
 }
 
 type ShaderChange = Extract<z.infer<typeof ChangeSchema>, { do: "shader" }>;
@@ -918,14 +1010,35 @@ export function registerBoardTools(server: McpServer) {
   );
 
   server.registerTool(
+    "board_components",
+    {
+      title: "List or inspect board components",
+      description:
+        'List a board\'s reusable components (sizes, variants, editable text/image slots, and copy counts), or inspect one component in full with its layer ids, variants, and placement syntax. Always call this before designing on an existing board so you reuse components (<component name="…"> in board_write_html, or board_edit copy) instead of rebuilding repeated UI elements.',
+      inputSchema: z.object({
+        board: BoardRef,
+        component: z.string().optional().describe('Component name or id to inspect in full (e.g. "Button"). Omit to list all components on the board.'),
+        variant: z.record(z.string(), z.string()).optional().describe('With component: variant properties to inspect, e.g. { Kind: "Primary", Size: "lg" }.'),
+      }),
+    },
+    (a) =>
+      guard(async () => {
+        const b = findBoard(a.board);
+        componentsChecked.add(b.id);
+        if (a.component) return [text(componentDetails(b, a.component, a.variant))];
+        return [text(componentList(b))];
+      }),
+  );
+
+  server.registerTool(
     "board_read",
     {
       title: "Read a board",
       description:
-        "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id on every element), \"tokens\", \"shaders\" (the shader presets, built in and the board's own, with their params), \"effects\" (all 16 optical & layer effects with their parameters), or \"versions\" (saved version checkpoints, auto-saves, and agent milestones).",
+        "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens, components summary), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id on every element), \"tokens\", \"components\" (list of reusable components — prefer board_components for full details), \"shaders\" (the shader presets, built in and the board's own, with their params), \"effects\" (all 16 optical & layer effects with their parameters), or \"versions\" (saved version checkpoints, auto-saves, and agent milestones).",
       inputSchema: z.object({
         board: BoardRef,
-        what: z.enum(["overview", "tree", "html", "tokens", "shaders", "effects", "versions"]).optional(),
+        what: z.enum(["overview", "tree", "html", "tokens", "components", "shaders", "effects", "versions"]).optional(),
         node: z.string().optional().describe("A layer's id, for tree and html. Default: every artboard on the page."),
         page: z.string().optional().describe("A page's id. Default: the first page."),
         depth: z.number().int().min(1).max(20).optional().describe("How many levels the tree goes down. Default 4."),
@@ -942,7 +1055,25 @@ export function registerBoardTools(server: McpServer) {
         const ids = a.node ? [a.node] : page.children;
         if (what === "overview") {
           const s = summarizeBoard(b);
-          return [text({ id: b.id, name: b.name, rev: b.rev, pages: s.pages, tokens: b.tokens, ...(b.shaders?.length ? { shaderPresets: b.shaders.map((x) => x.name) } : {}), layers: s.layers, editedAt: b.updatedAt, lastEditBy: b.by })];
+          const comps = componentsOf(b);
+          return [
+            text({
+              id: b.id,
+              name: b.name,
+              rev: b.rev,
+              pages: s.pages,
+              tokens: b.tokens,
+              ...(comps.length ? { componentCount: comps.length, components: componentWords(b), componentsHint: "Call board_components to see variants, slots, and placement syntax before writing UI." } : {}),
+              ...(b.shaders?.length ? { shaderPresets: b.shaders.map((x) => x.name) } : {}),
+              layers: s.layers,
+              editedAt: b.updatedAt,
+              lastEditBy: b.by,
+            }),
+          ];
+        }
+        if (what === "components") {
+          componentsChecked.add(b.id);
+          return [text(componentList(b))];
         }
         if (what === "tokens") return [text(b.tokens.length ? b.tokens : "No tokens yet. Add one with board_edit { do: \"token\", name, value }.")];
         if (what === "versions") {
@@ -973,7 +1104,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Write HTML onto a board",
       description:
-        "Add layers to a board from HTML with inline styles. Without `target`, each top-level element becomes a new artboard on the page (give it a width and height; it's placed to the right of the others unless you pass x/y). With `target` (a frame's id), the HTML goes inside it (at the end, or at `index`); `position` \"before\"/\"after\" puts it beside the target instead, and \"replace\" swaps the target for it. Write one visual group per call (a header, a row, a card) so the person sees the design come together. Returns the new layers' ids and outline.",
+        'Add layers to a board from HTML with inline styles. Reuse existing components directly in HTML with <component name="Button" variant="Kind=Primary">Save</component> or <component name="Card"><set name="Title">Hello</set><set name="Avatar" src="unsplash:portrait"/></component> (call board_components first to see names, variants, and slots); mark new reusable pieces with data-component (or data-component-set). Without `target`, each top-level element becomes a new artboard on the page (give it a width and height; placed to the right of others unless x/y given). With `target` (a frame\'s id), the HTML goes inside it (or "before"/"after"/"replace"; replacing a component keeps its existing copies linked). Write one visual group per call so the person sees the design come together. Returns the new layers\' ids and outline.',
       inputSchema: z.object({
         board: BoardRef,
         html: z.string().min(1).max(400_000),
@@ -1032,7 +1163,8 @@ export function registerBoardTools(server: McpServer) {
             if (mode === "replace") extra.push({ op: "delete", ids: [t.id] });
           }
         } else if (page && !b.pages.some((p) => p.id === page)) throw new Error(`There's no page ${page} on this board.`);
-        const made = addHtmlOps(a.html, parent, { page, index });
+        const placer = componentPlacer(b);
+        const made = addHtmlOps(a.html, parent, { page, index, component: placer.component });
         if (!made.roots.length) throw new Error("The HTML had nothing to draw (no elements or words).");
         inlineBuiltins(made.nodes, made.warnings);
         const photos: string[] = [];
@@ -1059,23 +1191,43 @@ export function registerBoardTools(server: McpServer) {
             left += (pxValue(s.width) ?? 400) + 120;
           }
         }
-        const ops: Op[] = [...made.ops, ...extra];
+        let work = applyOps(b, expandOps(b, made.ops)).board;
+        const overrideOps: Op[] = [];
+        if (placer.changes.length) {
+          await partChangeOps(work, placer.changes, overrideOps, photos, made.warnings);
+          if (overrideOps.length) work = applyOps(work, expandOps(work, overrideOps)).board;
+        }
+        const repOps: Op[] = [];
+        if (mode === "replace" && a.target) {
+          const rep = repointCopies(work, a.target, made);
+          repOps.push(...rep.ops);
+          made.warnings.push(...rep.notes);
+        }
+        const ops: Op[] = [...made.ops, ...overrideOps, ...repOps, ...extra];
         // Replacing: the new layers go where the old one was, before it's removed.
         const changed = changeBoard(b.id, ops, "agent");
         const after = changed.board;
-        changeBoard(b.id, workingOps(after, writtenLayers(after, made.roots), await whoAmI(), "write"), "agent");
         for (const id of Object.keys(made.nodes)) {
           const m = after.nodes[id];
           if (m?.mask && !m.parent) made.warnings.push(`"${m.name}" has data-mask but sits on the page: a mask works inside a frame, at the back of the layers it masks.`);
           else if (m?.mask && inFlow(after, id)) made.warnings.push(`The mask "${m.name}" (#${id}) is placed by its frame's flex or grid layout, so where it is can't be told from its CSS: give it position:absolute with left, top, width and height (and the layers it masks too), or board_edit mask it with them to make a mask group.`);
         }
         changeBoard(b.id, workingOps(after, writtenLayers(after, made.roots), await whoAmI(), "write"), "agent");
+        const hints = componentHints(b, made, placer.placed, parent);
+        if (placer.used.size) {
+          componentsChecked.add(b.id);
+        } else if (!componentsChecked.has(b.id) && componentsOf(b).length > 0 && !hints.length) {
+          componentsChecked.add(b.id);
+          const allComps = componentsOf(b);
+          hints.push(`This board already has ${allComps.length} reusable component${allComps.length === 1 ? "" : "s"} (${componentWords(b, 12)}). Call board_components before adding more UI so you reuse them with <component name="…">.`);
+        }
         const out: Content = [
           text({
             created: made.roots.map((id) => ({ id, name: after.nodes[id]?.name })),
             outline: made.roots.map((id) => treeText(after, id, 4)).join("\n\n"),
             photos: photos.length ? [...new Set(photos)] : undefined,
             shaderErrors: shaderErrors.length ? { layers: shaderErrors, fix: "These don't compile, so each shows its error on the canvas: fix the lines named and send the code again (board_edit { do: \"shader\", id, code })." } : undefined,
+            hints: hints.length ? hints : undefined,
             warnings: made.warnings.length ? made.warnings : undefined,
           }),
         ];
@@ -1321,8 +1473,8 @@ export function registerBoardTools(server: McpServer) {
               break;
             }
             case "variant": {
-              need(c.of);
-              const made = addVariantOps(b, c.of, c.props);
+              const target = findComponent(b, c.of);
+              const made = addVariantOps(b, target.id, c.props);
               ops.push(...made.ops);
               touched.push(made.variantId);
               results.push({ variant: made.variantId, set: made.setId });
@@ -1354,31 +1506,35 @@ export function registerBoardTools(server: McpServer) {
               const inst = need(c.id);
               if (!inst.instanceOf) throw new Error(`${inst.name} isn't a copy of a component.`);
               let targetId = c.to;
-              if (!targetId && c.variant) {
-                const setId = componentSetOf(b, inst.instanceOf);
-                if (!setId) throw new Error(`${inst.name}'s component isn't part of a component set.`);
-                const desired = { ...variantPropsOf(b, inst.instanceOf), ...c.variant };
-                const changedKey = Object.keys(c.variant)[0];
-                const hit = findVariant(b, setId, desired, changedKey);
-                if (!hit) throw new Error(`No matching variant in ${b.nodes[setId]?.name ?? setId}.`);
-                targetId = hit.id;
+              let swapNote: string | undefined;
+              if (targetId) {
+                const target = b.nodes[targetId] ?? findComponent(b, targetId);
+                if (target.isComponentSet || (c.variant && componentSetOf(b, target.id))) {
+                  const pick = pickVariant(b, target, c.variant);
+                  targetId = pick.id;
+                  swapNote = pick.note;
+                } else {
+                  targetId = target.id;
+                }
+              } else if (c.variant) {
+                const main = b.nodes[inst.instanceOf];
+                if (!main || !componentSetOf(b, inst.instanceOf)) throw new Error(`${inst.name}'s component isn't part of a component set.`);
+                const pick = pickVariant(b, main, c.variant, inst.instanceOf);
+                targetId = pick.id;
+                swapNote = pick.note;
               }
-              if (!targetId) throw new Error("Give `to` (target variant/component id) or `variant` (property values) to swap to.");
+              if (!targetId) throw new Error("Give `to` (target variant/component name or id) or `variant` (property values) to swap to.");
               need(targetId);
               ops.push(...swapVariantOps(b, c.id, targetId));
               touched.push(c.id);
-              results.push({ swapped: c.id, to: targetId });
+              results.push({ swapped: c.id, to: targetId, ...(swapNote ? { note: swapNote } : {}) });
               break;
             }
             case "copy": {
-              const m = need(c.of);
-              if (!m.isComponent && !m.isComponentSet) throw new Error(`${m.name} isn't a component or component set: make it one first with { do: "component", id }.`);
-              let sourceId = c.of;
-              if (m.isComponentSet && c.variant) {
-                const hit = findVariant(b, m.id, c.variant, Object.keys(c.variant)[0]);
-                if (hit) sourceId = hit.id;
-              }
-              const srcNode = b.nodes[sourceId];
+              const m = findComponent(b, c.of);
+              const pick = pickVariant(b, m, c.variant);
+              const sourceId = pick.id;
+              const compLabel = b.nodes[componentSetOf(b, m.id) ?? m.id]?.name ?? m.name;
               let parent: string | null;
               let index: number | undefined;
               let page: string | undefined;
@@ -1394,19 +1550,47 @@ export function registerBoardTools(server: McpServer) {
                 index = c.index;
               } else if (c.into === "page" || !m.parent || m.isComponentSet || componentSetOf(b, m.id)) {
                 parent = null;
-                page = pageOf(b, c.of)?.id;
+                page = pageOf(b, m.id)?.id;
               } else {
                 parent = m.parent;
-                index = siblingsOf(b, c.of).indexOf(c.of) + 1;
+                index = siblingsOf(b, m.id).indexOf(m.id) + 1;
               }
               const t = instanceTree(b, sourceId, parent);
+              const rootOverrides: Record<string, string | null> = {};
+              if (c.style) {
+                for (const [k, v] of Object.entries(styleOf(c.style))) {
+                  if (PLACEMENT.includes(k)) {
+                    if (v === null) delete t.nodes[t.id].style[k];
+                    else t.nodes[t.id].style[k] = v;
+                  } else if (t.nodes[t.id].style[k] !== v) {
+                    rootOverrides[k] = v;
+                  }
+                }
+              }
               if (!parent) {
                 const spot = c.x !== undefined || c.y !== undefined ? { left: c.x ?? 0, top: c.y ?? 0 } : freeSpot(b, page ?? b.pages[0].id, 0);
                 Object.assign(t.nodes[t.id].style, { left: `${Math.round(spot.left)}px`, top: `${Math.round(spot.top)}px` });
               }
-              ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent, page, index, place: !parent && c.x === undefined && c.y === undefined });
+              const addOp: Op = { op: "add", nodes: t.nodes, ids: [t.id], parent, page, index, place: !parent && c.x === undefined && c.y === undefined };
+              ops.push(addOp);
+              const copyNotes: string[] = [];
+              if (pick.note) copyNotes.push(pick.note);
+              if (c.set || Object.keys(rootOverrides).length || c.name) {
+                const work = applyOps(b, expandOps(b, [addOp])).board;
+                const changes: PartChange[] = [];
+                if (Object.keys(rootOverrides).length || c.name) {
+                  changes.push({ id: t.id, ...(Object.keys(rootOverrides).length ? { style: rootOverrides } : {}), ...(c.name ? { name: c.name } : {}) });
+                }
+                if (c.set) {
+                  const got = partChanges(work, t.id, Object.entries(c.set), compLabel);
+                  changes.push(...got.changes);
+                  copyNotes.push(...got.notes);
+                }
+                await partChangeOps(work, changes, ops, photos, photoWarnings);
+              }
+              componentsChecked.add(b.id);
               touched.push(t.id);
-              results.push({ copy: t.id, of: srcNode?.isComponent ? sourceId : t.nodes[t.id].instanceOf });
+              results.push({ copy: t.id, of: sourceId, ...(copyNotes.length ? { notes: copyNotes } : {}) });
               break;
             }
             case "shape": {
@@ -1465,6 +1649,55 @@ export function registerBoardTools(server: McpServer) {
               ops.push({ op: "set", id: n.id, effects: cleaned });
               touched.push(n.id);
               results.push({ effects: n.id, count: cleaned.length, types: cleaned.map((e) => e.type) });
+              break;
+            }
+            case "interact": {
+              const n = need(c.id);
+              if (c.remove || (c.interactions && !c.interactions.length)) {
+                ops.push({ op: "set", id: n.id, interactions: null });
+                touched.push(n.id);
+                results.push({ removedInteractions: n.id });
+                break;
+              }
+              if (c.removeId) {
+                const next = (n.interactions ?? []).filter((ix) => ix.id !== c.removeId);
+                ops.push({ op: "set", id: n.id, interactions: next.length ? next : null });
+                touched.push(n.id);
+                results.push({ interactions: n.id, count: next.length, removedId: c.removeId });
+                break;
+              }
+              const toAppend = c.interaction ?? c.add;
+              if (!toAppend && !c.interactions) {
+                throw new Error('Pass `interaction` (to append one), `interactions` (full list), `removeId`, or `remove: true`.');
+              }
+              const curRoot = rootOf(b, n.id);
+              const resolveTarget = (raw: Record<string, unknown>) => {
+                const t = typeof raw.target === "string" ? raw.target.trim() : "";
+                if (!t || b.nodes[t]) return raw;
+                const act = String(raw.action ?? "");
+                const lt = t.toLowerCase();
+                const pool = act === "navigate" || act === "overlay"
+                  ? b.pages.flatMap((p) => p.children).filter((cid) => b.nodes[cid] && !b.nodes[cid].isComponentSet)
+                  : subtree(b, curRoot);
+                const exact = pool.filter((cid) => b.nodes[cid]?.name === t);
+                const ci = exact.length ? exact : pool.filter((cid) => b.nodes[cid]?.name?.toLowerCase() === lt);
+                if (ci.length === 1) return { ...raw, target: ci[0] };
+                return raw;
+              };
+              const incoming = toAppend ? [...(n.interactions ?? []), resolveTarget(toAppend as Record<string, unknown>)] : (c.interactions ?? []).map((x) => resolveTarget(x as Record<string, unknown>));
+              const ixWarnings: string[] = [];
+              const cleaned = cleanInteractions(incoming, ixWarnings);
+              if (!cleaned) {
+                throw new Error(ixWarnings[0] ?? "No valid interactions given.");
+              }
+              ops.push({ op: "set", id: n.id, interactions: cleaned });
+              touched.push(n.id);
+              results.push({
+                interactions: n.id,
+                count: cleaned.length,
+                ids: cleaned.map((x) => x.id),
+                ...(ixWarnings.length ? { warnings: ixWarnings } : {}),
+              });
               break;
             }
             case "path": {
@@ -2112,7 +2345,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Generate or edit an AI image on a board",
       description:
-        "Generate an AI image (GPT Image or Gemini Nano Banana) or iteratively edit an existing image layer (`reference`) through Glassine's image studio API, save it to the library, and place or replace it on the board.",
+        "Generate an AI image (GPT Image or Gemini Nano Banana) or iteratively edit an existing image layer (`reference`) through Glassine's image studio API, save it to the library, and place or replace it on the board. The last choice for a picture, not a step of designing: it takes a minute and costs money. Use it when the person asks for a generated image, or when the design needs a specific picture that their own pictures, HTML and SVG, or a free Unsplash photo can't give. Don't use it for app screens, components, backgrounds or mascots unless they ask.",
       inputSchema: z.object({
         board: BoardRef,
         prompt: z.string().min(1).max(2000).describe("What to generate, or how to edit the reference image."),

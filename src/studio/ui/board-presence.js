@@ -170,9 +170,11 @@ export function follow(key) {
 }
 export const unfollow = () => B.following && bset({ following: null });
 
+const PRESENCE_SKIPS = ["hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "vecHover", "pencilDraft", "nudging", "aiPrompt"];
+
 /** The cursors, in the board's own space (so panning and zooming carry them), each gliding when its agent or teammate moves. */
 export function Presence() {
-  const b = useBoard();
+  const b = useBoard(PRESENCE_SKIPS);
   const [, tick] = useState(0);
   const agents = activeAgents();
   const peers = b.peers ?? [];

@@ -554,9 +554,9 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     return;
   }
   // Boards: the canvas works on boards with the engine's own core (HTML in and out, every change)
-  // and its pure shader & effects models (./shaders.js, ./effects.js).
-  if (req.method === "GET" && (url.pathname === "/ui/board-core.js" || url.pathname === "/ui/shaders.js" || url.pathname === "/ui/effects.js")) {
-    const name = url.pathname === "/ui/shaders.js" ? "shaders.js" : url.pathname === "/ui/effects.js" ? "effects.js" : "core.js";
+  // and its pure shader, effects & interactions models (./shaders.js, ./effects.js, ./interactions.js).
+  if (req.method === "GET" && (url.pathname === "/ui/board-core.js" || url.pathname === "/ui/shaders.js" || url.pathname === "/ui/effects.js" || url.pathname === "/ui/interactions.js")) {
+    const name = url.pathname === "/ui/shaders.js" ? "shaders.js" : url.pathname === "/ui/effects.js" ? "effects.js" : url.pathname === "/ui/interactions.js" ? "interactions.js" : "core.js";
     const file = [path.join(here, "..", "board", name), path.join(here, "..", "..", "dist", "board", name)].find((f) => existsSync(f));
     if (!file) throw new HttpError(404, "Not found");
     res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" });

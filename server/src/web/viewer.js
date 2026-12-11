@@ -9,7 +9,7 @@
  *   - Inspect (layer selection, Layout/Appearance/Fill/CSS, Copy HTML/CSS) when owner enabled
  *   - Export (PNG 2× / SVG) when owner enabled
  */
-import { applyBoardHead, applyBoardOps, exportNodeElement, faceOf, formatNodeCss, formatNodeHtml, patchNodeElement, pxNum, renderNodeTree } from "./render.js";
+import { applyBoardFonts, applyBoardHead, applyBoardOps, applyMaskFonts, boardOf, cleanTree, faceOf, formatNodeCss, formatNodeHtml, patchNodeElement, playLayers, pxNum, renderNodeTree, rewriteAssetUrl, stopLayers } from "./render.js";
 
 const root = document.getElementById("app");
 const boot = window.__GLASSINE__ || {};
@@ -87,6 +87,10 @@ const ICONS = {
   out: `<path d="M7 17 17 7M7 7h10v10"/>`,
   plus: `<path d="M12 5v14M5 12h14"/>`,
   spark: `<path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/>`,
+  play: `<path d="M7 4.5v15l12.5-7.5z" fill="currentColor" stroke="none"/>`,
+  down: `<path d="m6 9 6 6 6-6"/>`,
+  rotate: `<path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4.5v4h-4"/>`,
+  bolt: `<path d="M13 2.5L4.5 13.5H12l-1 8 8.5-11H12z"/>`,
 };
 
 function showToast(msg) {
@@ -184,10 +188,29 @@ function fitCanvas() {
   applyTransform();
 }
 
+/** Where layers are in an artboard that shows as its picture (its layers are off), in the board's px: box -> layer -> rect. */
+let inPicture = new WeakMap();
+
 function nodeScreenRect(id) {
   const el = nodeDom.get(id);
   if (!el || !stageEl) return null;
   const sr = stageEl.getBoundingClientRect();
+  const z = state.view.z || 1;
+  const box = el.closest(".vw-artboard-box.lod");
+  if (box) {
+    if (!inPicture.has(box)) inPicture.set(box, new Map());
+    const known = inPicture.get(box);
+    if (!known.has(id)) {
+      box.classList.remove("lod");
+      const b = box.getBoundingClientRect();
+      const e = el.getBoundingClientRect();
+      box.classList.add("lod");
+      known.set(id, { x: (e.left - b.left) / z, y: (e.top - b.top) / z, w: e.width / z, h: e.height / z });
+    }
+    const b = box.getBoundingClientRect();
+    const r = known.get(id);
+    return { x: b.left - sr.left + r.x * z, y: b.top - sr.top + r.y * z, w: r.w * z, h: r.h * z };
+  }
   const r = el.getBoundingClientRect();
   return { x: r.left - sr.left, y: r.top - sr.top, w: r.width, h: r.height };
 }
@@ -241,12 +264,9 @@ function fitLabel(lbl, wrap, rects) {
 function syncLodVisibility() {
   // Use uploaded WebP LOD bitmaps when zoomed far out on large boards for 60fps pan/zoom.
   const useLod = state.view.z < 0.35 && !state.versionId;
-  for (const [abId, wrap] of artboardDom) {
-    const lodImg = wrap.querySelector(".vw-lod-img");
-    const liveEl = wrap.querySelector(".vw-live-tree");
-    if (!lodImg || !liveEl) continue;
-    lodImg.style.display = useLod ? "block" : "none";
-    liveEl.style.display = useLod ? "none" : "block";
+  for (const wrap of artboardDom.values()) {
+    const box = wrap.querySelector(".vw-artboard-box");
+    if (box?.querySelector(".vw-lod-img")) box.classList.toggle("lod", useLod);
   }
 }
 
@@ -267,7 +287,7 @@ function createArtboardWrap(abId) {
   fitLabel(lbl, wrap);
   const box = h("div", { class: "vw-artboard-box", style: { ...(w ? { width: `${w}px` } : {}), ...(ht ? { height: `${ht}px` } : {}) } });
 
-  const tree = renderNodeTree(state.doc.nodes, abId, BOARD_ID, true);
+  const tree = renderNodeTree(state.doc, abId, BOARD_ID, true);
   if (tree) {
     tree.classList.add("vw-live-tree");
     box.appendChild(tree);
@@ -282,7 +302,6 @@ function createArtboardWrap(abId) {
       class: "vw-lod-img",
       src: `/api/boards/${encodeURIComponent(BOARD_ID)}/lods/${encodeURIComponent(abId)}/${tier}?rev=${lodInfo[tier]}`,
       alt: "",
-      style: { display: "none" },
     });
     box.appendChild(lodImg);
   }
@@ -295,6 +314,7 @@ function createArtboardWrap(abId) {
 function rebuildArtboard(abId) {
   const oldWrap = artboardDom.get(abId);
   if (oldWrap) {
+    stopLayers(oldWrap);
     oldWrap.querySelectorAll("[data-node-id]").forEach((el) => nodeDom.delete(el.dataset.nodeId));
     nodeDom.delete(abId);
   }
@@ -308,10 +328,18 @@ function rebuildArtboard(abId) {
   else if (worldEl) worldEl.appendChild(nextWrap);
   artboardDom.set(abId, nextWrap);
   syncLodVisibility();
+  play(nextWrap);
+}
+
+/** Start an artboard's shaders and effects. (A browser that can't play them shows the layers without.) */
+function play(wrap) {
+  const tree = wrap?.querySelector(".vw-live-tree");
+  if (tree) playLayers(tree, { zoom: () => state.view.z }).catch(() => undefined);
 }
 
 function buildWorld() {
   if (!worldEl) return;
+  stopLayers(worldEl);
   worldEl.textContent = "";
   artboardDom.clear();
   nodeDom.clear();
@@ -326,6 +354,11 @@ function buildWorld() {
     artboardDom.set(abId, wrap);
   }
   applyTransform();
+  for (const wrap of artboardDom.values()) play(wrap);
+  // Words used as masks draw once their fonts are here.
+  void applyMaskFonts(state.doc).then((more) => {
+    if (more) for (const abId of [...artboardDom.keys()]) if (Object.values(state.doc.nodes).some((n) => n.mask && n.type === "text" && rootOf(n.id) === abId)) rebuildArtboard(abId);
+  });
 }
 
 // ============================================================================
@@ -687,7 +720,7 @@ function renderLeftPanel() {
         h("span", { class: "vw-title", title: state.meta.name }, state.meta.name),
         h("button", { class: "gl-icon-btn", title: "Hide sidebar", onClick: () => { state.leftOpen = false; renderLeftPanel(); renderReopenLeft(); } }, ico(ICONS.sidebar, 14)),
       ),
-      h("div", { class: "vw-sub" },
+      h("div", { class: `vw-sub ${state.meta?.viewer ? "" : "plain"}` },
         h("span", {}, state.meta.teamName || (state.meta.viewer && state.meta.viewer.id === state.meta.ownerId ? "My boards" : state.meta.ownerName ? `${state.meta.ownerName}’s board` : "Glassine")),
         canSwitchVersions && h("span", {}, "·"),
         canSwitchVersions && h("button", {
@@ -747,6 +780,7 @@ function renderLeftPanel() {
     layersSec.appendChild(
       h("div", {
         class: `vw-layer-row ${depth === 0 ? "root" : ""} ${state.selId === id ? "on" : ""}`,
+        "data-id": id,
         style: { paddingLeft: `${4 + depth * 12}px` },
         role: "button",
         onClick: () => {
@@ -777,7 +811,151 @@ function renderReopenLeft() {
   el.style.display = state.leftOpen ? "none" : "flex";
 }
 
-/** With no right panel (a view-only link), the way in still shows: Sign in, or Open app. */
+let protoOverlayEl = null;
+let protoPlayer = null;
+
+function closeProtoPlayer() {
+  if (protoPlayer) {
+    protoPlayer.destroy();
+    protoPlayer = null;
+  }
+  if (protoOverlayEl) {
+    protoOverlayEl.remove();
+    protoOverlayEl = null;
+  }
+}
+
+async function openProtoPlayer(preferredId) {
+  if (!state.doc) return;
+  closeProtoPlayer();
+  const [mod, core] = await Promise.all([import("./board-proto-player.js"), import("./board-html.js")]);
+  const doc = boardOf(state.doc);
+  const startId = mod.resolveStartScreen(doc, preferredId ?? state.selId, state.pageId);
+
+  const backBtn = h("button", { class: "vw-pd-btn", title: "Back (←)", "aria-label": "Back", onClick: () => protoPlayer?.back() }, ico(ICONS.back, 15));
+  const fwdBtn = h("button", { class: "vw-pd-btn", title: "Forward (→)", "aria-label": "Forward", onClick: () => protoPlayer?.forward() }, ico(ICONS.chevron, 15));
+  const screenSel = h("select", { "aria-label": "Current screen", onChange: (e) => protoPlayer?.go(e.target.value, { transition: "dissolve", duration: 180 }) });
+  const screenWrap = h("label", { class: "vw-play-pick", title: "Switch screen" }, screenSel, ico(ICONS.down, 11));
+  const idxEl = h("span", { class: "vw-play-idx", style: { display: "none" } }, "");
+  const ovPill = h("span", { class: "vw-play-badge", style: { display: "none" } }, h("i"), "Overlay");
+
+  const scaleBtns = new Map();
+  const scaleSeg = h("div", { class: "vw-pd-seg", role: "group", "aria-label": "Scale mode" },
+    ...[["fit", "Fit"], ["width", "Width"], ["actual", "100%"]].map(([id, label]) => {
+      const btn = h("button", { onClick: () => protoPlayer?.setScaleMode(id) }, label);
+      scaleBtns.set(id, btn);
+      return btn;
+    }),
+  );
+  const pctEl = h("span", { class: "vw-pd-pct" }, "100%");
+
+  let hotspotsOn = true;
+  const hintsBtn = h("button", {
+    class: "vw-pd-btn vw-pd-hint on",
+    title: "Hotspot hints (press H to flash)",
+    "aria-label": "Toggle hotspot hints",
+    onClick: () => {
+      hotspotsOn = !hotspotsOn;
+      protoPlayer?.setShowHotspots(hotspotsOn);
+      if (hotspotsOn) protoPlayer?.flashHotspots();
+    },
+  }, ico(ICONS.bolt, 14));
+  const restartBtn = h("button", { class: "vw-pd-btn", title: "Restart (R)", "aria-label": "Restart", onClick: () => protoPlayer?.reset() }, ico(ICONS.rotate, 14));
+  const doneBtn = h("button", { class: "gl-btn sm vw-play-done", title: "Close (Esc)", onClick: closeProtoPlayer }, "Done", h("span", { class: "vw-kbd" }, "Esc"));
+
+  const stageHost = h("div", { class: "vw-play-stage" });
+  const topBar = h("header", { class: "vw-play-top" },
+    h("div", { class: "vw-play-crumb" },
+      h("img", { class: "vw-play-mark", src: "/web/icon.svg", alt: "" }),
+      h("span", { class: "vw-play-board" }, state.meta?.name || "Board"),
+      h("span", { class: "vw-play-sep" }, "/"),
+      screenWrap,
+      idxEl,
+      ovPill,
+    ),
+    h("span", { style: { flex: 1 } }),
+    doneBtn,
+  );
+  const dock = h("div", { class: "vw-play-dock", role: "toolbar", "aria-label": "Prototype controls" },
+    backBtn,
+    fwdBtn,
+    h("span", { class: "vw-pd-sep" }),
+    scaleSeg,
+    pctEl,
+    h("span", { class: "vw-pd-sep vw-pd-scale-sep" }),
+    hintsBtn,
+    restartBtn,
+  );
+  const bodyWrap = h("div", { class: "vw-play-body" }, stageHost, dock);
+  protoOverlayEl = h("div", { class: "vw-play-ov", role: "dialog", "aria-modal": "true", "aria-label": "Interactive prototype" }, topBar, bodyWrap);
+  document.body.appendChild(protoOverlayEl);
+
+  const onKey = (e) => {
+    if (!protoOverlayEl) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!protoPlayer?.closeTopOverlay()) closeProtoPlayer();
+      return;
+    }
+    if (e.target.closest("input,textarea,select")) return;
+    if ((e.key === "r" || e.key === "R") && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); protoPlayer?.reset(); }
+    else if ((e.key === "h" || e.key === "H") && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); protoPlayer?.flashHotspots(); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); protoPlayer?.back(); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); protoPlayer?.forward(); }
+  };
+  window.addEventListener("keydown", onKey, true);
+  const origRemove = protoOverlayEl.remove.bind(protoOverlayEl);
+  protoOverlayEl.remove = () => {
+    window.removeEventListener("keydown", onKey, true);
+    origRemove();
+  };
+
+  let lastScreenSig = "";
+  protoPlayer = mod.createProtoPlayer({
+    host: stageHost,
+    board: doc,
+    startId,
+    src: (s) => rewriteAssetUrl(s, BOARD_ID),
+    scaleMode: "fit",
+    showHotspots: true,
+    padding: isMobile() ? { top: 8, right: 0, bottom: 68, left: 0 } : { top: 20, right: 32, bottom: 72, left: 32 },
+    core,
+    sanitize: cleanTree,
+    ensureRuntimes: (el, opts) => playLayers(el, opts),
+    onState: (st) => {
+      backBtn.disabled = !st.canBack && !st.overlayCount;
+      fwdBtn.disabled = !st.canForward;
+      ovPill.style.display = st.overlayCount > 0 ? "" : "none";
+      pctEl.textContent = `${Math.round((st.scale || 1) * 100)}%`;
+      hotspotsOn = st.showHotspots;
+      hintsBtn.classList.toggle("on", st.showHotspots);
+      for (const [id, btn] of scaleBtns) btn.classList.toggle("on", st.scaleMode === id);
+      const flat = st.screens.flatMap((g) => g.items);
+      screenWrap.style.display = flat.length ? "" : "none";
+      const curIdx = flat.findIndex((x) => x.id === st.currentId);
+      idxEl.style.display = flat.length > 1 && curIdx >= 0 ? "" : "none";
+      if (flat.length > 1 && curIdx >= 0) idxEl.textContent = `${curIdx + 1} / ${flat.length}`;
+      const sig = flat.map((x) => `${x.id}:${x.name}`).join("|");
+      if (sig !== lastScreenSig) {
+        lastScreenSig = sig;
+        screenSel.textContent = "";
+        if (st.screens.length > 1) {
+          for (const g of st.screens) {
+            const og = h("optgroup", { label: g.pageName });
+            for (const it of g.items) og.appendChild(h("option", { value: it.id }, it.name));
+            screenSel.appendChild(og);
+          }
+        } else {
+          for (const it of flat) screenSel.appendChild(h("option", { value: it.id }, it.name));
+        }
+      }
+      if (st.currentId) screenSel.value = st.currentId;
+    },
+  });
+}
+
+/** With no right panel (a view-only link), the way in still shows: Play, Sign in, or Open app. */
 function renderCorner(show) {
   let el = document.getElementById("vw-corner");
   if (!show) return void el?.remove();
@@ -786,6 +964,9 @@ function renderCorner(show) {
     document.querySelector(".vw")?.appendChild(el);
   }
   el.textContent = "";
+  if (currentPage()?.children?.length) {
+    el.appendChild(h("button", { class: "gl-btn sm vw-play-btn", title: "Play interactive prototype (⇧Space)", onClick: () => void openProtoPlayer() }, ico(ICONS.play, 11), "Play"));
+  }
   el.appendChild(
     state.meta.viewer
       ? h("a", { class: "gl-btn primary sm", href: `glassine://board/${encodeURIComponent(BOARD_ID)}` }, "Open app", ico(ICONS.out, 10))
@@ -821,6 +1002,7 @@ function renderRightPanel() {
     h("div", { class: "vw-right-top" },
       avatars,
       h("span", { style: { flex: 1 } }),
+      currentPage()?.children?.length && h("button", { class: "gl-btn sm vw-play-btn", title: "Play interactive prototype (⇧Space)", onClick: () => void openProtoPlayer() }, ico(ICONS.play, 11), "Play"),
       state.meta.viewer
         ? h("a", { class: "gl-btn primary sm", href: `glassine://board/${encodeURIComponent(BOARD_ID)}` }, "Open app", ico(ICONS.out, 10))
         : h("a", { class: "gl-btn primary sm", href: `/signin?next=${encodeURIComponent(location.pathname)}` }, "Sign in"),
@@ -905,7 +1087,7 @@ function renderRightPanel() {
   const wVal = st.width || (domEl ? `${Math.round(domEl.offsetWidth)}px` : "Hug");
   const hVal = st.height || (domEl ? `${Math.round(domEl.offsetHeight)}px` : "Hug");
   const cssText = formatNodeCss(node);
-  const htmlText = formatNodeHtml(state.doc.nodes, node.id);
+  const htmlText = formatNodeHtml(state.doc.nodes, node.id, 0, state.doc);
 
   const copy = async (txt, label) => {
     await navigator.clipboard.writeText(txt).catch(() => {});
@@ -951,19 +1133,22 @@ function renderRightPanel() {
       ),
     );
 
-    const fill = st.backgroundColor || st.background || st.color;
-    if (fill) {
+    for (const [label, value] of [["Fill", st.backgroundColor || st.background], ["Color", st.color]]) {
+      if (!value) continue;
+      // (The swatch is in the board's scope, so a token shows as its colour.)
+      const swatch = h("span", { class: "vw-swatch gl-board-scope", "data-board": BOARD_ID });
+      swatch.style.background = value;
       body.appendChild(
         h("div", { class: "vw-prop-sec" },
-          h("span", { class: "vw-prop-lbl" }, st.color && !st.backgroundColor ? "Color" : "Fill"),
+          h("span", { class: "vw-prop-lbl" }, label),
           h("button", {
             class: "vw-prop-box",
             style: { border: 0, width: "100%", textAlign: "left" },
-            title: "Click to copy color",
-            onClick: () => void copy(fill, fill),
+            title: "Click to copy",
+            onClick: () => void copy(value, value),
           },
-            h("span", { class: "vw-swatch", style: { background: fill } }),
-            h("b", { style: { fontFamily: "var(--mono)", fontSize: "11.5px" } }, fill),
+            swatch,
+            h("b", { style: { fontFamily: "var(--mono)", fontSize: "11.5px" } }, value),
           ),
         ),
       );
@@ -983,14 +1168,34 @@ function renderRightPanel() {
       h("div", { class: "vw-export-foot" },
         h("span", { class: "vw-prop-lbl" }, "Export"),
         h("div", { class: "vw-prop-grid" },
-          h("button", { class: "gl-btn sm", onClick: () => exportNodeElement(domEl, node.name, "png").catch((e) => showToast(e.message)) }, "PNG 2×"),
-          h("button", { class: "gl-btn sm", onClick: () => exportNodeElement(domEl, node.name, "svg").catch((e) => showToast(e.message)) }, "SVG"),
+          h("button", { class: "gl-btn sm", disabled: Boolean(exporting), onClick: () => void runExport(node.id, "png") }, exporting === "png" ? "Saving…" : "PNG 2×"),
+          h("button", { class: "gl-btn sm", disabled: Boolean(exporting), onClick: () => void runExport(node.id, "svg") }, exporting === "svg" ? "Saving…" : "SVG"),
         ),
       ),
     );
   }
 
   host.appendChild(body);
+}
+
+let exporting = null;
+
+/** Save the selected layer as a file. The buttons wait until it's done: a long page takes a few seconds. */
+async function runExport(id, format) {
+  if (exporting) return;
+  exporting = format;
+  renderRightPanel();
+  try {
+    const { exportLayer } = await import("./export.js");
+    const r = await exportLayer(state.doc, BOARD_ID, id, format);
+    showToast(r.missing ? `Saved ${r.file}, without ${r.missing} picture${r.missing === 1 ? "" : "s"} that couldn't be read` : `Saved ${r.file}`);
+  } catch (e) {
+    console.error(e);
+    showToast(`Couldn't save it: ${e?.message ?? e}`);
+  } finally {
+    exporting = null;
+    renderRightPanel();
+  }
 }
 
 function renderDock() {
@@ -1045,6 +1250,9 @@ function renderMobileHeader() {
       ),
     ),
   );
+  if (page?.children?.length) {
+    host.appendChild(h("button", { class: "gl-btn sm vw-play-btn", "aria-label": "Play prototype", onClick: () => void openProtoPlayer() }, ico(ICONS.play, 11), "Play"));
+  }
   host.appendChild(
     state.meta.viewer
       ? avatarEl(state.meta.viewer)
@@ -1190,7 +1398,9 @@ function wireStageInteractions() {
   let lastPresenceAt = 0;
 
   window.addEventListener("keydown", (e) => {
+    if (protoOverlayEl) return;
     if (e.target.closest("input,textarea")) return;
+    if (e.shiftKey && e.code === "Space" && currentPage()?.children?.length) { e.preventDefault(); void openProtoPlayer(); return; }
     if (e.code === "Space") { spaceDown = true; stageEl.classList.add("panning"); }
     if (e.key === "h" || e.key === "H") { state.tool = "hand"; syncStageClass(); renderDock(); }
     if ((e.key === "i" || e.key === "I" || e.key === "v" || e.key === "V") && access().canInspect) { state.tool = "inspect"; syncStageClass(); renderDock(); }
@@ -1221,8 +1431,14 @@ function wireStageInteractions() {
   }, { passive: false });
 
   const hitNodeAt = (clientX, clientY) => {
-    const el = document.elementFromPoint(clientX, clientY)?.closest?.("[data-node-id]");
-    return el?.dataset?.nodeId || null;
+    const at = () => document.elementFromPoint(clientX, clientY)?.closest?.("[data-node-id]")?.dataset.nodeId || null;
+    // Zoomed far out, an artboard shows as a picture: its layers are brought back to find the one here.
+    const box = document.elementFromPoint(clientX, clientY)?.closest?.(".vw-artboard-box.lod");
+    if (!box) return at();
+    box.classList.remove("lod");
+    const id = at();
+    box.classList.add("lod");
+    return id;
   };
 
   stageEl.addEventListener("pointerdown", (e) => {
@@ -1369,6 +1585,8 @@ async function reloadLiveBoard() {
   } catch {}
 }
 
+let fontsTimer = null;
+
 function applyLiveOps(ops, rev) {
   const res = applyBoardOps(state.liveDoc, ops);
   if (!res.ok) {
@@ -1383,6 +1601,7 @@ function applyLiveOps(ops, rev) {
   if (state.versionId) return;
 
   state.doc = res.doc;
+  inPicture = new WeakMap();
   if (!state.doc.pages?.some((p) => p.id === state.pageId)) {
     state.pageId = state.doc.pages?.[0]?.id ?? null;
     res.rebuildPage = true;
@@ -1414,7 +1633,7 @@ function applyLiveOps(ops, rev) {
         continue;
       }
       const isRoot = !node.parent;
-      if (!patchNodeElement(el, node, BOARD_ID, isRoot)) {
+      if (!patchNodeElement(el, node, state.doc, BOARD_ID, isRoot)) {
         rebuildArtboard(abId);
         rebuilt.add(abId);
         continue;
@@ -1439,6 +1658,8 @@ function applyLiveOps(ops, rev) {
       }
     }
     renderOverlay();
+    clearTimeout(fontsTimer);
+    fontsTimer = setTimeout(() => applyBoardFonts(state.doc), 250);
   }
 
   if (res.leftChanged) renderLeftPanel();

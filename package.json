@@ -47,6 +47,7 @@
     "test:agents": "npm run build && tsx scripts/agents-test.ts",
     "test:fig": "tsx scripts/fig-test.ts",
     "test:server": "cd server && npm test",
+    "test:web": "node server/scripts/shared.mjs && tsx scripts/web-test.ts",
     "test:bridge": "npm run build && tsx scripts/bridge-test.ts",
     "test:teams": "npm run build && tsx scripts/teams-test.ts",
     "test:mips": "npm run build && tsx scripts/mip-check.ts && tsx scripts/mip-check.ts webkit",

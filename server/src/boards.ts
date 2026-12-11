@@ -224,18 +224,22 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     }
     const firstId = artboardIds[0] ?? null;
     const lodTier = firstId ? lodMap.get(`${boardId}:${firstId}`) ?? null : null;
-    // Include a compact miniature preview tree (up to 45 nodes of the first artboard) when no LOD bitmap exists yet.
+    // With no picture of the first artboard yet, its first layers in order, for the card to draw: the top
+    // of a page, whole (a card shows little more), within a size.
     let preview: { rootId: string; nodes: Record<string, any>; tokens?: any[]; fonts?: any[] } | null = null;
     if (firstId && !lodTier) {
       const sub: Record<string, any> = {};
-      const queue = [firstId];
-      while (queue.length && Object.keys(sub).length < 48) {
-        const nid = queue.shift()!;
+      let room = 90_000;
+      const take = (nid: string) => {
         const n = nodes[nid];
-        if (!n || sub[nid]) continue;
+        if (!n || sub[nid] || n.hidden) return;
+        const size = JSON.stringify(n).length;
+        if (size > room || Object.keys(sub).length >= 400) return;
+        room -= size;
         sub[nid] = n;
-        if (Array.isArray(n.children)) for (const c of n.children) queue.push(c);
-      }
+        if (Array.isArray(n.children)) for (const c of n.children) take(c);
+      };
+      take(firstId);
       preview = { rootId: firstId, nodes: sub, ...(Array.isArray(doc?.tokens) ? { tokens: doc.tokens } : {}), ...(Array.isArray(doc?.fonts) ? { fonts: doc.fonts } : {}) };
     }
     return {

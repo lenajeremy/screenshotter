@@ -73,21 +73,40 @@ export const EFFECT_CATEGORIES: Array<{ id: EffectCategory; label: string }> = [
   { id: "stylize", label: "Stylize" },
 ];
 
+export const GLASS_PRESETS: Record<string, Record<string, number | string>> = {
+  clear: { style: "clear", refraction: 82, depth: 62, dispersion: 28, frost: 4, splay: 0, shadow: 62, lightAngle: -55, lightIntensity: 85 },
+  frosted: { style: "frosted", refraction: 74, depth: 56, dispersion: 14, frost: 38, splay: 8, shadow: 68, lightAngle: -55, lightIntensity: 76 },
+  tinted: { style: "tinted", refraction: 78, depth: 60, dispersion: 22, frost: 16, splay: 6, shadow: 64, lightAngle: -55, lightIntensity: 88 },
+  crystal: { style: "clear", refraction: 96, depth: 82, dispersion: 68, frost: 0, splay: 14, shadow: 72, lightAngle: -55, lightIntensity: 92 },
+};
+
 export const EFFECT_DEFS: EffectDef[] = [
   {
     type: "glass",
-    name: "Glass",
+    name: "Liquid Glass",
     category: "glass",
-    blurb: "Refractive liquid glass with bevel depth, rainbow dispersion, frost and directional rim light.",
+    blurb: "Physical WebGL2 liquid glass with 3D bevel depth, refract-before-frost, rim mirroring, and soft elevation.",
     defaultTarget: "behind",
     params: [
-      { key: "lightAngle", label: "Light angle", kind: "number", min: -180, max: 180, step: 1, unit: "°", default: -60 },
-      { key: "lightIntensity", label: "Light", kind: "number", min: 0, max: 100, step: 1, unit: "%", default: 80 },
-      { key: "refraction", label: "Refraction", kind: "number", min: 0, max: 100, step: 1, default: 80 },
-      { key: "depth", label: "Depth", kind: "number", min: 0, max: 100, step: 1, default: 65 },
-      { key: "dispersion", label: "Dispersion", kind: "number", min: 0, max: 100, step: 1, default: 50 },
-      { key: "frost", label: "Frost", kind: "number", min: 0, max: 100, step: 1, default: 6 },
+      {
+        key: "style",
+        label: "Style",
+        kind: "choice",
+        options: [
+          { value: "clear", label: "Clear" },
+          { value: "frosted", label: "Frosted" },
+          { value: "tinted", label: "Tinted" },
+        ],
+        default: "clear",
+      },
+      { key: "lightAngle", label: "Light angle", kind: "number", min: -180, max: 180, step: 1, unit: "°", default: -55 },
+      { key: "lightIntensity", label: "Light", kind: "number", min: 0, max: 100, step: 1, unit: "%", default: 85 },
+      { key: "refraction", label: "Refraction", kind: "number", min: 0, max: 100, step: 1, default: 82 },
+      { key: "depth", label: "Depth", kind: "number", min: 0, max: 100, step: 1, default: 62 },
+      { key: "dispersion", label: "Dispersion", kind: "number", min: 0, max: 100, step: 1, default: 28 },
+      { key: "frost", label: "Frost", kind: "number", min: 0, max: 100, step: 1, default: 4 },
       { key: "splay", label: "Splay", kind: "number", min: 0, max: 100, step: 1, default: 0 },
+      { key: "shadow", label: "Elevation", kind: "number", min: 0, max: 100, step: 1, unit: "%", default: 55 },
     ],
   },
   {
@@ -380,7 +399,8 @@ const isSafeColor = (v: unknown): v is string => {
 export function cleanEffect(raw: unknown): LayerEffect | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  const rawType = typeof r.type === "string" ? r.type.trim().toLowerCase().replace(/[\s_]+/g, "-") : "";
+  const rawType0 = typeof r.type === "string" ? r.type.trim().toLowerCase().replace(/[\s_]+/g, "-") : "";
+  const rawType = rawType0 === "liquid-glass" ? "glass" : rawType0;
   const def = effectDefOf(rawType);
   if (!def) return null;
   const out: LayerEffect = { type: def.type };

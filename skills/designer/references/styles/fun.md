@@ -25,6 +25,8 @@ A fifth, rarer mix is a whole rendered world you move through (Unseen Studio, un
 Make each one yourself, from the brief and the product, and write it with its reason in the plan's
 Decisions list. When you can't picture an option, look at its frames (`board_design_guide`, e.g.
 `cloudstudio/frames/0012.jpg`). Something the person has already said decides it for you.
+Where an option says to generate pictures, check `designer/references/production.md` first: generating
+is the last choice, after the product's own pictures, what you can build, and free photos.
 
 1. **Which flavour?** (a) Character-led: for AI tools that need a face, and products whose job a mascot
    can act out (agents are workers); see cloudstudio/frames/0012.jpg. (b) Sticker and toy world: for

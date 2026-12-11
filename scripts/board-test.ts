@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 // Tests never ask the Keychain (macOS would ask the person to allow it).
 process.env.SCREENSHOTTER_NO_KEYCHAIN = "1";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { OpError, addHtmlOps, applyOps, componentOps, defaultRecipients, detachOps, emptyBoard, expandOps, flattenSvgOps, htmlToNodes, instanceTree, mapPath, nodeHtml, parseHtml, parsePath, parseStyle, resetOps, settleStyle, splitSvgOps, styleText, treeText, vectorFit, vectorTransform, type Board, type Op } from "../src/board/core.js";
+import { OpError, addHtmlOps, applyOps, cloneTree, collectTokensForNodes, componentOps, defaultRecipients, detachOps, emptyBoard, expandOps, extractRootTokens, flattenSvgOps, fontFamilies, htmlToNodes, instanceTree, mapPath, nodeHtml, parseHtml, parsePath, parseStyle, preparePasteTokens, resetOps, resolveTokens, settleStyle, splitSvgOps, styleText, tokensStyleTag, treeText, vectorFit, vectorTransform, type Board, type Op } from "../src/board/core.js";
 
 let failures = 0;
 const check = (ok: unknown, what: string) => {
@@ -36,6 +36,14 @@ const CARD = `<div style="display:flex;flex-direction:column;gap:12px;padding:24
   const block = htmlToNodes(`<div><div style="height:10px"></div><p>Hi</p></div>`);
   check(block.nodes[block.roots[0]].style.display === "flex" && block.nodes[block.roots[0]].style.flexDirection === "column", "a block becomes a flex column");
   {
+    // The fonts words need: set on the layer, around it, in a `font`, or on some of the words.
+    {
+      const made = htmlToNodes(`<div style="width:400px;height:300px;font-family:'DM Sans';font-weight:600"><p>a <span style="font-family:&quot;Red Hat Mono&quot;, monospace;font-weight:500">b</span></p><p style="font:700 20px/1.2 Archivo, sans-serif">c</p><p style="font-family:Manrope;font-weight:400">d <b>e</b></p></div><div style="width:10px;height:10px"><p>f</p></div>`);
+      const blank = emptyBoard("f", "F", "");
+      const b = applyOps(blank, [{ op: "add", nodes: made.nodes, ids: made.roots, parent: null, page: blank.pages[0].id }]).board;
+      const fonts = Object.fromEntries([...fontFamilies(b, made.roots)].map(([k, v]) => [k, [...v].sort().join()]));
+      check(JSON.stringify(fonts) === JSON.stringify({ "DM Sans": "600", "Red Hat Mono": "500", Archivo: "700", Manrope: "700", Inter: "" }), `the web fonts asked for are the ones the words use, at their weights (${JSON.stringify(fonts)})`);
+    }
     // A synced board's styles come back with their keys sorted by length: what drew before has to draw after.
     const sorted = (o: Record<string, string>) => Object.fromEntries(Object.entries(o).sort(([x], [y]) => x.length - y.length || (x < y ? -1 : 1)));
     const same = (s: Record<string, string>) => JSON.stringify(settleStyle(sorted(settleStyle(s)))) === JSON.stringify(sorted(settleStyle(s)));
@@ -289,6 +297,107 @@ const CARD = `<div style="display:flex;flex-direction:column;gap:12px;padding:24
     refused = (e as Error).message;
   }
   check(/already/.test(refused), "a token can't be renamed to one that's there already");
+}
+
+// Copying layers with variables carries their used variables (direct, transitive, ancestor-scoped,
+// shader/effect/SVG/text) and merges them cleanly onto another board without clobbering conflicts.
+{
+  let src = emptyBoard("src", "Source", "now");
+  src = applyOps(src, [
+    { op: "token", name: "--base-rose", value: "#e11d48" },
+    { op: "token", name: "--brand", value: "var(--base-rose)" },
+    { op: "token", name: "--surface", value: "#18181b" },
+    { op: "token", name: "--unused", value: "#00ff00" },
+    { op: "token", name: "--cyc-a", value: "var(--cyc-b)" },
+    { op: "token", name: "--cyc-b", value: "var(--cyc-a)" },
+  ]).board;
+  const parsed = htmlToNodes(
+    `<div data-name="Outer" style="--outer-accent:#f59e0b;width:400px;height:300px">` +
+      `<div data-name="Card" style="background:var(--surface);border:2px solid var(--brand);--local-pad:12px;padding:var(--local-pad);outline:1px solid var(--outer-accent)">` +
+      `<p style="color:var(--brand)">Hi <span style="color:var(--cyc-a)">loop</span></p>` +
+      `<div data-name="LocalBox" style="--brand:#000000"><p style="color:var(--brand)">Dark</p></div>` +
+      `<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" fill="var(--brand)"/></svg>` +
+      `</div>` +
+      `</div>`,
+  );
+  src = applyOps(src, [{ op: "add", nodes: parsed.nodes, ids: parsed.roots, parent: null, page: src.pages[0].id }]).board;
+  const outerId = parsed.roots[0];
+  const cardId = src.nodes[outerId].children![0];
+
+  const collected = collectTokensForNodes(src, [cardId]);
+  const names = collected.map((t) => t.name);
+  check(
+    names.includes("--base-rose") &&
+      names.includes("--brand") &&
+      names.includes("--surface") &&
+      names.includes("--outer-accent") &&
+      names.includes("--cyc-a") &&
+      names.includes("--cyc-b") &&
+      !names.includes("--unused") &&
+      !names.includes("--local-pad"),
+    "collectTokensForNodes gathers direct, transitive, cyclic, and ancestor-scoped vars while skipping unused and local-only vars",
+  );
+  check(collected.find((t) => t.name === "--outer-accent")?.scoped === true && !collected.find((t) => t.name === "--brand")?.scoped, "ancestor-scoped vars are marked scoped while board tokens are not");
+
+  // HTML round-trip via <style data-board-tokens> preserves values with quotes/parens/semicolons and emits zero warnings.
+  const tag = tokensStyleTag([...collected, { name: "--bg-svg", value: 'url("data:image/svg+xml;utf8,<svg/>")' }]);
+  const back = htmlToNodes(`${tag}\n${nodeHtml(src, cardId)}`);
+  check(
+    back.warnings.length === 0 &&
+      (back.tokens?.length ?? 0) === collected.length + 1 &&
+      back.tokens?.find((t) => t.name === "--bg-svg")?.value === 'url("data:image/svg+xml;utf8,<svg/>")',
+    "htmlToNodes extracts :root variables from <style data-board-tokens> without warnings",
+  );
+  const mixedStyle = extractRootTokens(`:root { --a: #111; } .btn { color: red; }`);
+  check(mixedStyle.tokens.length === 1 && mixedStyle.tokens[0].name === "--a" && mixedStyle.hasOtherRules, "extractRootTokens extracts :root tokens from mixed stylesheets while still flagging non-root rules");
+
+  // Paste into a brand-new empty board: adds all needed tokens, undo removes both layers and tokens.
+  let dst = emptyBoard("dst", "Dest", "now");
+  const cloned = cloneTree(src, cardId, null);
+  const prepEmpty = preparePasteTokens(dst, null, collected, cloned.nodes, [cloned.id], { sameBoard: false });
+  const appliedEmpty = applyOps(dst, [...prepEmpty.ops, { op: "add", nodes: cloned.nodes, ids: [cloned.id], parent: null, page: dst.pages[0].id }]);
+  dst = appliedEmpty.board;
+  check(
+    dst.tokens.some((t) => t.name === "--base-rose" && t.value === "#e11d48") &&
+      dst.tokens.some((t) => t.name === "--brand" && t.value === "var(--base-rose)") &&
+      dst.tokens.some((t) => t.name === "--outer-accent" && t.value === "#f59e0b"),
+    "pasting into a new board copies all used tokens and ancestor-scoped variables intact",
+  );
+  const undoneEmpty = applyOps(dst, appliedEmpty.inverse).board;
+  check(undoneEmpty.tokens.length === 0 && Object.keys(undoneEmpty.nodes).length === 0, "undoing a paste with variables removes both the layers and the added tokens");
+
+  // Paste into a board with conflicting --base-rose & --brand: preserves target tokens, disambiguates pasted copy, respects local shadow, and reuses on second paste.
+  let conflict = emptyBoard("cf", "Conflict", "now");
+  conflict = applyOps(conflict, [
+    { op: "token", name: "--base-rose", value: "#2563eb" },
+    { op: "token", name: "--brand", value: "var(--base-rose)" },
+    { op: "token", name: "--surface", value: "#18181B" }, // same color, uppercase hex -> should reuse!
+  ]).board;
+  const c1 = cloneTree(src, cardId, null);
+  const prep1 = preparePasteTokens(conflict, null, collected, c1.nodes, [c1.id], { sameBoard: false });
+  conflict = applyOps(conflict, [...prep1.ops, { op: "add", nodes: c1.nodes, ids: [c1.id], parent: null, page: conflict.pages[0].id }]).board;
+  const pastedRoot = conflict.nodes[c1.id];
+  const localBox = Object.values(conflict.nodes).find((n) => n.name === "LocalBox")!;
+  const localText = conflict.nodes[localBox.children![0]];
+  check(
+    conflict.tokens.find((t) => t.name === "--base-rose")?.value === "#2563eb" &&
+      conflict.tokens.find((t) => t.name === "--brand")?.value === "var(--base-rose)" &&
+      conflict.tokens.find((t) => t.name === "--base-rose-2")?.value === "#e11d48" &&
+      conflict.tokens.find((t) => t.name === "--brand-2")?.value === "var(--base-rose-2)" &&
+      !conflict.tokens.some((t) => t.name === "--surface-2") &&
+      resolveTokens(pastedRoot.style.border ?? "", conflict.tokens) === "2px solid #e11d48" &&
+      localText.style.color === "var(--brand)",
+    "conflicting tokens disambiguate cleanly without clobbering target tokens, reuse matching hexes, and respect local shadows",
+  );
+  // Second paste reuses --base-rose-2 and --brand-2 instead of creating -3.
+  const c2 = cloneTree(src, cardId, null);
+  const prep2 = preparePasteTokens(conflict, null, collected, c2.nodes, [c2.id], { sameBoard: false });
+  check(prep2.ops.length === 0 && prep2.renamed["--brand"] === "--brand-2", "pasting the same conflicting frame a second time reuses disambiguated tokens");
+
+  // Same-board paste outside an ancestor keeps ancestor-scoped variable scoped on pasted root without polluting board.tokens.
+  const cSame = cloneTree(src, cardId, null);
+  const prepSame = preparePasteTokens(src, null, collected, cSame.nodes, [cSame.id], { sameBoard: true });
+  check(prepSame.ops.length === 0 && cSame.nodes[cSame.id].style["--outer-accent"] === "#f59e0b", "same-board paste outside an ancestor keeps scoped variables local on the pasted root");
 }
 
 // Who worked on a board is kept on it, but it isn't the design: undo leaves it be.
@@ -1374,6 +1483,79 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   check(me()?.doing === "look" && me()?.ids.join() === title && b.agents?.[AGENT]?.artboards.join() === wrote, "a screenshot is a look at that layer, and doesn't count as writing");
 }
 
+// Pictures bigger than the browser draws at once (16,384 px a side on most graphics cards): it starts
+// again from the top past that, so they're drawn in pieces and joined.
+{
+  const { decodePng, encodePng, joinPngs, pixelAt } = await import("../src/util/png.js");
+  const { drawLayers, pieces } = await import("../src/board/render.js");
+
+  // Where they're cut: every piece within the limit, meeting on whole pixels, nothing missed or twice.
+  const sound = ([[7283, 3, 8000, 200], [7283, 2, 8000, 360], [5000, 1.37, 1500, 200], [9001, 4, 8000, 5000], [6000, 1, 700, 0]] as const).every(([length, scale, most, around]) => {
+    const cut = pieces(length, scale, most, around);
+    let at = 0;
+    return (
+      cut.length > 1 &&
+      cut.every((p) => {
+        const whole = Math.abs(p.from * scale - Math.round(p.from * scale)) < 1e-6;
+        const right = whole && Math.round(p.from * scale) + p.skip === at && p.size * scale <= most + 1e-6;
+        at += p.keep ?? Math.round(p.size * scale) - p.skip;
+        return right;
+      }) &&
+      at === Math.round(length * scale)
+    );
+  });
+  check(sound && pieces(2000, 3).length === 1, "a picture too big to draw at once is cut on whole pixels, each piece within the limit; a smaller one isn't cut");
+
+  // Joined: pieces cut from one picture, some with see-through pixels and some without, give it back.
+  const W = 61;
+  const H = 47;
+  const rgba = Buffer.alloc(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) rgba.set([(x * 7 + y * 3) % 256, (x * y) % 256, (y * 11) % 256, y < 20 && x < 9 ? 90 : 255], (y * W + x) * 4);
+  const part = (x: number, y: number, w: number, h: number) => encodePng({ width: w, height: h, rgba: Buffer.concat(Array.from({ length: h }, (_, r) => rgba.subarray(((y + r) * W + x) * 4, ((y + r) * W + x + w) * 4))) });
+  const rows = await joinPngs([[{ png: part(0, 0, W, 25), height: 20 }], [{ png: part(0, 15, W, 32), top: 5 }]]);
+  const grid = await joinPngs([
+    [{ png: part(0, 0, 40, 25), width: 33, height: 20 }, { png: part(30, 0, 31, 25), left: 3, height: 20 }],
+    [{ png: part(0, 15, 40, 32), width: 33, top: 5 }, { png: part(30, 15, 31, 32), left: 3, top: 5 }],
+  ]);
+  let refused = "";
+  await joinPngs([[{ png: part(0, 0, W, 20) }], [{ png: part(0, 20, 40, 27) }]]).catch((e) => (refused = e.message));
+  check(decodePng(rows).rgba.equals(rgba) && decodePng(grid).rgba.equals(rgba) && /don't fit/.test(refused), "a picture's pieces join into the picture they were cut from, pixel for pixel, and pieces that don't fit are refused");
+
+  // Words no layer gives a font to: the canvas's own text style (Inter, 16px), in a picture too.
+  {
+    const words = (style: string) => `<div style="width:220px;height:60px;background:#fff;padding:10px;${style}"><p>Plain words 123</p></div>`;
+    const made = htmlToNodes(words("") + words("font-family:Inter, -apple-system, system-ui, sans-serif;font-size:16px;color:#000") + words("font-family:Times"));
+    const blank = emptyBoard("plain", "Plain", new Date().toISOString());
+    const b = applyOps(blank, [{ op: "add", nodes: made.nodes, ids: made.roots, parent: null, page: blank.pages[0].id }]).board;
+    const shots = (await drawLayers(b, made.roots, { scale: 1 })).images;
+    const [none, inter, times] = made.roots.map((id) => decodePng(shots[id]).rgba);
+    check(none.equals(inter) && !none.equals(times), "words with no font of their own are exported in the canvas's, not the browser's Times");
+  }
+
+  // A page 18,000 px long: every 100 px of it its own colour, and round corners (its middle pieces have no alpha, its ends do).
+  const colour = (i: number) => [(i * 37) % 256, (i * 91) % 256, (i * 153) % 256];
+  const bars = Array.from({ length: 60 }, (_, i) => `<div style="position:absolute;left:0;top:${i * 100}px;width:200px;height:100px;background:rgb(${colour(i)})"></div>`).join("");
+  const made = htmlToNodes(`<div data-name="Long" style="position:relative;width:200px;height:6000px;border-radius:40px;overflow:hidden">${bars}</div><div data-name="Glass" style="position:relative;width:300px;height:1500px;background:repeating-linear-gradient(0deg,#ff0000 0 40px,#0000ff 40px 80px)"><div style="position:absolute;left:40px;top:40px;width:220px;height:1420px;backdrop-filter:blur(30px)"></div></div>`);
+  let lb: Board = emptyBoard("long", "Long", new Date().toISOString());
+  lb = applyOps(lb, [{ op: "add", nodes: made.nodes, ids: made.roots, parent: null, page: lb.pages[0].id }]).board;
+  const [long, glass] = made.roots;
+  const png = decodePng((await drawLayers(lb, [long], { scale: 3 })).images[long]);
+  const wrong = Array.from({ length: 60 }, (_, i) => i).filter((i) => [5, 150, 295].some((y) => pixelAt(png, 300, i * 300 + y).some((v, k) => v !== [...colour(i), 255][k])));
+  check(png.width === 600 && png.height === 18000 && !wrong.length && pixelAt(png, 0, 0)[3] === 0 && pixelAt(png, 599, 17999)[3] === 0, `a page 18,000 px long is exported whole, not starting again from the top (${png.width}×${png.height}, ${wrong.length ? `wrong from ${wrong[0] * 300} px` : "every part in its place"})`);
+  const jpeg = (await drawLayers(lb, [long], { scale: 3, format: "jpeg", transparent: false })).images[long];
+  const jpegFile = path.join(mkdtempSync(path.join(tmpdir(), "board-long-")), "long.jpg");
+  writeFileSync(jpegFile, jpeg);
+  const { measureImage } = await import("../src/util/imageops.js");
+  const size = await measureImage(jpegFile);
+  check(jpeg[0] === 0xff && jpeg[1] === 0xd8 && size.width === 600 && size.height === 18000, `so is its JPEG (${size.width}×${size.height})`);
+  // Frosted glass over a cut: no line where the pieces meet.
+  const one = decodePng((await drawLayers(lb, [glass], { scale: 1, maxSide: 1e6 })).images[glass]);
+  const cut = decodePng((await drawLayers(lb, [glass], { scale: 1, maxSide: 900 })).images[glass]);
+  let most = 0;
+  for (let i = 0; i < one.rgba.length; i++) most = Math.max(most, Math.abs(one.rgba[i] - (cut.rgba[i] ?? 0)));
+  check(one.height === 1500 && cut.height === 1500 && most <= 8, `glass that crosses a cut looks as it does in one piece (at most ${most} of 255 apart)`);
+}
+
 // A website brought onto a board: a page served here with the awkward parts in it, read at 1200
 // wide, and checked layer by layer and against the page itself.
 {
@@ -1777,6 +1959,337 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   const nothing = await call("board_design_guide", { path: "nowhere/frames/0001.jpg" }, true);
   const climb = await call("board_design_guide", { path: "designer/../../../etc/passwd" }, true);
   check(/has nothing at "nowhere\/frames\/0001\.jpg"/.test(nothing.text) && /isn't a path in the design guide/.test(climb.text), "what the library hasn't got says so, and nothing outside the guide can be read");
+}
+
+// Components via MCP: board_components (list + details), overview summary, <component> placement
+// in board_write_html, board_edit copy/swap by name with overrides, replace repointing, and hints.
+{
+  const store = await import("../src/board/store.js");
+  const { BOARD_INSTRUCTIONS } = await import("../src/board/mcp.js");
+  check(
+    BOARD_INSTRUCTIONS.length < 4096 && BOARD_INSTRUCTIONS.indexOf("board_components") > 0 && BOARD_INSTRUCTIONS.indexOf("board_components") < 1200,
+    `BOARD_INSTRUCTIONS fits under Claude Code's 4096-char cut (${BOARD_INSTRUCTIONS.length} chars) with board_components near the top`,
+  );
+
+  const cb = (await call("board_create", { name: "Components MCP" })).json.id;
+  const emptyList = await call("board_components", { board: cb });
+  check(/No components on this board yet/.test(emptyList.text), "board_components on an empty board explains how to create and place components");
+
+  // Author a Button component set (2 variants) and a multi-slot Card component (with hidden Badge).
+  const kit = await call("board_write_html", {
+    board: cb,
+    html: `<div data-name="Kit" style="width:900px;height:fit-content;padding:24px;display:flex;flex-direction:column;gap:20px;background:#fff">
+      <div data-component-set data-name="Button" style="display:flex;gap:12px;padding:12px">
+        <div data-component data-name="Kind=Primary" style="display:flex;padding:10px 18px;border-radius:8px;background:#111111"><span data-name="Label" style="color:#ffffff;font-size:14px">Save</span></div>
+        <div data-component data-name="Kind=Ghost" style="display:flex;padding:10px 18px;border-radius:8px;border:1px solid #cccccc;background:transparent"><span data-name="Label" style="color:#111111;font-size:14px">Cancel</span></div>
+      </div>
+      <div data-component data-name="Card" style="width:280px;padding:16px;border-radius:12px;background:#f4f4f5;display:flex;flex-direction:column;gap:6px">
+        <span data-name="Badge" style="display:none;font-size:11px;color:#e11d48">NEW</span>
+        <h3 data-name="Title" style="margin:0;font-size:16px;color:#111111">Metric</h3>
+        <p data-name="Body" style="margin:0;font-size:13px;color:#555555">Summary</p>
+      </div>
+    </div>`,
+  });
+  check(kit.json.created?.length === 1, "created a kit artboard with a Button component set and Card component");
+  // Hide Badge on Card component so we can test unhiding it via <set hidden="false"> on a copy.
+  const kitBoard0 = store.getBoard(cb);
+  const cardCompId = Object.values(kitBoard0.nodes).find((n) => n.name === "Card" && n.isComponent)!.id;
+  const badgeId = Object.values(kitBoard0.nodes).find((n) => n.parent === cardCompId && n.name === "Badge");
+  // Ensure Badge exists and is hidden on the Card component (htmlToNodes skips display:none, so add a hidden layer).
+  if (!badgeId) {
+    const addedBadge = await call("board_write_html", {
+      board: cb,
+      target: cardCompId,
+      index: 0,
+      html: `<span data-name="Badge" style="font-size:11px;color:#e11d48">NEW</span>`,
+    });
+    await call("board_edit", { board: cb, changes: [{ do: "visibility", ids: [addedBadge.json.created[0].id], hidden: true }] });
+  }
+
+  // board_read overview surfaces componentCount & component names.
+  const ov = await call("board_read", { board: cb, what: "overview" });
+  check(
+    ov.json.componentCount === 2 && /Button \(Kind\)/.test(ov.json.components) && /Card/.test(ov.json.components),
+    `board_read overview summarizes existing components (${ov.json.components})`,
+  );
+
+  // board_components lists all components with variants, slots, and placement syntax.
+  const listed = await call("board_components", { board: cb });
+  check(
+    /2 components/.test(listed.text) && /Button · .*Kind: Primary\|Ghost/.test(listed.text) && /Card · .*set Badge, Title, Body/.test(listed.text),
+    "board_components lists components with sizes, variants, slots, and copy counts",
+  );
+
+  // board_components with component + case-insensitive variant inspects one in full with layer ids.
+  const details = await call("board_components", { board: cb, component: "button", variant: { kind: "ghost" } });
+  check(
+    /Button #[a-z0-9]+: a component with 2 variants/.test(details.text) &&
+      /The layers of Kind=Ghost/.test(details.text) &&
+      /Label/.test(details.text) &&
+      /Kind=Primary/.test(details.text),
+    "board_components { component, variant } shows full details, slots, layer ids, and other variants",
+  );
+
+  // Place copies directly in board_write_html with <component> and <set> overrides!
+  const screen = await call("board_write_html", {
+    board: cb,
+    html: `<div data-name="Screen" style="width:600px;height:fit-content;padding:24px;display:flex;flex-direction:column;gap:12px;background:#ffffff">
+      <component name="Button" variant="Kind=Ghost" style="margin-top:4px">Skip</component>
+      <component name="Card"><set name="Title">Revenue</set><set name="Body">Up 14%</set><set name="Badge" hidden="false">PRO</set></component>
+    </div>`,
+  });
+  const screenId = screen.json.created[0].id;
+  const bAfterPlace = store.getBoard(cb);
+  const screenKids = bAfterPlace.nodes[screenId].children ?? [];
+  const btnCopy = bAfterPlace.nodes[screenKids[0]];
+  const cardCopy = bAfterPlace.nodes[screenKids[1]];
+  const btnCopyLabel = bAfterPlace.nodes[btnCopy.children![0]];
+  const cardCopyTitle = cardCopy.children!.map((id) => bAfterPlace.nodes[id]).find((n) => n.name === "Title")!;
+  const cardCopyBadge = cardCopy.children!.map((id) => bAfterPlace.nodes[id]).find((n) => n.name === "Badge")!;
+  check(
+    Boolean(btnCopy.instanceOf) &&
+      btnCopyLabel.text === "Skip" &&
+      btnCopyLabel.overrides?.includes("text") &&
+      Boolean(cardCopy.instanceOf) &&
+      cardCopyTitle.text === "Revenue" &&
+      !cardCopyBadge.hidden &&
+      cardCopyBadge.text === "PRO",
+    "board_write_html <component> places real linked copies with variant selection, <set> text overrides, and unhiding hidden slots",
+  );
+
+  // Editing the main Card component propagates to its copy while keeping the copy's overridden Title!
+  await call("board_edit", { board: cb, changes: [{ do: "style", ids: [cardCompId], style: { borderRadius: "20px" } }] });
+  const bAfterEdit = store.getBoard(cb);
+  const cardCopyAfter = bAfterEdit.nodes[cardCopy.id];
+  const cardTitleAfter = cardCopyAfter.children!.map((id) => bAfterEdit.nodes[id]).find((n) => n.name === "Title")!;
+  check(
+    cardCopyAfter.style.borderRadius === "20px" && cardTitleAfter.text === "Revenue",
+    "editing a component propagates to copies placed via <component> while preserving their overrides",
+  );
+
+  // board_edit { do: "copy" } works by component NAME + variant + `set` overrides, and swap works by name/variant!
+  const copiedByName = await call("board_edit", {
+    board: cb,
+    changes: [{ do: "copy", of: "Button", variant: { Kind: "Primary" }, into: screenId, set: { Label: "Deploy" } }],
+  });
+  const copy2Id = copiedByName.json.results[0].copy;
+  const bAfterCopy2 = store.getBoard(cb);
+  const copy2Label = bAfterCopy2.nodes[bAfterCopy2.nodes[copy2Id].children![0]];
+  check(
+    Boolean(bAfterCopy2.nodes[copy2Id]?.instanceOf) && copy2Label.text === "Deploy",
+    "board_edit copy accepts component name, variant, and per-copy `set` overrides in one step",
+  );
+  const swapped = await call("board_edit", {
+    board: cb,
+    changes: [{ do: "swap", id: copy2Id, variant: { kind: "ghost" } }],
+  });
+  const bAfterSwap = store.getBoard(cb);
+  const copy2AfterSwap = bAfterSwap.nodes[copy2Id];
+  check(
+    Boolean(swapped.json.results[0].to) &&
+      copy2AfterSwap.style.background === "transparent" &&
+      bAfterSwap.nodes[copy2AfterSwap.children![0]].text === "Deploy",
+    "board_edit swap switches variants case-insensitively while preserving overrides",
+  );
+
+  // Replacing a component via board_write_html keeps existing copies linked and preserves overrides!
+  const cardHtml = (await call("board_read", { board: cb, node: cardCompId, what: "html" })).text;
+  const updatedCardHtml = cardHtml.replace("padding:16px", "padding:24px");
+  await call("board_write_html", { board: cb, target: cardCompId, position: "replace", html: updatedCardHtml });
+  const bAfterRepoint = store.getBoard(cb);
+  const newCardComp = Object.values(bAfterRepoint.nodes).find((n) => n.name === "Card" && n.isComponent)!;
+  const repointedCopy = bAfterRepoint.nodes[cardCopy.id];
+  const repointedTitle = repointedCopy.children!.map((id) => bAfterRepoint.nodes[id]).find((n) => n.name === "Title")!;
+  check(
+    repointedCopy.instanceOf === newCardComp.id && repointedCopy.style.padding === "24px" && repointedTitle.text === "Revenue",
+    "replacing a component via board_write_html repoints existing copies to the new component with overrides intact",
+  );
+
+  // Writing a raw frame or button named "Button" when a Button component exists produces a component reuse hint,
+  // and writing 3 structurally identical frames hints to make them a component!
+  const hinted = await call("board_write_html", {
+    board: cb,
+    target: screenId,
+    html: `<div data-name="Button" style="display:flex;padding:10px 16px;background:#222"><span style="color:#fff">Duplicate</span></div>`,
+  });
+  check(
+    hinted.json.hints?.some((h: string) => /Button/.test(h)),
+    `board_write_html hints when an agent rebuilds an existing component from scratch (${JSON.stringify(hinted.json.hints)})`,
+  );
+  const repeated = await call("board_write_html", {
+    board: cb,
+    target: screenId,
+    html: `<div data-name="StatRow" style="display:flex;gap:8px">` +
+      ["A", "B", "C"].map((k) => `<div data-name="StatTile" style="display:flex;flex-direction:column;padding:12px;background:#f4f4f5"><b>${k}</b><span>100</span></div>`).join("") +
+      `</div>`,
+  });
+  check(
+    repeated.json.hints?.some((h: string) => /StatTile/.test(h) && /3 times/.test(h)),
+    `board_write_html hints to make a component when 3 identical frames are written (${JSON.stringify(repeated.json.hints)})`,
+  );
+
+  // --- Structured Prototype Interactions (Levels 1 & 2, no arbitrary JS) ---
+  const core = await import("../src/board/core.js");
+  const ixWarnings: string[] = [];
+  check(
+    core.isSafeInteractionUrl("https://example.com/pricing") &&
+      core.isSafeInteractionUrl("http://localhost:3000") &&
+      core.isSafeInteractionUrl("mailto:hi@example.com") &&
+      !core.isSafeInteractionUrl("javascript:alert(1)") &&
+      !core.isSafeInteractionUrl("data:text/html,<script>alert(1)</script>") &&
+      !core.isSafeInteractionUrl("//evil.example"),
+    "isSafeInteractionUrl allows http/https/mailto and rejects javascript:, data:, and protocol-relative URLs",
+  );
+
+  const cleanedIx = core.cleanInteractions(
+    [
+      { trigger: "click", action: "navigate", target: "scr2", transition: "slide-left", duration: 9999 },
+      { trigger: "enter", action: "overlay", target: "mod1", delay: 50000, backdrop: 2.5 },
+      { trigger: "click", action: "url", url: "javascript:alert(1)" },
+      { trigger: "click", action: "url", url: "https://glassine.app" },
+      { trigger: "hover", action: "variant", variant: { State: "Hover" } },
+    ],
+    ixWarnings,
+  );
+  check(
+    cleanedIx?.length === 4 &&
+      cleanedIx[0].duration === 2000 &&
+      cleanedIx[1].delay === 30000 &&
+      cleanedIx[1].backdrop === 1 &&
+      cleanedIx[2].url === "https://glassine.app" &&
+      cleanedIx[3].revert === true &&
+      ixWarnings.some((w) => /unsafe/i.test(w)),
+    "cleanInteractions clamps ranges, sets revert default, and rejects unsafe URLs",
+  );
+  check(
+    core.reverseTransition("slide-left") === "slide-right" &&
+      core.reverseTransition("push-right") === "push-left" &&
+      core.reverseTransition("slide-up") === "slide-down" &&
+      core.reverseTransition("dissolve") === "dissolve",
+    "reverseTransition reverses directional transitions and preserves dissolve",
+  );
+
+  // HTML round-trip with data-id remapping for data-link and data-interactions.
+  const importedIx = core.htmlToNodes(
+    `<div data-id="home" data-name="Home" style="width:390px;height:844px">` +
+      `<div data-name="CTA" data-link="pricing" style="padding:12px">Go</div>` +
+      `<div data-name="Back" data-link="back" style="padding:8px">Back</div>` +
+      `<div data-name="Bad" data-link="javascript:void(0)" style="padding:8px">Bad</div>` +
+      `<div data-name="Ext" data-link="https://example.com" style="padding:8px">Ext</div>` +
+      `<div data-name="ToggleBtn" data-interactions='[{"trigger":"click","action":"toggle","target":"panel","mode":"toggle"}]'>Toggle</div>` +
+      `<div data-id="panel" data-name="Panel">Body</div>` +
+      `</div>` +
+      `<div data-id="pricing" data-name="Pricing" style="width:390px;height:844px">Plans</div>`,
+  );
+  const byNm = (nm: string) => Object.values(importedIx.nodes).find((n) => n.name === nm)!;
+  check(
+    byNm("CTA").interactions?.[0]?.action === "navigate" &&
+      byNm("CTA").interactions?.[0]?.target === byNm("Pricing").id &&
+      byNm("Back").interactions?.[0]?.action === "back" &&
+      !byNm("Bad").interactions?.length &&
+      byNm("Ext").interactions?.[0]?.action === "url" &&
+      byNm("ToggleBtn").interactions?.[0]?.target === byNm("Panel").id,
+    "htmlToNodes parses data-link / data-interactions, remaps internal targets, and strips unsafe URLs",
+  );
+
+  // Undo/redo, cloneTree remapping, component propagation remapping, and override isolation.
+  let pb = store.createBoard("Proto Core Test", "studio");
+  const p0 = pb.pages[0].id;
+  const accHtml = core.addHtmlOps(
+    `<div data-component data-name="Accordion" style="display:flex;flex-direction:column;width:300px">` +
+      `<div data-name="Header" style="padding:12px">Title</div>` +
+      `<div data-name="Body" style="padding:12px">Details</div>` +
+      `</div>`,
+    null,
+    { page: p0 },
+  );
+  pb = core.applyOps(pb, accHtml.ops).board;
+  const accId = accHtml.roots[0];
+  const accHeader = pb.nodes[accId].children![0];
+  const accBody = pb.nodes[accId].children![1];
+  const inst = core.instanceTree(pb, accId, null);
+  pb = core.applyOps(pb, [{ op: "add", nodes: inst.nodes, ids: [inst.id], parent: null, page: p0 }]).board;
+  const instHeader = pb.nodes[inst.id].children![0];
+  const instBody = pb.nodes[inst.id].children![1];
+
+  // Propagate interaction added on master Header → copy Header targets copy Body!
+  const propOps = core.expandOps(pb, [
+    { op: "set", id: accHeader, interactions: [{ id: "ix1", trigger: "click", action: "toggle", target: accBody, mode: "toggle" }] },
+  ]);
+  const applied = core.applyOps(pb, propOps);
+  pb = applied.board;
+  check(
+    pb.nodes[accHeader].interactions?.[0]?.target === accBody &&
+      pb.nodes[instHeader].interactions?.[0]?.target === instBody,
+    "component propagation remaps internal interaction target ids to each copy's own layers",
+  );
+  check(
+    core.treeText(pb, accId).includes("on click → toggle Body"),
+    "treeText summarizes active interactions clearly for agents",
+  );
+
+  // Undo clears propagated interactions cleanly.
+  const undone = core.applyOps(pb, applied.inverse).board;
+  check(!undone.nodes[accHeader].interactions && !undone.nodes[instHeader].interactions, "undo restores previous interactions cleanly");
+
+  // Override interactions on copy isolates it from further master updates.
+  const ovOps = core.expandOps(pb, [
+    { op: "set", id: instHeader, interactions: [{ id: "ix_ov", trigger: "click", action: "back" }] },
+  ]);
+  pb = core.applyOps(pb, ovOps).board;
+  pb = core.applyOps(
+    pb,
+    core.expandOps(pb, [{ op: "set", id: accHeader, interactions: [{ id: "ix2", trigger: "hover", action: "toggle", target: accBody, mode: "show" }] }]),
+  ).board;
+  check(
+    pb.nodes[instHeader].interactions?.[0]?.action === "back" && pb.nodes[instHeader].overrides?.includes("interactions"),
+    "overriding interactions on a copy prevents subsequent component updates from overwriting it",
+  );
+
+  // cloneTree remaps internal targets inside cloned subtree.
+  const cloned = core.cloneTree(pb, accId, null);
+  const cHeader = cloned.nodes[cloned.id].children![0];
+  const cBody = cloned.nodes[cloned.id].children![1];
+  check(cloned.nodes[cHeader].interactions?.[0]?.target === cBody, "cloneTree remaps internal interaction target ids");
+
+  // MCP stdio board_edit { do: "interact" } including name-based target resolution & unsafe URL rejection.
+  const pBoard = (await call("board_create", { name: "Proto MCP Test" })).json.id;
+  const pHome = (await call("board_write_html", {
+    board: pBoard,
+    html: `<div data-name="Home" style="width:390px;height:844px"><div data-name="GoBtn" style="padding:12px">Pricing</div></div>`,
+  })).json.created[0].id;
+  const pPricing = (await call("board_write_html", {
+    board: pBoard,
+    html: `<div data-name="Pricing" style="width:390px;height:844px;left:460px;top:0">Plans</div>`,
+  })).json.created[0].id;
+  const goBtnId = store.getBoard(pBoard).nodes[pHome].children![0];
+  const addedIx = await call("board_edit", {
+    board: pBoard,
+    changes: [{ do: "interact", id: goBtnId, interaction: { trigger: "click", action: "navigate", target: "Pricing", transition: "slide-left", duration: 280 } }],
+  });
+  const ixId = addedIx.json.results[0].ids[0];
+  const savedBtn = store.getBoard(pBoard).nodes[goBtnId];
+  check(
+    savedBtn.interactions?.length === 1 &&
+      savedBtn.interactions[0].target === pPricing &&
+      savedBtn.interactions[0].transition === "slide-left",
+    "MCP board_edit interact resolves target screen by unique name and persists transition",
+  );
+  // HTML export contains data-interactions round-trippable attribute.
+  const btnHtml = core.nodeHtml(store.getBoard(pBoard), goBtnId, { ids: true });
+  check(btnHtml.includes("data-interactions="), "nodeHtml serializes data-interactions attribute");
+
+  // Reject unsafe javascript: URL via MCP interact.
+  const badIx = await call(
+    "board_edit",
+    { board: pBoard, changes: [{ do: "interact", id: goBtnId, interactions: [{ trigger: "click", action: "url", url: "javascript:alert(1)" }] }] },
+    true,
+  );
+  check(/unsafe/i.test(badIx.text), `MCP board_edit interact rejects javascript: URLs (${badIx.text.slice(0, 80)})`);
+
+  // Remove by id.
+  await call("board_edit", { board: pBoard, changes: [{ do: "interact", id: goBtnId, removeId: ixId }] });
+  check(!store.getBoard(pBoard).nodes[goBtnId].interactions?.length, "MCP board_edit interact removeId removes interaction");
 }
 designServer.close();
 

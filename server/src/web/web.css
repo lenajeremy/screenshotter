@@ -180,9 +180,9 @@ a { color: inherit; text-decoration: none; }
 @media (prefers-color-scheme: light) { .sp-thumb { background: #efeff2; } }
 .sp-card:hover .sp-thumb { background-color: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line-3); }
 .sp-card:focus-visible .sp-thumb { box-shadow: 0 0 0 2px var(--iris); }
-.sp-thumb img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; border-radius: 2px; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.06), 0 10px 22px -12px rgb(0 0 0 / 0.45); opacity: 0; transition: opacity 200ms ease-out; }
-.sp-thumb img.in { opacity: 1; }
-.sp-thumb img.tall { width: 78%; height: 100%; max-height: none; object-fit: cover; object-position: top; }
+.sp-thumb > img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; border-radius: 2px; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.06), 0 10px 22px -12px rgb(0 0 0 / 0.45); opacity: 0; transition: opacity 200ms ease-out; }
+.sp-thumb > img.in { opacity: 1; }
+.sp-thumb > img.tall { width: 78%; height: 100%; max-height: none; object-fit: cover; object-position: top; }
 .sp-thumb .mini { position: relative; overflow: hidden; border-radius: 2px; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.06), 0 10px 22px -12px rgb(0 0 0 / 0.45); pointer-events: none; }
 .sp-thumb .mini > div { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .sp-thumb .empty { color: var(--text-4); }
@@ -218,8 +218,9 @@ a { color: inherit; text-decoration: none; }
 .vw-left-top { display: flex; align-items: center; gap: 6px; }
 .vw-title { font-size: 12px; font-weight: 560; color: var(--text); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vw-sub { display: flex; align-items: center; gap: 6px; padding-left: 34px; font-size: 11px; color: var(--text-3); position: relative; }
+.vw-sub.plain { padding-left: 0; } /* no back button to line up with */
 .vw-ver-btn {
-  border: 0; border-radius: 5px; background: var(--lime-soft); color: var(--lime);
+  border: 0; border-radius: 5px; background: var(--lime-soft); color: var(--accent);
   font-size: 11px; font-weight: 500; padding: 1px 6px; display: inline-flex; align-items: center; gap: 4px;
 }
 .vw-ver-btn:hover { background: rgba(215, 255, 63, 0.18); }
@@ -256,7 +257,7 @@ a { color: inherit; text-decoration: none; }
 .vw-layer-row .tw.open svg { transform: rotate(90deg); }
 .vw-layer-row .tw:hover { color: var(--text); }
 .vw-layer-row .k { font-size: 10.5px; color: var(--text-4); width: 12px; text-align: center; flex: none; }
-.vw-layer-row.on .k { color: var(--lime); }
+.vw-layer-row.on .k { color: var(--accent); }
 .vw-layer-row .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 
 /* Center canvas stage */
@@ -278,6 +279,9 @@ a { color: inherit; text-decoration: none; }
 .vw-artboard-wrap.sel .vw-artboard-lbl { color: var(--iris); }
 .vw-artboard-box { position: relative; }
 .vw-lod-img { display: block; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+/* Zoomed far out an artboard shows as its picture, and as its layers otherwise (whatever their own display is). */
+.vw-artboard-box:not(.lod) > .vw-lod-img, .vw-artboard-box.lod > .vw-live-tree { display: none !important; }
+.vw-artboard-box [data-component-set] { outline: 1.5px dashed #9747ff; outline-offset: -1px; }
 
 /* Selection overlay & comment pins (screen-space over canvas) */
 .vw-overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
@@ -421,7 +425,7 @@ a { color: inherit; text-decoration: none; }
 .vw-prop-box b { font-weight: 450; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vw-swatch { width: 14px; height: 14px; border-radius: 3px; border: 1px solid rgb(var(--ink) / 0.16); flex: none; }
 .vw-code {
-  margin: 0; padding: 10px 11px; border-radius: 8px; background: #1e1e20;
+  margin: 0; padding: 10px 11px; border-radius: 8px; background: var(--panel-2);
   border: 1px solid var(--line); font: 11px/1.65 var(--mono); color: var(--text-2);
   white-space: pre-wrap; word-break: break-word; user-select: text;
 }
@@ -477,7 +481,7 @@ a { color: inherit; text-decoration: none; }
   .vw-mob-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
   .vw-mob-title b { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .vw-mob-sub { border: 0; background: transparent; padding: 0; text-align: left; font-size: 11px; color: var(--text-3); display: inline-flex; align-items: center; gap: 5px; }
-  .vw-mob-sub .ver { color: var(--lime); }
+  .vw-mob-sub .ver { color: var(--accent); }
 
   .vw-stage { flex: 1; min-height: 0; }
 
@@ -499,4 +503,94 @@ a { color: inherit; text-decoration: none; }
   .vw-mob-sheet.hidden { display: none; }
   .vw-mob-handle { padding: 9px 0 4px; display: flex; justify-content: center; }
   .vw-mob-handle i { width: 36px; height: 4px; border-radius: 999px; background: rgb(var(--ink) / 0.2); }
+}
+
+/* Shared web link interactive Play Mode — matches Glassine Studio tokens (dark + light) */
+.vw-corner { display: flex; align-items: center; gap: 6px; }
+.vw-play-btn { gap: 5px; }
+.vw-play-ov {
+  position: fixed; inset: 0; z-index: 200; display: flex; flex-direction: column;
+  background: var(--stage); color: var(--text); font-family: var(--sans);
+  animation: vw-play-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+@keyframes vw-play-in { from { opacity: 0; } to { opacity: 1; } }
+.vw-play-top {
+  flex: none; height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 12px;
+  background: var(--win); box-shadow: inset 0 -1px 0 var(--line); z-index: 6;
+}
+.vw-play-crumb { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.vw-play-mark { width: 18px; height: 18px; border-radius: 5px; flex: none; }
+.vw-play-board {
+  font-size: 12.5px; font-weight: 500; color: var(--text-3); max-width: 180px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.vw-play-sep { color: var(--text-off); font-size: 13px; margin: 0 -2px; }
+.vw-play-pick {
+  position: relative; display: inline-flex; align-items: center; max-width: 220px; min-width: 68px;
+  height: 28px; border-radius: 7px; color: var(--text); transition: background 0.12s, box-shadow 0.12s;
+}
+.vw-play-pick:hover { background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); }
+.vw-play-pick select {
+  appearance: none; -webkit-appearance: none; width: 100%; height: 100%;
+  padding: 0 24px 0 8px; border: 0; background: transparent; color: inherit;
+  font-size: 12.5px; font-weight: 600; cursor: pointer; text-overflow: ellipsis;
+}
+.vw-play-pick select option, .vw-play-pick select optgroup { background: var(--pop); color: var(--text); }
+.vw-play-pick svg { position: absolute; right: 7px; pointer-events: none; color: var(--text-3); }
+.vw-play-idx { font: 500 11px/1 var(--mono); color: var(--text-4); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vw-play-badge {
+  display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
+  border-radius: 999px; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--text-2); font-size: 11px; font-weight: 500; white-space: nowrap;
+}
+.vw-play-badge i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.vw-play-done { gap: 6px; padding: 0 8px 0 11px; }
+.vw-kbd {
+  font: 500 10px/1 var(--mono); color: var(--text-3); padding: 2px 4px; border-radius: 4px;
+  background: rgb(var(--ink) / 0.06); box-shadow: inset 0 0 0 1px var(--line);
+}
+.vw-play-body {
+  flex: 1; min-height: 0; position: relative; overflow: hidden;
+  background: radial-gradient(circle at 50% 42%, rgb(var(--ink) / 0.025), transparent 68%), var(--stage);
+}
+.vw-play-stage { position: absolute; inset: 0; overflow: hidden; }
+.vw-play-dock {
+  position: absolute; left: 50%; bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%); z-index: 32; display: inline-flex; align-items: center; gap: 3px;
+  height: 40px; padding: 4px; border-radius: 20px;
+  background: color-mix(in srgb, var(--panel) 94%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(1.35); backdrop-filter: blur(20px) saturate(1.35);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    inset 0 1px 0 rgb(var(--ink) / 0.05),
+    0 8px 26px rgb(0 0 0 / calc(0.36 * var(--shade))),
+    0 2px 7px rgb(0 0 0 / calc(0.22 * var(--shade)));
+}
+.vw-pd-btn {
+  width: 30px; height: 30px; display: grid; place-items: center; border: 0; border-radius: 15px;
+  background: transparent; color: var(--text-2); cursor: pointer; transition: background 0.12s, color 0.12s;
+}
+.vw-pd-btn:hover:not(:disabled) { background: var(--panel-3); color: var(--text); }
+.vw-pd-btn:disabled { opacity: 0.3; pointer-events: none; }
+.vw-pd-hint.on { background: var(--panel-4); color: var(--accent); }
+.vw-pd-sep { width: 1px; height: 18px; margin: 0 2px; background: var(--line-2); }
+.vw-pd-seg {
+  display: inline-flex; align-items: center; gap: 1px; padding: 2px; border-radius: 14px;
+  background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line);
+}
+.vw-pd-seg button {
+  height: 26px; padding: 0 9px; border: 0; border-radius: 12px; background: transparent;
+  color: var(--text-3); font-size: 11.5px; font-weight: 500; cursor: pointer;
+}
+.vw-pd-seg button:hover { color: var(--text); }
+.vw-pd-seg button.on {
+  background: var(--panel-4); color: var(--text);
+  box-shadow: 0 1px 2px rgb(0 0 0 / calc(0.18 * var(--shade)));
+}
+.vw-pd-pct {
+  min-width: 36px; padding: 0 5px 0 4px; text-align: center;
+  font: 500 11px/1 var(--mono); color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+@media (max-width: 720px) {
+  .vw-play-board, .vw-play-sep, .vw-play-idx, .vw-kbd, .vw-pd-seg, .vw-pd-pct, .vw-pd-scale-sep { display: none; }
 }

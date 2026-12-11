@@ -24,6 +24,8 @@ The label says photography, but these pages are not galleries. A photograph or a
 Make each one yourself, in order, from the brief and the product, and write it with its reason in the
 plan's Decisions list. When you can't picture an option, look at its frames (`board_design_guide`, e.g.
 `rains/frames/0003.jpg`). Something the person has already said decides it for you.
+Where an option says to generate pictures, check `designer/references/production.md` first: generating
+is the last choice, after the product's own pictures, what you can build, and free photos.
 
 1. **What kind of page is it?** (a) A short film in sections: for a studio, a brand film, or a product
    sold on texture, when there is footage to carry it; see rains/frames/0003.jpg and

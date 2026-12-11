@@ -24,6 +24,8 @@ The label sounds like parallax and fade-ups. The sites behind it do something el
 Make each one yourself, in order, from the brief and the product, and write it with its reason in the
 plan's Decisions list. When you can't picture an option, look at its frames (`board_design_guide`, e.g.
 `antimetal/frames/0030.jpg`). Something the person has already said decides it for you.
+Where an option says to generate pictures, check `designer/references/production.md` first: generating
+is the last choice, after the product's own pictures, what you can build, and free photos.
 
 1. **What kind of scroll story is this?** (a) Explaining how something works, step by step: for a product
    whose job is hard to show in one picture, where a process or an argument builds in stages; see

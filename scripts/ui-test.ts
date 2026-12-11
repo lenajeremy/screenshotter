@@ -129,6 +129,18 @@ const HELPER = await helper.ready;
 
 type Check = (page: Page) => Promise<string>;
 const S = <T, A>(page: Page, fn: (arg: A) => T | Promise<T>, arg?: A) => page.evaluate(fn as never, arg) as Promise<T>;
+
+/**
+ * Waits until the open page has the board's latest revision. The checks change boards straight in
+ * the store, as an agent's MCP process does, but without the agent bridge that pushes each change
+ * to the page at once: the page hears of it from its safety-net poll instead (every 3 s while its
+ * live socket is open), so a fixed short wait isn't enough.
+ */
+async function pageHas(page: Page, id: string, ms = 6000) {
+  const rev = boards.getBoard(id).rev;
+  const has = () => S(page, async ([bid, r]: readonly [string, number]) => { const s = await import("/ui/board-state.js" as string); return s.B.id === bid && (s.B.board?.rev ?? 0) >= r; }, [id, rev] as const);
+  for (const end = Date.now() + ms; Date.now() < end && !(await has()); ) await page.waitForTimeout(100);
+}
 /** Put a design on the canvas (as if opened), with the guide and selection cleared. */
 const setDesign = (page: Page, patch: Record<string, unknown>) =>
   S(page, async (patch: Record<string, unknown>) => {
@@ -607,6 +619,7 @@ const CHECKS: Record<string, Check> = {
     const fields = () => S(page, () => ({ pads: [...document.querySelectorAll(".bd-pads .num, .bd-pads input")].length, four: document.querySelector(".bd-pads")?.classList.contains("four"), radius: document.querySelector(".bd-radius")?.classList.contains("four"),
       values: [...document.querySelectorAll(".bd-pads input")].map((i) => (i as HTMLInputElement).value) }));
     boards.changeBoard(t.id, [{ op: "set", id: list, style: { ...boards.getBoard(t.id).nodes[list].style, padding: "0px 0px 18px 0px", borderRadius: "12px" } }], "agent");
+    await pageHas(page, t.id);
     await page.waitForTimeout(1200);
     await sel(page, [list]);
     await page.waitForTimeout(300);
@@ -615,6 +628,7 @@ const CHECKS: Record<string, Check> = {
     if (!uneven.values.includes("18")) return `the bottom padding isn't shown: ${uneven.values.join(",")}`;
     await picture(page, "padding-each-side");
     boards.changeBoard(t.id, [{ op: "set", id: list, style: { ...boards.getBoard(t.id).nodes[list].style, padding: "10px 16px", borderRadius: "4px 4px 12px 12px" } }], "agent");
+    await pageHas(page, t.id);
     await page.waitForTimeout(1200);
     await sel(page, [t.byName("Phone")]);
     await page.waitForTimeout(200);
@@ -692,6 +706,8 @@ const CHECKS: Record<string, Check> = {
     await page.waitForTimeout(250);
     const third = (await names()).sel;
     await sel(page, []);
+    // With Inner selected, the Ask-agent chip sits just past its top-right corner, over the words' start; it goes a frame after the selection does.
+    await page.waitForFunction(() => !document.querySelector(".bd-ai-chip"), null, { timeout: 2000 }).catch(() => {});
     const words = await boxOf(page, t.byName("Words"));
     await page.mouse.dblclick(words.x + 6, words.y + words.height / 2);
     await page.waitForTimeout(300);
@@ -932,6 +948,7 @@ const CHECKS: Record<string, Check> = {
     const afterEsc = styleOf(t, loose);
     // 2. Drag Inner out of Box (clipped with overflow:hidden) over Column: unclipped overlay ghost + drop-target tag + gap-centered drop line.
     boards.changeBoard(t.id, [{ op: "set", id: box, style: { overflow: "hidden" } }], "studio");
+    await pageHas(page, t.id);
     await page.waitForTimeout(250);
     await sel(page, [inner]);
     await page.waitForTimeout(150);
@@ -1549,9 +1566,9 @@ const CHECKS: Record<string, Check> = {
       w.open = (u: string) => (w.__opened.push(u), null);
     });
     const opened = () => S(page, () => (window as unknown as { __opened: string[] }).__opened.slice(-1)[0] ?? "");
-    // The button previews the selected frame, at its width on the canvas.
+    // ⌥⌘P previews the selected frame in the browser, at its width on the canvas.
     await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).select(id), t.byName("List"));
-    await page.click(".bd-preview");
+    await page.keyboard.press("Meta+Alt+KeyP");
     const a = new URL(await opened());
     if (a.pathname !== "/board/preview" || a.searchParams.get("node") !== t.byName("List") || a.searchParams.get("w") !== "350") return `the button opened ${a.href}`;
     // ⌥⌘P with words selected previews the frame round them.
@@ -1690,9 +1707,13 @@ const CHECKS: Record<string, Check> = {
     if (one.x < r1.x - 4 || one.x > r1.x + r1.width || one.y < r1.y - 4 || one.y > r1.y + r1.height) return `the cursor is at ${one.x},${one.y}, not on Row One (${r1.x},${r1.y} ${r1.width}×${r1.height})`;
     await picture(page, "presence-cursor");
     touch(t.byName("Row Three"));
-    await page.waitForTimeout(1500);
-    const three = await cursorAt();
     const r3 = await boxOf(page, t.byName("Row Three"));
+    // The move reaches the page with its next look (see pageHas), then the cursor glides there.
+    await page
+      .waitForFunction(([top, bottom]) => { const c = document.querySelector(".bd-cursor .bd-cursor-in")?.getBoundingClientRect(); return Boolean(c && c.top >= top - 4 && c.top <= bottom); }, [r3.y, r3.y + r3.height], { timeout: 6000 })
+      .catch(() => {});
+    await page.waitForTimeout(300);
+    const three = await cursorAt();
     if (!three || three.y < r3.y - 4 || three.y > r3.y + r3.height) return "the cursor didn't move to Row Three";
     // Follow: the view frames what the agent touches.
     await page.click(".bd-avatar");
@@ -1715,7 +1736,8 @@ const CHECKS: Record<string, Check> = {
     await picture(page, "presence-following");
     // ...and the agent's next move, now out of sight, is brought into view at that zoom.
     touch(t.byName("Row One"));
-    await page.waitForTimeout(1600);
+    await page.waitForFunction(() => /Row One/.test(document.querySelector(".bd-cursor-doing")?.textContent ?? ""), null, { timeout: 6000 }).catch(() => {});
+    await page.waitForTimeout(1000);
     const then = await state();
     const r1b = await boxOf(page, t.byName("Row One"));
     if (!then.following) return "following stopped when the agent moved";
@@ -1724,8 +1746,9 @@ const CHECKS: Record<string, Check> = {
     // A write of several layers: the cursor walks them in order, naming each, and they build in.
     boards.changeBoard(t.id, [{ op: "agent", agent: { key: AGENT, session: AGENT, how: "process", kind: "claude", name: "Design agent", cwd: tmp }, artboards: [phone], at: new Date().toISOString(), touch: { ids: [t.byName("Row One"), t.byName("Row Two"), t.byName("Row Three")], doing: "write" } }], "agent");
     const said = new Set<string>();
-    for (let i = 0; i < 30; i++) { const d = await S(page, () => document.querySelector(".bd-cursor-doing")?.textContent ?? ""); if (d) said.add(d); await page.waitForTimeout(100); }
-    if (!["adding Row One", "adding Row Two", "adding Row Three"].every((w) => said.has(w))) return `the walk said ${[...said].join(" / ")}`;
+    const walk = ["adding Row One", "adding Row Two", "adding Row Three"];
+    for (let i = 0; i < 80 && !walk.every((w) => said.has(w)); i++) { const d = await S(page, () => document.querySelector(".bd-cursor-doing")?.textContent ?? ""); if (d) said.add(d); await page.waitForTimeout(100); }
+    if (!walk.every((w) => said.has(w))) return `the walk said ${[...said].join(" / ")}`;
     // Moving the view off what the agent is doing stops it.
     await page.mouse.move(vp.width / 2, vp.height / 2);
     for (let i = 0; i < 12; i++) { await page.mouse.wheel(900, 900); await page.waitForTimeout(30); }
@@ -2107,6 +2130,7 @@ const CHECKS: Record<string, Check> = {
     const t = await openTestBoard(page);
     const phone = t.byName("Phone");
     boards.changeBoard(t.id, [{ op: "token", name: "--brand", value: "#ff3b30" }, { op: "set", id: phone, style: { backgroundColor: "var(--brand)" } }], "agent");
+    await pageHas(page, t.id);
     await page.waitForTimeout(1500);
     await S(page, async () => (await import("/ui/board-state.js" as string)).select([]));
     await page.waitForTimeout(300);
@@ -2141,13 +2165,15 @@ const CHECKS: Record<string, Check> = {
     const layers = (th?.anchor.layers ?? []).map((id) => boards.getBoard(t.id).nodes[id]?.name).join();
     if (!th?.anchor.rect || th.anchor.artboard !== t.byName("Phone")) return "the region wasn't saved on the artboard";
     if (layers !== "List") return `the region covers ${layers || "nothing"}, not List`;
-    if (note || th.messages[0].to?.length || !th.messages[0].pending) return "with no agent tagged, it should wait to be sent, to no one in particular";
+    // Comments post to the board at once, for the people on it (since online boards, 2026-11-26); only agents tagged get them.
+    if (note || th.messages[0].to?.length || th.messages[0].pending) return `with no agent tagged, it should be posted at once and sent to no agent (note "${note}", to ${JSON.stringify(th.messages[0].to ?? [])}, pending ${th.messages[0].pending})`;
     return area ? "ok" : "the region isn't outlined while the comment is written";
   },
   async "an agent's change to an open board shows up and undoes"(page) {
     const t = await openTestBoard(page);
     const made = boardCore.addHtmlOps(`<div data-name="From the agent" style="padding:16px;background:#111;color:#fff;border-radius:14px">Hi</div>`, t.byName("Phone"), {});
     boards.changeBoard(t.id, made.ops, "agent");
+    await pageHas(page, t.id);
     await page.waitForTimeout(1800);
     const shown = await S(page, async (id: string) => Boolean(document.querySelector(`.bd-world [data-bid="${id}"]`)), made.roots[0]);
     await page.keyboard.press("Meta+z");
@@ -2191,6 +2217,7 @@ const CHECKS: Record<string, Check> = {
     const t = await openTestBoard(page);
     const made = boardCore.addHtmlOps(`<div data-name="Second" style="width:200px;height:300px;background:#fff"></div>`, null, { page: boards.getBoard(t.id).pages[0].id });
     boards.changeBoard(t.id, [...made.ops, { op: "set", id: made.roots[0], style: { left: "500px", top: "120px" } }], "studio");
+    await pageHas(page, t.id);
     await page.waitForTimeout(1500);
     await S(page, async () => {
       const s = await import("/ui/board-state.js" as string);
@@ -4089,6 +4116,7 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
   async "shaders: Preview plays them, and Copy as HTML is a page that plays them by itself"(page) {
     const t = await openMaskBoard(page, `<div data-name="Art" style="width:420px;height:320px;background:#fff;position:relative"><div data-name="Rays" data-shader="light-rays" data-params='{"light":"var(--brand)"}' style="position:absolute;inset:0"></div></div>`);
     boards.changeBoard(t.id, [{ op: "token", name: "--brand", value: "#ff3b30" }], "studio");
+    await pageHas(page, t.id);
     const art = t.byName("Art");
     const frames = (p: Page) => p.evaluate("BoardShaders.stats().layers.map((l) => l.frames)") as Promise<number[]>;
     // Preview: the runtime is its first script, and the shader plays (Reduce Motion aside).
@@ -4471,6 +4499,7 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     boards.changeBoard(t.id, [
       { op: "add", parent: null, page: boards.getBoard(t.id).pages[0].id, ids: [stageId], nodes: { [stageId]: fresh.board.nodes[stageId], [r1]: fresh.board.nodes[r1], [r2]: fresh.board.nodes[r2] } },
     ], "studio");
+    await pageHas(page, t.id);
     await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), t.id);
     await page.waitForSelector(`[data-bid="${stageId}"]`);
     await S(page, async (id: string) => {
@@ -4866,6 +4895,7 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       ],
       "agent",
     );
+    await pageHas(page, t.id);
     await page.waitForTimeout(1000);
     await sel(page, [listId]);
     await page.waitForTimeout(350);
@@ -4991,6 +5021,7 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       ],
       "agent",
     );
+    await pageHas(page, t.id);
     await page.waitForTimeout(900);
     await sel(page, [listId]);
     await page.waitForTimeout(350);
@@ -5118,6 +5149,7 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       ],
       "agent",
     );
+    await pageHas(page, t.id);
     await page.waitForTimeout(900);
     await sel(page, [listId]);
     await page.waitForTimeout(300);
@@ -5173,6 +5205,335 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
       darkAudit.length === 0 &&
       lightAudit.length === 0;
     return ok ? "ok" : JSON.stringify({ hasBorderHoverOverlay, p3Frame, p3Text, darkAudit, lightAudit });
+  },
+  async "copying a frame with variables carries its variables across boards, cross-window HTML paste, conflicts, and undo"(page) {
+    // Board A: defines chained + direct tokens plus an unused one, and a styled card referencing them.
+    const a = await openMaskBoard(
+      page,
+      `<div data-name="HeroCard" style="width:320px;padding:24px;display:flex;flex-direction:column;gap:12px;background:var(--surface);border-radius:16px"><h2 style="margin:0;color:var(--ink);font-size:22px">Launch</h2><div data-name="CTA" style="padding:10px 16px;border-radius:10px;background:var(--brand);color:var(--ink)">Go</div></div>`,
+    );
+    boards.changeBoard(
+      a.id,
+      [
+        { op: "token", name: "--rose-500", value: "#e11d48" },
+        { op: "token", name: "--brand", value: "var(--rose-500)" },
+        { op: "token", name: "--surface", value: "#18181b" },
+        { op: "token", name: "--ink", value: "#f8fafc" },
+        { op: "token", name: "--unused-green", value: "#00ff00" },
+      ],
+      "studio",
+    );
+    await S(page, async () => (await import("/ui/board-state.js" as string)).reloadBoard());
+    await page.waitForTimeout(250);
+
+    const cardId = a.byName("HeroCard");
+    await sel(page, [cardId]);
+    await page.waitForTimeout(150);
+
+    // Copy HeroCard on Board A and inspect clipboard payload.
+    const copied = await S(page, () => {
+      const dt = new DataTransfer();
+      window.dispatchEvent(new ClipboardEvent("copy", { clipboardData: dt, bubbles: true, cancelable: true }));
+      (window as unknown as { __varClip: DataTransfer }).__varClip = dt;
+      return { html: dt.getData("text/html"), plain: dt.getData("text/plain") };
+    });
+    const clipHasVars =
+      copied.html.includes("data-board-tokens") &&
+      copied.plain.includes("--rose-500:#e11d48") &&
+      copied.plain.includes("--brand:var(--rose-500)") &&
+      copied.plain.includes("--surface:#18181b") &&
+      !copied.plain.includes("--unused-green");
+    if (!clipHasVars) return `clipboard missing expected vars: ${copied.plain.slice(0, 260)}`;
+
+    // 1) Paste onto a brand-new empty Board B (in-memory cross-board paste).
+    const b = boards.createBoard("Vars Dest");
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), b.id);
+    await page.waitForSelector(".bd-canvas");
+    await page.waitForTimeout(250);
+    await S(page, () => window.dispatchEvent(new ClipboardEvent("paste", { clipboardData: (window as unknown as { __varClip: DataTransfer }).__varClip, bubbles: true, cancelable: true })));
+    await page.waitForTimeout(450);
+
+    const bAfter = boards.getBoard(b.id);
+    const bTokNames = bAfter.tokens.map((t) => t.name);
+    const bColors = await S(page, () => {
+      const card = document.querySelector(".bd-world [data-bid]") as HTMLElement | null;
+      const cta = [...document.querySelectorAll(".bd-world [data-bid]")].find((el) => el.textContent?.trim() === "Go") as HTMLElement | undefined;
+      return {
+        cardBg: card ? getComputedStyle(card).backgroundColor : "",
+        ctaBg: cta ? getComputedStyle(cta).backgroundColor : "",
+        ctaFg: cta ? getComputedStyle(cta).color : "",
+      };
+    });
+    if (
+      !bTokNames.includes("--rose-500") ||
+      !bTokNames.includes("--brand") ||
+      !bTokNames.includes("--surface") ||
+      !bTokNames.includes("--ink") ||
+      bTokNames.includes("--unused-green") ||
+      bColors.cardBg !== "rgb(24, 24, 27)" ||
+      bColors.ctaBg !== "rgb(225, 29, 72)" ||
+      bColors.ctaFg !== "rgb(248, 250, 252)"
+    ) {
+      return `Board B paste mismatch: tokens=${bTokNames.join(",")}, colors=${JSON.stringify(bColors)}`;
+    }
+
+    // Undo on Board B removes BOTH the pasted card and the added tokens atomically; Redo brings both back.
+    await page.keyboard.press("Meta+z");
+    await page.waitForTimeout(350);
+    const bUndone = boards.getBoard(b.id);
+    if (bUndone.tokens.length !== 0 || Object.keys(bUndone.nodes).length !== 0) {
+      return `Undo left tokens=${bUndone.tokens.length}, nodes=${Object.keys(bUndone.nodes).length}`;
+    }
+    await page.keyboard.press("Meta+Shift+z");
+    await page.waitForTimeout(350);
+    const bRedone = boards.getBoard(b.id);
+    if (bRedone.tokens.length !== 4 || Object.keys(bRedone.nodes).length === 0) {
+      return `Redo mismatch: tokens=${bRedone.tokens.length}, nodes=${Object.keys(bRedone.nodes).length}`;
+    }
+
+    // 2) Cross-window / HTML-only paste into Board C that ALREADY has conflicting --brand / --rose-500!
+    const c = boards.createBoard("Vars Conflict");
+    boards.changeBoard(
+      c.id,
+      [
+        { op: "token", name: "--rose-500", value: "#2563eb" },
+        { op: "token", name: "--brand", value: "var(--rose-500)" },
+      ],
+      "studio",
+    );
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), c.id);
+    await page.waitForSelector(".bd-canvas");
+    await page.waitForTimeout(250);
+    await S(
+      page,
+      (plainHtml: string) => {
+        const dt = new DataTransfer();
+        // No <!--board:...--> marker: exercises the cross-window HTML clipboard path.
+        dt.setData("text/plain", plainHtml);
+        dt.setData("text/html", plainHtml);
+        window.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      },
+      copied.plain,
+    );
+    await page.waitForTimeout(450);
+
+    const cAfter = boards.getBoard(c.id);
+    const cColors = await S(page, () => {
+      const cta = [...document.querySelectorAll(".bd-world [data-bid]")].find((el) => el.textContent?.trim() === "Go") as HTMLElement | undefined;
+      return {
+        ctaBg: cta ? getComputedStyle(cta).backgroundColor : "",
+        toasts: [...document.querySelectorAll(".toast")].map((el) => el.textContent ?? ""),
+      };
+    });
+    const cRose = cAfter.tokens.find((t) => t.name === "--rose-500")?.value;
+    const cRose2 = cAfter.tokens.find((t) => t.name === "--rose-500-2")?.value;
+    const styleWarn = cColors.toasts.some((t) => /<style>/.test(t));
+    if (cRose !== "#2563eb" || cRose2 !== "#e11d48" || cColors.ctaBg !== "rgb(225, 29, 72)" || styleWarn) {
+      return `Board C conflict paste failed: rose=${cRose}, rose2=${cRose2}, ctaBg=${cColors.ctaBg}, warn=${styleWarn}`;
+    }
+
+    // 3) Copy Styles -> Paste Styles across boards carries variables too.
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), a.id);
+    await page.waitForTimeout(250);
+    await sel(page, [a.byName("CTA")]);
+    await page.keyboard.press("Alt+Meta+c");
+    await page.waitForTimeout(200);
+    const d = await openMaskBoard(page, `<div data-name="Box" style="width:120px;height:60px;background:#cccccc"></div>`);
+    await sel(page, [d.byName("Box")]);
+    await page.keyboard.press("Alt+Meta+v");
+    await page.waitForTimeout(400);
+    const dBg = await S(page, (id: string) => {
+      const el = document.querySelector(`.bd-world [data-bid="${id}"]`) as HTMLElement | null;
+      return el ? getComputedStyle(el).backgroundColor : "";
+    }, d.byName("Box"));
+    const dToks = boards.getBoard(d.id).tokens.map((t) => t.name);
+    if (dBg !== "rgb(225, 29, 72)" || !dToks.includes("--brand") || !dToks.includes("--rose-500")) {
+      return `Paste styles across boards failed: bg=${dBg}, tokens=${dToks.join(",")}`;
+    }
+
+    boards.deleteBoard(a.id);
+    boards.deleteBoard(b.id);
+    boards.deleteBoard(c.id);
+    boards.deleteBoard(d.id);
+    return "ok";
+  },
+  "interactive prototype mode: inspector, connectors, navigate, overlay, toggle, variant hover, restart": async (page) => {
+    const t = await openMaskBoard(
+      page,
+      `<div data-component-set data-name="ActionBtn" style="position:absolute;left:0;top:-140px;display:flex;gap:16px;padding:16px;background:rgba(15,23,42,0.06);border-radius:12px">` +
+        `<div data-name="State=Default" style="display:flex;align-items:center;justify-content:center;padding:12px 22px;border-radius:10px;background:#111827;color:#ffffff;font:600 14px/1 Inter,sans-serif">Start trial</div>` +
+        `<div data-name="State=Hover" style="display:flex;align-items:center;justify-content:center;padding:12px 22px;border-radius:10px;background:#0d99ff;color:#ffffff;font:600 14px/1 Inter,sans-serif">Start trial →</div>` +
+        `</div>` +
+        `<div data-name="Home" style="position:absolute;left:0;top:0;width:390px;height:720px;display:flex;flex-direction:column;gap:18px;padding:28px;background:linear-gradient(160deg,#0f172a 0%,#1e1b4b 100%);color:#f8fafc;border-radius:28px;font-family:Inter,system-ui,sans-serif;box-sizing:border-box">` +
+        `<div data-name="Eyebrow" style="display:inline-flex;align-self:flex-start;padding:5px 10px;border-radius:999px;background:rgba(125,211,252,0.16);color:#7dd3fc;font-size:11px;font-weight:600;letter-spacing:0.04em">INTERACTIVE PROTOTYPE</div>` +
+        `<div data-name="HeroTitle" style="font-size:32px;font-weight:700;line-height:1.12;letter-spacing:-0.02em">Clickable designs, live in one click.</div>` +
+        `<div data-name="HeroSub" style="font-size:14px;line-height:1.5;color:rgba(248,250,252,0.72)">Navigate screens, open sheets, toggle layers, and swap variants without touching the real board.</div>` +
+        `<div data-name="BtnSlot" style="display:flex;gap:10px;align-items:center">` +
+        `<div data-name="PricingBtn" style="padding:12px 18px;border-radius:10px;background:rgba(255,255,255,0.12);color:#ffffff;font-size:14px;font-weight:600;border:1px solid rgba(255,255,255,0.16)">See pricing</div>` +
+        `</div>` +
+        `<div data-name="FaqToggle" style="display:flex;justify-content:space-between;align-items:center;padding:14px 16px;border-radius:12px;background:rgba(255,255,255,0.08);font-size:13px;font-weight:600">What stays unchanged?</div>` +
+        `<div data-name="FaqBody" style="padding:14px 16px;border-radius:12px;background:rgba(255,255,255,0.05);color:rgba(248,250,252,0.8);font-size:13px;line-height:1.45">Play Mode runs on a disposable copy of your board.</div>` +
+        `<div data-name="EmptyArea" style="flex:1;min-height:80px"></div>` +
+        `</div>` +
+        `<div data-name="Pricing" style="position:absolute;left:470px;top:0;width:390px;height:720px;display:flex;flex-direction:column;gap:18px;padding:28px;background:#0b1120;color:#f8fafc;border-radius:28px;font-family:Inter,system-ui,sans-serif;box-sizing:border-box">` +
+        `<div data-name="BackLink" style="font-size:13px;font-weight:600;color:#7dd3fc">← Back to Home</div>` +
+        `<div data-name="PricingTitle" style="font-size:28px;font-weight:700;letter-spacing:-0.02em">Simple pricing</div>` +
+        `<div data-name="PlanCard" style="display:flex;flex-direction:column;gap:10px;padding:20px;border-radius:16px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12)">` +
+        `<div style="font-size:13px;font-weight:600;color:#7dd3fc">PRO</div>` +
+        `<div style="font-size:34px;font-weight:700">$19<span style="font-size:14px;font-weight:400;opacity:0.65"> / mo</span></div>` +
+        `<div style="font-size:13px;color:rgba(248,250,252,0.72)">Unlimited boards, live links, and interactive prototypes.</div>` +
+        `<div data-name="OpenModalBtn" style="margin-top:6px;padding:11px 16px;border-radius:10px;background:#0d99ff;color:#fff;font-size:13px;font-weight:600;text-align:center">Upgrade now</div>` +
+        `</div>` +
+        `</div>` +
+        `<div data-name="UpgradeModal" style="position:absolute;left:940px;top:160px;width:320px;display:flex;flex-direction:column;gap:12px;padding:22px;background:#1e293b;color:#f8fafc;border-radius:18px;border:1px solid rgba(255,255,255,0.14);box-shadow:0 20px 60px rgba(0,0,0,0.45);font-family:Inter,system-ui,sans-serif;box-sizing:border-box">` +
+        `<div data-name="ModalTitle" style="font-size:18px;font-weight:700">Confirm upgrade</div>` +
+        `<div style="font-size:13px;line-height:1.45;color:rgba(248,250,252,0.75)">14-day free trial. Switch or cancel anytime.</div>` +
+        `<div data-name="CloseModalBtn" style="margin-top:4px;padding:10px 14px;border-radius:9px;background:rgba(255,255,255,0.12);color:#fff;font-size:13px;font-weight:600;text-align:center">Maybe later</div>` +
+        `</div>`,
+    );
+
+    const setId = t.byName("ActionBtn");
+    const homeId = t.byName("Home");
+    const pricingId = t.byName("Pricing");
+    const modalId = t.byName("UpgradeModal");
+    const btnSlotId = t.byName("BtnSlot");
+    const pricingBtnId = t.byName("PricingBtn");
+    const faqToggleId = t.byName("FaqToggle");
+    const faqBodyId = t.byName("FaqBody");
+    const backLinkId = t.byName("BackLink");
+    const openModalBtnId = t.byName("OpenModalBtn");
+    const closeModalBtnId = t.byName("CloseModalBtn");
+
+    // Place a copy of ActionBtn inside BtnSlot, hide FaqBody initially, and wire interactions.
+    const inst = boardCore.instanceTree(boards.getBoard(t.id), setId, btnSlotId);
+    await commitOps(page, [
+      { op: "add", nodes: inst.nodes, ids: [inst.id], parent: btnSlotId, index: 0 },
+      { op: "set", id: faqBodyId, hidden: true },
+      {
+        op: "set",
+        id: inst.id,
+        interactions: [{ id: "ix_hov", trigger: "hover", action: "variant", variant: { State: "Hover" }, revert: true }],
+      },
+      {
+        op: "set",
+        id: faqToggleId,
+        interactions: [{ id: "ix_tog", trigger: "click", action: "toggle", target: faqBodyId, mode: "toggle" }],
+      },
+      {
+        op: "set",
+        id: backLinkId,
+        interactions: [{ id: "ix_back", trigger: "click", action: "back" }],
+      },
+      {
+        op: "set",
+        id: openModalBtnId,
+        interactions: [{ id: "ix_ov", trigger: "click", action: "overlay", target: modalId, position: "center", transition: "scale", duration: 120, backdrop: 0.55, closeOutside: true }],
+      },
+      {
+        op: "set",
+        id: closeModalBtnId,
+        interactions: [{ id: "ix_close", trigger: "click", action: "closeOverlay" }],
+      },
+    ]);
+
+    // Author the Home -> Pricing navigation interaction via the Inspector "+" button!
+    await S(page, async (id: string) => {
+      const st = await import("/ui/board-state.js" as string);
+      st.select(id);
+    }, pricingBtnId);
+    await page.waitForTimeout(250);
+    await page.locator("[data-ix-add]").click();
+    await page.waitForSelector(".bd-ix-pop");
+    await page.waitForTimeout(200);
+
+    const hasFlowArrow = await page.locator(".bd-ix-svg .bd-ix-line").count();
+    if (!hasFlowArrow) return "expected canvas SVG flow connector line after adding navigation interaction";
+
+    // Confirm LayerRow bolt badge renders on layers with interactions.
+    const boltCount = await page.locator(".bd-row .bd-ix-dot").count();
+    if (!boltCount) return "expected layer list interaction bolt indicator";
+
+    // Close popover, select Home, and launch in-app Play Mode via .bd-play-btn.
+    await page.keyboard.press("Escape");
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).select(id), homeId);
+    await page.waitForTimeout(150);
+    await page.locator(".bd-play-btn").click();
+    await page.waitForSelector('[data-play-active="1"]');
+    await page.waitForTimeout(250);
+
+    const activeScreen = await page.locator(".gp-screen").getAttribute("data-gp-screen");
+    if (activeScreen !== homeId) return `expected Play Mode to start on Home (${homeId}), got ${activeScreen}`;
+
+    // Hover variant swap + auto-revert on leave!
+    const playCopy = page.locator(`.gp-screen [data-id="${inst.id}"]`);
+    const beforeHover = (await playCopy.textContent())?.trim();
+    await playCopy.hover();
+    await page.waitForTimeout(150);
+    const duringHover = (await page.locator(`.gp-screen [data-id="${inst.id}"]`).textContent())?.trim();
+    if (beforeHover === duringHover || !duringHover?.includes("→")) {
+      return `expected hover variant swap ("${beforeHover}" -> "Start trial →"), got "${duringHover}"`;
+    }
+    await page.locator(`.gp-screen [data-id="${t.byName("HeroTitle")}"]`).hover();
+    await page.waitForTimeout(150);
+    const afterLeave = (await page.locator(`.gp-screen [data-id="${inst.id}"]`).textContent())?.trim();
+    if (afterLeave !== "Start trial") return `expected hover variant to revert to "Start trial", got "${afterLeave}"`;
+
+    // Toggle hidden FAQ panel visible.
+    const faqBodyLoc = page.locator(`.gp-screen [data-id="${faqBodyId}"]`);
+    if (await faqBodyLoc.isVisible()) return "expected FaqBody initially hidden in Play Mode";
+    await page.locator(`.gp-screen [data-id="${faqToggleId}"]`).click();
+    await page.waitForTimeout(120);
+    if (!(await faqBodyLoc.isVisible())) return "expected clicking FaqToggle to show FaqBody";
+
+    // Click empty space -> hotspot hints flash!
+    await page.locator(`.gp-screen [data-id="${t.byName("EmptyArea")}"]`).click();
+    await page.waitForTimeout(60);
+    const hotspotCount = await page.locator(".gp-hotspot").count();
+    if (!hotspotCount) return "expected hotspot hints to flash when clicking non-interactive area";
+
+    // Click See pricing -> navigates to Pricing!
+    await page.locator(`.gp-screen [data-id="${pricingBtnId}"]`).click();
+    await page.waitForTimeout(380);
+    const pricingActive = await page.locator(`.gp-screen[data-gp-screen="${pricingId}"]`).count();
+    if (!pricingActive) return "expected clicking PricingBtn to navigate to Pricing screen";
+
+    // Click Upgrade now -> opens UpgradeModal overlay!
+    await page.locator(`.gp-screen [data-id="${openModalBtnId}"]`).click();
+    await page.waitForTimeout(220);
+    const ovOpen = await page.locator(`.gp-overlay-layer[data-gp-overlay="${modalId}"]`).count();
+    if (!ovOpen) return "expected UpgradeModal overlay to open";
+
+    // Pressing Escape closes the overlay first, keeping Play Mode open!
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(260);
+    if ((await page.locator(".gp-overlay-layer").count()) !== 0) return "expected Escape to close overlay";
+    if ((await page.locator('[data-play-active="1"]').count()) !== 1) return "expected Play Mode to stay open after closing overlay";
+
+    // Back button returns to Home.
+    await page.locator("[data-play-back]").click();
+    await page.waitForTimeout(360);
+    if ((await page.locator(`.gp-screen[data-gp-screen="${homeId}"]`).count()) !== 1) return "expected Back button to return to Home";
+
+    // Restart resets disposable state (FaqBody hidden again, Back disabled).
+    await page.locator("[data-play-restart]").click();
+    await page.waitForTimeout(160);
+    if (await page.locator(`.gp-screen [data-id="${faqBodyId}"]`).isVisible()) return "expected Restart to reset FaqBody back to hidden";
+
+    // Escape exits Play Mode.
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    if ((await page.locator('[data-play-active="1"]').count()) !== 0) return "expected Escape to exit Play Mode";
+
+    // Real board must remain completely untouched by Play Mode interactions!
+    const realBoard = boards.getBoard(t.id);
+    const realFaq = realBoard.nodes[faqBodyId];
+    const realCopy = realBoard.nodes[inst.id];
+    const defaultVarId = boardCore.variantsOf(realBoard, setId)[0].id;
+    if (!realFaq.hidden) return "Play Mode mutated real board FaqBody.hidden";
+    if (realCopy.instanceOf !== defaultVarId) return "Play Mode mutated real board component copy variant";
+
+    boards.deleteBoard(t.id);
+    return "ok";
   },
 };
 

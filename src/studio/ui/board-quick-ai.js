@@ -40,8 +40,10 @@ function targetSummary(ids) {
   return `${names[0].slice(0, 18)} +${names.length - 1}`;
 }
 
+const QUICK_AI_SKIPS = ["view", "hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft"];
+
 export function QuickAiOverlay({ selBox, picking, canvasRect }) {
-  const b = useBoard();
+  const b = useBoard(QUICK_AI_SKIPS);
   const { agents: cliAgents, pick: defaultCli, thread: activeThread, chats, isWorking } = useAgentThreads();
   const [chipShown, setChipShown] = useState(false);
   const [bridgeAgents, setBridgeAgents] = useState([]);

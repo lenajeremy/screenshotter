@@ -4,7 +4,7 @@
  * shared with you; Shared with you is your teams' boards; a team in the sidebar shows its boards.
  * Thumbnails are the boards' uploaded snapshots, or the first artboard drawn live.
  */
-import { applyBoardHead, emblemOf, faceOf, pxNum, renderNodeTree, when } from "./render.js";
+import { applyBoardHead, emblemOf, faceOf, playLayers, pxNum, renderNodeTree, when } from "./render.js";
 
 const root = document.getElementById("app");
 const boot = window.__GLASSINE__ || { appName: "Glassine" };
@@ -227,7 +227,7 @@ function thumbOf(b) {
     const w = pxNum(node.style?.width) || 1440;
     const ht = pxNum(node.style?.height) || pxNum(node.style?.minHeight) || 900;
     applyBoardHead(doc, b.id, `gl-preview-${b.id}`);
-    const el = renderNodeTree(doc.nodes, doc.rootId, b.id, true);
+    const el = renderNodeTree(doc, doc.rootId, b.id, true);
     if (el) {
       el.style.width = `${w}px`;
       if (!el.style.height || el.style.height === "fit-content") el.style.minHeight = `${ht}px`;
@@ -251,6 +251,11 @@ function fitMinis() {
     m.style.width = `${Math.round(w * s)}px`;
     m.style.height = `${Math.round(Math.min(ht * s, ah))}px`;
     m.firstChild.style.transform = `scale(${s})`;
+    // Its shaders and effects, drawn once each.
+    if (!m.dataset.drawn) {
+      m.dataset.drawn = "1";
+      playLayers(m, { mode: "still", zoom: () => s }).catch(() => undefined);
+    }
   }
 }
 let fitTimer = 0;

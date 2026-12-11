@@ -12,6 +12,8 @@ import { CUSTOM_SHADER, cleanShaderCode, scaledShader, shaderAttrs, shaderBoxSty
 export * from "./shaders.js";
 import { cleanEffects, effectsAttrs, effectsFromAttrs, effectsWords, scaledEffects, type LayerEffect } from "./effects.js";
 export * from "./effects.js";
+import { cleanInteractions, cloneInteractions, interactionsAttrs, interactionsFromAttrs, interactionsWords, remapInteractions, type Interaction } from "./interactions.js";
+export * from "./interactions.js";
 
 export type NodeType = "frame" | "text" | "image" | "svg" | "vector" | "video";
 
@@ -89,6 +91,8 @@ export interface BoardNode {
   shader?: ShaderSpec;
   /** Optical & layer effects (Liquid Glass, Pattern refraction, Lens distortion, Bloom, Gooey merge, etc., see effects.ts). */
   effects?: LayerEffect[];
+  /** Structured prototype interactions (click, hover, press, enter -> navigate, overlay, variant, toggle, scroll, url). */
+  interactions?: Interaction[];
 }
 
 export interface BoardPage {
@@ -1012,7 +1016,14 @@ export interface Imported {
   roots: string[];
   nodes: Record<string, BoardNode>;
   warnings: string[];
+  /** Components written back from a board's own HTML (data-id): the new layer → the one it was. */
+  was?: Record<string, string>;
+  /** CSS custom properties found in :root <style> blocks (copied with a frame, or pasted HTML). */
+  tokens?: BoardToken[];
 }
+
+/** Puts a copy of a component where the HTML has <component> or data-copy-of (components.ts): its layers go in `nodes`. Nothing back: read as ordinary HTML. */
+export type PlaceComponent = (el: HEl, parent: string | null, style: Style, nodes: Record<string, BoardNode>, warnings: string[]) => string | undefined;
 
 function isInlineOnly(el: HEl): boolean {
   return el.children.every((c) => typeof c === "string" || (INLINE.has(c.tag) && isInlineOnly(c)));
@@ -1034,12 +1045,31 @@ function nameFor(el: HEl, fallback: string, words?: string): string {
  * image, <svg> a vector; everything else a frame. A frame that flowed as a block becomes a flex
  * column, so it can be edited like the rest (and looks the same).
  */
-export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Imported {
+export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?: PlaceComponent } = {}): Imported {
   const doc = parseHtml(html);
   const nodes: Record<string, BoardNode> = {};
+  const was: Record<string, string> = {};
+  const htmlIds: Record<string, string> = {};
   const warnings: string[] = [];
   let classes = 0;
   let styles = 0;
+  // Pull CSS custom properties from :root <style> blocks (e.g. copied Glassine frames or pasted HTML)
+  // while skipping <svg><style> (which inlineSvgStyles handles separately).
+  const extractedTokenMap = new Map<string, string>();
+  const tokenOnlyStyles = new Set<HEl>();
+  const scanStyles = (el: HEl) => {
+    if (el.tag === "svg") return;
+    if (el.tag === "style") {
+      const css = el.children.filter((c): c is string => typeof c === "string").join("");
+      const got = extractRootTokens(css);
+      for (const t of got.tokens) extractedTokenMap.set(t.name, t.value);
+      if (el.attrs["data-board-tokens"] !== undefined || (got.tokens.length > 0 && !got.hasOtherRules)) tokenOnlyStyles.add(el);
+      return;
+    }
+    for (const c of el.children) if (typeof c !== "string") scanStyles(c);
+  };
+  scanStyles(doc);
+  const extractedTokens: BoardToken[] = [...extractedTokenMap].map(([name, value]) => ({ name, value }));
   const findBody = (el: HEl): HEl | undefined => {
     for (const c of el.children) {
       if (typeof c === "string") continue;
@@ -1059,7 +1089,7 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
 
   const convert = (el: HEl, parent: string | null, inFlowColumn: boolean): string | undefined => {
     if (SKIP.has(el.tag)) {
-      if (el.tag === "style") styles++;
+      if (el.tag === "style" && !tokenOnlyStyles.has(el)) styles++;
       return undefined;
     }
     if (el.tag === "br" || el.tag === "wbr") return undefined;
@@ -1070,6 +1100,10 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
     const inlineLevel = INLINE.has(el.tag) ? !own.display || own.display.startsWith("inline") : (own.display ?? "").startsWith("inline");
     const style: Style = { ...own };
     if (inFlowColumn && inlineLevel && !style.alignSelf) style.alignSelf = "flex-start";
+    if (opts.component && (el.tag === "component" || el.attrs["data-copy-of"] !== undefined)) {
+      const copy = opts.component(el, parent, style, nodes, warnings);
+      if (copy) return copy;
+    }
 
     // A shader: a frame with one (<div data-shader> as boards write it), or <canvas data-shader> (see
     // the Shaders section). With nothing else in it, it gets a size of its own; with layers, it's a
@@ -1158,6 +1192,7 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
       ...(isComp ? { isComponent: true } : {}),
       ...(vProps ? { variantProps: vProps } : {}),
     });
+    if ((isSet || isComp) && el.attrs["data-id"]) was[id] = el.attrs["data-id"];
     const column = style.display === "flex" && (style.flexDirection ?? "row").startsWith("column");
     const kids: string[] = [];
     // Words between blocks become text layers of their own.
@@ -1193,6 +1228,10 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
             if (k) {
               const fx = effectsFromAttrs(g.attrs, warnings);
               if (fx) nodes[k].effects = fx;
+              const ix = interactionsFromAttrs(g.attrs, warnings);
+              if (ix) nodes[k].interactions = ix;
+              const srcId = g.attrs["data-id"] || g.attrs.id;
+              if (srcId) htmlIds[srcId] = k;
               kids.push(maskFromHtml(nodes[k], g));
             }
           }
@@ -1203,6 +1242,10 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
       if (k) {
         const fx = effectsFromAttrs(c.attrs, warnings);
         if (fx) nodes[k].effects = fx;
+        const ix = interactionsFromAttrs(c.attrs, warnings);
+        if (ix) nodes[k].interactions = ix;
+        const srcId = c.attrs["data-id"] || c.attrs.id;
+        if (srcId) htmlIds[srcId] = k;
         kids.push(maskFromHtml(nodes[k], c));
       }
     }
@@ -1252,13 +1295,28 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean } = {}): Im
     if (id) {
       const fx = effectsFromAttrs(c.attrs, warnings);
       if (fx) nodes[id].effects = fx;
+      const ix = interactionsFromAttrs(c.attrs, warnings);
+      if (ix) nodes[id].interactions = ix;
+      const srcId = c.attrs["data-id"] || c.attrs.id;
+      if (srcId) htmlIds[srcId] = id;
       roots.push(maskFromHtml(nodes[id], c));
     }
   }
   flushLoose();
+  if (Object.keys(htmlIds).length) {
+    for (const nd of Object.values(nodes)) {
+      if (nd.interactions?.length) nd.interactions = remapInteractions(nd.interactions, htmlIds);
+    }
+  }
   if (classes) warnings.push(`${classes} element${classes === 1 ? "" : "s"} had class names. Boards read inline styles only (style="…"), so those classes did nothing: give the styles inline.`);
   if (styles) warnings.push(`<style> blocks are not read: put each element's styles in its style attribute.`);
-  return { roots, nodes, warnings };
+  return {
+    roots,
+    nodes,
+    warnings,
+    ...(Object.keys(was).length ? { was } : {}),
+    ...(extractedTokens.length ? { tokens: extractedTokens } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1322,7 +1380,7 @@ export function nodeHtml(board: Board, id: string, opts: HtmlOptions = {}, depth
   if (n.shader && n.type === "frame") Object.assign(style, shaderBoxStyle(style));
   const css = styleText(style);
   const variantAttr = n.variantProps ? ` data-variant="${escAttr(formatVariantName(n.variantProps, n.parent ? board.nodes[n.parent]?.variantOrder : undefined))}"` : "";
-  const attrs = `${opts.ids ? ` data-id="${id}" data-name="${escAttr(n.name)}"${n.isComponentSet ? " data-component-set" : ""}${n.isComponent ? " data-component" : ""}${variantAttr}${n.instanceOf ? ` data-copy-of="${n.instanceOf}"` : ""}` : ""}${n.mask ? ` data-mask="${n.mask}"` : ""}${effectsAttrs(n.effects)}${css ? ` style="${escAttr(css)}"` : ""}`;
+  const attrs = `${opts.ids ? ` data-id="${id}" data-name="${escAttr(n.name)}"${n.isComponentSet ? " data-component-set" : ""}${n.isComponent ? " data-component" : ""}${variantAttr}${n.instanceOf ? ` data-copy-of="${n.instanceOf}"` : ""}` : ""}${n.mask ? ` data-mask="${n.mask}"` : ""}${effectsAttrs(n.effects)}${interactionsAttrs(n.interactions)}${css ? ` style="${escAttr(css)}"` : ""}`;
   switch (n.type) {
     case "text":
       return `<div${attrs}>${n.text ?? ""}</div>`;
@@ -1361,6 +1419,12 @@ export const BOARD_CSS =
   // What a mask shows is drawn over the frame: clicks go through it to the layers it shows, and to those below.
   "[data-mask-scope]{pointer-events:none}[data-mask-scope]>*>*{pointer-events:auto}";
 
+/**
+ * How words are drawn where no layer says: the canvas's own text style (.bd-world in the Studio's
+ * styles.css), which pictures, previews and shared pages start from too.
+ */
+export const BOARD_TEXT = "font:16px/normal Inter,-apple-system,system-ui,sans-serif;color:#000;-webkit-font-smoothing:antialiased";
+
 /** A token's name as CSS has it: "--brand" (a name given as "brand" gets its dashes). */
 export const tokenName = (name: string) => (name.trim().startsWith("--") ? name.trim() : `--${name.trim()}`);
 
@@ -1390,11 +1454,481 @@ export function renameTokenOps(board: Board, from: string, to: string): Op[] {
       const shape = Object.fromEntries(Object.entries(n.shape).map(([k, v]) => [k, typeof v === "string" ? swap(v) : v]));
       if (JSON.stringify(shape) !== JSON.stringify(n.shape)) p.shape = shape;
     }
+    if (n.shader?.params && JSON.stringify(n.shader.params).includes("var(")) {
+      const params = Object.fromEntries(Object.entries(n.shader.params).map(([k, v]) => [k, typeof v === "string" ? swap(v) : v]));
+      if (JSON.stringify(params) !== JSON.stringify(n.shader.params)) p.shader = { ...n.shader, params };
+    }
+    if (n.effects && JSON.stringify(n.effects).includes("var(")) {
+      const effects = n.effects.map((ef) => Object.fromEntries(Object.entries(ef).map(([k, v]) => [k, typeof v === "string" ? swap(v) : v])) as LayerEffect);
+      if (JSON.stringify(effects) !== JSON.stringify(n.effects)) p.effects = effects;
+    }
     if (Object.keys(p).length > 3) ops.push(p);
   }
   for (const t of board.tokens) if (t.name !== a && swap(t.value) !== t.value) ops.push({ op: "token", name: t.name, value: swap(t.value) });
   ops.push({ op: "token", name: a, value: null });
   return ops;
+}
+
+/** A token carried with copied layers (from board.tokens, or an uncopied ancestor's CSS variable). */
+export interface CopiedToken extends BoardToken {
+  /** True when the variable was defined on an uncopied ancestor node's style rather than board.tokens. */
+  scoped?: boolean;
+}
+
+const VALID_TOKEN_NAME = /^--[A-Za-z0-9_-]+$/;
+const VAR_REF_RE = /var\(\s*(--[A-Za-z0-9_-]+)(?=\s*[,)])/g;
+
+/** Every CSS custom property name referenced via var(--…) inside a string (including fallbacks). */
+export function varNamesIn(s: string): string[] {
+  if (!s || !s.includes("var(")) return [];
+  const out: string[] = [];
+  for (const m of s.matchAll(VAR_REF_RE)) out.push(m[1]);
+  return out;
+}
+
+/** Rewrite var(--old) → var(--new) in a single pass using exact variable name boundaries. */
+export function rewriteVars(s: string, map: Record<string, string>): string {
+  if (!s || !s.includes("var(")) return s;
+  return s.replace(VAR_REF_RE, (full, name: string) => {
+    const next = map[name];
+    return next ? full.replace(name, next) : full;
+  });
+}
+
+function walkStrings(v: unknown, fn: (s: string) => void): void {
+  if (typeof v === "string") fn(v);
+  else if (Array.isArray(v)) for (const item of v) walkStrings(item, fn);
+  else if (v && typeof v === "object") for (const item of Object.values(v as Record<string, unknown>)) walkStrings(item, fn);
+}
+
+function mapStrings<T>(v: T, fn: (s: string) => string): T {
+  if (typeof v === "string") return fn(v) as T;
+  if (Array.isArray(v)) return v.map((item) => mapStrings(item, fn)) as T;
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = mapStrings(val, fn);
+    return out as T;
+  }
+  return v;
+}
+
+/** Collect every variable referenced anywhere on a node (except its style map, handled separately). */
+function nonStyleVarRefs(n: BoardNode): string[] {
+  const refs: string[] = [];
+  const take = (s: string | undefined) => {
+    if (s && s.includes("var(")) for (const name of varNamesIn(s)) refs.push(name);
+  };
+  take(n.text);
+  take(n.svg);
+  take(n.defs);
+  for (const v of Object.values(n.attrs ?? {})) take(v);
+  if (n.shape) walkStrings(n.shape, take);
+  if (n.shader?.params) walkStrings(n.shader.params, take);
+  if (n.effects) walkStrings(n.effects, take);
+  return refs;
+}
+
+/**
+ * Collect every variable (board token or uncopied ancestor CSS custom property) needed by `ids`
+ * and their subtrees, including transitive token-to-token references, preserving board token order.
+ */
+export function collectTokensForNodes(board: Board, ids: string[]): CopiedToken[] {
+  const copiedSet = new Set<string>();
+  for (const id of ids) for (const x of subtree(board, id)) copiedSet.add(x);
+  if (!copiedSet.size) return [];
+
+  const boardMap = new Map(board.tokens.map((t) => [t.name, t.value]));
+  const boardOrder = new Map(board.tokens.map((t, i) => [t.name, i]));
+  const found = new Map<string, CopiedToken>();
+  const chasedBoard = new Set<string>();
+
+  const resolveBoard = (name: string) => {
+    if (!boardMap.has(name)) return;
+    if (!found.has(name)) found.set(name, { name, value: boardMap.get(name)! });
+    if (chasedBoard.has(name)) return;
+    chasedBoard.add(name);
+    for (const dep of varNamesIn(boardMap.get(name)!)) resolveBoard(dep);
+  };
+
+  const resolveFrom = (startId: string | null, name: string, stack: Set<string>) => {
+    const stackKey = `${startId ?? ""}:${name}`;
+    if (stack.has(stackKey)) return;
+    stack.add(stackKey);
+    let cur = startId;
+    let guard = 0;
+    while (cur && board.nodes[cur] && guard++ < 1000) {
+      const n = board.nodes[cur];
+      const own = n.style[name];
+      if (own !== undefined && own !== "") {
+        if (copiedSet.has(cur)) return; // Already defined inside the copied subtree.
+        const val = String(own);
+        if (!found.has(name)) found.set(name, { name, value: val, scoped: true });
+        for (const dep of varNamesIn(val)) {
+          resolveFrom(dep === name ? n.parent : cur, dep, stack);
+        }
+        return;
+      }
+      cur = n.parent;
+    }
+    resolveBoard(name);
+  };
+
+  for (const x of copiedSet) {
+    const n = board.nodes[x];
+    if (!n) continue;
+    for (const [k, v] of Object.entries(n.style)) {
+      if (!v || !v.includes("var(")) continue;
+      for (const ref of varNamesIn(v)) resolveFrom(k === ref ? n.parent : x, ref, new Set());
+    }
+    for (const ref of nonStyleVarRefs(n)) resolveFrom(x, ref, new Set());
+  }
+
+  return [...found.values()].sort((a, b) => {
+    const as = a.scoped ? 1 : 0;
+    const bs = b.scoped ? 1 : 0;
+    if (as !== bs) return as - bs;
+    if (!a.scoped && !b.scoped) return (boardOrder.get(a.name) ?? 0) - (boardOrder.get(b.name) ?? 0);
+    return 0;
+  });
+}
+
+/** Collect every variable referenced by a copied style map from node `id` (for Copy/Paste Styles). */
+export function collectTokensForStyle(board: Board, id: string, style: Style): CopiedToken[] {
+  const boardMap = new Map(board.tokens.map((t) => [t.name, t.value]));
+  const boardOrder = new Map(board.tokens.map((t, i) => [t.name, i]));
+  const found = new Map<string, CopiedToken>();
+  const chasedBoard = new Set<string>();
+
+  const resolveBoard = (name: string) => {
+    if (!boardMap.has(name)) return;
+    if (!found.has(name)) found.set(name, { name, value: boardMap.get(name)! });
+    if (chasedBoard.has(name)) return;
+    chasedBoard.add(name);
+    for (const dep of varNamesIn(boardMap.get(name)!)) resolveBoard(dep);
+  };
+
+  const resolveFrom = (startId: string | null, name: string, stack: Set<string>) => {
+    const stackKey = `${startId ?? ""}:${name}`;
+    if (stack.has(stackKey)) return;
+    stack.add(stackKey);
+    let cur = startId;
+    let guard = 0;
+    while (cur && board.nodes[cur] && guard++ < 1000) {
+      const n = board.nodes[cur];
+      const own = n.style[name];
+      if (own !== undefined && own !== "") {
+        if (cur === id && style[name] !== undefined) return;
+        const val = String(own);
+        if (!found.has(name)) found.set(name, { name, value: val, scoped: true });
+        for (const dep of varNamesIn(val)) resolveFrom(dep === name ? n.parent : cur, dep, stack);
+        return;
+      }
+      cur = n.parent;
+    }
+    resolveBoard(name);
+  };
+
+  for (const [k, v] of Object.entries(style)) {
+    if (!v || !v.includes("var(")) continue;
+    for (const ref of varNamesIn(v)) resolveFrom(k === ref ? (board.nodes[id]?.parent ?? null) : id, ref, new Set());
+  }
+
+  return [...found.values()].sort((a, b) => {
+    const as = a.scoped ? 1 : 0;
+    const bs = b.scoped ? 1 : 0;
+    if (as !== bs) return as - bs;
+    if (!a.scoped && !b.scoped) return (boardOrder.get(a.name) ?? 0) - (boardOrder.get(b.name) ?? 0);
+    return 0;
+  });
+}
+
+/** Serialize tokens as a self-contained <style data-board-tokens> block for clipboard / HTML export. */
+export function tokensStyleTag(tokens: BoardToken[]): string {
+  const valid = tokens.filter((t) => VALID_TOKEN_NAME.test(t.name) && String(t.value ?? "").trim() !== "");
+  if (!valid.length) return "";
+  const css = valid.map((t) => `${t.name}:${String(t.value).trim()}`).join(";").replace(/<\/style/gi, "<\\/style");
+  return `<style data-board-tokens>:root{${css}}</style>`;
+}
+
+/** Split a CSS declaration block by top-level semicolons (respecting quotes and parentheses). */
+function splitCssDecls(body: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < body.length) i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") depth++;
+    else if (ch === ")" && depth > 0) depth--;
+    else if (ch === ";" && depth === 0) {
+      out.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < body.length) out.push(body.slice(start));
+  return out;
+}
+
+/** Extract :root CSS custom property definitions from a <style> block's CSS text. */
+export function extractRootTokens(css: string): { tokens: BoardToken[]; hasOtherRules: boolean } {
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const map = new Map<string, string>();
+  let hasOtherRules = false;
+  let i = 0;
+  const n = clean.length;
+  while (i < n) {
+    while (i < n && /\s/.test(clean[i])) i++;
+    if (i >= n) break;
+    // Read rule prelude up to '{' or ';' (respecting quotes).
+    let start = i;
+    let quote = "";
+    while (i < n) {
+      const ch = clean[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < n) i++;
+        else if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "{" || ch === ";") break;
+      i++;
+    }
+    if (i >= n) {
+      if (clean.slice(start).trim()) hasOtherRules = true;
+      break;
+    }
+    if (clean[i] === ";") {
+      if (clean.slice(start, i).trim()) hasOtherRules = true;
+      i++;
+      continue;
+    }
+    const selector = clean.slice(start, i).trim();
+    i++; // consume '{'
+    const bodyStart = i;
+    let depth = 1;
+    quote = "";
+    while (i < n && depth > 0) {
+      const ch = clean[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < n) i++;
+        else if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "{") depth++;
+      else if (ch === "}") depth--;
+      i++;
+    }
+    const body = clean.slice(bodyStart, depth === 0 ? i - 1 : i);
+    const selectors = selector.split(",").map((s) => s.trim().toLowerCase());
+    if (selectors.includes(":root")) {
+      if (selectors.some((s) => s !== ":root")) hasOtherRules = true;
+      for (const decl of splitCssDecls(body)) {
+        const trimmed = decl.trim();
+        if (!trimmed) continue;
+        const colon = trimmed.indexOf(":");
+        if (colon < 0) {
+          hasOtherRules = true;
+          continue;
+        }
+        const prop = trimmed.slice(0, colon).trim();
+        const val = trimmed.slice(colon + 1).trim();
+        if (VALID_TOKEN_NAME.test(prop) && val) map.set(prop, val);
+        else hasOtherRules = true;
+      }
+    } else {
+      hasOtherRules = true;
+    }
+  }
+  return { tokens: [...map].map(([name, value]) => ({ name, value })), hasOtherRules };
+}
+
+const normTokenVal = (v: string): string => {
+  const t = v.trim().replace(/\s+/g, " ");
+  return /^#[0-9a-f]{3,8}$/i.test(t) ? t.toLowerCase() : t;
+};
+
+/** Rewrite var(--old) → var(--new) across all fields of a pasted node map (in place), respecting local --var overrides inside `nodes`. */
+export function rewriteNodeVars(nodes: Record<string, BoardNode>, map: Record<string, string>): void {
+  if (!Object.keys(map).length) return;
+  const shadowed = (startId: string | null, name: string): boolean => {
+    let cur = startId;
+    let guard = 0;
+    while (cur && nodes[cur] && guard++ < 1000) {
+      const own = nodes[cur].style[name];
+      if (own !== undefined && own !== "") return true;
+      cur = nodes[cur].parent;
+    }
+    return false;
+  };
+  const activeMapFor = (startId: string | null): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(map)) if (!shadowed(startId, k)) out[k] = v;
+    return out;
+  };
+  for (const n of Object.values(nodes)) {
+    const nodeMap = activeMapFor(n.id);
+    const parentMap = activeMapFor(n.parent);
+    const hasNodeMap = Object.keys(nodeMap).length > 0;
+    for (const [k, v] of Object.entries(n.style)) {
+      const m = k.startsWith("--") && k in map ? { ...nodeMap, ...(parentMap[k] ? { [k]: parentMap[k] } : {}) } : nodeMap;
+      if (!Object.keys(m).length) continue;
+      const next = rewriteVars(v, m);
+      if (next !== v) n.style[k] = next;
+    }
+    if (!hasNodeMap) continue;
+    if (n.attrs) {
+      for (const [k, v] of Object.entries(n.attrs)) {
+        const next = rewriteVars(v, nodeMap);
+        if (next !== v) n.attrs[k] = next;
+      }
+    }
+    if (n.text) n.text = rewriteVars(n.text, nodeMap);
+    if (n.svg) n.svg = rewriteVars(n.svg, nodeMap);
+    if (n.defs) n.defs = rewriteVars(n.defs, nodeMap);
+    if (n.shape && JSON.stringify(n.shape).includes("var(")) n.shape = mapStrings(n.shape, (s) => rewriteVars(s, nodeMap));
+    if (n.shader?.params && JSON.stringify(n.shader.params).includes("var(")) {
+      n.shader = { ...n.shader, params: mapStrings(n.shader.params, (s) => rewriteVars(s, nodeMap)) };
+    }
+    if (n.effects && JSON.stringify(n.effects).includes("var(")) {
+      n.effects = n.effects.map((ef) => mapStrings(ef, (s) => rewriteVars(s, nodeMap)));
+    }
+  }
+}
+
+/**
+ * Prepare token ops when pasting copied layers into `targetBoard` (under `targetParent`):
+ * - Missing tokens are added to `targetBoard.tokens` in dependency order.
+ * - Existing tokens with the same value are reused with no duplicate ops.
+ * - Conflicting tokens (same name, different value) never overwrite the target board; instead they
+ *   get a unique name (`--name-2`, reusing an existing matching `--name-2` on repeat pastes) and
+ *   references inside the pasted nodes and dependent incoming tokens are rewritten to match.
+ * - Ancestor-scoped variables pasted onto the same board outside their original ancestor stay scoped
+ *   on the pasted root node(s); pasted onto a different board, they are added as board tokens.
+ */
+export function preparePasteTokens(
+  targetBoard: Board,
+  targetParent: string | null,
+  incoming: CopiedToken[] | undefined,
+  nodes: Record<string, BoardNode>,
+  rootIds: string[],
+  opts: { sameBoard?: boolean } = {},
+): { ops: Op[]; renamed: Record<string, string> } {
+  if (!incoming?.length) return { ops: [], renamed: {} };
+
+  // Deduplicate incoming tokens while keeping only valid names + non-empty values.
+  const inMap = new Map<string, CopiedToken>();
+  for (const raw of incoming) {
+    const name = tokenName(raw.name);
+    const value = String(raw.value ?? "").trim();
+    if (!VALID_TOKEN_NAME.test(name) || !value) continue;
+    inMap.set(name, { name, value, ...(raw.scoped ? { scoped: true } : {}) });
+  }
+  if (!inMap.size) return { ops: [], renamed: {} };
+
+  // Topological sort so dependencies are decided before dependents (cycles break gracefully).
+  const ordered: CopiedToken[] = [];
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (name: string) => {
+    if (visited.has(name) || visiting.has(name)) return;
+    const t = inMap.get(name);
+    if (!t) return;
+    visiting.add(name);
+    for (const dep of varNamesIn(t.value)) if (dep !== name && inMap.has(dep)) visit(dep);
+    visiting.delete(name);
+    visited.add(name);
+    ordered.push(t);
+  };
+  for (const name of inMap.keys()) visit(name);
+
+  // Target board tokens + target parent's ancestor-scoped overrides.
+  const boardTokenMap = new Map(targetBoard.tokens.map((t) => [t.name, t.value]));
+  const effectiveTokens: BoardToken[] = targetBoard.tokens.slice();
+  const ancestorScope = new Map<string, string>();
+  if (targetParent && targetBoard.nodes[targetParent]) {
+    const chain = [...ancestors(targetBoard, targetParent).reverse(), targetParent];
+    for (const aid of chain) {
+      const an = targetBoard.nodes[aid];
+      if (!an) continue;
+      for (const [k, v] of Object.entries(an.style)) {
+        if (VALID_TOKEN_NAME.test(k) && v !== "") ancestorScope.set(k, String(v));
+      }
+    }
+  }
+  const scopeList = (): BoardToken[] => {
+    const merged = new Map<string, string>(effectiveTokens.map((t) => [t.name, t.value]));
+    for (const [k, v] of ancestorScope) merged.set(k, v);
+    return [...merged].map(([name, value]) => ({ name, value }));
+  };
+
+  const matches = (inVal: string, exVal: string, inRes: string, exRes: string): boolean => {
+    if (normTokenVal(inVal) === normTokenVal(exVal) && normTokenVal(inRes) === normTokenVal(exRes)) return true;
+    if (inRes !== "" && exRes !== "" && normTokenVal(inRes) === normTokenVal(exRes)) return true;
+    return false;
+  };
+
+  const ops: Op[] = [];
+  const renamed: Record<string, string> = {};
+
+  for (const t of ordered) {
+    const val = rewriteVars(t.value, renamed);
+    const curScope = scopeList();
+    const inRes = resolveTokens(val, [...curScope, { name: t.name, value: val }]).trim();
+
+    if (t.scoped) {
+      // If the target paste scope already defines this variable with the same value, reuse it.
+      const exScoped = ancestorScope.get(t.name) ?? boardTokenMap.get(t.name);
+      if (exScoped !== undefined) {
+        const exRes = resolveTokens(exScoped, curScope).trim();
+        if (matches(val, exScoped, inRes, exRes)) continue;
+      }
+      if (opts.sameBoard) {
+        for (const rid of rootIds) {
+          const rn = nodes[rid];
+          if (rn && rn.style[t.name] === undefined) rn.style[t.name] = val;
+        }
+        continue;
+      }
+    }
+
+    // Check if t.name is already in scope (ancestor override or board token).
+    const activeVal = ancestorScope.get(t.name) ?? boardTokenMap.get(t.name);
+    if (activeVal === undefined) {
+      ops.push({ op: "token", name: t.name, value: val });
+      boardTokenMap.set(t.name, val);
+      effectiveTokens.push({ name: t.name, value: val });
+      continue;
+    }
+
+    const activeRes = resolveTokens(activeVal, curScope).trim();
+    if (matches(val, activeVal, inRes, activeRes)) continue;
+
+    // Conflict: never clobber target board's token. Reuse an existing matching --name-N or mint a new one.
+    let chosen: string | null = null;
+    for (let k = 2; k < 1000; k++) {
+      const cand = `${t.name}-${k}`;
+      const candActive = ancestorScope.get(cand) ?? boardTokenMap.get(cand);
+      if (candActive === undefined) {
+        chosen = cand;
+        ops.push({ op: "token", name: cand, value: val });
+        boardTokenMap.set(cand, val);
+        effectiveTokens.push({ name: cand, value: val });
+        break;
+      }
+      const candRes = resolveTokens(candActive, curScope).trim();
+      if (matches(val, candActive, inRes, candRes)) {
+        chosen = cand;
+        break;
+      }
+    }
+    if (chosen) renamed[t.name] = chosen;
+  }
+
+  if (Object.keys(renamed).length) rewriteNodeVars(nodes, renamed);
+  return { ops, renamed };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1557,7 +2091,21 @@ export function fontFaceCss(board: Board, src: (file: string) => string): string
     .join("");
 }
 
-/** The font families a set of layers uses (the first name of each font-family list). */
+/** The fonts and weights set on parts of a text's words: its spans' own, and bold for <b> and <strong>. */
+function wordFonts(text: string | undefined): { family?: string; weight?: string }[] {
+  if (!text || !text.includes("<")) return [];
+  const out: { family?: string; weight?: string }[] = [];
+  for (const m of text.matchAll(/\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    // Names with quotes are written as &quot; inside the attribute.
+    const s = parseStyle(decodeEntities(m[1] ?? m[2]));
+    const family = familyOf(s);
+    if (family || weightOf(s)) out.push({ family, weight: weightOf(s) });
+  }
+  if (/<(b|strong)\b/i.test(text)) for (const family of new Set([undefined, ...out.map((x) => x.family)])) out.push({ family, weight: "700" });
+  return out;
+}
+
+/** The font families a set of layers uses (the first name of each font-family list; Inter for words that name none, see BOARD_TEXT). */
 export function fontFamilies(board: Board, ids: string[]): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
   const note = (family: string | undefined, weight: string | undefined) => {
@@ -1568,22 +2116,21 @@ export function fontFamilies(board: Board, ids: string[]): Map<string, Set<strin
     if (weight && /^\d{3}$/.test(weight) && weight !== "400") set.add(weight);
     out.set(first, set);
   };
-  const tokenFonts = new Map(board.tokens.map((t) => [t.name, t.value]));
-  const resolve = (v: string | undefined) => (v && /^var\(--/.test(v) ? tokenFonts.get(/var\((--[^,)]+)/.exec(v)?.[1] ?? "") ?? v : v);
-  const walk = (id: string, family?: string) => {
+  const resolve = (v: string | undefined) => (v && v.includes("var(") ? resolveTokens(v, board.tokens).trim() || v : v);
+  const walk = (id: string, family?: string, around?: string) => {
     const n = board.nodes[id];
     if (!n) return;
-    const f = resolve(n.style.fontFamily) ?? family;
+    const f = resolve(familyOf(n.style)) ?? family;
+    const weight = resolve(weightOf(n.style)) ?? around;
     if (n.type === "text") {
-      note(f, resolve(n.style.fontWeight));
-      for (const m of (n.text ?? "").matchAll(/font-family:\s*([^;"]+)/g)) note(m[1], undefined);
-      for (const m of (n.text ?? "").matchAll(/font-weight:\s*(\d{3})/g)) note(f, m[1]);
+      note(f, weight);
+      for (const w of wordFonts(n.text)) note(resolve(w.family) ?? f, resolve(w.weight) ?? weight);
     }
     // A shape that writes its own words (a sticky note's handwriting) needs its font too.
     if (n.type === "svg" && n.shape && n.svg) for (const m of n.svg.matchAll(/font-family="([^"]+)"/g)) note(m[1], undefined);
-    for (const c of n.children ?? []) walk(c, f);
+    for (const c of n.children ?? []) walk(c, f, weight);
   };
-  for (const id of ids) walk(id);
+  for (const id of ids) walk(id, "Inter");
   return out;
 }
 
@@ -1678,6 +2225,9 @@ export function cloneTree(board: Board, id: string, parent: string | null = null
     return nid;
   };
   const root = copy(id, parent);
+  for (const nd of Object.values(nodes)) {
+    if (nd.interactions?.length) nd.interactions = remapInteractions(nd.interactions, map);
+  }
   return { id: root, nodes, map };
 }
 
@@ -1742,6 +2292,8 @@ export type Op =
       shader?: ShaderSpec | null;
       /** Optical & layer effects (see effects.ts); null or empty removes them. */
       effects?: LayerEffect[] | null;
+      /** Structured prototype interactions (see interactions.ts); null or empty removes them. */
+      interactions?: Interaction[] | null;
       /** Made by a component for its copies (so it doesn't count as a change made in a copy). */
       sync?: boolean;
     }
@@ -1911,15 +2463,19 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
           n.tag = vectorTag(op.tag);
         }
         if (op.shader && n.type !== "frame") throw new OpError(`Only frames take a shader fill; ${n.name} is ${n.type === "text" ? "text" : n.type === "image" ? "a picture" : n.type === "video" ? "a video" : "a vector"} (put it in a frame with the shader).`);
-        for (const k of ["text", "src", "poster", "video", "svg", "defs", "shape", "hidden", "locked", "isComponent", "isComponentSet", "variantProps", "variantOrder", "instanceOf", "master", "overrides", "mask", "shader", "effects"] as const) {
+        for (const k of ["text", "src", "poster", "video", "svg", "defs", "shape", "hidden", "locked", "isComponent", "isComponentSet", "variantProps", "variantOrder", "instanceOf", "master", "overrides", "mask", "shader", "effects", "interactions"] as const) {
           if (op[k] === undefined) continue;
           const prevVal = n[k];
           (back as Record<string, unknown>)[k] =
-            prevVal === undefined ? null : Array.isArray(prevVal) ? prevVal.slice() : k === "variantProps" ? { ...(prevVal as Record<string, string>) } : prevVal;
+            prevVal === undefined ? null : k === "interactions" ? (cloneInteractions(prevVal as Interaction[]) ?? null) : Array.isArray(prevVal) ? prevVal.slice() : k === "variantProps" ? { ...(prevVal as Record<string, string>) } : prevVal;
           if (k === "effects") {
             const cleaned = op.effects ? cleanEffects(op.effects) : undefined;
             if (!cleaned) delete n.effects;
             else n.effects = cleaned;
+          } else if (k === "interactions") {
+            const cleaned = op.interactions ? cleanInteractions(op.interactions) : undefined;
+            if (!cleaned) delete n.interactions;
+            else n.interactions = cleaned;
           } else if (k === "variantProps") {
             const cleaned = cleanVariantProps(op.variantProps);
             if (!cleaned) delete n.variantProps;
@@ -2129,7 +2685,31 @@ export function instanceRootOf(board: Board, id: string): string | undefined {
   return undefined;
 }
 
-export const instancesOf = (board: Board, main: string) => Object.values(board.nodes).filter((n) => n.instanceOf === main).map((n) => n.id);
+/** Lazy WeakMap index: board.nodes -> (masterId -> instanceId[]), keeping instance lookups O(1). */
+const instanceIdxCache = new WeakMap<Record<string, BoardNode>, Map<string, string[]>>();
+function instanceIndexOf(nodes: Record<string, BoardNode>): Map<string, string[]> {
+  let map = instanceIdxCache.get(nodes);
+  if (map) return map;
+  map = new Map();
+  for (const id in nodes) {
+    const n = nodes[id];
+    const m = n?.instanceOf;
+    if (!m) continue;
+    let list = map.get(m);
+    if (!list) {
+      list = [];
+      map.set(m, list);
+    }
+    list.push(id);
+  }
+  instanceIdxCache.set(nodes, map);
+  return map;
+}
+
+export const instancesOf = (board: Board, main: string) => {
+  const list = instanceIndexOf(board.nodes).get(main);
+  return list ? list.slice() : [];
+};
 
 function followersMap(board: Board): Map<string, string[]> {
   const m = new Map<string, string[]>();
@@ -2147,15 +2727,21 @@ function followerIn(board: Board, root: string, master: string): string | undefi
 /** A copy of a layer and what's inside it, each copy following the layer it was made from. */
 function followingCopy(board: Board, id: string, parent: string | null, rootAsInstance?: string): { id: string; nodes: Record<string, BoardNode> } {
   const nodes: Record<string, BoardNode> = {};
+  const map: Record<string, string> = {};
   const copy = (x: string, p: string | null, top: boolean): string => {
     const n = board.nodes[x];
     const nid = newId();
+    map[x] = nid;
     const { isComponent: _c, isComponentSet: _cs, variantProps: _vp, variantOrder: _vo, instanceOf: _i, overrides: _o, ...rest } = n;
     nodes[nid] = { ...rest, id: nid, parent: p, style: { ...n.style }, master: x, ...(top && rootAsInstance ? { instanceOf: rootAsInstance } : {}), ...(n.children ? { children: [] } : {}), ...(n.attrs ? { attrs: { ...n.attrs } } : {}) };
     if (n.children) nodes[nid].children = n.children.filter((c) => board.nodes[c]).map((c) => copy(c, nid, false));
     return nid;
   };
-  return { id: copy(id, parent, true), nodes };
+  const root = copy(id, parent, true);
+  for (const nd of Object.values(nodes)) {
+    if (nd.interactions?.length) nd.interactions = remapInteractions(nd.interactions, map);
+  }
+  return { id: root, nodes };
 }
 
 /** A new copy of a component (or of a component set's default variant). */
@@ -2223,9 +2809,9 @@ export function copyTree(board: Board, id: string, parent: string | null): { id:
 }
 
 /** How a layer sits in its frame or on the page: never taken from a component by its copies. */
-const PLACEMENT = ["left", "top", "right", "bottom", "position", "inset", "margin", "marginTop", "marginRight", "marginBottom", "marginLeft", "alignSelf", "flexGrow", "flexShrink", "flexBasis", "flex", "order", "zIndex", "transform", "rotate", "translate", "gridColumn", "gridRow", "gridArea", "justifySelf"];
+export const PLACEMENT = ["left", "top", "right", "bottom", "position", "inset", "margin", "marginTop", "marginRight", "marginBottom", "marginLeft", "alignSelf", "flexGrow", "flexShrink", "flexBasis", "flex", "order", "zIndex", "transform", "rotate", "translate", "gridColumn", "gridRow", "gridArea", "justifySelf"];
 
-const FIELDS = ["text", "src", "poster", "video", "svg", "defs", "tag", "shape", "hidden", "name", "mask", "shader", "effects"] as const;
+const FIELDS = ["text", "src", "poster", "video", "svg", "defs", "tag", "shape", "hidden", "name", "mask", "shader", "effects", "interactions"] as const;
 
 /** The keys a set step changes, as overrides name them ("style.color", "text"). */
 function changedKeys(before: BoardNode, op: Extract<Op, { op: "set" }>): string[] {
@@ -2412,7 +2998,19 @@ function propagate(pre: Board, post: Board, op: Op): Op[] {
           p.attrs ??= {};
           p.attrs[k.slice(6)] = after.attrs?.[k.slice(6)] ?? null;
         } else if (k === "name") p.name = after.name;
-        else (p as Record<string, unknown>)[k] = (after as unknown as Record<string, unknown>)[k] ?? null;
+        else if (k === "interactions") {
+          const instRoot = instanceRootOf(post, y);
+          if (instRoot && after.interactions?.length) {
+            const subMap: Record<string, string> = {};
+            for (const sid of subtree(post, instRoot)) {
+              const sm = post.nodes[sid]?.master;
+              if (sm) subMap[sm] = sid;
+            }
+            p.interactions = remapInteractions(after.interactions, subMap) ?? null;
+          } else {
+            p.interactions = cloneInteractions(after.interactions) ?? null;
+          }
+        } else (p as Record<string, unknown>)[k] = (after as unknown as Record<string, unknown>)[k] ?? null;
       }
       if (Object.keys(p).length > 3) out.push(p);
     }
@@ -2698,11 +3296,15 @@ export function defaultVariantOf(board: Board, setId: string): BoardNode | undef
 
 /** All instances on the board pointing to any variant in `setId`. */
 export function instancesOfSet(board: Board, setId: string): string[] {
-  const ids = new Set(variantsOf(board, setId).map((v) => v.id));
-  if (!ids.size) return [];
-  return Object.values(board.nodes)
-    .filter((n) => n.instanceOf && ids.has(n.instanceOf))
-    .map((n) => n.id);
+  const vars = variantsOf(board, setId);
+  if (!vars.length) return [];
+  const idx = instanceIndexOf(board.nodes);
+  const out: string[] = [];
+  for (let i = 0; i < vars.length; i++) {
+    const list = idx.get(vars[i].id);
+    if (list) for (let j = 0; j < list.length; j++) out.push(list[j]);
+  }
+  return out;
 }
 
 /** A variant's property map, falling back to parsing its name if `variantProps` wasn't set. */
@@ -3336,9 +3938,14 @@ export function swapVariantOps(board: Board, instanceId: string, targetVariantId
     return undefined;
   };
 
+  const swapMap: Record<string, string> = { [targetId]: instanceId };
+  const addedTrees: Array<{ id: string; nodes: Record<string, BoardNode> }> = [];
   for (const mc of target.children ?? []) {
     if (!board.nodes[mc]) continue;
     const t = followingCopy(board, mc, instanceId);
+    for (const dn of Object.values(t.nodes)) {
+      if (dn.master) swapMap[dn.master] = dn.id;
+    }
     const walkNew = (nid: string, prefix: string) => {
       const dn = t.nodes[nid];
       if (!dn) return;
@@ -3352,14 +3959,25 @@ export function swapVariantOps(board: Board, instanceId: string, targetVariantId
       for (const cid of dn.children ?? []) walkNew(cid, p);
     };
     walkNew(t.id, "");
+    addedTrees.push(t);
+  }
+  if (rootSet.interactions?.length) {
+    rootSet.interactions = remapInteractions(rootSet.interactions, swapMap) ?? null;
+  }
+  for (const t of addedTrees) {
+    for (const dn of Object.values(t.nodes)) {
+      if (dn.interactions?.length && !dn.overrides?.includes("interactions")) {
+        dn.interactions = remapInteractions(dn.interactions, swapMap);
+      }
+    }
     ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: instanceId, sync: true });
   }
   return ops;
 }
 
 /** Steps that make new layers from HTML inside a frame (or on a page), and the new layers' ids. */
-export function addHtmlOps(html: string, parent: string | null, opts: { page?: string; index?: number } = {}): { ops: Op[]; roots: string[]; nodes: Record<string, BoardNode>; warnings: string[] } {
-  const got = htmlToNodes(html);
+export function addHtmlOps(html: string, parent: string | null, opts: { page?: string; index?: number; component?: PlaceComponent } = {}): { ops: Op[] } & Imported {
+  const got = htmlToNodes(html, { component: opts.component });
   for (const id of got.roots) got.nodes[id].parent = parent;
   return { ops: got.roots.length ? [{ op: "add", nodes: got.nodes, ids: got.roots, parent, page: opts.page, index: opts.index }] : [], ...got };
 }
@@ -3429,6 +4047,10 @@ function describe(board: Board, id: string): string {
   if (n.effects?.length) {
     const ew = effectsWords(n.effects);
     if (ew) bits.push(ew);
+  }
+  if (n.interactions?.length) {
+    const iw = interactionsWords(n.interactions, (tid) => board.nodes[tid]?.name);
+    if (iw) bits.push(iw);
   }
   if (n.mask) bits.push(maskWords(board, id));
   const maskedBy = maskOf(board, id);
@@ -4402,6 +5024,12 @@ const familyNames = (list: string | undefined) =>
 const familyOf = (s: Style | undefined): string | undefined =>
   s?.fontFamily ?? (s?.font ? /(?:^|\s)(?:[\d.]+(?:px|pt|r?em|%|v[wh]|ex|ch|cm|mm|in|pc|q)|(?:xx?-|x?x?-)?(?:small|large)|medium|smaller|larger)(?:\s*\/\s*\S+)?\s+(.+)$/i.exec(s.font)?.[1] : undefined);
 
+/** The font weight a style gives: its own, or the one in its `font` shorthand (400 when that names none). */
+const weightOf = (s: Style | undefined): string | undefined => {
+  const w = s?.fontWeight ?? (familyOf(s) && s?.font && !s.fontFamily ? /(?:^|\s)(bold|[1-9]00)\s/i.exec(s.font)?.[1] ?? "400" : undefined);
+  return w === "bold" ? "700" : w === "normal" ? "400" : w;
+};
+
 /** A text layer's words as XHTML (what an SVG's foreignObject takes). */
 function xhtml(nodes: HNode[]): string {
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -4448,7 +5076,7 @@ function textMaskSvg(board: Board, id: string, type: MaskType): string {
   // A picture can't reach the system's UI font by these names.
   for (const k of ["fontFamily", "font"]) if (style[k]) style[k] = style[k].replace(/-apple-system|BlinkMacSystemFont/gi, "system-ui");
   const families = new Set(familyNames(familyOf(n.style) ? resolveTokens(familyOf(n.style)!, board.tokens) : style.fontFamily).map((f) => f.toLowerCase()));
-  for (const m of (n.text ?? "").matchAll(/font-family:\s*([^;"]+)/gi)) for (const f of familyNames(resolveTokens(m[1], board.tokens))) families.add(f.toLowerCase());
+  for (const w of wordFonts(n.text)) for (const f of familyNames(resolveTokens(w.family ?? "", board.tokens))) families.add(f.toLowerCase());
   const faces = [...families].map((f) => MASK_FONTS.get(f) ?? "").join("");
   const words = xhtml(parseHtml(resolveTokens(n.text ?? "", board.tokens)).children);
   return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">${faces ? `<style>${faces}</style>` : ""}<foreignObject x="0" y="0" width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="${escAttr(styleText(style))}">${words}</div></foreignObject></svg>`;
@@ -4751,7 +5379,7 @@ export async function loadMaskFonts(board: Board, fetcher: Fetcher = globalThis.
       weight ??= board.nodes[a]?.style.fontWeight;
     }
     const words = plainText(n.text);
-    const names = [...familyNames(resolveTokens(family ?? "Inter", board.tokens)), ...[...(n.text ?? "").matchAll(/font-family:\s*([^;"]+)/gi)].flatMap((m) => familyNames(resolveTokens(m[1], board.tokens)))];
+    const names = [...familyNames(resolveTokens(family ?? "Inter", board.tokens)), ...wordFonts(n.text).flatMap((w) => familyNames(resolveTokens(w.family ?? "", board.tokens)))];
     for (const name of names) {
       if (GENERIC_FONTS.has(name.toLowerCase()) || name.startsWith("-") || MASK_FONTS.has(name.toLowerCase())) continue;
       const w = want.get(name) ?? { weights: new Set(["400"]), chars: new Set<number>() };

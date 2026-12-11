@@ -24,6 +24,8 @@
 Make each one yourself, from the brief and the product, and write it with its reason in the plan's
 Decisions list. When you can't picture an option, look at its frames (`board_design_guide`, e.g.
 `origin/frames/0002.jpg`). Something the person has already said decides it for you.
+Where an option says to generate pictures, check `designer/references/production.md` first: generating
+is the last choice, after the product's own pictures, what you can build, and free photos.
 
 1. **Which flavour?** (a) A world behind the product: for a product with no visible body that can
    borrow a place (money, infrastructure, AI); see origin/frames/0002.jpg and air/frames/0020.jpg.

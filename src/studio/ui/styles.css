@@ -1021,7 +1021,7 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-lod { box-sizing: border-box; overflow: hidden; }
 .bd-lod-img { display: block; width: 100%; height: 100%; object-fit: fill; pointer-events: none; user-select: none; -webkit-user-select: none; }
 .bd-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
-.bd-label { position: absolute; display: flex; align-items: center; gap: 5px; height: 20px; font-size: 11.5px; color: var(--text-3); white-space: nowrap; pointer-events: auto; cursor: default; user-select: none; -webkit-user-select: none; }
+.bd-label { position: absolute; display: flex; align-items: center; gap: 5px; height: 20px; font-size: 11.5px; color: var(--text-3); white-space: nowrap; pointer-events: auto; cursor: default; user-select: none; -webkit-user-select: none; contain: layout style; }
 .bd-label .t { overflow: hidden; text-overflow: ellipsis; }
 .bd-label:hover, .bd-label.on, .bd-label.hovered { color: var(--iris-fg); }
 .bd-label.comp { color: var(--comp-fg); font-weight: 500; }
@@ -1037,9 +1037,9 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-cpin { position: absolute; pointer-events: none; opacity: 0.55; }
 .bd-cpin.h { border-top: 1px dashed var(--iris); height: 0 !important; }
 .bd-cpin.v { border-left: 1px dashed var(--iris); width: 0 !important; }
-.bd-hover { position: absolute; box-shadow: 0 0 0 1.5px var(--iris); }
+.bd-hover { position: absolute; box-shadow: 0 0 0 1.5px var(--iris); contain: layout style; }
 .bd-hover.comp { box-shadow: 0 0 0 1.5px var(--comp); }
-.bd-sel { position: absolute; box-shadow: 0 0 0 1.25px var(--iris); transition: opacity 90ms ease-out; }
+.bd-sel { position: absolute; box-shadow: 0 0 0 1.25px var(--iris); transition: opacity 90ms ease-out; contain: layout style; }
 .bd-sel.comp { box-shadow: 0 0 0 1.25px var(--comp); }
 .bd-sel.locked { box-shadow: 0 0 0 1.25px var(--text-3); }
 .bd-sel.measuring { box-shadow: 0 0 0 1.25px var(--guide); }
@@ -1055,7 +1055,7 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-overlay.nudging .bd-smart-dot,
 .bd-overlay.nudging .bd-ai-chip { opacity: 0 !important; pointer-events: none !important; transition: opacity 90ms ease-out; }
 /* 4 crisp corner squares + 4 full-edge invisible hit strips, so small layers & padding handles stay uncluttered. */
-.bd-handle { position: absolute; pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; }
+.bd-handle { position: absolute; pointer-events: auto; touch-action: none; -webkit-user-select: none; user-select: none; contain: layout style; }
 .bd-handle.corner { width: 8px; height: 8px; margin: -4px 0 0 -4px; background: #fff; border-radius: 1.5px; box-shadow: 0 0 0 1.5px var(--iris); z-index: 2; }
 .bd-handle.corner.comp { box-shadow: 0 0 0 1.5px var(--comp); }
 .bd-handle.edge { background: transparent; z-index: 1; }
@@ -2030,14 +2030,6 @@ input.bd-token-name { margin-left: 0; height: 28px; font-size: 11.5px; padding: 
 .bd-fx-inm { display: flex; flex-direction: column; min-width: 0; }
 .bd-fx-inm b { font-size: 12px; font-weight: 560; }
 .bd-fx-inm small { font-size: 10.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.bd-glass-art { position: relative; overflow: hidden; }
-.bd-glass-art.glass-globe { background: radial-gradient(circle at 30% 28%, rgba(255,255,255,0.92) 0%, rgba(169,165,252,0.5) 38%, rgba(103,232,249,0.55) 68%, rgba(232,121,249,0.55) 86%, rgba(15,23,42,0.85) 100%); }
-.bd-glass-art.glass-globe::after { content: ""; position: absolute; inset: 12%; border-radius: 50%; border: 1.5px solid rgba(255,255,255,0.85); box-shadow: inset 2px 3px 8px rgba(255,255,255,0.7), inset -2px -3px 8px rgba(103,232,249,0.6), 0 0 14px rgba(168,85,247,0.45); }
-.bd-glass-art.glass-pill { background: linear-gradient(135deg, #38bdf8, #818cf8 55%, #f472b6); }
-.bd-glass-art.glass-pill::after { content: ""; position: absolute; left: 12%; right: 12%; top: 26%; bottom: 26%; border-radius: 999px; background: rgba(255,255,255,0.22); backdrop-filter: blur(6px); border: 1px solid rgba(255,255,255,0.72); box-shadow: inset 0 1px 2px rgba(255,255,255,0.85); }
-.bd-glass-art.fluted-glass { background: repeating-linear-gradient(55deg, rgba(15,61,86,0.95) 0 4px, rgba(72,209,181,0.9) 4px 8px, rgba(247,230,161,0.95) 8px 11px, rgba(240,171,252,0.7) 11px 13px); }
-.bd-glass-art.lens-prism { background: radial-gradient(circle at 50% 50%, #e0f2fe 0%, #38bdf8 48%, #a855f7 76%, #fb7185 92%, #0f172a 100%); }
 
 /* ---------------------------------------------------------------------------------------------
    The flat look (2026-11): panels flush with hairlines, quiet greys, square-ish controls. Later
@@ -4838,3 +4830,362 @@ button[data-clicked]:focus-visible, [role="tab"][data-clicked]:focus-visible { o
 /* Settings › Plan: what an account has, and the note while everything is unlocked for testing. */
 .set-note { margin: 4px 0 10px; font: 12.5px/1.5 var(--sans); color: var(--text-3); }
 .set-preview .set-note { padding: 10px 12px; border-radius: 9px; background: var(--lime-soft); color: var(--text-2); }
+
+/* Interactive Play Mode overlay — native Glassine tokens (dark + light) */
+.bd-play-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--text);
+}
+.bd-play-ov {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  background: var(--stage);
+  color: var(--text);
+  font-family: var(--sans);
+  animation: bd-play-in 160ms var(--ease) both;
+}
+@keyframes bd-play-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.bd-play-top {
+  flex: none;
+  height: 40px;
+  padding: 0 10px 0 var(--traffic, 12px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--win);
+  box-shadow: inset 0 -1px 0 var(--line);
+  z-index: 6;
+}
+.bd-play-crumb {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.bd-play-crumb .brand-mark {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  box-shadow: none;
+}
+.bd-play-board {
+  font: 500 12.5px/1 var(--sans);
+  color: var(--text-3);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bd-play-dd {
+  min-width: 0;
+  max-width: 220px;
+}
+.bd-play-screen-btn {
+  width: auto;
+  max-width: 220px;
+  height: 28px;
+  padding: 0 8px 0 9px;
+  gap: 6px;
+  border-radius: 7px;
+  background: transparent;
+  box-shadow: none;
+  font: 600 12.5px/1 var(--sans);
+  color: var(--text);
+}
+.bd-play-screen-btn:hover,
+.bd-play-screen-btn.open {
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.bd-play-idx {
+  font: 500 11px/1 var(--mono);
+  color: var(--text-4);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.bd-play-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--text-2);
+  font: 500 11px/1 var(--sans);
+  white-space: nowrap;
+}
+.bd-play-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.bd-play-done {
+  gap: 6px;
+  padding: 0 8px 0 11px;
+}
+.bd-play-done .kbd {
+  font-size: 10px;
+  padding: 1px 4px;
+}
+.bd-play-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 50% 42%, rgb(var(--ink) / 0.025), transparent 68%),
+    var(--stage);
+}
+.bd-play-stage {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  animation: bd-play-stage-in 200ms var(--ease) both;
+}
+@keyframes bd-play-stage-in {
+  from { opacity: 0; transform: scale(0.985); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+/* Floating bottom prototype capsule — matches Glassine's .bd-dock & .bd-ver-banner */
+.bd-play-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 40px;
+  padding: 4px;
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--panel) 94%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(1.35);
+  backdrop-filter: blur(20px) saturate(1.35);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    inset 0 1px 0 rgb(var(--ink) / 0.05),
+    0 8px 26px rgb(0 0 0 / calc(0.36 * var(--shade))),
+    0 2px 7px rgb(0 0 0 / calc(0.22 * var(--shade)));
+}
+.bd-pd-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 15px;
+  color: var(--text-2);
+}
+.bd-pd-btn:hover:not(:disabled) {
+  background: var(--panel-3);
+  color: var(--text);
+}
+.bd-pd-hint.on {
+  background: var(--panel-4);
+  color: var(--accent);
+}
+.bd-pd-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 14px;
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.bd-pd-seg button {
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-3);
+  font: 500 11.5px/1 var(--sans);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.bd-pd-seg button:hover {
+  color: var(--text);
+}
+.bd-pd-seg button.on {
+  background: var(--panel-4);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgb(0 0 0 / calc(0.18 * var(--shade)));
+}
+.bd-pd-pct {
+  min-width: 36px;
+  padding: 0 5px 0 4px;
+  text-align: center;
+  font: 500 11px/1 var(--mono);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Interactions Inspector rows, popover, layer indicator, and canvas flow arrows */
+.bd-ix-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bd-ix-row {
+  gap: 3px;
+}
+.bd-app .bd-right .bd-ix-row .bd-prow-main,
+.bd-ix-row .bd-prow-main {
+  height: auto;
+  min-height: 40px;
+  padding: 5px 9px 5px 7px;
+  gap: 8px;
+}
+.bd-ix-ico {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: var(--panel-3);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-2);
+}
+.bd-ix-ico.comp {
+  background: var(--comp-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--comp) 28%, transparent);
+  color: var(--comp-fg);
+}
+.bd-ix-ico.err {
+  background: rgba(255, 93, 93, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 93, 93, 0.28);
+  color: var(--danger-fg);
+}
+.bd-ix-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.bd-ix-title {
+  font: 560 12px/1.2 var(--sans);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bd-ix-meta {
+  font: 450 10.5px/1.2 var(--sans);
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bd-ix-row.is-missing .bd-ix-title {
+  color: var(--danger-fg);
+}
+.bd-ix-pop .bd-fx-body .row > label {
+  color: var(--text-3);
+}
+.bd-ix-sep {
+  height: 1px;
+  margin: 2px -2px;
+  background: var(--line);
+}
+.bd-ix-trow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.bd-ix-trow > :first-child { flex: 1; min-width: 0; }
+.bd-ix-sw {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 450 11.5px/1 var(--sans);
+  color: var(--text-2);
+}
+.bd-ix-err-field {
+  box-shadow: inset 0 0 0 1px var(--danger) !important;
+}
+.bd-ix-err {
+  color: var(--danger-fg) !important;
+  margin-top: 2px;
+}
+.bd-row .bd-ix-dot {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  opacity: 0.72;
+  margin-right: 2px;
+  transition: opacity 0.12s;
+}
+.bd-row:hover .bd-ix-dot { opacity: 0.95; }
+
+/* Canvas flow connectors — calm blue (--iris) matching canvas selection & size badges */
+.bd-ix-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 9;
+}
+.bd-ix-halo {
+  fill: none;
+  stroke: var(--stage);
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  opacity: 0.72;
+}
+.bd-ix-line {
+  fill: none;
+  stroke: var(--iris);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  opacity: 0.94;
+}
+.bd-ix-head {
+  fill: var(--iris);
+  stroke: var(--stage);
+  stroke-width: 0.75;
+  stroke-linejoin: round;
+  opacity: 0.98;
+}
+.bd-ix-orig {
+  fill: #ffffff;
+  stroke: var(--iris);
+  stroke-width: 2;
+}
+.bd-ix-edge.kind-overlay .bd-ix-line {
+  stroke-dasharray: 5 4;
+}
+.bd-ix-edge.kind-variant .bd-ix-line,
+.bd-ix-edge.kind-variant .bd-ix-orig {
+  stroke: var(--comp);
+}
+.bd-ix-edge.kind-variant .bd-ix-head {
+  fill: var(--comp);
+}
+.bd-ix-edge.sec .bd-ix-halo {
+  opacity: 0.25;
+  stroke-width: 3;
+}
+.bd-ix-edge.sec .bd-ix-line,
+.bd-ix-edge.sec .bd-ix-head,
+.bd-ix-edge.sec .bd-ix-orig {
+  opacity: 0.38;
+  stroke-width: 1.35;
+}

@@ -4,9 +4,9 @@ import { Component } from "preact";
 import { looksLikeUrl, openImportWebsite } from "./web-import.js";
 import { openGenerateImage } from "./image-gen.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, combineAsVariantsOps, componentOps, componentSetOf, copyTree, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, uncomponentOps, uncomponentSetOps } from "./board-core.js";
+import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, collectTokensForNodes, collectTokensForStyle, combineAsVariantsOps, componentOps, componentSetOf, copyTree, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, preparePasteTokens, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, tokensStyleTag, uncomponentOps, uncomponentSetOps } from "./board-core.js";
 import { maskGroupOps, maskOps, maskRuns, parseVariantName } from "./board-core.js";
-import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, undo, useBoard, useBoardPick } from "./board-state.js";
+import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, onBoard, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, undo, useBoard, useBoardPick } from "./board-state.js";
 import { BoardCanvas, canvasEl, elOf, finishText, fit, placeNew, placeOf, shiftSteps, toWorld, worldBox, zoomBy, zoomTo } from "./board-canvas.js";
 import { Inspector } from "./board-inspector.js";
 import { AgentDot, AgentPanel, boardOpened } from "./board-agent.js";
@@ -22,6 +22,7 @@ import { openMenu } from "./menu.js";
 import { gridShortcut, intoGridStyle, setLayout, wrapInGrid } from "./board-grid.js";
 import { VectorDock, canBooleanSelection, convertFrameToPath, enterVectorEdit, isVectorEditable, runBooleanSelection, vecDeleteSelection, vecOnKey } from "./board-vector.js";
 import { VersionHistoryPanel, VersionPreviewBanner, exitVersionPreview, openVersionHistory, toggleVersionHistory } from "./board-versions.js";
+import { PlayOverlay } from "./board-play.js";
 import { S, api, fail, native, set, toast, useStore } from "./store.js";
 import { FILE_MANAGER, IS_WIN } from "./platform.js";
 
@@ -88,6 +89,7 @@ export function BoardApp() {
         ? html`<${VersionHistoryPanel} />`
         : html`<${RightHead} />${b.designView === "code" ? html`<${CodePanel} />` : html`<${Inspector} />`}`}
     </aside>`}
+    <${PlayOverlay} onOpenBrowser=${(id) => previewFrame(id)} />
   </div>`;
 }
 
@@ -231,12 +233,13 @@ const DOCK_HINTS = {
   star: { tag: "Star", text: "Drag to draw · Hold ⇧ to lock proportion · Double-click to edit points" },
 };
 
-/** The zoom, as a percentage: redrawn when that number changes, not at every frame of a pan. */
+/** The zoom, as a percentage: updated directly in DOM during active pinch zoom, avoiding Preact renders. */
 function ZoomLabel() {
-  return useBoardPick((b) => {
+  const text = useBoardPick((b) => {
     const pct = b.view.z * 100;
     return pct < 1 ? `${Math.round(pct * 10) / 10}%` : `${Math.round(pct)}%`;
   });
+  return html`<span data-zoom-text="1">${text}</span>`;
 }
 
 /** Stateful sidebar toggle icon whose inner pane animates open/collapsed via GPU-friendly transform. */
@@ -499,7 +502,7 @@ function RightHead() {
     <div class="bd-right-row">
       <${PeopleHere} />
       <span class="spacer"></span>
-      <button class="icon-btn bd-preview" disabled=${!currentPage()?.children.length} title=${`Preview ${node(previewTarget())?.name ?? "the frame"} in your browser (⌥⌘P)`} onClick=${() => previewFrame()}><${Icon} n="play" s=${15} /></button>
+      <button class="icon-btn bd-play-btn" disabled=${!currentPage()?.children.length} title=${`Play ${node(previewTarget())?.name ?? "the prototype"} interactively (⇧Space)`} aria-label="Play prototype" onClick=${() => openPlayMode()}><${Icon} n="play" s=${15} /></button>
       <button class="btn sm bd-export" ref=${exportBtn} disabled=${!currentPage()?.children.length} onClick=${() => setExporting(!exporting)}>Export</button>
       ${b.id !== "scratchpad" && s.cloud?.signedIn && html`<button class="btn primary sm bd-share" ref=${shareBtn} onClick=${() => setSharing(!sharing)}>Share</button>`}
     </div>
@@ -683,39 +686,89 @@ export function layerIcon(n, b = B.board) {
   return (n.children ?? []).length ? "freeLayout" : "square";
 }
 
+/** Cached flattened layer tree topology keyed by (board.nodes, pageId, open) so selection clicks never re-walk 5,000+ nodes. */
+let layerTreeCache = null;
+function getLayerTree(board, page, open) {
+  const nodes = board?.nodes;
+  const pageId = page?.id ?? "";
+  if (layerTreeCache && layerTreeCache.nodes === nodes && layerTreeCache.pageId === pageId && layerTreeCache.open === open) {
+    return layerTreeCache;
+  }
+  const items = [];
+  const order = [];
+  const idToIdx = new Map();
+  let deepest = 0;
+  const walk = (id, depth, masked) => {
+    const n = nodes?.[id];
+    if (!n) return;
+    const isOpen = open.has(id);
+    idToIdx.set(id, items.length);
+    order.push(id);
+    items.push({ id, depth, n, open: isOpen, masked });
+    if (depth > deepest) deepest = depth;
+    if (!n.children?.length || !isOpen) return;
+    const marks = maskMarks(board, n);
+    for (let i = 0; i < n.children.length; i++) walk(n.children[i], depth + 1, marks?.get(n.children[i]));
+  };
+  const roots = page?.children ?? [];
+  for (let i = 0; i < roots.length; i++) walk(roots[i], 0, undefined);
+  layerTreeCache = { nodes, pageId, open, items, order, idToIdx, deepest };
+  return layerTreeCache;
+}
+
 function LayersList() {
-  // Its rows show the layer under the pointer and where a dragged one would go, not the view.
-  const b = useBoard(["view", "guides", "words", "presence", "peers", "following"]);
+  // Its rows show where a dragged layer would go, not the view; hover is toggled directly via DOM
+  // so gliding the pointer over the canvas never rebuilds a 5,000-row layer list.
+  const b = useBoard(["view", "hover", "guides", "words", "presence", "peers", "following"]);
   const page = currentPage();
   const ref = useRef();
+  const hoverRowRef = useRef(null);
   const [room, setRoom] = useState(236);
   const [scroll, setScroll] = useState({ top: 0, h: 600 });
-  const rows = [];
-  const picked = new Set(b.sel);
+  const tree = getLayerTree(b.board, page, b.open);
+  const { items, order, idToIdx, deepest } = tree;
+  lastLayerOrder = order;
+  const picked = b.sel.length ? new Set(b.sel) : null;
   const flashId = b.dropFlash?.id ?? null;
-  let deepest = 0;
-  const walk = (id, depth, masked, inside) => {
-    const n = b.board.nodes[id];
-    if (!n) return;
-    const on = picked.has(id);
-    rows.push({ id, depth, n, on, under: inside && !on, open: b.open.has(id), hovered: b.hover === id, renaming: b.renaming === id, masked, dropSettled: flashId === id });
-    if (depth > deepest) deepest = depth;
-    if (!n.children?.length || !b.open.has(id)) return;
-    const marks = maskMarks(b.board, n);
-    for (const c of n.children) walk(c, depth + 1, marks?.get(c), inside || on);
-  };
-  for (const id of page?.children ?? []) walk(id, 0);
-  // A selected layer and the layers inside it are lit as one block, and the block's corners are
-  // the rounded ones: "t" where a block starts, "b" where it ends.
-  const lit = (r) => Boolean(r && (r.on || r.under));
-  for (let i = 0; i < rows.length; i++) rows[i].cap = lit(rows[i]) ? (lit(rows[i - 1]) ? "" : "t") + (lit(rows[i + 1]) ? "" : "b") : "";
-  lastLayerOrder = rows.map((r) => r.id);
   const { step, width } = indentFor(deepest, room);
   const ROW_H = 24;
-  const virtual = rows.length > 150;
+  const virtual = items.length > 150;
   const firstIdx = virtual ? Math.max(0, Math.floor(scroll.top / ROW_H) - 16) : 0;
-  const lastIdx = virtual ? Math.min(rows.length, Math.ceil((scroll.top + scroll.h) / ROW_H) + 16) : rows.length;
-  const visibleRows = virtual ? rows.slice(firstIdx, lastIdx) : rows;
+  const lastIdx = virtual ? Math.min(items.length, Math.ceil((scroll.top + scroll.h) / ROW_H) + 16) : items.length;
+  const isUnderSel = (id) => {
+    if (!picked) return false;
+    let cur = b.board.nodes[id]?.parent;
+    while (cur) {
+      if (picked.has(cur)) return true;
+      cur = b.board.nodes[cur]?.parent;
+    }
+    return false;
+  };
+  const isLitIdx = (idx) => {
+    if (!picked || idx < 0 || idx >= items.length) return false;
+    const id = items[idx].id;
+    return picked.has(id) || isUnderSel(id);
+  };
+  const visibleRows = [];
+  for (let i = firstIdx; i < lastIdx; i++) {
+    const it = items[i];
+    const on = Boolean(picked?.has(it.id));
+    const under = !on && isUnderSel(it.id);
+    const cap = on || under ? (isLitIdx(i - 1) ? "" : "t") + (isLitIdx(i + 1) ? "" : "b") : "";
+    visibleRows.push({
+      id: it.id,
+      depth: it.depth,
+      n: it.n,
+      on,
+      under,
+      open: it.open,
+      hovered: false,
+      renaming: b.renaming === it.id,
+      masked: it.masked,
+      dropSettled: flashId === it.id,
+      cap,
+    });
+  }
   // The room the rows have, as the panel is dragged wider or narrower.
   useEffect(() => {
     const list = ref.current?.querySelector(".bd-rows");
@@ -735,35 +788,67 @@ function LayersList() {
       ro?.disconnect();
     };
   }, []);
-  // Keep the selected layer in sight, however deep it is.
+  // Lightweight O(1) DOM class toggle for row hover highlight (zero Preact re-renders on pointermove).
+  useEffect(() => {
+    const syncHover = () => {
+      const list = ref.current?.querySelector(".bd-rows");
+      const prev = hoverRowRef.current;
+      const nextId = B.hover;
+      const next = nextId && list ? list.querySelector(`.bd-row[data-lid="${nextId}"]`) : null;
+      if (prev === next) return;
+      if (prev?.isConnected) prev.classList.remove("hover");
+      if (next) next.classList.add("hover");
+      hoverRowRef.current = next;
+    };
+    syncHover();
+    return onBoard(syncHover, ["view", "guides", "words", "presence", "peers", "following"]);
+  }, []);
   useLayoutEffect(() => {
     const list = ref.current?.querySelector(".bd-rows");
+    const prev = hoverRowRef.current;
+    const next = B.hover && list ? list.querySelector(`.bd-row[data-lid="${B.hover}"]`) : null;
+    if (prev && prev !== next && prev.isConnected) prev.classList.remove("hover");
+    if (next) next.classList.add("hover");
+    hoverRowRef.current = next;
+  });
+  // Keep the selected layer in sight using O(1) index lookup and zero getComputedStyle reads.
+  useLayoutEffect(() => {
+    if (!b.sel.length) return;
+    const list = ref.current?.querySelector(".bd-rows");
     if (!list) return;
-    const row = list.querySelector(".bd-row.on");
-    if (row) return reveal(list, row);
-    if (virtual && b.sel.length) {
-      const idx = rows.findIndex((r) => r.on);
-      if (idx >= 0) {
-        const target = Math.max(0, idx * ROW_H - list.clientHeight / 2 + ROW_H / 2);
-        list.scrollTop = target;
-        setScroll({ top: target, h: list.clientHeight || 600 });
-      }
+    let firstSelIdx = -1;
+    for (let i = 0; i < b.sel.length; i++) {
+      const idx = idToIdx.get(b.sel[i]);
+      if (idx !== undefined && (firstSelIdx < 0 || idx < firstSelIdx)) firstSelIdx = idx;
     }
+    if (firstSelIdx < 0) return;
+    const depth = items[firstSelIdx].depth;
+    if (virtual && (firstSelIdx < firstIdx || firstSelIdx >= lastIdx)) {
+      const ch = scroll.h || list.clientHeight || 600;
+      const target = Math.max(0, firstSelIdx * ROW_H - ch / 2 + ROW_H / 2);
+      list.scrollTop = target;
+      setScroll({ top: target, h: ch });
+      return;
+    }
+    reveal(list, null, { vertical: true, topPx: firstSelIdx * ROW_H, rowH: ROW_H, step, depth, listW: room + 12, contentW: width });
   }, [b.sel.join()]);
   // A group just opened brings its first layer into sight.
   useLayoutEffect(() => {
     if (!revealNext) return;
     const list = ref.current?.querySelector(".bd-rows");
-    const row = list?.querySelector(`.bd-row[data-lid="${revealNext}"]`);
+    const nid = revealNext;
     revealNext = null;
-    if (row) reveal(list, row, { vertical: false });
+    const idx = idToIdx.get(nid);
+    if (list && idx !== undefined) {
+      reveal(list, null, { vertical: false, topPx: idx * ROW_H, rowH: ROW_H, step, depth: items[idx].depth, listW: room + 12, contentW: width });
+    }
   });
   return html`<section class="bd-layers" ref=${ref}>
     <div class="bd-head"><h3>Layers</h3></div>
     <div class="bd-rows" style=${{ "--step": step + "px", "--row-w": width + "px" }} onPointerDown=${layerDown}>
-      ${rows.length
+      ${items.length
         ? virtual
-          ? html`<div style=${{ paddingTop: `${firstIdx * ROW_H}px`, paddingBottom: `${Math.max(0, (rows.length - lastIdx) * ROW_H)}px` }}>
+          ? html`<div style=${{ paddingTop: `${firstIdx * ROW_H}px`, paddingBottom: `${Math.max(0, (items.length - lastIdx) * ROW_H)}px` }}>
               ${visibleRows.map((r) => html`<${Row} key=${r.id} ...${r} />`)}
             </div>`
           : visibleRows.map((r) => html`<${Row} key=${r.id} ...${r} />`)
@@ -796,21 +881,28 @@ function indentFor(deepest, room) {
 /** A layer whose group was just opened, to bring into sight once it's listed. */
 let revealNext = null;
 
-/** Scroll the layer list just enough to show a row's chevron, icon and name (and, sideways, a little of its parent's). */
-function reveal(list, row, { vertical = true } = {}) {
+/** Scroll the layer list just enough to show a row's chevron, icon and name without forcing getComputedStyle/reflows. */
+function reveal(list, row, { vertical = true, topPx, rowH = 24, step, depth, listW, contentW } = {}) {
   if (vertical) {
-    const top = row.offsetTop;
-    if (top < list.scrollTop) list.scrollTop = top;
-    else if (top + row.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = top + row.offsetHeight - list.clientHeight;
+    const top = topPx !== undefined ? topPx : row.offsetTop;
+    const h = topPx !== undefined ? rowH : row.offsetHeight;
+    const st = list.scrollTop;
+    const ch = list.clientHeight;
+    if (top < st) list.scrollTop = top;
+    else if (top + h > st + ch) list.scrollTop = top + h - ch;
   }
-  const step = parseFloat(getComputedStyle(list).getPropertyValue("--step")) || INDENT;
-  const start = row.offsetLeft + (parseFloat(getComputedStyle(row).paddingLeft) || 6);
-  const from = Math.max(0, start - step - 6);
+  // Skip horizontal scroll geometry entirely when rows fit comfortably inside the panel.
+  const cw = listW || list.clientWidth;
+  if (contentW !== undefined && contentW <= cw && list.scrollLeft === 0) return;
+  const s = step || INDENT;
+  const start = depth !== undefined ? 6 + depth * s : row ? row.offsetLeft + (parseFloat(getComputedStyle(row).paddingLeft) || 6) : 6;
+  const from = Math.max(0, start - s - 6);
+  const sw = contentW !== undefined ? Math.max(cw, contentW) : list.scrollWidth;
   // The chevron, the icon and their gaps (42), then the name.
-  const to = Math.min(list.scrollWidth, start + 42 + NAME_ROOM);
+  const to = Math.min(sw, start + 42 + NAME_ROOM);
   const x = list.scrollLeft;
-  if (to - from > list.clientWidth || from < x) list.scrollLeft = from;
-  else if (to > x + list.clientWidth) list.scrollLeft = to - list.clientWidth;
+  if (to - from > cw || from < x) list.scrollLeft = from;
+  else if (to > x + cw) list.scrollLeft = to - cw;
 }
 
 /**
@@ -858,6 +950,7 @@ function LayerRow({ id, depth, n, on, open, hovered, renaming, masked, under, ca
     ${renaming
       ? html`<${NameInput} value=${n.name} onDone=${(v) => (bset({ renaming: null }), v && v !== n.name && commit([{ op: "set", id, name: v }], { label: "Rename" }))} />`
       : html`<span class="nm" title=${values.length ? n.name : undefined}>${name}</span>`}
+    ${n.interactions?.some((ix) => !ix.disabled) && html`<span class="bd-ix-dot" title=${`${n.interactions.filter((ix) => !ix.disabled).length} interaction${n.interactions.filter((ix) => !ix.disabled).length === 1 ? "" : "s"}`}><${Icon} n="bolt" s=${10} /></span>`}
     <span class="acts">
       <button class="icon-btn sm ${n.locked ? "keep" : ""}" title=${n.locked ? "Unlock (⇧⌘L)" : "Lock (⇧⌘L)"} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), commit([{ op: "set", id, locked: n.locked ? null : true }], { label: n.locked ? "Unlock" : "Lock" }))}><${Icon} n=${n.locked ? "lock" : "unlock"} s=${12} /></button>
       <button class="icon-btn sm ${n.hidden ? "keep" : ""}" title=${n.hidden ? "Show (⇧⌘H)" : "Hide (⇧⌘H)"} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => (e.stopPropagation(), commit([{ op: "set", id, hidden: n.hidden ? null : true }], { label: n.hidden ? "Show" : "Hide" }))}><${Icon} n=${n.hidden ? "eyeOff" : "eye"} s=${12} /></button>
@@ -1598,11 +1691,13 @@ function copySelection() {
   if (!ids.length) return null;
   const nodes = {};
   for (const id of ids) for (const x of subtree(B.board, id)) nodes[x] = structuredClone(node(x));
+  const tokens = collectTokensForNodes(B.board, ids);
   const token = newId(8);
   const parents = [...new Set(ids.map((id) => node(id)?.parent ?? null))];
   const sourceParent = parents.length === 1 ? parents[0] : undefined;
-  clip = { token, ids, nodes, sourceParent, boxes: Object.fromEntries(ids.map((id) => [id, worldBox(id)])) };
-  return { token, html: ids.map((id) => nodeHtml(B.board, id)).join("\n") };
+  const boardId = B.versionPreview ? null : B.id;
+  clip = { token, boardId, ids, nodes, tokens, sourceParent, boxes: Object.fromEntries(ids.map((id) => [id, worldBox(id)])) };
+  return { token, tokens, html: ids.map((id) => nodeHtml(B.board, id)).join("\n") };
 }
 
 /** The frame Preview opens: the selected frame (or the frame round a selected text or picture), else the page's first artboard. */
@@ -1612,6 +1707,16 @@ function previewTarget() {
   while (id && node(id) && leaf(node(id))) id = node(id).parent;
   if (id && node(id)) return id;
   return currentPage()?.children.find((c) => !node(c)?.hidden) ?? null;
+}
+
+/** Open interactive Play Mode inside the app, running a disposable copy of the board. */
+function openPlayMode(id = previewTarget()) {
+  if (!B.board) return;
+  if (B.editing) {
+    const el = elOf(B.editing);
+    if (el) finishText(B.editing, el);
+  }
+  bset({ play: { startId: id || null, openedAt: Date.now() }, aiPrompt: null });
 }
 
 /** Open a frame as a web page in the browser, where it can be used, resized and inspected; it follows the board as it changes. */
@@ -1642,8 +1747,9 @@ function onCopy(e) {
   const got = copySelection();
   if (!got) return;
   e.preventDefault();
-  e.clipboardData.setData("text/html", `<!--board:${got.token}-->${got.html}`);
-  e.clipboardData.setData("text/plain", got.html);
+  const tokStyle = tokensStyleTag(got.tokens);
+  e.clipboardData.setData("text/html", `<!--board:${got.token}-->${tokStyle}${got.html}`);
+  e.clipboardData.setData("text/plain", tokStyle ? `${tokStyle}\n${got.html}` : got.html);
 }
 
 function onCut(e) {
@@ -1685,7 +1791,7 @@ function onPaste(e) {
   if (source) {
     const got = htmlToNodes(source);
     if (got.roots.length) {
-      pasteLayers({ ids: got.roots, nodes: got.nodes, boxes: {} });
+      pasteLayers({ ids: got.roots, nodes: got.nodes, tokens: got.tokens, boxes: {} });
       if (got.warnings.length) toast({ kind: "info", title: "Pasted the HTML", text: got.warnings[0], timeout: 9000 });
       return;
     }
@@ -1706,9 +1812,10 @@ function pasteLayers(from) {
   const fake = { nodes: from.nodes };
   const made = [];
   const nodes = {};
+  const sameBoard = Boolean(from.boardId && from.boardId === B.id);
   for (const id of from.ids) {
     // A component (or component set) pasted on its own board is a copy of it; links to another board's components are let go.
-    const live = B.board.nodes[id];
+    const live = sameBoard ? B.board.nodes[id] : null;
     const c = live?.isComponent || live?.isComponentSet ? copyTree(B.board, id, null) : cloneTree(fake, id, null);
     for (const n of Object.values(c.nodes)) {
       if ((n.master && !B.board.nodes[n.master]) || (n.instanceOf && !B.board.nodes[n.instanceOf]?.isComponent)) {
@@ -1737,6 +1844,7 @@ function pasteLayers(from) {
     Object.assign(nodes, c.nodes);
     made.push(c.id);
   }
+  const { ops: tokenOps } = preparePasteTokens(B.board, t.into, from.tokens, nodes, made, { sameBoard });
   if (!t.into) {
     // Smart Page Paste: paste beside the source when it's visible in the current viewport,
     // otherwise center cleanly right where the user is looking (zoomed in or panned away).
@@ -1779,7 +1887,7 @@ function pasteLayers(from) {
         s.top = `${Math.round(mid.y - h / 2 + k * 40)}px`;
       }
     });
-    commit([{ op: "add", nodes, ids: made, parent: null, page: currentPage().id }], { label: "Paste" });
+    commit([...tokenOps, { op: "add", nodes, ids: made, parent: null, page: currentPage().id }], { label: "Paste" });
   } else {
     const f = node(t.into);
     const handLaid = (f.children ?? []).length > 0 && (f.children ?? []).every((c) => { const cn = node(c); return !cn || cn.style.position === "absolute" || cn.style.position === "fixed"; });
@@ -1827,7 +1935,7 @@ function pasteLayers(from) {
       }
     }
     const index = t.after ? (f.children ?? []).indexOf(t.after) + 1 : undefined;
-    const pasteOps = [];
+    const pasteOps = [...tokenOps];
     if (!vec && !(isGrid(f) && !handLaid) && !(isFlex(f) && !handLaid) && !f.style.position) {
       pasteOps.push({ op: "set", id: t.into, style: { position: "relative" } });
     }
@@ -1848,14 +1956,26 @@ function copyStyles() {
   void right;
   void bottom;
   void position;
-  styleClip = style;
+  const tokens = collectTokensForStyle(B.board, s[0], style);
+  styleClip = { style, tokens, boardId: B.versionPreview ? null : B.id };
   toast({ kind: "ok", icon: "copy", title: "Copied the styles", timeout: 1600 });
 }
 function pasteStyles() {
   if (!styleClip) return;
   const s = sel().filter((id) => !node(id)?.locked);
   if (!s.length) return;
-  commit(s.map((id) => ({ op: "set", id, style: Object.fromEntries([...Object.keys(node(id).style).filter((k) => !SKIP_STYLE_KEYS.includes(k)).map((k) => [k, null]), ...Object.entries(styleClip)]) })), { label: "Paste styles" });
+  const sameBoard = Boolean(styleClip.boardId && styleClip.boardId === B.id);
+  const firstParent = node(s[0])?.parent ?? null;
+  const probe = { _s: { id: "_s", type: "frame", name: "", parent: firstParent, style: { ...styleClip.style } } };
+  const { ops: tokenOps } = preparePasteTokens(B.board, firstParent, styleClip.tokens, probe, ["_s"], { sameBoard });
+  const nextStyle = probe._s.style;
+  commit(
+    [
+      ...tokenOps,
+      ...s.map((id) => ({ op: "set", id, style: Object.fromEntries([...Object.keys(node(id).style).filter((k) => !SKIP_STYLE_KEYS.includes(k)).map((k) => [k, null]), ...Object.entries(nextStyle)]) })),
+    ],
+    { label: "Paste styles" },
+  );
 }
 
 // =============================================================================================
@@ -2267,7 +2387,8 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     one?.type === "image" && one.src && { label: "Edit image with AI…", icon: "wand", run: () => openGenerateImage({ board: B.id, targetId: one.id, mode: "edit", referencePath: one.src, referenceName: one.name }) },
     any && { label: "Duplicate", icon: "duplicate", kbd: "⌘D", run: duplicateSelection },
     any && { label: "Copy as HTML", icon: "code", run: () => copyHtml(outermost()) },
-    any && { label: "Preview in browser", icon: "play", kbd: "⌥⌘P", run: () => previewFrame() },
+    any && { label: "Play from here", icon: "play", kbd: "⇧Space", run: () => openPlayMode() },
+    any && { label: "Preview in browser", icon: "globe", kbd: "⌥⌘P", run: () => previewFrame() },
     any && "-",
     one && { label: "Rename", icon: "text", kbd: "⌘R", run: () => bset({ renaming: one.id }) },
     any && !vectors && { label: "Wrap in flex frame", icon: "flexCol", kbd: "⇧A", run: () => wrapSelection() },
@@ -2361,7 +2482,7 @@ function onKeyUp(e) {
 }
 
 function onKey(e) {
-  if (!S.boardId || S.modal || S.menu) return;
+  if (!S.boardId || S.modal || S.menu || B.play) return;
   const m = e.metaKey || e.ctrlKey;
   const k = e.key.toLowerCase();
   if (typingNow()) return;
@@ -2413,6 +2534,7 @@ function onKey(e) {
     const bop = { KeyU: "union", KeyS: "subtract", KeyI: "intersect", KeyE: "exclude" }[e.code];
     if (bop) return take(), runBooleanSelection(bop);
   }
+  if (e.shiftKey && !e.altKey && e.code === "Space" && !typingNow() && !B.editing && currentPage()?.children.length) return take(), openPlayMode();
   if (e.shiftKey && !e.altKey && (k === "p" || e.code === "KeyP")) return take(), bset({ tool: "pencil" });
   if (e.shiftKey && !e.altKey && (k === "l" || e.code === "KeyL")) return take(), bset({ tool: "arrow" });
   if (e.shiftKey && e.code === "Digit0") return take(), zoomTo(1, undefined, { animate: true });

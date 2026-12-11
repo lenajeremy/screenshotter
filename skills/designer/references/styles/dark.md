@@ -23,6 +23,8 @@ It hurts where the job is fast, low-trust conversion: B2B sign-ups, health, loca
 Make each one yourself, from the brief and the product, and write it with its reason in the plan's
 Decisions list. When you can't picture an option, look at its frames (`board_design_guide`, e.g.
 `linear/frames/0003.jpg`). Something the person has already said decides it for you.
+Where an option says to generate pictures, check `designer/references/production.md` first: generating
+is the last choice, after the product's own pictures, what you can build, and free photos.
 
 1. **Which stage?** (a) A lit rendered object: for a luxury or late-night object, or a brand with one
    object it can repeat as a mascot; see perplexity-personal-computer/frames/0003.jpg. (b) The real

@@ -23,6 +23,8 @@ The label says "Motion", but on the best sites in this style motion is never dec
 Make each one yourself, from the brief and the product, and write it with its reason in the plan's
 Decisions list. When you can't picture an option, look at its frames (`board_design_guide`, e.g.
 `spade/frames/0002.jpg`). Something the person has already said decides it for you.
+Where an option says to generate pictures, check `designer/references/production.md` first: generating
+is the last choice, after the product's own pictures, what you can build, and free photos.
 
 1. **Which flavour?** (a) The product at work: for a product with an invisible job that its own interface
    can show acting; see spade/frames/0002.jpg. (b) Order from noise: when the product's job is an idea,

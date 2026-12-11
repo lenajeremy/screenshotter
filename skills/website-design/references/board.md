@@ -170,25 +170,26 @@ board_write_html { board, target: "<hero A>", html: `
 The full page: `width:1440px;height:fit-content`, built top to bottom, a section per call.
 Mobile: `width:390px;height:fit-content`.
 
-**Components.** Build the button (or card, or row) once, then:
+**Components.** Check what already exists with `board_components { board }` (and `board_components { board, component: "Button" }` for its variants, overridable slots, and layer ids). Build repeated elements once (with `data-component` in HTML or `{ do: "component", id }`, and `{ do: "componentSet" }` / `{ do: "variant" }` for variants), then reuse them directly in HTML or `board_edit`:
 
 ```
-board_edit { board, changes: [ { do: "component", id: "<button>" } ] }
-board_edit { board, changes: [ { do: "copy", of: "<button>", into: "<frame>" } ] }
+board_write_html { board, target: "<frame>", html: `
+<component name="Button" variant="Kind=Primary">Start free</component>
+<component name="Card"><set name="Title">Revenue</set><set name="Body">Up 14%</set></component>` }
+
+board_edit { board, changes: [
+  { do: "copy", of: "Button", variant: { Kind: "Primary" }, into: "<frame>", set: { Label: "Start free" } }
+] }
 ```
 
-Change a copy's words with `{ do: "text", id: "<text layer in the copy>", text: "Start free" }`.
-Change the component to change every copy.
+Edit a component directly (with `board_edit` using its layer ids, or `board_write_html { target, position: "replace" }`) to update every copy while keeping each copy's own overrides.
 
 **Visuals.**
 - The product's own screenshots: `<img src="/abs/path.png">`. A live web app's screen can come
   in with `board_import_website` (as layers you can restyle) or from a browser you drive.
-- In Apple's device frame: `{ do: "device", screenshot: "/abs/path.png", into: "<frame>", height: 560 }`.
-  `artboard: "<id>"` instead of `screenshot` puts one of the board's own artboards in the
-  frame, e.g. the mobile design shown on an iPhone in the hero.
 - Photos: `<img src="unsplash:coffee shop interior">` (`#2` for the second result). The result
   names the photographer: credit them on the site.
-- Generated images: `board_generate_image { board, prompt, into, width, aspect }`, or
+- Generated images, only when nothing above has the picture (production.md): `board_generate_image { board, prompt, into, width, aspect }`, or
   `<img src="gpt-image:…">` / `src="nano-banana:…"` in the HTML. `reference` edits an image layer
   you already have, which keeps a set consistent.
 - Line art and stickers: inline `<svg>`, or `src="art:squiggle"` / `src="sticker:heart"`

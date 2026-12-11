@@ -29,6 +29,8 @@ How far to push:
 Make each one yourself, from the brief and the product, and write it with its reason in the plan's
 Decisions list. When you can't picture an option, look at its frames (`board_design_guide`, e.g.
 `re/frames/0003.jpg`). Something the person has already said decides it for you.
+Where an option says to generate pictures, check `designer/references/production.md` first: generating
+is the last choice, after the product's own pictures, what you can build, and free photos.
 
 1. **What is the page made of?** (a) One ink on paper, printed and stamped: for food and drink, culture
    and any brand whose name can become a material; see `re/frames/0003.jpg` and

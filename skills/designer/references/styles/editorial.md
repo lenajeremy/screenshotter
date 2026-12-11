@@ -24,6 +24,8 @@ Editorial is not "a magazine look". Most of the best editorial sites sell toothp
 Make each one yourself, from the brief and the product, and write it with its reason in the plan's
 Decisions list. When you can't picture an option, look at its frames (`board_design_guide`, e.g.
 `in-common-with/frames/0003.jpg`). Something the person has already said decides it for you.
+Where an option says to generate pictures, check `designer/references/production.md` first: generating
+is the last choice, after the product's own pictures, what you can build, and free photos.
 
 1. **Which flavour?** (a) Photographed world: for objects, places and stays bought partly for the
    seller's sensibility, when rooms, people and places can be one graded set; see

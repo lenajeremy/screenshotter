@@ -17,6 +17,7 @@ import { AXES as GRID_AXES, changeGrids, gridGeometry, inGrid, insertTrackOps, l
 import { ShaderChooser, ShaderFill } from "./board-shaders.js";
 import { openGenerateImage } from "./image-gen.js";
 import { EffectsSection } from "./board-effects.js";
+import { InteractionsSection } from "./board-interactions.js";
 import { noteTilt } from "./shapes.js";
 import {
   canBooleanSelection,
@@ -195,6 +196,7 @@ export function Inspector() {
       ${!list.some((id) => node(id).type === "svg") && html`<${LineSection} kind="border" />`}
       ${!list.some((id) => node(id).type === "svg") && (list.every((id) => node(id).type === "text") || list.every((id) => node(id).type !== "text")) && html`<${ShadowSection} />`}
       <${EffectsSection} list=${list} Color=${BoardColor} commit=${commit} />
+      ${!many && html`<${InteractionsSection} id=${n.id} commit=${commit} />`}
       <${FiltersSection} />
       <${MaskSection} />
       ${!many && html`<${AdvancedSection} key=${"adv" + n.id} />`}
@@ -1011,15 +1013,15 @@ function LayoutSection() {
     ${canAlign() && html`<${AlignRow} many=${list.length > 2} />`}
     ${showPins
       ? html`<div class="grid2" data-pos-pins="1" onPointerLeave=${clearInspectHover}>
-          <div ...${hoverPin("left")}><${Num} label="L" title="Left edge offset" value=${edges.px.left} placeholder="auto" onChange=${(v) => setEdge("left", v)} /></div>
-          <div ...${hoverPin("top")}><${Num} label="T" title="Top edge offset" value=${edges.px.top} placeholder="auto" onChange=${(v) => setEdge("top", v)} /></div>
+          <div data-insp-pos="x" ...${hoverPin("left")}><${Num} label="L" title="Left edge offset" value=${edges.px.left} placeholder="auto" onChange=${(v) => setEdge("left", v)} /></div>
+          <div data-insp-pos="y" ...${hoverPin("top")}><${Num} label="T" title="Top edge offset" value=${edges.px.top} placeholder="auto" onChange=${(v) => setEdge("top", v)} /></div>
           <div ...${hoverPin("right")}><${Num} label="R" title="Right edge offset" value=${edges.px.right} placeholder="auto" onChange=${(v) => setEdge("right", v)} /></div>
           <div ...${hoverPin("bottom")}><${Num} label="B" title="Bottom edge offset" value=${edges.px.bottom} placeholder="auto" onChange=${(v) => setEdge("bottom", v)} /></div>
         </div>`
       : free &&
         html`<div class="grid2">
-          <${Num} label="X" value=${x === "mixed" ? undefined : x} placeholder=${x === "mixed" ? "—" : "0"} onChange=${(v) => v !== undefined && setPos("left", v)} />
-          <${Num} label="Y" value=${y === "mixed" ? undefined : y} placeholder=${y === "mixed" ? "—" : "0"} onChange=${(v) => v !== undefined && setPos("top", v)} />
+          <div data-insp-pos="x" style="display:contents"><${Num} label="X" value=${x === "mixed" ? undefined : x} placeholder=${x === "mixed" ? "—" : "0"} onChange=${(v) => v !== undefined && setPos("left", v)} /></div>
+          <div data-insp-pos="y" style="display:contents"><${Num} label="Y" value=${y === "mixed" ? undefined : y} placeholder=${y === "mixed" ? "—" : "0"} onChange=${(v) => v !== undefined && setPos("top", v)} /></div>
         </div>`}
     <div class="grid2">
       <${SizeField} axis="width" label="W" />
@@ -2955,7 +2957,7 @@ function tokenUses(board) {
   if (usesOf.board === board) return usesOf.uses;
   const uses = new Map();
   for (const n of Object.values(board.nodes)) {
-    const text = [...Object.values(n.style), n.text, n.svg, n.defs, ...Object.values(n.attrs ?? {}), n.shape && JSON.stringify(n.shape)].join(" ");
+    const text = [...Object.values(n.style), n.text, n.svg, n.defs, ...Object.values(n.attrs ?? {}), n.shape && JSON.stringify(n.shape), n.shader?.params && JSON.stringify(n.shader.params), n.effects && JSON.stringify(n.effects)].join(" ");
     if (!text.includes("var(")) continue;
     for (const [, name] of text.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)/g)) {
       if (!uses.has(name)) uses.set(name, []);

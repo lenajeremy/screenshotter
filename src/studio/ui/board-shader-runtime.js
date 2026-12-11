@@ -70,6 +70,7 @@
   let gl = null;
   let glc = null;
   let gl2 = false;
+  let timerExt = null;
   let tried = false;
   let contexts = 0;
   const programs = new Map();
@@ -78,6 +79,7 @@
   let raf = 0;
   let frameNo = 0;
   let serial = 0;
+  let shaderGen = 0;
   let io = null;
   let ioRoot = null;
   let ro = null;
@@ -111,9 +113,11 @@
     try {
       gl = glc.getContext("webgl2", attrs);
       gl2 = Boolean(gl);
+      timerExt = gl2 ? gl.getExtension("EXT_disjoint_timer_query_webgl2") : null;
       if (!gl) gl = glc.getContext("webgl", attrs) || glc.getContext("experimental-webgl", attrs);
     } catch {
       gl = null;
+      timerExt = null;
     }
     if (!gl) return null;
     contexts++;
@@ -303,6 +307,7 @@
       this.strikes = 0;
       this.probes = 0;
       this.probeAt = 0;
+      this.pendingQuery = null;
       this.slow = false;
       this.state = "";
       this.cssW = canvas.clientWidth;
@@ -488,6 +493,9 @@
     }
     const plays = L.live();
     const t = plays ? L.shown() : L.held ? L.heldAt : L.time;
+    g.disable(g.BLEND);
+    g.enable(g.SCISSOR_TEST);
+    g.scissor(0, 0, w, h);
     g.viewport(0, 0, w, h);
     g.useProgram(e.prog);
     for (const [name, u] of e.uniforms) {
@@ -496,32 +504,59 @@
       else if (name === "uPx") g.uniform1f(u.loc, L.ratio);
       else setUniform(g, u, L.values[name], L.ratio);
     }
-    // Now and then (not on its first frames, while the card readies the program), time it.
+    // Poll any pending asynchronous WebGL2 GPU timer query (zero CPU-GPU pipeline stall).
+    if (L.pendingQuery && timerExt && gl2) {
+      const avail = g.getQueryParameter(L.pendingQuery, g.QUERY_RESULT_AVAILABLE);
+      const disjoint = g.getParameter(timerExt.GPU_DISJOINT_EXT);
+      if (avail) {
+        const ns = disjoint ? -1 : g.getQueryParameter(L.pendingQuery, g.QUERY_RESULT);
+        g.deleteQuery(L.pendingQuery);
+        L.pendingQuery = null;
+        if (ns >= 0) measured(L, ns / 1e6);
+      }
+    }
     const probe = plays && L.drawn >= 2 && frameNo >= L.probeAt;
-    const t0 = probe ? now() : 0;
+    const useAsyncTimer = Boolean(probe && timerExt && gl2 && opts.budget >= 5 && !L.pendingQuery);
+    const useSyncProbe = Boolean(probe && !useAsyncTimer && !L.pendingQuery);
+    const t0 = useSyncProbe ? now() : 0;
+    let q = null;
+    if (useAsyncTimer) {
+      q = g.createQuery();
+      g.beginQuery(timerExt.TIME_ELAPSED_EXT, q);
+    }
     g.clearColor(0, 0, 0, 0);
     g.clear(g.COLOR_BUFFER_BIT);
     g.drawArrays(g.TRIANGLES, 0, 3);
-    if (probe) {
+    if (q) {
+      g.endQuery(timerExt.TIME_ELAPSED_EXT);
+      L.pendingQuery = q;
+      L.probeAt = frameNo + (L.probes < 5 ? 3 : 60 + (L.id % 13));
+    } else if (useSyncProbe) {
       g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, PIXEL);
       measured(L, now() - t0);
     }
     ctx.globalCompositeOperation = "copy";
     ctx.drawImage(glc, 0, glc.height - h, w, h, 0, 0, w, h);
     ctx.globalCompositeOperation = "source-over";
+    const wasFirst = L.drawn === 0;
     L.frames++;
     L.drawn++;
     L.dirty = false;
     L.lastDraw = now();
+    L.canvas.dataset.shaderGen = String(++shaderGen);
     if (L.slow && opts.badges && opts.mode === "live") badge(L, "Too slow to play here: showing its still");
     setState(L, { kind: L.slow ? "slow" : opts.mode === "still" ? "still" : reduce ? "reduced" : L.paused || L.speed === 0 ? "paused" : L.held ? "held" : "playing", ms: Math.round(L.cost * 10) / 10 });
+    if (wasFirst && G.BoardEffects?.onShaderFirstDraw) {
+      try { G.BoardEffects.onShaderFirstDraw(L.canvas); } catch {}
+    }
   }
 
   /** The guard: a layer that keeps taking longer than the budget is drawn smaller, then stopped. */
   function measured(L, ms) {
     L.cost = L.probes ? L.cost * 0.6 + ms * 0.4 : ms;
     L.probes++;
-    L.probeAt = frameNo + (L.probes < 5 ? 3 : 30 + (L.id % 11));
+    const strict = opts.budget < 5;
+    L.probeAt = frameNo + (L.probes < 5 || strict ? 3 : 60 + (L.id % 13));
     if (ms > opts.budget) strike(L);
     else L.strikes = Math.max(0, L.strikes - 1);
   }
@@ -629,8 +664,8 @@
   // -------------------------------------------------------------------------------------------
   // The loop
 
-  function wake() {
-    planAt = -Infinity;
+  function wake(replan = true) {
+    if (replan) planAt = -Infinity;
     if (!raf && layers.size && typeof requestAnimationFrame === "function") raf = requestAnimationFrame(tick);
   }
 
@@ -701,11 +736,9 @@
     // Once the view stops, everything is drawn sharp again.
     if (wasMoving && !isMoving) for (const L of layers) L.dirty = true;
     wasMoving = isMoving;
-    // Another frame only while there's something to do: a layer playing in view, one still to
-    // draw, the view moving. Otherwise the loop sleeps until something wakes it (a change, a
-    // resize, a layer coming into view, the board's view moving).
+    // Continuous live playback (half-res while panning/zooming, full sharp when settled).
     let again = isMoving;
-    if (frameNo - planAt >= 8) plan();
+    if (frameNo - planAt >= 12) plan();
     const due = 1000 / Math.max(1, opts.fps) - 2;
     for (const L of [...layers]) {
       // Gone from the page (its element removed): let it go.
@@ -817,6 +850,10 @@
 
   function detach(L) {
     if (!layers.has(L)) return;
+    if (L.pendingQuery && gl && gl2 && !gl.isContextLost()) {
+      try { gl.deleteQuery(L.pendingQuery); } catch {}
+      L.pendingQuery = null;
+    }
     layers.delete(L);
     byCanvas.delete(L.canvas);
     if (io) io.unobserve(L.canvas);
