@@ -2290,6 +2290,157 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   // Remove by id.
   await call("board_edit", { board: pBoard, changes: [{ do: "interact", id: goBtnId, removeId: ixId }] });
   check(!store.getBoard(pBoard).nodes[goBtnId].interactions?.length, "MCP board_edit interact removeId removes interaction");
+
+  // --- Shared Design Systems (Libraries): publish, default auto-enable, MCP reuse, safe updates & undo ---
+  const dsId = (await call("board_create", { name: "Acme Design System" })).json.id;
+  await call("board_edit", {
+    board: dsId,
+    changes: [
+      { do: "token", name: "--brand", value: "#2563eb" },
+      { do: "token", name: "--surface", value: "#0f172a" },
+      { do: "token", name: "--unused-lib", value: "#94a3b8" },
+    ],
+  });
+  await call("board_write_html", {
+    board: dsId,
+    html: `<div data-name="Primitives" style="width:720px;height:fit-content;padding:24px;display:flex;gap:16px;background:var(--surface)">
+      <div data-component-set data-name="AcmeButton" style="display:flex;gap:12px;padding:12px">
+        <div data-component data-name="Kind=Primary" style="display:flex;padding:10px 18px;border-radius:8px;background:var(--brand)"><span data-name="Label" style="color:#ffffff;font-size:14px">Action</span></div>
+        <div data-component data-name="Kind=Ghost" style="display:flex;padding:10px 18px;border-radius:8px;border:1px solid var(--brand);background:transparent"><span data-name="Label" style="color:var(--brand);font-size:14px">Action</span></div>
+      </div>
+    </div>`,
+  });
+  const pubRes = await call("board_edit", {
+    board: dsId,
+    changes: [{ do: "library", action: "publish", scope: "personal", isDefault: true }],
+  });
+  check(
+    pubRes.json.results[0]?.version === 1 &&
+      pubRes.json.results[0]?.isDefault === true &&
+      pubRes.json.results[0]?.components === 1 &&
+      store.summarizeBoard(store.getBoard(dsId)).isLibrary === true,
+    "publishing a board as a default Design System marks it as a library with v1 snapshot",
+  );
+
+  // Creating a new board automatically enables the default Design System!
+  const projCreated = await call("board_create", { name: "Marketing Site" });
+  const projId = projCreated.json.id;
+  const proj0 = store.getBoard(projId);
+  check(
+    projCreated.json.libraries?.includes("Acme Design System") &&
+      proj0.libraries?.some((l) => l.id === dsId && l.version === 1) &&
+      proj0.tokens.some((t) => t.name === "--brand" && t.value === "#2563eb" && t.libraryId === dsId),
+    "creating a new board automatically enables the default Design System and its theme tokens",
+  );
+
+  // board_components exposes Design System components; board_write_html places them with <component> + overrides.
+  const dsComps = await call("board_components", { board: projId });
+  check(
+    /AcmeButton/.test(dsComps.text) && /Acme Design System/.test(dsComps.text),
+    "board_components lists components from enabled Design Systems",
+  );
+  const heroRes = await call("board_write_html", {
+    board: projId,
+    html: `<div data-name="Hero" style="width:600px;height:fit-content;padding:24px;display:flex;flex-direction:column;gap:12px;background:var(--surface)">
+      <component name="AcmeButton" variant="Kind=Primary">Start free</component>
+    </div>`,
+  });
+  const proj1 = store.getBoard(projId);
+  const heroId = heroRes.json.created[0].id;
+  const libBtnCopyId = proj1.nodes[heroId].children![0];
+  const libBtnCopy = proj1.nodes[libBtnCopyId];
+  const libBtnLabel = proj1.nodes[libBtnCopy.children![0]];
+  check(
+    Boolean(libBtnCopy.instanceOf?.startsWith(`lib:${dsId}:`)) &&
+      libBtnLabel.text === "Start free" &&
+      Boolean(proj1.libraryNodes?.[libBtnCopy.instanceOf!]),
+    "board_write_html places linked Design System components, caches shadow definitions, and keeps overrides",
+  );
+
+  // Swapping variants on a placed Design System copy works cleanly via MCP board_edit swap.
+  await call("board_edit", { board: projId, changes: [{ do: "swap", id: libBtnCopyId, variant: { Kind: "Ghost" } }] });
+  const projSwapped = store.getBoard(projId);
+  check(
+    projSwapped.nodes[libBtnCopyId].style.background === "transparent" &&
+      projSwapped.nodes[projSwapped.nodes[libBtnCopyId].children![0]].text === "Start free",
+    "swapping variants on a Design System copy updates styles while keeping custom text",
+  );
+
+  // Edit the Design System (change brand color + ghost border radius + add a child dot) and publish v2!
+  const dsBoard1 = store.getBoard(dsId);
+  const ghostMaster = Object.values(dsBoard1.nodes).find((n) => n.isComponent && n.name.includes("Ghost"))!;
+  await call("board_edit", {
+    board: dsId,
+    changes: [
+      { do: "token", name: "--brand", value: "#e11d48" },
+      { do: "style", ids: [ghostMaster.id], style: { borderRadius: "999px" } },
+    ],
+  });
+  await call("board_write_html", {
+    board: dsId,
+    target: ghostMaster.id,
+    html: `<div data-name="Dot" style="width:6px;height:6px;border-radius:999px;background:var(--brand)"></div>`,
+  });
+  const pub2 = await call("board_edit", { board: dsId, changes: [{ do: "library", action: "publish" }] });
+  check(pub2.json.results[0]?.version === 2, "publishing edits bumps Design System to v2");
+
+  // Consumer board detects update in overview, applies it safely keeping "Start free", and supports 1-step undo!
+  const ovBeforeUpd = await call("board_read", { board: projId, what: "overview" });
+  check(
+    ovBeforeUpd.json.libraryUpdates?.some((u: any) => u.id === dsId && u.from === 1 && u.to === 2),
+    "board_read overview surfaces available Design System updates",
+  );
+  const preUpdBoard = store.getBoard(projId);
+  const { resolveLibraryPackage } = await import("../src/board/libraries.js");
+  const pkgV2 = (await resolveLibraryPackage(dsId))!;
+  const updOps = core.applyLibraryUpdateOps(preUpdBoard, pkgV2);
+  const updApplied = core.applyOps(preUpdBoard, updOps);
+  const updBtn = updApplied.board.nodes[libBtnCopyId];
+  const updKids = (updBtn.children ?? []).map((id) => updApplied.board.nodes[id]);
+  const updUndone = core.applyOps(updApplied.board, updApplied.inverse).board;
+  check(
+    updApplied.board.tokens.find((t) => t.name === "--brand")?.value === "#e11d48" &&
+      updBtn.style.borderRadius === "999px" &&
+      updKids.some((k) => k.name === "Label" && k.text === "Start free") &&
+      updKids.some((k) => k.name === "Dot") &&
+      updUndone.tokens.find((t) => t.name === "--brand")?.value === "#2563eb" &&
+      updUndone.nodes[libBtnCopyId].style.borderRadius === "8px",
+    "applying a Design System update refreshes colors, styles, and new child layers while keeping custom text and undoing cleanly in one step",
+  );
+
+  // Older cloud servers without Design Systems fields must never wipe local library metadata or token provenance.
+  const dsBeforeSync = store.getBoard(dsId);
+  const olderDsDoc = { ...dsBeforeSync, library: undefined };
+  const mergedDs = store.writeSyncedBoard(olderDsDoc, { preserveLocalLibraries: true });
+  const projBeforeSync = store.getBoard(projId);
+  const olderProjDoc = {
+    ...projBeforeSync,
+    libraries: undefined,
+    libraryNodes: undefined,
+    tokens: projBeforeSync.tokens.map(({ libraryId: _l, ...rest }) => rest),
+  };
+  const mergedProj = store.writeSyncedBoard(olderProjDoc, { preserveLocalLibraries: true });
+  check(
+    mergedDs.library?.publishedVersion === 2 &&
+      mergedProj.libraries?.some((l) => l.id === dsId) === true &&
+      Object.keys(mergedProj.libraryNodes ?? {}).length > 0 &&
+      mergedProj.tokens.find((t) => t.name === "--brand")?.libraryId === dsId,
+    "syncing against an older cloud server preserves local published library, enabled libraries, shadow defs, and token libraryId",
+  );
+
+  // Disable library cleanly: detaches copy, keeps used --surface/--brand as local tokens, removes unused --unused-lib.
+  await call("board_edit", { board: projId, changes: [{ do: "library", action: "update", library: "Acme Design System" }] });
+  await call("board_edit", { board: projId, changes: [{ do: "library", action: "disable", library: "Acme Design System" }] });
+  const afterDis = store.getBoard(projId);
+  check(
+    !afterDis.libraries?.length &&
+      !afterDis.nodes[libBtnCopyId].instanceOf &&
+      afterDis.tokens.some((t) => t.name === "--surface" && !t.libraryId) &&
+      !afterDis.tokens.some((t) => t.name === "--unused-lib"),
+    "disabling a Design System detaches copies safely, keeps used tokens local, and removes unused ones",
+  );
+  // Clean up default flag so it doesn't affect any later tests.
+  await call("board_edit", { board: dsId, changes: [{ do: "library", action: "unpublish" }] });
 }
 designServer.close();
 

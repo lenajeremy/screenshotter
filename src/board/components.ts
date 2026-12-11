@@ -6,6 +6,7 @@
 import {
   cloneTree,
   componentSetOf,
+  defNode,
   defaultVariantOf,
   findVariant,
   formatVariantName,
@@ -14,9 +15,11 @@ import {
   instanceTree,
   instancesOf,
   instancesOfSet,
+  isLibraryNodeId,
   nodeHtml,
   pageOf,
   parseHtml,
+  parseLibraryNodeId,
   parseStyle,
   parseVariantName,
   PLACEMENT,
@@ -36,6 +39,7 @@ import {
   type HEl,
   type HNode,
   type Imported,
+  type LibraryPackage,
   type Op,
   type Style,
 } from "./core.js";
@@ -47,8 +51,26 @@ const family = (s: string) => plain(s).split(/[/·|]/)[0];
 
 const isTop = (board: Board, n: BoardNode) => Boolean(n.isComponentSet || (n.isComponent && !componentSetOf(board, n.id)));
 
-/** Every component on a board, page by page in layer order. A component with variants (a set) is one. */
-export function componentsOf(board: Board): BoardNode[] {
+/** Merge enabled external Design System component definitions into a read-only view of `board`. */
+function boardWithLibraries(board: Board, libraries: LibraryPackage[] = []): Board {
+  if (!libraries.length) return board;
+  const libraryNodes: Record<string, BoardNode> = { ...(board.libraryNodes ?? {}) };
+  for (const pkg of libraries) {
+    if (pkg.id === board.id) continue;
+    for (const comp of pkg.components) Object.assign(libraryNodes, comp.nodes);
+  }
+  return { ...board, libraryNodes };
+}
+
+/** Read-only view where `libraryNodes` are also visible in `nodes` so `subtree`, `sizeWord`, and `treeText` inspect them seamlessly. */
+function inspectBoard(board: Board, libraries: LibraryPackage[] = []): Board {
+  const withLibs = boardWithLibraries(board, libraries);
+  if (!withLibs.libraryNodes || !Object.keys(withLibs.libraryNodes).length) return withLibs;
+  return { ...withLibs, nodes: { ...withLibs.libraryNodes, ...withLibs.nodes } };
+}
+
+/** Every component on a board (plus any enabled Design Systems), page by page then by library. */
+export function componentsOf(board: Board, libraries: LibraryPackage[] = []): BoardNode[] {
   const out: BoardNode[] = [];
   const walk = (id: string) => {
     const n = board.nodes[id];
@@ -57,6 +79,13 @@ export function componentsOf(board: Board): BoardNode[] {
     for (const c of n.children ?? []) walk(c);
   };
   for (const p of board.pages) for (const id of p.children) walk(id);
+  for (const pkg of libraries) {
+    if (pkg.id === board.id) continue;
+    for (const comp of pkg.components) {
+      const top = comp.nodes[comp.refId];
+      if (top) out.push(top);
+    }
+  }
   return out;
 }
 
@@ -65,21 +94,27 @@ const faceOf = (board: Board, n: BoardNode): BoardNode | undefined => (n.isCompo
 const copiesOf = (board: Board, n: BoardNode) => (n.isComponentSet ? instancesOfSet(board, n.id) : instancesOf(board, n.id)).length;
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-/** A component by its name or id (a copy's id, or a variant's, finds its component too). */
-export function findComponent(board: Board, ref: string, written: BoardNode[] = []): BoardNode {
-  const byId = board.nodes[ref];
+/** A component by its name or id (local or from an enabled Design System). */
+export function findComponent(board: Board, ref: string, written: BoardNode[] = [], libraries: LibraryPackage[] = []): BoardNode {
+  const view = boardWithLibraries(board, libraries);
+  const byId = defNode(view, ref);
   if (byId) {
     if (byId.isComponent || byId.isComponentSet) return byId;
-    if (byId.instanceOf && board.nodes[byId.instanceOf]) return board.nodes[byId.instanceOf];
+    if (byId.instanceOf && defNode(view, byId.instanceOf)) return defNode(view, byId.instanceOf)!;
     throw new Error(`${byId.name} (#${ref}) isn't a component: make it one first with board_edit { do: "component", id }.`);
   }
   // What this HTML makes itself comes before what the board had.
-  const fresh = written.filter((n) => isTop(board, n) && plain(n.name) === plain(ref));
+  const fresh = written.filter((n) => isTop(view, n) && plain(n.name) === plain(ref));
   if (fresh.length) return fresh[fresh.length - 1];
-  const all = componentsOf(board);
+  const all = componentsOf(board, libraries);
   const named = all.filter((n) => plain(n.name) === plain(ref));
   if (named.length === 1) return named[0];
-  if (named.length) throw new Error(`There are ${named.length} components called "${ref}": give the id of the one you mean. ${named.map((n) => `#${n.id} (${whereIs(board, n)})`).join(", ")}.`);
+  if (named.length) {
+    // Prefer the board's own component if both local and library share a name; if multiple local or multiple library collide, ask for id.
+    const localNamed = named.filter((n) => !isLibraryNodeId(n.id));
+    if (localNamed.length === 1) return localNamed[0];
+    throw new Error(`There are ${named.length} components called "${ref}": give the id of the one you mean. ${named.map((n) => `#${n.id} (${whereIs(board, n, libraries)})`).join(", ")}.`);
+  }
   if (!all.length) throw new Error(`There's no component "${ref}": this board has no components yet.`);
   const words = plain(ref).split(/[^a-z0-9]+/).filter((w) => w.length > 2);
   const close = all.filter((n) => words.some((w) => plain(n.name).includes(w)));
@@ -87,7 +122,13 @@ export function findComponent(board: Board, ref: string, written: BoardNode[] = 
   throw new Error(`There's no component "${ref}" on this board. ${close.length ? "Close to it" : "It has"}: ${names.slice(0, 12).join(", ")}${names.length > 12 ? `, and ${names.length - 12} more` : ""}. (board_components lists them all.)`);
 }
 
-const whereIs = (board: Board, n: BoardNode) => {
+const whereIs = (board: Board, n: BoardNode, libraries: LibraryPackage[] = []) => {
+  const parsed = parseLibraryNodeId(n.id);
+  if (parsed) {
+    const pkg = libraries.find((l) => l.id === parsed.libraryId);
+    const link = board.libraries?.find((l) => l.id === parsed.libraryId);
+    return `Design System "${pkg?.name ?? link?.name ?? parsed.libraryId}"`;
+  }
   const root = rootOf(board, n.id);
   return `page "${pageOf(board, n.id)?.name ?? "?"}"${root && root !== n.id ? `, in "${board.nodes[root]?.name}"` : ""}`;
 };
@@ -96,15 +137,16 @@ const whereIs = (board: Board, n: BoardNode) => {
  * The variant of a component with these properties, written in any case. The ones not given are the
  * first variant's. `note` says when there's none like that, and what there is.
  */
-export function pickVariant(board: Board, comp: BoardNode, wanted: Record<string, string> | undefined, from?: string): { id: string; note?: string } {
-  const setId = componentSetOf(board, comp.id);
+export function pickVariant(board: Board, comp: BoardNode, wanted: Record<string, string> | undefined, from?: string, libraries: LibraryPackage[] = []): { id: string; note?: string } {
+  const view = boardWithLibraries(board, libraries);
+  const setId = componentSetOf(view, comp.id);
   const asked = Object.entries(wanted ?? {});
   if (!setId) return { id: comp.id, ...(asked.length ? { note: `${comp.name} has no variants, so ${asked.map(([k, v]) => `${k}=${v}`).join(", ")} wasn't used.` } : {}) };
-  const base = from ?? (comp.isComponentSet ? defaultVariantOf(board, setId)?.id : comp.id);
+  const base = from ?? (comp.isComponentSet ? defaultVariantOf(view, setId)?.id : comp.id);
   if (!base) throw new Error(`${comp.name} has no variants yet.`);
   if (!asked.length) return { id: base };
-  const props = variantPropertiesOf(board, setId);
-  const desired = { ...variantPropsOf(board, base) };
+  const props = variantPropertiesOf(view, setId);
+  const desired = { ...variantPropsOf(view, base) };
   const given: Record<string, string> = {};
   const wrong: string[] = [];
   for (const [k, v] of asked) {
@@ -114,13 +156,14 @@ export function pickVariant(board: Board, comp: BoardNode, wanted: Record<string
     else if (value === undefined) wrong.push(`${p.name} has no "${v}" (it has ${p.values.join(", ")})`);
     else given[p.name] = value;
   }
-  const order = variantOrderOf(board, setId);
-  const has = (id: string, want: Record<string, string>) => Object.entries(want).every(([k, v]) => variantPropsOf(board, id)[k] === v);
+  const order = variantOrderOf(view, setId);
+  const has = (id: string, want: Record<string, string>) => Object.entries(want).every(([k, v]) => variantPropsOf(view, id)[k] === v);
   // All of it; else what was asked for, whatever the rest is; else the nearest.
-  const hit = variantsOf(board, setId).find((v) => has(v.id, { ...desired, ...given })) ?? findVariant(board, setId, given, Object.keys(given)[0]);
-  if (!hit) throw new Error(`${board.nodes[setId].name} has no variants yet.`);
+  const hit = variantsOf(view, setId).find((v) => has(v.id, { ...desired, ...given })) ?? findVariant(view, setId, given, Object.keys(given)[0]);
+  const setName = defNode(view, setId)?.name ?? comp.name;
+  if (!hit) throw new Error(`${setName} has no variants yet.`);
   if (!has(hit.id, given)) wrong.push(`there's no variant with ${formatVariantName(given, order)} together`);
-  return { id: hit.id, ...(wrong.length ? { note: `${board.nodes[setId].name}: ${wrong.join("; ")}. Used ${formatVariantName(variantPropsOf(board, hit.id), order)}.` } : {}) };
+  return { id: hit.id, ...(wrong.length ? { note: `${setName}: ${wrong.join("; ")}. Used ${formatVariantName(variantPropsOf(view, hit.id), order)}.` } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -223,12 +266,26 @@ const wordsFor = (n: BoardNode, kids: HNode[]) => (n.type === "vector" ? kids.ma
  * gave with data-copy-of (written back, it stays a copy, with what was changed in it). `changes` are
  * each copy's own words, pictures and styles, to make once the copies are on the board.
  */
-export function componentPlacer(board: Board) {
+export function componentPlacer(board: Board, libraries: LibraryPackage[] = []) {
   const changes: PartChange[] = [];
   const placed = new Set<string>();
   const used = new Set<string>();
-  // The board with what this HTML makes: a component written in it can be used further down.
-  const world: Board = { ...board, nodes: { ...board.nodes } };
+  const libraryNodes: Record<string, BoardNode> = {};
+  // The board with what this HTML makes + enabled Design System definitions.
+  const world: Board = { ...boardWithLibraries(board, libraries), nodes: { ...board.nodes } };
+
+  const cacheLibraryComp = (compId: string) => {
+    const parsed = parseLibraryNodeId(compId);
+    if (!parsed) return;
+    const pkg = libraries.find((l) => l.id === parsed.libraryId);
+    const lc = pkg?.components.find((c) => c.refId === compId || Boolean(c.nodes[compId]));
+    if (!lc) return;
+    for (const [k, v] of Object.entries(lc.nodes)) {
+      if (JSON.stringify(board.libraryNodes?.[k] ?? null) !== JSON.stringify(v)) {
+        libraryNodes[k] = structuredClone(v);
+      }
+    }
+  };
 
   const keep = (nodes: Record<string, BoardNode>, tree: { id: string; nodes: Record<string, BoardNode> }, style: Style) => {
     Object.assign(nodes, tree.nodes);
@@ -248,11 +305,12 @@ export function componentPlacer(board: Board) {
     if (el.tag !== "component") return writtenBack(el, parent, style, nodes, warnings);
     const ref = el.attrs.name || el.attrs.of;
     if (!ref) throw new Error('<component> needs the component\'s name: <component name="Button"></component>. board_components lists the board\'s.');
-    const comp = findComponent(world, ref, Object.values(nodes));
-    const pick = pickVariant(world, comp, parseVariantName(el.attrs.variant ?? ""));
+    const comp = findComponent(world, ref, Object.values(nodes), libraries);
+    cacheLibraryComp(comp.id);
+    const pick = pickVariant(world, comp, parseVariantName(el.attrs.variant ?? ""), undefined, libraries);
     if (pick.note) warnings.push(pick.note);
     const tree = instanceTree(world, pick.id, parent);
-    const label = world.nodes[componentSetOf(world, comp.id) ?? comp.id]?.name ?? comp.name;
+    const label = defNode(world, componentSetOf(world, comp.id) ?? comp.id)?.name ?? comp.name;
     used.add(plain(label));
     const own = keep(nodes, tree, style);
     if (Object.keys(own).length || el.attrs["data-name"]) changes.push({ id: tree.id, ...(Object.keys(own).length ? { style: own } : {}), ...(el.attrs["data-name"] ? { name: el.attrs["data-name"] } : {}) });
@@ -270,10 +328,11 @@ export function componentPlacer(board: Board) {
 
   /** A copy as board_read wrote it out, changed or not: the same copy again, not loose layers. */
   const writtenBack = (el: HEl, parent: string | null, style: Style, nodes: Record<string, BoardNode>, warnings: string[]): string | undefined => {
-    const main = world.nodes[el.attrs["data-copy-of"]];
+    const main = defNode(world, el.attrs["data-copy-of"]);
     // From another board, or its component has gone: ordinary layers.
     if (!main?.isComponent) return undefined;
-    used.add(plain(world.nodes[componentSetOf(world, main.id) ?? main.id].name));
+    cacheLibraryComp(main.id);
+    used.add(plain(defNode(world, componentSetOf(world, main.id) ?? main.id)?.name ?? main.name));
     const was = board.nodes[el.attrs["data-id"] ?? ""];
     if (was?.instanceOf !== main.id) {
       // A new one: what's in it, by the layers' names.
@@ -329,7 +388,7 @@ export function componentPlacer(board: Board) {
     return tree.id;
   };
 
-  return { component, changes, placed, used };
+  return { component, changes, placed, used, libraryNodes };
 }
 
 /**
@@ -428,34 +487,36 @@ function insideOf(el: HEl, warnings: string[], label: string): { set: Array<[str
 // In words, for agents
 
 /** "Button (Kind, Size), Badge (Status), Row": a board's components in a line. Empty if it has none. */
-export function componentWords(board: Board, max = 40): string {
-  const names = [...new Set(componentsOf(board).map((n) => `${n.name}${n.isComponentSet ? ` (${variantOrderOf(board, n.id).join(", ")})` : ""}`))];
+export function componentWords(board: Board, max = 40, libraries: LibraryPackage[] = []): string {
+  const view = boardWithLibraries(board, libraries);
+  const names = [...new Set(componentsOf(board, libraries).map((n) => `${n.name}${n.isComponentSet ? ` (${variantOrderOf(view, n.id).join(", ")})` : ""}`))];
   return list(names, max);
 }
 
-/** A board's components, a line each: its size, its variants, what a copy can say, how many copies. */
-export function componentList(board: Board): string {
-  const all = componentsOf(board);
+/** A board's components (local and from enabled Design Systems), a line each. */
+export function componentList(board: Board, libraries: LibraryPackage[] = []): string {
+  const all = componentsOf(board, libraries);
   if (!all.length) return 'No components on this board yet. What you\'ll use more than once, make one: write it with data-component on its element (<button data-component data-name="Button" style="…">Save</button>), or board_edit { do: "component", id } for a frame that\'s there. Then place copies with <component name="Button">Cancel</component>.';
+  const view = inspectBoard(board, libraries);
   const names = new Map<string, number>();
   for (const n of all) names.set(plain(n.name), (names.get(plain(n.name)) ?? 0) + 1);
   const lines: string[] = [];
   let group = "";
   for (const n of all) {
-    const at = `${whereIs(board, n)}:`;
+    const at = `${whereIs(board, n, libraries)}:`;
     if (at !== group) lines.push("", (group = at));
-    const face = faceOf(board, n);
-    const keys = face ? partsOf(board, face.id).filter((p) => p.kind !== "layer").map((p) => p.key) : [];
+    const face = faceOf(view, n);
+    const keys = face ? partsOf(view, face.id).filter((p) => p.kind !== "layer").map((p) => p.key) : [];
     const bits = [
       `${n.name}${names.get(plain(n.name))! > 1 ? ` #${n.id}` : ""}`,
-      ...(face ? [`${sizeWord(board, face.id, "width")}×${sizeWord(board, face.id, "height")}`] : ["no variants yet"]),
-      ...(n.isComponentSet ? [variantPropertiesOf(board, n.id).map((p) => `${p.name}: ${p.values.join("|")}`).join("; ")] : []),
+      ...(face ? [`${sizeWord(view, face.id, "width")}×${sizeWord(view, face.id, "height")}`] : ["no variants yet"]),
+      ...(n.isComponentSet ? [variantPropertiesOf(view, n.id).map((p) => `${p.name}: ${p.values.join("|")}`).join("; ")] : []),
       ...(keys.length ? [`set ${list(keys.map((k) => clip(k, 30)), 5)}`] : []),
-      count(copiesOf(board, n), "copy", "copies"),
+      count(copiesOf(view, n), "copy", "copies"),
     ];
     lines.push(`- ${bits.join(" · ")}`);
   }
-  return `${count(all.length, "component")}. Place one in board_write_html: ${example(board, all.find((n) => n.isComponentSet) ?? all[0])}\nOne in full, with its layers' ids: board_components { board, component: "${all[0].name}" }.\n${lines.join("\n")}`;
+  return `${count(all.length, "component")}. Place one in board_write_html: ${example(view, all.find((n) => n.isComponentSet) ?? all[0])}\nOne in full, with its layers' ids: board_components { board, component: "${all[0].name}" }.\n${lines.join("\n")}`;
 }
 
 /** How a component is placed, with what it says now. */
@@ -470,39 +531,41 @@ function example(board: Board, n: BoardNode, variant?: string): string {
 }
 
 /** One component in full: its variants, what a copy can have of its own, and its layers with their ids. */
-export function componentDetails(board: Board, ref: string, variant?: Record<string, string>): string {
-  const found = findComponent(board, ref);
-  const setId = componentSetOf(board, found.id);
-  const comp = setId ? board.nodes[setId] : found;
-  const pick = setId && !variantsOf(board, setId).length ? undefined : pickVariant(board, found, variant);
-  const copies = copiesOf(board, comp);
-  const out = [`${comp.name} #${comp.id}: ${setId ? `a component with ${count(variantsOf(board, setId).length, "variant")}` : "a component"}, ${count(copies, "copy", "copies")}, on ${whereIs(board, comp)}.`];
+export function componentDetails(board: Board, ref: string, variant?: Record<string, string>, libraries: LibraryPackage[] = []): string {
+  const view = inspectBoard(board, libraries);
+  const found = findComponent(board, ref, [], libraries);
+  const setId = componentSetOf(view, found.id);
+  const comp = setId ? view.nodes[setId] : found;
+  const pick = setId && !variantsOf(view, setId).length ? undefined : pickVariant(view, found, variant, undefined, libraries);
+  const copies = copiesOf(view, comp);
+  const fromLib = isLibraryNodeId(comp.id);
+  const out = [`${comp.name} #${comp.id}: ${setId ? `a component with ${count(variantsOf(view, setId).length, "variant")}` : "a component"}, ${count(copies, "copy", "copies")}, from ${whereIs(board, comp, libraries)}.`];
   if (pick?.note) out.push(pick.note);
   if (!pick) return [...out, 'Add its first variant: board_edit { do: "variant", of }.'].join("\n");
-  if (setId) out.push(`Properties: ${variantPropertiesOf(board, setId).map((p) => `${p.name}: ${p.values.join(" | ")}`).join("; ")}.`);
-  const parts = partsOf(board, pick.id);
+  if (setId) out.push(`Properties: ${variantPropertiesOf(view, setId).map((p) => `${p.name}: ${p.values.join(" | ")}`).join("; ")}.`);
+  const parts = partsOf(view, pick.id);
   const fill = parts.filter((p) => p.kind !== "layer");
-  const hidden = parts.filter((p) => p.kind === "layer" && board.nodes[p.id].hidden);
+  const hidden = parts.filter((p) => p.kind === "layer" && view.nodes[p.id].hidden);
   if (fill.length) {
-    const say = (p: Part) => `${p.key} (${p.kind === "words" ? `"${clip(plainText(board.nodes[p.id].text), 40)}"` : board.nodes[p.id].type === "video" ? "a video" : "a picture"}${board.nodes[p.id].hidden ? ", hidden" : ""})`;
+    const say = (p: Part) => `${p.key} (${p.kind === "words" ? `"${clip(plainText(view.nodes[p.id].text), 40)}"` : view.nodes[p.id].type === "video" ? "a video" : "a picture"}${view.nodes[p.id].hidden ? ", hidden" : ""})`;
     out.push(`A copy can have its own: ${list(fill.map(say), 24)}.`);
   }
   if (hidden.length) out.push(`Hidden until a copy shows it: ${list(hidden.map((p) => p.key), 12)} (<set name="${hidden[0].key}" hidden="false"></set>).`);
-  out.push(`Place it: ${example(board, comp, pick.id)}`);
-  const label = setId ? formatVariantName(variantPropsOf(board, pick.id), variantOrderOf(board, setId)) : "";
-  out.push("", `${label ? `The layers of ${label}` : "Its layers"} (change them with board_edit or board_write_html${copies ? `, and ${copies === 1 ? "its copy follows" : "its copies follow"}, except where a copy has its own` : ""}):`, treeText(board, pick.id, 12));
+  out.push(`Place it: ${example(view, comp, pick.id)}`);
+  const label = setId ? formatVariantName(variantPropsOf(view, pick.id), variantOrderOf(view, setId)) : "";
+  out.push("", `${label ? `The layers of ${label}` : "Its layers"}${fromLib ? " (edit on its Design System board to update everywhere)" : ` (change them with board_edit or board_write_html${copies ? `, and ${copies === 1 ? "its copy follows" : "its copies follow"}, except where a copy has its own` : ""})`}:`, treeText(view, pick.id, 12));
   if (setId) {
-    const others = variantsOf(board, setId).filter((v) => v.id !== pick.id);
-    if (others.length) out.push("", `Its other variants (\`variant\` shows one's layers): ${list(others.map((v) => `${formatVariantName(variantPropsOf(board, v.id), variantOrderOf(board, setId))} #${v.id}`), 24)}`);
+    const others = variantsOf(view, setId).filter((v) => v.id !== pick.id);
+    if (others.length) out.push("", `Its other variants (\`variant\` shows one's layers): ${list(others.map((v) => `${formatVariantName(variantPropsOf(view, v.id), variantOrderOf(view, setId))} #${v.id}`), 24)}`);
   }
   return out.join("\n");
 }
 
 /**
  * What an agent could have used a component for, in HTML it just wrote: layers called what one of
- * the board's components is, and the same thing built three times or more.
+ * the board's (or an enabled Design System's) components is, and the same thing built three times or more.
  */
-export function componentHints(board: Board, made: { nodes: Record<string, BoardNode>; roots: string[] }, placed: Set<string>, parent: string | null): string[] {
+export function componentHints(board: Board, made: { nodes: Record<string, BoardNode>; roots: string[] }, placed: Set<string>, parent: string | null, libraries: LibraryPackage[] = []): string[] {
   const notes: string[] = [];
   const inComponent = (id: string | null): boolean => {
     for (let x = id, i = 0; x && i < 1000; i++) {
@@ -515,12 +578,13 @@ export function componentHints(board: Board, made: { nodes: Record<string, Board
   if (inComponent(parent)) return notes;
   const own = Object.values(made.nodes).filter((n) => !placed.has(n.id) && n.type === "frame" && !inComponent(n.id));
   const styledButton = Object.values(made.nodes).filter((n) => !placed.has(n.id) && n.type === "text" && !inComponent(n.id) && Boolean(n.style.background || n.style.backgroundColor || n.style.border));
-  const all = componentsOf(board);
+  const all = componentsOf(board, libraries);
+  const view = inspectBoard(board, libraries);
   const seen = new Map<string, number>();
   for (const n of [...own, ...styledButton]) if (n.parent) seen.set(family(n.name), (seen.get(family(n.name)) ?? 0) + 1);
   for (const [f, times] of seen) {
     const like = all.filter((c) => family(c.name) === f);
-    if (like.length) notes.push(`You wrote "${f}" as new layers${times > 1 ? ` (${times} times)` : ""}, and this board has ${like.length === 1 ? `a component for it: ${like[0].name}` : `components for it: ${list([...new Set(like.map((c) => c.name))], 5)}`}. Unless this is meant to be different, replace ${times > 1 ? "them" : "it"}: board_write_html { target, position: "replace", html: '${example(board, like[0])}' }.`);
+    if (like.length) notes.push(`You wrote "${f}" as new layers${times > 1 ? ` (${times} times)` : ""}, and this board has ${like.length === 1 ? `a component for it: ${like[0].name}` : `components for it: ${list([...new Set(like.map((c) => c.name))], 5)}`}. Unless this is meant to be different, replace ${times > 1 ? "them" : "it"}: board_write_html { target, position: "replace", html: '${example(view, like[0])}' }.`);
   }
   // Built the same: the same layers with the same styles, whatever they say and wherever they sit.
   const ids = new Map<string, number>();

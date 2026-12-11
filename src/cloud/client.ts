@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { mapCssUrls, mapSvgImages, settleStyle, svgImageAttrs, type Board, type BoardNode, type Op } from "../board/core.js";
+import { mapCssUrls, mapSvgImages, settleStyle, svgImageAttrs, type Board, type BoardNode, type LibraryPackage, type LibrarySummary, type Op } from "../board/core.js";
 import { boardThumb, clearSyncMeta, deleteBoard, getBoard, getSyncMeta, linkOnlineBoard, listBoards, setSyncMeta, writeSyncedBoard } from "../board/store.js";
 import { cacheDir, ensureDir, libraryFolder, outputRoot, resolveUserPath } from "../util/files.js";
 import { LOCAL_REF, fromFileRef } from "../util/platform.js";
@@ -76,6 +76,9 @@ export interface CloudBoardSummary {
   updatedAt: string;
   thumb?: string;
   thumbAt?: number;
+  isLibrary?: boolean;
+  libraryVersion?: number;
+  libraryDefault?: boolean;
 }
 
 export interface TeamBoardSummary {
@@ -86,6 +89,9 @@ export interface TeamBoardSummary {
   updatedAt: string;
   thumb?: string;
   thumbAt?: number;
+  isLibrary?: boolean;
+  libraryVersion?: number;
+  libraryDefault?: boolean;
 }
 
 export interface TeamMember {
@@ -1135,6 +1141,16 @@ export async function rewriteOpsAssets(target: AssetUploadTarget, ops: Op[]): Pr
     } else if (op.op === "replace") {
       const nodes: Record<string, BoardNode> = {};
       for (const [id, n] of Object.entries(op.nodes)) nodes[id] = await rewriteNodeAssets(target, n, map);
+      const libraryNodes = op.libraryNodes ? ({} as Record<string, BoardNode>) : undefined;
+      if (op.libraryNodes && libraryNodes) {
+        for (const [id, n] of Object.entries(op.libraryNodes)) libraryNodes[id] = await rewriteNodeAssets(target, n, map);
+      }
+      out.push({ ...op, nodes, ...(libraryNodes ? { libraryNodes } : {}) });
+    } else if (op.op === "libraryNodes") {
+      const nodes: Record<string, BoardNode | null> = {};
+      for (const [id, n] of Object.entries(op.nodes ?? {})) {
+        nodes[id] = n ? await rewriteNodeAssets(target, n, map) : null;
+      }
       out.push({ ...op, nodes });
     } else if (op.op === "font") {
       const src = movable(op.font.src) ? await resolve(op.font.src) : op.font.src;
@@ -1159,6 +1175,10 @@ export async function moveLocalBoardToTeam(localBoardId: string, teamId: string,
   const map = new Map<string, string>();
   const nodes: Record<string, BoardNode> = {};
   for (const [id, n] of Object.entries(local.nodes)) nodes[id] = await rewriteNodeAssets(teamId, n, map, from);
+  const libraryNodes = local.libraryNodes ? ({} as Record<string, BoardNode>) : undefined;
+  if (local.libraryNodes && libraryNodes) {
+    for (const [id, n] of Object.entries(local.libraryNodes)) libraryNodes[id] = await rewriteNodeAssets(teamId, n, map, from);
+  }
   const fonts = await Promise.all(
     (local.fonts ?? []).map(async (f) => ({ ...f, src: isLocalRef(f.src) || from.has(f.src) ? await uploadTeamAsset(teamId, from.get(f.src) ?? f.src) : f.src })),
   );
@@ -1168,6 +1188,8 @@ export async function moveLocalBoardToTeam(localBoardId: string, teamId: string,
     tokens: local.tokens,
     fonts,
     shaders: local.shaders ?? [],
+    ...(local.libraries?.length ? { libraries: local.libraries } : {}),
+    ...(libraryNodes && Object.keys(libraryNodes).length ? { libraryNodes } : {}),
   };
   const created = await createTeamBoard(teamId, local.name, uploaded);
   const fetched = await fetchTeamBoard(created.id);
@@ -1213,6 +1235,10 @@ export async function uploadLocalBoard(id: string): Promise<{ rev: number; owner
     for (const url of from.keys()) if (url.startsWith(`/api/boards/${id}/assets/`)) from.delete(url);
     const nodes: Record<string, BoardNode> = {};
     for (const [nid, n] of Object.entries(local.nodes)) nodes[nid] = await rewriteNodeAssets(target, n, map, from);
+    const libraryNodes = local.libraryNodes ? ({} as Record<string, BoardNode>) : undefined;
+    if (local.libraryNodes && libraryNodes) {
+      for (const [nid, n] of Object.entries(local.libraryNodes)) libraryNodes[nid] = await rewriteNodeAssets(target, n, map, from);
+    }
     const fonts = await Promise.all(
       (local.fonts ?? []).map(async (f) => ({
         ...f,
@@ -1231,7 +1257,19 @@ export async function uploadLocalBoard(id: string): Promise<{ rev: number; owner
     );
     const saved = await cloudFetch<{ rev: number }>(`/api/boards/${encodeURIComponent(id)}/doc`, {
       method: "PUT",
-      body: { name: (local.name || "Untitled board").slice(0, 200), board: { pages: local.pages, nodes, tokens, fonts, shaders: local.shaders ?? [] } },
+      body: {
+        name: (local.name || "Untitled board").slice(0, 200),
+        board: {
+          pages: local.pages,
+          nodes,
+          tokens,
+          fonts,
+          shaders: local.shaders ?? [],
+          ...(local.library ? { library: local.library } : {}),
+          ...(local.libraries?.length ? { libraries: local.libraries } : {}),
+          ...(libraryNodes && Object.keys(libraryNodes).length ? { libraryNodes } : {}),
+        },
+      },
       timeoutMs: 120_000,
     });
     const meta = { boardId: id, teamId: null, ownerId, scope: "personal" as const, serverUrl: serverUrl(), syncedRev: saved.rev };
@@ -1249,7 +1287,7 @@ export async function ensureBoardTeamAssets(board: Board): Promise<Map<string, s
     for (const m of s.matchAll(/\/api\/assets\/([^/"')]+)\/([a-f0-9]{16,64})/gi)) teamFound.add(`${m[1]}/${m[2]}`);
     for (const m of s.matchAll(/\/api\/boards\/([^/"')]+)\/assets\/([a-f0-9]{16,64})/gi)) boardFound.add(`${m[1]}/${m[2]}`);
   };
-  for (const n of Object.values(board.nodes)) {
+  for (const n of [...Object.values(board.nodes), ...Object.values(board.libraryNodes ?? {})]) {
     scan(n.src);
     scan(n.poster);
     for (const v of Object.values(n.style)) scan(v);
@@ -1278,6 +1316,155 @@ export async function ensureBoardTeamAssets(board: Board): Promise<Map<string, s
     }),
   ]);
   return resolved;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cloud Design Systems (Libraries)
+
+const cloudLibSupport = new Map<string, { supported: boolean; at: number }>();
+const cloudLibProbeInFlight = new Map<string, Promise<boolean>>();
+
+/** Record whether a cloud server supports Design Systems (/api/libraries & library ops). */
+export function markCloudLibrariesSupported(supported: boolean, url = serverUrl()): void {
+  cloudLibSupport.set(url.replace(/\/+$/, ""), { supported, at: Date.now() });
+}
+
+/** Probe (and cache per server) whether the connected Glassine cloud server supports Design Systems. */
+export async function cloudSupportsLibraries(): Promise<boolean> {
+  if (!authToken() || process.env.SCREENSHOTTER_NO_ACCOUNT === "1") return false;
+  const key = serverUrl().replace(/\/+$/, "");
+  const cached = cloudLibSupport.get(key);
+  if (cached) {
+    const ttl = cached.supported ? 30 * 60_000 : 5 * 60_000;
+    if (Date.now() - cached.at < ttl) return cached.supported;
+  }
+  const existing = cloudLibProbeInFlight.get(key);
+  if (existing) return existing;
+  const probe = (async () => {
+    try {
+      await cloudFetch<{ libraries: LibrarySummary[] }>("/api/libraries", { timeoutMs: 4000 });
+      markCloudLibrariesSupported(true, key);
+      return true;
+    } catch (e) {
+      if (e instanceof CloudError && (e.status === 404 || e.status === 405 || e.status === 501)) {
+        markCloudLibrariesSupported(false, key);
+        return false;
+      }
+      // Transient / offline error: do not send library ops right now, retry soon.
+      cloudLibSupport.set(key, { supported: false, at: Date.now() - 4 * 60_000 - 45_000 });
+      return false;
+    } finally {
+      cloudLibProbeInFlight.delete(key);
+    }
+  })();
+  cloudLibProbeInFlight.set(key, probe);
+  return probe;
+}
+
+/** Upload local assets referenced by a LibraryPackage to its source board/team scope before cloud publishing. */
+export async function rewriteLibraryPackageAssets(target: AssetUploadTarget, pkg: LibraryPackage): Promise<LibraryPackage> {
+  const map = new Map<string, string>();
+  const resolve = async (src: string) => {
+    if (!isMovableRef(target, src)) return src;
+    let url = map.get(src);
+    if (!url) {
+      url = await uploadForTarget(target, src);
+      map.set(src, url);
+    }
+    return url;
+  };
+  const tokens = await Promise.all(
+    pkg.tokens.map(async (t) => {
+      if (typeof t.value !== "string" || !t.value.includes("url(")) return t;
+      const refs: string[] = [];
+      mapCssUrls(t.value, (s) => (isMovableRef(target, s) && refs.push(s), s));
+      if (!refs.length) return t;
+      for (const r of refs) await resolve(r);
+      return { ...t, value: mapCssUrls(t.value, (s) => map.get(s) ?? s) };
+    }),
+  );
+  const fonts = await Promise.all(
+    pkg.fonts.map(async (f) => ({
+      ...f,
+      src: isMovableRef(target, f.src) ? await resolve(f.src) : f.src,
+    })),
+  );
+  const components = await Promise.all(
+    pkg.components.map(async (comp) => {
+      const nodes: Record<string, BoardNode> = {};
+      for (const [nid, n] of Object.entries(comp.nodes)) {
+        nodes[nid] = await rewriteNodeAssets(target, n, map);
+      }
+      return { ...comp, nodes };
+    }),
+  );
+  return { ...pkg, tokens, fonts, components };
+}
+
+/** Download every cloud asset URL referenced inside a LibraryPackage into the local asset cache. */
+export async function ensureLibraryPackageAssets(pkg: LibraryPackage): Promise<Map<string, string>> {
+  const syntheticBoard = {
+    nodes: Object.assign({}, ...pkg.components.map((c) => c.nodes)),
+    fonts: pkg.fonts,
+    tokens: pkg.tokens,
+  } as Board;
+  return ensureBoardTeamAssets(syntheticBoard);
+}
+
+export async function listCloudLibraries(teamId?: string): Promise<LibrarySummary[]> {
+  const qs = teamId ? `?teamId=${encodeURIComponent(teamId)}` : "";
+  try {
+    const r = await cloudFetch<{ libraries: LibrarySummary[] }>(`/api/libraries${qs}`);
+    markCloudLibrariesSupported(true);
+    return r.libraries ?? [];
+  } catch (e) {
+    if (e instanceof CloudError && (e.status === 404 || e.status === 405 || e.status === 501)) {
+      markCloudLibrariesSupported(false);
+    }
+    throw e;
+  }
+}
+
+export async function fetchCloudLibrary(boardId: string): Promise<LibraryPackage | null> {
+  try {
+    const r = await cloudFetch<{ library: LibraryPackage }>(`/api/libraries/${encodeURIComponent(boardId)}`);
+    markCloudLibrariesSupported(true);
+    return r.library ?? null;
+  } catch (e) {
+    if (e instanceof CloudError && (e.status === 404 || e.status === 403)) return null;
+    throw e;
+  }
+}
+
+export async function publishCloudLibrary(boardId: string, pkg: LibraryPackage, isDefault?: boolean): Promise<LibrarySummary> {
+  try {
+    const r = await cloudFetch<{ library: LibrarySummary }>(`/api/libraries/${encodeURIComponent(boardId)}/publish`, {
+      method: "POST",
+      body: { package: pkg, ...(isDefault !== undefined ? { isDefault } : {}) },
+      timeoutMs: 120_000,
+    });
+    markCloudLibrariesSupported(true);
+    return r.library;
+  } catch (e) {
+    if (e instanceof CloudError && (e.status === 404 || e.status === 405 || e.status === 501)) {
+      markCloudLibrariesSupported(false);
+    }
+    throw e;
+  }
+}
+
+export async function patchCloudLibrary(boardId: string, patch: { isDefault: boolean }): Promise<LibrarySummary> {
+  const r = await cloudFetch<{ library: LibrarySummary }>(`/api/libraries/${encodeURIComponent(boardId)}`, {
+    method: "PATCH",
+    body: patch,
+  });
+  markCloudLibrariesSupported(true);
+  return r.library;
+}
+
+export async function unpublishCloudLibrary(boardId: string): Promise<void> {
+  await cloudFetch(`/api/libraries/${encodeURIComponent(boardId)}`, { method: "DELETE" });
+  markCloudLibrariesSupported(true);
 }
 
 // ---------------------------------------------------------------------------------------------

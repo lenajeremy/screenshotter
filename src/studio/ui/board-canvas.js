@@ -1583,10 +1583,50 @@ function pinchViewFast(k, at) {
     it.el.style.height = `${it.h * nz}px`;
     it.el.style.transform = `translate3d(${it.x * nz + nx}px, ${it.y * nz + ny}px, 0)`;
   }
+  const placedLabels = [];
+  const rootScreenBoxes = snap.rootBoxes
+    ? snap.rootBoxes.map((rb) => ({ id: rb.id, x: rb.x * nz + nx, y: rb.y * nz + ny, width: rb.w * nz, height: rb.h * nz }))
+    : [];
+  const sizeScreenBox =
+    snap.size && snap.sizeBox
+      ? {
+          ownerId: snap.sizeOwnerId,
+          x: (snap.sizeBox.x + snap.sizeBox.w / 2) * nz + nx - 74,
+          y: (snap.sizeBox.y + snap.sizeBox.h) * nz + ny + 4,
+          width: 148,
+          height: 26,
+        }
+      : null;
   for (let i = 0; i < snap.labels.length; i++) {
     const it = snap.labels[i];
-    it.el.style.transform = `translate3d(${it.x * nz + nx}px, ${it.y * nz + ny - 22}px, 0)`;
-    it.el.style.maxWidth = `${Math.max(40, it.w * nz)}px`;
+    const sx = it.x * nz + nx;
+    const sy = it.y * nz + ny;
+    const sw = it.w * nz;
+    const sh = it.h * nz;
+    it.el.style.transform = `translate3d(${sx}px, ${sy - 22}px, 0)`;
+    it.el.style.maxWidth = `${Math.max(40, sw)}px`;
+    if (!it.working) {
+      const lw = Math.min(Math.max(40, sw), it.estW);
+      const lBox = { x: sx - 2, y: sy - 23, width: lw + 4, height: 22 };
+      const tooSmall = sw < 44 || sh < 18;
+      let collides = false;
+      for (let j = 0; j < rootScreenBoxes.length; j++) {
+        const ob = rootScreenBoxes[j];
+        if (ob.id === it.id) continue;
+        if (rectContains(ob, { x: sx, y: sy, width: sw, height: sh })) continue;
+        if (rectsOverlap(lBox, ob)) { collides = true; break; }
+      }
+      if (!collides && sizeScreenBox && sizeScreenBox.ownerId !== it.id && rectsOverlap(lBox, sizeScreenBox)) collides = true;
+      if (!collides) {
+        for (let j = 0; j < placedLabels.length; j++) {
+          if (rectsOverlap(lBox, placedLabels[j])) { collides = true; break; }
+        }
+      }
+      const autoHide = tooSmall || it.quiet || collides;
+      it.el.classList.toggle("auto-hide", autoHide);
+      it.el.classList.toggle("pill", collides || it.quiet);
+      if (!autoHide) placedLabels.push(lBox);
+    }
   }
   for (let i = 0; i < snap.boxes.length; i++) {
     const it = snap.boxes[i];
@@ -3243,6 +3283,48 @@ function HoverOverlay() {
   </div>`;
 }
 
+const isTransparentCss = (v) => {
+  if (!v) return true;
+  const s = String(v).trim().toLowerCase();
+  if (!s || s === "none" || s === "transparent") return true;
+  const m = /^rgba?\([^)]*[,/]\s*([0-9.]+)\s*\)$/.exec(s);
+  return Boolean(m && Number(m[1]) <= 0.01);
+};
+
+function hasFrameSurface(n) {
+  if (!n) return false;
+  if (n.shader || n.effects?.length) return true;
+  const st = n.style ?? {};
+  if (!isTransparentCss(st.backgroundColor)) return true;
+  if (!isTransparentCss(st.background)) return true;
+  if (st.backgroundImage && st.backgroundImage !== "none") return true;
+  if (st.backdropFilter && st.backdropFilter !== "none") return true;
+  if (st.boxShadow && st.boxShadow !== "none") return true;
+  for (const k of ["border", "borderTop", "borderRight", "borderBottom", "borderLeft"]) {
+    const bv = st[k];
+    if (!bv) continue;
+    const parts = String(bv).trim().split(/\s+/);
+    if (parts[0] && !/^(none|0(px)?)$/i.test(parts[0])) return true;
+  }
+  if (st.borderWidth && parseFloat(st.borderWidth) > 0 && st.borderStyle !== "none") return true;
+  if (st.outline && !/^(none|0(px)?)$/i.test(String(st.outline).trim())) return true;
+  return false;
+}
+
+/** True for transparent canvas title/caption frames (e.g. "Row title", "Label · Direction A") that shouldn't print a redundant label above their own text. */
+function isQuietLabelRoot(n, worldH) {
+  if (!n || n.isComponent || n.isComponentSet || n.instanceOf) return false;
+  if (!n.children?.length) return false;
+  if (hasFrameSurface(n)) return false;
+  return worldH > 0 && worldH <= 180;
+}
+
+const rectsOverlap = (a, b) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+const rectContains = (outer, inner) =>
+  outer.x <= inner.x + 2 && outer.y <= inner.y + 2 && outer.x + outer.width >= inner.x + inner.width - 2 && outer.y + outer.height >= inner.y + inner.height - 2;
+const estimateLabelWidth = (rn, comp, hasAgent) =>
+  Math.max(44, Math.min(280, (rn?.name?.length ?? 8) * 6.8 + (comp ? 18 : 0) + (hasAgent ? 86 : 0) + 10));
+
 function Overlay() {
   // Ignores pointer hover (handled in HoverOverlay); re-syncs cleanly for view, sel, drag, guides.
   const b = useBoard(["hover"]);
@@ -3263,8 +3345,31 @@ function Overlay() {
       const vy = B.view.y;
       const labels = [];
       for (const el of ov.querySelectorAll(".bd-label[data-label]")) {
-        const wb = worldBox(el.dataset.label);
-        if (wb) labels.push({ el, x: wb.x, y: wb.y, w: wb.width });
+        const lid = el.dataset.label;
+        const wb = worldBox(lid);
+        if (wb) {
+          labels.push({
+            el,
+            id: lid,
+            x: wb.x,
+            y: wb.y,
+            w: wb.width,
+            h: wb.height,
+            estW: Number(el.dataset.estW) || 120,
+            quiet: el.dataset.quiet === "1",
+            working: el.classList.contains("working"),
+          });
+        }
+      }
+      const rootBoxes = [];
+      const curP = currentPage();
+      if (curP) {
+        for (const rid of curP.children) {
+          const rn = B.board?.nodes[rid];
+          if (!rn || rn.hidden) continue;
+          const wb = worldBox(rid);
+          if (wb && wb.width > 0 && wb.height > 0) rootBoxes.push({ id: rid, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
+        }
       }
       const boxes = [];
       let axisAligned = true;
@@ -3300,7 +3405,8 @@ function Overlay() {
       const size = ov.querySelector(".bd-size");
       const ixSvg = ov.querySelector(".bd-ix-svg");
       const decor = [...ov.querySelectorAll(".bd-cpin, .bd-rad, .bd-space, .bd-ai-chip, .bd-var-tag, .bd-var-add, .bd-mask-svg, .bd-grid-ov")];
-      overlayZoomSnap = { labels, boxes, handles, hBox, size, sizeBox: hBox, ixSvg, decor, axisAligned };
+      const sizeOwnerId = B.sel.length === 1 ? B.sel[0] : null;
+      overlayZoomSnap = { labels, rootBoxes, boxes, handles, hBox, size, sizeBox: hBox, sizeOwnerId, ixSvg, decor, axisAligned };
     } else {
       overlayZoomSnap = null;
     }
@@ -3348,6 +3454,28 @@ function Overlay() {
     return Boolean(n && (n.isComponentSet || n.isComponent || n.instanceOf));
   };
   const oneIsComp = isCompNode(one);
+  // Precompute all top-level screen boxes and selection chrome obstacles so canvas frame labels
+  // automatically step out of the way instead of printing over adjacent titles, badges, or UI.
+  const allRootBoxes = [];
+  for (const cid of page.children) {
+    const cn = b.board.nodes[cid];
+    if (!cn || cn.hidden) continue;
+    const sr = screenBox(cid);
+    if (sr && sr.width > 0 && sr.height > 0) allRootBoxes.push({ id: cid, ...sr });
+  }
+  const selObstacles = [];
+  if (!b.vecEdit && !busy) {
+    for (const [sid, obb] of sel) {
+      if (obb?.aabb) selObstacles.push({ ownerId: sid, ...obb.aabb });
+    }
+    if (box && !b.editing) {
+      selObstacles.push({ ownerId: one, x: box.x + box.width / 2 - 76, y: box.y + box.height + 4, width: 152, height: 26 });
+    } else if (group) {
+      selObstacles.push({ ownerId: null, ...group });
+      selObstacles.push({ ownerId: null, x: group.x + group.width / 2 - 76, y: group.y + group.height + 4, width: 152, height: 26 });
+    }
+  }
+  const placedLabels = [];
   return html`<div class="bd-overlay ${b.nudging ? "nudging" : ""}" ref=${overlayRef}>
     ${roots.map((id) => {
       const r = screenBox(id);
@@ -3356,10 +3484,36 @@ function Overlay() {
       const selected = b.sel.includes(id);
       const rn = b.board.nodes[id];
       const comp = Boolean(rn && (rn.isComponentSet || rn.isComponent || rn.instanceOf));
-      // When dozens of artboards are zoomed tiny (< 28 px wide), skip unreadable overlapping labels unless selected/hovered/active.
-      if (roots.length > 20 && r.width < 28 && !selected && b.hover !== id && !agent) return null;
       const writing = agent && !["look", "read"].includes(agent.doing);
-      return html`<div key=${id} class="bd-label ${selected ? "on" : ""} ${b.hover === id ? "hovered" : ""} ${agent ? "working" : ""} ${comp ? "comp" : ""}" style=${{ left: 0, top: 0, transform: `translate3d(${r.x}px, ${r.y - 22}px, 0)`, maxWidth: Math.max(40, r.width) + "px", "--c": agent ? colourOf(agent.key) : undefined }} data-label=${id}>
+      if (!b.showLabels && !agent) return null;
+      const estW = estimateLabelWidth(rn, comp, Boolean(agent));
+      const wb = worldBox(id);
+      const quiet = isQuietLabelRoot(rn, wb?.height ?? 0);
+      const tooSmall = r.width < 44 || r.height < 18;
+      const lBox = { x: r.x - 2, y: r.y - 23, width: Math.min(Math.max(40, r.width), estW) + 4, height: 22 };
+      let collides = false;
+      if (!agent) {
+        for (const ob of allRootBoxes) {
+          if (ob.id === id) continue;
+          if (rectContains(ob, r)) continue;
+          if (rectsOverlap(lBox, ob)) { collides = true; break; }
+        }
+        if (!collides) {
+          for (const ob of selObstacles) {
+            if (ob.ownerId === id) continue;
+            if (rectsOverlap(lBox, ob)) { collides = true; break; }
+          }
+        }
+        if (!collides) {
+          for (const pl of placedLabels) {
+            if (rectsOverlap(lBox, pl)) { collides = true; break; }
+          }
+        }
+      }
+      const autoHide = !agent && (quiet || tooSmall || collides);
+      const pill = !agent && (collides || quiet);
+      if (!autoHide) placedLabels.push(lBox);
+      return html`<div key=${id} class="bd-label ${selected ? "on" : ""} ${b.hover === id ? "hovered" : ""} ${agent ? "working" : ""} ${comp ? "comp" : ""} ${autoHide ? "auto-hide" : ""} ${pill ? "pill" : ""}" style=${{ left: 0, top: 0, transform: `translate3d(${r.x}px, ${r.y - 22}px, 0)`, maxWidth: Math.max(40, r.width) + "px", "--c": agent ? colourOf(agent.key) : undefined }} data-label=${id} data-est-w=${Math.round(estW)} data-quiet=${quiet ? "1" : undefined}>
         ${agent && html`<span class="bd-agent"><i></i>${agent.name}</span>`}
         ${comp && html`<${Icon} n=${rn.isComponentSet ? "componentSet" : rn.isComponent ? "component" : "instance"} s=${11} />`}
         <span class="t">${rn.name}</span></div>

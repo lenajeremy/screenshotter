@@ -27,7 +27,7 @@ export function useBoards() {
 
 const matches = (b, q) => !q.trim() || b.name.toLowerCase().includes(q.trim().toLowerCase());
 
-export function BoardsGrid({ q, sort = "edited" }) {
+export function BoardsGrid({ q, sort = "edited", filter = "all" }) {
   const boards = useBoards();
   const [renaming, setRenaming] = useState(null);
   if (!boards) return html`<div class="sp-empty"><span class="spinner"></span></div>`;
@@ -40,10 +40,17 @@ export function BoardsGrid({ q, sort = "edited" }) {
       <span>A board is a canvas of artboards made of real HTML and CSS. Draw on it yourself, or have an agent design screens there while you watch.</span>
       <button class="btn primary sm" onClick=${() => newBoard("Untitled board")}><${Icon} n="plus" s=${13} w=${2.2} />New board</button>
     </div>`;
-  const list = local.filter((b) => matches(b, q));
+  const byKind = filter === "libraries" ? local.filter((b) => b.isLibrary) : local;
+  if (filter === "libraries" && !byKind.length)
+    return html`<div class="sp-empty big" data-empty-libraries="1">
+      <div class="art"><${Icon} n="book" s=${22} /></div>
+      <b>No Design Systems yet</b>
+      <span>Open any board and publish it from Assets → Libraries to reuse its colors, fonts, and components across all your projects.</span>
+    </div>`;
+  const list = byKind.filter((b) => matches(b, q));
   if (sort === "name") list.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
   else list.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
-  if (!list.length) return html`<div class="sp-empty"><${Icon} n="search" s=${22} /><b>No boards match “${q.trim()}”</b></div>`;
+  if (!list.length) return html`<div class="sp-empty"><${Icon} n="search" s=${22} /><b>No ${filter === "libraries" ? "Design Systems" : "boards"} match “${q.trim()}”</b></div>`;
   return html`<div class="sp-grid">${list.map((b) => html`<${BoardCard} key=${b.id} b=${b} renaming=${renaming === b.id} onRename=${setRenaming} />`)}</div>`;
 }
 
@@ -74,6 +81,7 @@ function BoardCard({ b, renaming, onRename }) {
       { label: "Open", icon: "right", run: () => openBoard(b.id) },
       { label: "Rename", icon: "text", run: () => onRename(b.id) },
       { label: "Duplicate", icon: "duplicate", run: () => api("/api/board/duplicate", { id: b.id }).then(refreshBoards).catch((err) => fail(err, "Couldn't duplicate")) },
+      ...(!scratch ? [{ label: b.isLibrary ? "Design System settings…" : "Publish as Design System…", icon: "book", run: () => set({ modal: { kind: "libraries", boardId: b.id } }) }] : []),
       ...(S.cloud?.signedIn ? [{ label: scratch ? "Copy to team…" : "Move to team…", icon: "users", run: () => set({ modal: { kind: "moveToTeam", boardId: b.id, boardName: b.name } }) }] : []),
       ...(scratch ? [] : ["-", { label: "Delete", icon: "trash", danger: true, run: () => removeBoard(b) }]),
     ]);
@@ -90,6 +98,7 @@ function BoardCard({ b, renaming, onRename }) {
         }} />` : html`<span class="bd-thumb-empty"><${Icon} n=${b.damaged ? "alert" : scratch ? "pen" : "frame"} s=${22} />${scratch && html`<small>Try things out here, a page each</small>`}</span>`}
       ${scratch && html`<span class="sp-badge scratch">Scratchpad</span>`}
       ${b.damaged && html`<span class="sp-badge damaged">Can't be read</span>`}
+      ${b.isLibrary && !b.damaged && html`<span class="sp-badge library" data-library-badge="1" title=${`Published Design System${b.libraryVersion ? ` (v${b.libraryVersion})` : ""}${b.libraryDefault ? " · Default for new boards" : ""}`}><${Icon} n="book" s=${11} />Library</span>`}
       ${b.away && html`<span class="sp-badge online" title=${`Online, not on ${THIS_COMPUTER} yet: opening it brings it here`}>Online</span>`}
       ${b.working.length > 0 && html`<span class="sp-badge"><i></i>Agent at work</span>`}
     </div>
@@ -105,6 +114,7 @@ function BoardCard({ b, renaming, onRename }) {
               }}
               onBlur=${(e) => renameBoard(b, e.target.value.trim()).then(() => onRename(null))} />`
           : html`<b title=${b.name}>${b.name}</b>`}
+        ${b.isLibrary && html`<span class="sp-badge library inline" data-library-badge-inline="1"><${Icon} n="book" s=${10} />Library</span>`}
         <span class="sp-meta">${scratch ? html`<span>${b.pages.length} page${b.pages.length === 1 ? "" : "s"}</span>` : html`<span>${b.shared && b.ownerName ? `Shared by ${b.ownerName}` : `${artboards} artboard${artboards === 1 ? "" : "s"}`}</span>`}<span>Edited ${when(b.updatedAt)}</span></span>
       </div>
       <button class="sp-more" title="More" onClick=${more}><${Icon} n="dots" s=${16} /></button>

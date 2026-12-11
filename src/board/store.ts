@@ -635,6 +635,10 @@ export interface BoardSummary {
   scope?: "personal" | "team";
   teamId?: string;
   teamName?: string;
+  /** Set when this board is published as a reusable Design System (library). */
+  isLibrary?: boolean;
+  libraryVersion?: number;
+  libraryDefault?: boolean;
 }
 
 export const WORKING_MS = 60_000;
@@ -662,6 +666,7 @@ export function summarizeBoard(b: Board): BoardSummary {
     thumbAt: existsSync(thumb) ? statSync(thumb).mtimeMs : undefined,
     working: workingNow(b.working, now),
     ...(sync ? { synced: true, scope: sync.teamId ? "team" : "personal", ...(sync.teamId ? { teamId: sync.teamId } : {}), ...(sync.teamName ? { teamName: sync.teamName } : {}) } : {}),
+    ...(b.library ? { isLibrary: true, libraryVersion: b.library.publishedVersion, ...(b.library.isDefault ? { libraryDefault: true } : {}) } : {}),
   };
 }
 
@@ -873,10 +878,45 @@ export function linkOnlineBoard(meta: SyncMeta, uploadedRev: number): boolean {
   });
 }
 
-/** Write a team board snapshot received from the collaboration server under its file lock. */
-export function writeSyncedBoard(board: Board): void {
+/** Write a synced board snapshot received from the collaboration server under its file lock. */
+export function writeSyncedBoard(board: Board, opts?: { preserveLocalLibraries?: boolean }): Board {
   if (!validBoardId(board.id)) throw new Error("Unknown board");
-  withLock(board.id, () => write(upgradeBoard(board)));
+  return withLock(board.id, () => {
+    let next = upgradeBoard(board);
+    if (opts?.preserveLocalLibraries) {
+      let cur: Board | undefined;
+      try {
+        cur = read(board.id);
+      } catch {}
+      if (cur) {
+        const merged: Board = { ...next };
+        if (!merged.library && cur.library) merged.library = { ...cur.library };
+        if (!merged.libraries?.length && cur.libraries?.length) merged.libraries = cur.libraries.map((l) => ({ ...l }));
+        if ((!merged.libraryNodes || !Object.keys(merged.libraryNodes).length) && cur.libraryNodes && Object.keys(cur.libraryNodes).length) {
+          merged.libraryNodes = { ...cur.libraryNodes };
+        }
+        // Older cloud servers strip libraryId from tokens/fonts/shaders: restore local provenance.
+        const tokLib = new Map(cur.tokens.filter((t) => t.libraryId).map((t) => [t.name, t.libraryId!]));
+        if (tokLib.size) {
+          merged.tokens = merged.tokens.map((t) => (!t.libraryId && tokLib.has(t.name) ? { ...t, libraryId: tokLib.get(t.name) } : t));
+        }
+        const fontLib = new Map((cur.fonts ?? []).filter((f) => f.libraryId).map((f) => [`${f.family}:${f.weight ?? ""}:${f.style ?? ""}`, f.libraryId!]));
+        if (fontLib.size && merged.fonts?.length) {
+          merged.fonts = merged.fonts.map((f) => {
+            const k = `${f.family}:${f.weight ?? ""}:${f.style ?? ""}`;
+            return !f.libraryId && fontLib.has(k) ? { ...f, libraryId: fontLib.get(k) } : f;
+          });
+        }
+        const shaderLib = new Map((cur.shaders ?? []).filter((s) => s.libraryId).map((s) => [s.name, s.libraryId!]));
+        if (shaderLib.size && merged.shaders?.length) {
+          merged.shaders = merged.shaders.map((s) => (!s.libraryId && shaderLib.has(s.name) ? { ...s, libraryId: shaderLib.get(s.name) } : s));
+        }
+        next = merged;
+      }
+    }
+    write(next);
+    return next;
+  });
 }
 
 /** Apply remote team operations received over WebSockets to the local file without queuing them back out. */
@@ -939,8 +979,9 @@ export const commentsFile = (id: string) => path.join(ensureDir(path.join(dir(),
 export function duplicateBoard(id: unknown): Board {
   const b = getBoard(id);
   const now = new Date().toISOString();
-  // The agents (and the comments that go to them) stay with the original.
+  // The agents (and the comments that go to them) stay with the original; a duplicate isn't published as a library yet.
   const copy: Board = { ...structuredClone(b), id: newId(12), name: `${b.name} copy`, rev: 0, createdAt: now, updatedAt: now, by: "studio", working: {}, agents: {} };
+  delete copy.library;
   write(copy);
   return copy;
 }

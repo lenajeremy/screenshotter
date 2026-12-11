@@ -13,6 +13,7 @@ import { TabBar } from "./tabs.js";
 import { Gate, onboarded } from "./gate.js";
 import { UpgradeModal } from "./plans.js";
 import { BoardsGrid, refreshBoards, useBoards } from "./board-library.js";
+import { LibrariesModal } from "./board-libraries.js";
 import { ImportWebsite, looksLikeUrl, openImportWebsite } from "./web-import.js";
 import { GenerateImage, openGenerateImage } from "./image-gen.js";
 import { ConnectAgent, FigmaMark, ImportFigma, importFigFile, isFigFile, isFigmaClipboard, looksLikeFigma, openImportFigma, pasteFigma, saveFigmaToken } from "./imports.js";
@@ -34,6 +35,7 @@ function Home() {
   const [q, setQ] = useState("");
   const [sort, setSort] = useState("edited");
   const [tab, setTab] = useState("recent");
+  const [libFilter, setLibFilter] = useState("all");
   const [view, setView] = useState(() => {
     try {
       return localStorage.getItem("home:view") === "list" ? "list" : "grid";
@@ -50,6 +52,11 @@ function Home() {
   const cloud = s.cloud ?? {};
   const activeTeam = s.homeView !== "recents" ? (cloud.teams ?? []).find((t) => t.id === s.homeView) : null;
   const first = !activeTeam && boards !== null && !realBoards(boards).length;
+  const libCount = activeTeam
+    ? (s.teamBoards?.[activeTeam.id] ?? []).filter((b) => b.isLibrary).length
+    : tab === "shared"
+      ? (cloud.teams ?? []).reduce((n, t) => n + (s.teamBoards?.[t.id] ?? []).filter((b) => b.isLibrary).length, 0)
+      : realBoards(boards).filter((b) => b.isLibrary).length;
   return html`<div class="home">
     <${TabBar} />
     <aside class="home-side">
@@ -103,6 +110,14 @@ function Home() {
         ${!activeTeam && html`<div class="home-tabs" role="tablist">
           ${[["recent", "Recently edited"], ["shared", "Shared with you"]].map(([id, label]) => html`<button role="tab" data-home-tab=${id} aria-selected=${tab === id} class=${tab === id ? "on" : ""} onClick=${() => setTab(id)}>${label}</button>`)}
         </div>`}
+        <div class="home-lib-filter" role="group" aria-label="Filter boards">
+          <button data-home-filter="all" aria-pressed=${libFilter === "all"} class=${libFilter === "all" ? "on" : ""} onClick=${() => setLibFilter("all")}>All</button>
+          <button data-home-filter="libraries" aria-pressed=${libFilter === "libraries"} class=${libFilter === "libraries" ? "on" : ""} onClick=${() => setLibFilter("libraries")}>
+            <${Icon} n="book" s=${11} />
+            <span>Libraries</span>
+            ${libCount > 0 && html`<span class="cnt">${libCount}</span>`}
+          </button>
+        </div>
         <span class="spacer"></span>
         ${!activeTeam && tab === "recent" && html`<${Dropdown} value=${sort} options=${[{ value: "edited", label: "Last edited" }, { value: "name", label: "Name" }]} onChange=${setSort} />`}
         <div class="home-view" role="group" aria-label="View">
@@ -112,30 +127,30 @@ function Home() {
       </div>`}
       <div class="home-scroll ${view === "list" ? "as-list" : ""}">
         ${activeTeam
-          ? html`<${TeamBoardsGrid} key=${activeTeam.id} team=${activeTeam} q=${q} />`
+          ? html`<${TeamBoardsGrid} key=${activeTeam.id} team=${activeTeam} q=${q} filter=${libFilter} />`
           : boards === null
             ? html`<div class="sp-empty"><span class="spinner"></span></div>`
             : first
               ? html`<${StartTiles} />`
               : tab === "shared"
-                ? html`<${SharedBoards} q=${q} />`
-                : html`<${BoardsGrid} q=${q} sort=${sort} />`}
+                ? html`<${SharedBoards} q=${q} filter=${libFilter} />`
+                : html`<${BoardsGrid} q=${q} sort=${sort} filter=${libFilter} />`}
       </div>
     </main>
   </div>`;
 }
 
 /** Every board your teams share, team by team. */
-function SharedBoards({ q }) {
+function SharedBoards({ q, filter = "all" }) {
   const s = useStore();
   const cloud = s.cloud ?? {};
   if (!cloud.signedIn) return html`<div class="sp-empty big"><div class="art"><${Icon} n="users" s=${22} /></div><b>Nothing shared yet</b><span>Boards your teams share show up here once you sign in.</span><button class="btn primary sm" onClick=${() => set({ modal: { kind: "signIn" } })}>Sign in</button></div>`;
   if (!cloud.teams?.length) return html`<div class="sp-empty big"><div class="art"><${Icon} n="users" s=${22} /></div><b>Nothing shared yet</b><span>Start a team to share boards and edit them together, live.</span><button class="btn primary sm" onClick=${() => set({ modal: { kind: "upgrade" } })}>Create a team</button></div>`;
-  return html`<${SharedTeams} teams=${cloud.teams} q=${q} />`;
+  return html`<${SharedTeams} teams=${cloud.teams} q=${q} filter=${filter} />`;
 }
 
 /** Every team's boards as one list (each team has its own page in the sidebar). With nothing in any of them, one invitation. */
-function SharedTeams({ teams, q }) {
+function SharedTeams({ teams, q, filter = "all" }) {
   const s = useStore();
   useEffect(() => {
     const load = () => teams.forEach((t) => refreshTeamBoards(t.id));
@@ -152,7 +167,7 @@ function SharedTeams({ teams, q }) {
       <span>Boards in your teams show up here, and everyone on the team edits them together, live.</span>
       <div class="home-team-start">${teams.map((t) => html`<button class="btn sm" key=${t.id} onClick=${() => newTeamBoard(t)}><${TeamMark} team=${t} />New board in ${t.name}</button>`)}</div>
     </div>`;
-  return html`<${SharedBoardsGrid} teams=${teams} q=${q} />`;
+  return html`<${SharedBoardsGrid} teams=${teams} q=${q} filter=${filter} />`;
 }
 
 
@@ -498,6 +513,7 @@ const MODALS = {
   createTeam: () => html`<${CreateTeamModal} Sheet=${Sheet} />`,
   teamMembers: () => html`<${TeamMembersModal} Sheet=${Sheet} />`,
   moveToTeam: () => html`<${MoveToTeamModal} Sheet=${Sheet} />`,
+  libraries: () => html`<${LibrariesModal} Sheet=${Sheet} />`,
 };
 
 // =============================================================================================

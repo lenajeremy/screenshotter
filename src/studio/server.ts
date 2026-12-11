@@ -13,6 +13,20 @@ import { noteStudioFolder } from "../util/studio.js";
 import { fromFileRef, openExternal, portablePath, revealFile } from "../util/platform.js";
 import { boardFile, boardWalFile, changeBoard, commentsFile, createBoard, deleteBoard, duplicateBoard, flushBoardSnapshots, getBoard, getSyncMeta, isSyncedBoard, listBoards, summarizeBoard, validBoardId, workingNow, writeSyncedBoard } from "../board/store.js";
 import {
+  applyDefaultLibrariesToNewBoard,
+  checkBoardLibraryUpdates,
+  deleteLocalLibrary,
+  disableLibraryOnBoard,
+  enableLibraryOnBoard,
+  hasUnpublishedLibraryChanges,
+  listAllLibraries,
+  publishBoardAsLibrary,
+  resolveLibraryPackage,
+  setBoardLibraryDefault,
+  unpublishBoardAsLibrary,
+  updateLibraryOnBoard,
+} from "../board/libraries.js";
+import {
   CloudError,
   authToken,
   cancelDeviceSignIn,
@@ -203,6 +217,7 @@ async function onlineBoards(): Promise<Array<Record<string, unknown>>> {
           artboardCount: Number((b as { artboardCount?: number }).artboardCount ?? 0),
           online: true,
           away: true,
+          ...(b.isLibrary ? { isLibrary: true, libraryVersion: b.libraryVersion, ...(b.libraryDefault ? { libraryDefault: true } : {}) } : {}),
           ...(shared ? { shared: true, ownerName: b.ownerName ?? b.ownerEmail ?? null, role: b.role } : {}),
         });
         onlineCache.boards = [...r.personal.map((b) => shape(b, false)), ...r.sharedWithMe.map((b) => shape(b, true))].filter((b) => validBoardId(b.id));
@@ -789,6 +804,44 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     return send(200, { versions: listVersions(b.id), currentRev: b.rev, cloud: false });
   }
+  if (req.method === "GET" && url.pathname === "/api/libraries") {
+    const boardId = url.searchParams.get("board");
+    const teamParam = url.searchParams.get("teamId");
+    const sync = boardId ? getSyncMeta(boardId) : null;
+    const teamId = teamParam ?? sync?.teamId ?? null;
+    const libraries = await listAllLibraries({ teamId });
+    if (boardId && boardExists(boardId)) {
+      const board = getBoard(boardId);
+      const updates = await checkBoardLibraryUpdates(board);
+      return send(200, {
+        libraries,
+        enabled: board.libraries ?? [],
+        updates,
+        thisBoard: {
+          id: board.id,
+          name: board.name,
+          scope: sync?.teamId ? "team" : "personal",
+          teamId: sync?.teamId ?? null,
+          teamName: sync?.teamName ?? null,
+          library: board.library ?? null,
+          hasUnpublishedChanges: hasUnpublishedLibraryChanges(board),
+        },
+      });
+    }
+    return send(200, { libraries });
+  }
+  if (req.method === "GET" && url.pathname === "/api/library") {
+    const id = url.searchParams.get("id") ?? "";
+    if (!id) throw new HttpError(400, "Missing library id");
+    const pkg = await resolveLibraryPackage(id);
+    return send(200, { library: pkg ?? null });
+  }
+  if (req.method === "GET" && url.pathname === "/api/board/library-updates") {
+    const id = url.searchParams.get("id") ?? "";
+    if (!id || !boardExists(id)) return send(200, { updates: [] });
+    const updates = await checkBoardLibraryUpdates(getBoard(id));
+    return send(200, { updates });
+  }
   if (req.method === "GET" && url.pathname === "/api/board/version") {
     const id = url.searchParams.get("id") ?? "";
     const ver = url.searchParams.get("version") ?? "";
@@ -895,13 +948,91 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         try {
           const created = await createPersonalBoard(name ?? "Untitled board");
           const opened = await openCloudBoard(created.id);
-          return send(200, { ...opened.board, _team: { teamId: null, scope: "personal" }, live: opened.live });
+          await applyDefaultLibrariesToNewBoard(opened.board.id, {
+            teamId: null,
+            by: "studio",
+            onOps: (ops) => {
+              if (ops.length && isSyncedBoard(opened.board.id)) {
+                void pushSyncedOps(opened.board.id, ops).catch(() => undefined);
+              }
+            },
+          });
+          const finalBoard = getBoard(opened.board.id);
+          return send(200, { ...finalBoard, _team: { teamId: null, scope: "personal" }, live: opened.live });
         } catch (e) {
           console.error("[cloud] online-first create fell back to local:", (e as Error).message);
         }
       }
       const b = createBoard(name, "studio");
-      return send(200, b);
+      await applyDefaultLibrariesToNewBoard(b.id, { teamId: null, by: "studio" });
+      return send(200, getBoard(b.id));
+    }
+    case "/api/libraries/publish": {
+      const a = z
+        .object({
+          boardId: z.string().min(1),
+          scope: z.enum(["personal", "team"]).optional(),
+          isDefault: z.boolean().optional(),
+        })
+        .parse(await json(req));
+      const { pkg, board } = await publishBoardAsLibrary(a.boardId, { scope: a.scope, isDefault: a.isDefault });
+      if (isSyncedBoard(a.boardId) && board.library) {
+        void pushSyncedOps(a.boardId, [{ op: "libraryMeta", meta: board.library }]).catch(() => undefined);
+      }
+      onlineCache.at = 0;
+      return send(200, { library: pkg, rev: board.rev, meta: board.library });
+    }
+    case "/api/libraries/unpublish": {
+      const a = z.object({ boardId: z.string().min(1) }).parse(await json(req));
+      const board = await unpublishBoardAsLibrary(a.boardId);
+      if (board && isSyncedBoard(a.boardId)) {
+        void pushSyncedOps(a.boardId, [{ op: "libraryMeta", meta: null }]).catch(() => undefined);
+      }
+      onlineCache.at = 0;
+      return send(200, { ok: true, rev: board?.rev });
+    }
+    case "/api/libraries/default": {
+      const a = z.object({ boardId: z.string().min(1), isDefault: z.boolean() }).parse(await json(req));
+      const summary = await setBoardLibraryDefault(a.boardId, a.isDefault);
+      if (boardExists(a.boardId) && isSyncedBoard(a.boardId)) {
+        const b = getBoard(a.boardId);
+        if (b.library) void pushSyncedOps(a.boardId, [{ op: "libraryMeta", meta: b.library }]).catch(() => undefined);
+      }
+      onlineCache.at = 0;
+      return send(200, { library: summary });
+    }
+    case "/api/board/library/enable": {
+      const a = z.object({ boardId: z.string().min(1), libraryId: z.string().min(1) }).parse(await json(req));
+      const r = await enableLibraryOnBoard(a.boardId, a.libraryId, "studio");
+      if (r.ops.length && isSyncedBoard(a.boardId)) void pushSyncedOps(a.boardId, r.ops).catch(() => undefined);
+      return send(200, { rev: r.board.rev, ops: r.ops, library: r.pkg });
+    }
+    case "/api/board/library/disable": {
+      const a = z.object({ boardId: z.string().min(1), libraryId: z.string().min(1) }).parse(await json(req));
+      const r = disableLibraryOnBoard(a.boardId, a.libraryId, "studio");
+      if (r.ops.length && isSyncedBoard(a.boardId)) void pushSyncedOps(a.boardId, r.ops).catch(() => undefined);
+      return send(200, { rev: r.board.rev, ops: r.ops });
+    }
+    case "/api/board/library/update": {
+      const a = z
+        .object({
+          boardId: z.string().min(1),
+          libraryId: z.string().min(1),
+          tokens: z.boolean().optional(),
+          fonts: z.boolean().optional(),
+          shaders: z.boolean().optional(),
+          components: z.array(z.string()).optional(),
+        })
+        .parse(await json(req));
+      const r = await updateLibraryOnBoard(a.boardId, a.libraryId, {
+        tokens: a.tokens,
+        fonts: a.fonts,
+        shaders: a.shaders,
+        components: a.components,
+        by: "studio",
+      });
+      if (r.ops.length && isSyncedBoard(a.boardId)) void pushSyncedOps(a.boardId, r.ops).catch(() => undefined);
+      return send(200, { rev: r.board.rev, ops: r.ops, diff: r.diff });
     }
     case "/api/board/lod/meta": {
       const a = z.object({ id: z.string().min(1), roots: z.array(z.string()).max(2000).optional(), w: z.number().optional() }).parse(await json(req));
@@ -1381,6 +1512,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         closeLiveRoom(id);
         onlineCache.boards = onlineCache.boards.filter((b) => b.id !== id);
       } else deleteBoard(id);
+      deleteLocalLibrary(id);
       return send(200, { ok: true });
     }
     case "/api/board/duplicate": {

@@ -190,6 +190,9 @@ function shallowForApply(board: Board): Board {
     ...board,
     ...(board.fonts ? { fonts: board.fonts.slice() } : {}),
     ...(board.shaders ? { shaders: board.shaders.slice() } : {}),
+    ...(board.library ? { library: { ...board.library } } : {}),
+    ...(board.libraries ? { libraries: board.libraries.map((l) => ({ ...l })) } : {}),
+    ...(board.libraryNodes ? { libraryNodes: { ...board.libraryNodes } } : {}),
   };
 }
 
@@ -590,6 +593,60 @@ export function rebaseAndApplyOps(input: Board, ops: Op[], opts: RebaseOptions =
         board = applyOps(shallowForApply(board), [op]).board;
         markWritten([key]);
         applied.push(op);
+        break;
+      }
+
+      case "libraryMeta": {
+        const key = "board:libraryMeta";
+        if (!canWrite(key)) {
+          dropped++;
+          rebased = true;
+          continue;
+        }
+        board = applyOps(shallowForApply(board), [op]).board;
+        markWritten([key]);
+        applied.push(op);
+        break;
+      }
+
+      case "libraryLink": {
+        const key = `library:${op.id}`;
+        if (!canWrite(key)) {
+          dropped++;
+          rebased = true;
+          continue;
+        }
+        board = applyOps(shallowForApply(board), [op]).board;
+        markWritten([key]);
+        applied.push(op);
+        break;
+      }
+
+      case "libraryNodes": {
+        const kept: Record<string, BoardNode | null> = {};
+        const writtenKeys: string[] = [];
+        let keptCount = 0;
+        let mod = false;
+        for (const [nid, val] of Object.entries(op.nodes ?? {})) {
+          const key = `libnode:${nid}`;
+          if (canWrite(key)) {
+            kept[nid] = val;
+            writtenKeys.push(key);
+            keptCount++;
+          } else {
+            mod = true;
+          }
+        }
+        if (!keptCount) {
+          dropped++;
+          rebased = true;
+          continue;
+        }
+        const nextOp: Extract<Op, { op: "libraryNodes" }> = { op: "libraryNodes", nodes: kept };
+        board = applyOps(shallowForApply(board), [nextOp]).board;
+        markWritten(writtenKeys);
+        applied.push(nextOp);
+        if (mod) rebased = true;
         break;
       }
 

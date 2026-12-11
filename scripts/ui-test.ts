@@ -5535,6 +5535,230 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     boards.deleteBoard(t.id);
     return "ok";
   },
+  "design systems: publish, Home badge & filter, default auto-enable, Assets place, variant swap, safe update & undo": async (page) => {
+    const ds = await openMaskBoard(
+      page,
+      `<div data-name="BrandKit" style="position:absolute;left:0;top:0;width:620px;padding:24px;display:flex;flex-direction:column;gap:16px;background:var(--surface);border-radius:16px">` +
+        `<div data-component-set data-name="BrandBtn" style="display:flex;gap:12px;padding:12px">` +
+        `<div data-component data-name="Kind=Primary" style="display:flex;align-items:center;justify-content:center;padding:10px 18px;border-radius:10px;background:var(--brand);color:#ffffff;font:600 14px/1 Inter,sans-serif"><span data-name="Label">Continue</span></div>` +
+        `<div data-component data-name="Kind=Ghost" style="display:flex;align-items:center;justify-content:center;padding:10px 18px;border-radius:10px;border:1px solid var(--brand);background:transparent;color:var(--brand);font:600 14px/1 Inter,sans-serif"><span data-name="Label">Continue</span></div>` +
+        `</div>` +
+        `</div>`,
+    );
+    boards.changeBoard(
+      ds.id,
+      [
+        { op: "rename", name: "Acme Design System" },
+        { op: "token", name: "--brand", value: "#2563eb" },
+        { op: "token", name: "--surface", value: "#0f172a" },
+      ],
+      "studio",
+    );
+    await S(page, async () => (await import("/ui/board-state.js" as string)).reloadBoard());
+    await page.waitForTimeout(250);
+
+    // Open Assets -> Libraries modal, check Default, and publish as Design System.
+    await page.locator(".bd-left-tabs button", { hasText: "Assets" }).click();
+    await page.waitForSelector("[data-open-libraries]");
+    await page.locator("[data-open-libraries]").click();
+    await page.waitForSelector("[data-libraries-modal]");
+    await page.locator("[data-lib-default-toggle]").check();
+    await page.locator("[data-lib-publish]").click();
+    await page.waitForTimeout(450);
+    if (!boards.getBoard(ds.id).library?.isDefault) return "expected Design System board to be published with isDefault=true";
+    await picture(page, "design-system-modal-published");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(200);
+
+    // Create a second regular board (must auto-enable the default Design System!).
+    const proj = await S(page, async () => {
+      const st = await import("/ui/board-state.js" as string);
+      await st.newBoard("Checkout Flow");
+      return st.B.id;
+    });
+    await page.waitForSelector(".bd-canvas");
+    await page.waitForTimeout(450);
+    const proj0 = boards.getBoard(proj);
+    if (!proj0.libraries?.some((l) => l.id === ds.id)) return `new board did not auto-enable default Design System (${JSON.stringify(proj0.libraries)})`;
+
+    // Go to Home: verify Library badge on Acme Design System card and Libraries filter works cleanly!
+    await S(page, async () => (await import("/ui/board-state.js" as string)).closeBoard());
+    await page.waitForSelector(".home-filters");
+    await page.waitForTimeout(450);
+    const badgeCount = await page.locator(`.sp-card[data-board="${ds.id}"] [data-library-badge]`).count();
+    if (!badgeCount) return "expected Library badge on published Design System card on Home";
+    await picture(page, "home-library-badge");
+    await page.locator('[data-home-filter="libraries"]').click();
+    await page.waitForTimeout(200);
+    const filteredCards = await page.locator(".sp-card[data-board]").evaluateAll((els) => els.map((e) => e.getAttribute("data-board")));
+    if (filteredCards.length !== 1 || filteredCards[0] !== ds.id) return `expected Libraries filter to show only ${ds.id}, got ${JSON.stringify(filteredCards)}`;
+    await picture(page, "home-library-filter");
+    await page.locator('[data-home-filter="all"]').click();
+    await page.waitForTimeout(200);
+    const allCards = await page.locator(".sp-card[data-board]").count();
+    if (allCards < 2) return `expected All filter to show at least 2 boards, got ${allCards}`;
+
+    // Re-open Checkout Flow, place BrandBtn from Assets Design System section, edit label, swap variant!
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), proj);
+    await page.waitForSelector(".bd-canvas");
+    await page.waitForTimeout(350);
+    await page.locator(".bd-left-tabs button", { hasText: "Assets" }).click();
+    await page.waitForTimeout(350);
+    const libTile = page.locator(".bd-asset.lib", { hasText: "BrandBtn" });
+    if (!(await libTile.count())) return "expected BrandBtn tile under enabled Design System in Assets";
+    await picture(page, "assets-design-system");
+    await libTile.click();
+    await page.waitForTimeout(350);
+
+    const projPlaced = boards.getBoard(proj);
+    const copyRoot = Object.values(projPlaced.nodes).find((n) => n.instanceOf?.startsWith(`lib:${ds.id}:`));
+    if (!copyRoot) return "clicking BrandBtn in Assets did not place a linked Design System copy";
+    const copyLabelId = copyRoot.children![0];
+    await commitOps(page, [{ op: "set", id: copyLabelId, text: "Pay $49" }]);
+    await page.waitForTimeout(200);
+
+    // Select the placed copy -> Inspector shows "From Acme Design System" and variant switcher -> switch to Ghost!
+    await sel(page, [copyRoot.id]);
+    await page.waitForTimeout(250);
+    if (!(await page.locator(".bd-comp-lib-src", { hasText: "Acme Design System" }).count())) {
+      return "expected Inspector to show 'From Acme Design System' for library copy";
+    }
+    await page.locator('[data-comp-section="instance"] button', { hasText: "Ghost" }).click();
+    await page.waitForTimeout(250);
+    const afterSwap = boards.getBoard(proj);
+    if (afterSwap.nodes[copyRoot.id].style.background !== "transparent") return "switching library copy variant to Ghost failed";
+    if (afterSwap.nodes[afterSwap.nodes[copyRoot.id].children![0]].text !== "Pay $49") return "switching library copy variant lost custom label";
+
+    // Edit Acme Design System (change --brand to #e11d48 + pill radius on Ghost) and publish v2!
+    const dsNow = boards.getBoard(ds.id);
+    const ghostMaster = Object.values(dsNow.nodes).find((n) => n.isComponent && n.name.includes("Ghost"))!;
+    boards.changeBoard(
+      ds.id,
+      [
+        { op: "token", name: "--brand", value: "#e11d48" },
+        { op: "set", id: ghostMaster.id, style: { borderRadius: "999px" } },
+      ],
+      "studio",
+    );
+    await S(page, async (id: string) => (await import("/ui/board-libraries.js" as string)).publishBoardLibrary(id), ds.id);
+    await page.waitForTimeout(450);
+
+    // Checkout Flow sees Update button -> open Libraries modal -> click Update -> verify update + custom label kept!
+    await S(page, async (id: string) => (await import("/ui/board-libraries.js" as string)).refreshLibraries(id), proj);
+    await page.waitForTimeout(300);
+    if (!(await page.locator("[data-lib-updates-btn]").count())) return "expected Update button in Assets when Design System publishes v2";
+    await page.locator("[data-lib-updates-btn]").click();
+    await page.waitForSelector("[data-lib-updates-box]");
+    await page.waitForTimeout(260);
+    await picture(page, "design-system-update-review");
+    await page.locator(`[data-lib-updates-box] [data-lib-apply="${ds.id}"]`).click();
+    await page.waitForTimeout(450);
+
+    const afterUpd = boards.getBoard(proj);
+    const updCopy = afterUpd.nodes[copyRoot.id];
+    const updLabel = afterUpd.nodes[updCopy.children![0]];
+    if (afterUpd.tokens.find((t) => t.name === "--brand")?.value !== "#e11d48") return "Design System update did not update --brand token";
+    if (updCopy.style.borderRadius !== "999px") return `Design System update did not update copy borderRadius (got ${updCopy.style.borderRadius})`;
+    if (updLabel.text !== "Pay $49") return `Design System update overwrote custom label (got ${updLabel.text})`;
+
+    // Undo in one step reverts both token and component update!
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    await page.keyboard.press("Meta+z");
+    await page.waitForTimeout(350);
+    const afterUndo = boards.getBoard(proj);
+    if (afterUndo.tokens.find((t) => t.name === "--brand")?.value !== "#2563eb" || afterUndo.nodes[copyRoot.id].style.borderRadius !== "10px") {
+      return "Cmd+Z did not undo Design System update atomically";
+    }
+
+    // Cleanup: unpublish library and delete test boards.
+    await S(page, async (id: string) => (await import("/ui/board-libraries.js" as string)).unpublishBoardLibrary(id), ds.id);
+    boards.deleteBoard(proj);
+    boards.deleteBoard(ds.id);
+    return "ok";
+  },
+  "canvas frame labels: quiet annotations, collision auto-hide, hover pill, and Frame labels toggle": async (page) => {
+    const b = await openMaskBoard(
+      page,
+      `<div data-name="Row title · Review ideation" style="position:absolute;left:0;top:0;width:960px;height:76px;display:flex;flex-direction:column;gap:6px;font-family:Inter,sans-serif">` +
+        `<div style="font-size:28px;font-weight:700;color:#111827">Reimagining Review · AI-guided significant changes</div>` +
+        `<div style="font-size:13px;color:#6b7280">Inspired by Linear's Guide: tell the story of the code first and separate meaningful diffs from noise.</div>` +
+      `</div>` +
+      `<div data-name="Label · Direction A" style="position:absolute;left:0;top:96px;width:720px;height:28px;display:flex;align-items:center;gap:10px;font-family:Inter,sans-serif">` +
+        `<span style="padding:3px 8px;border-radius:5px;background:#111827;color:#fff;font-size:11px;font-weight:700">DIRECTION A</span>` +
+        `<span data-name="Subtitle A" style="font-size:13px;font-weight:600;color:#111827">Guided Split · Story on the left, linked code on the right</span>` +
+      `</div>` +
+      `<div data-name="Direction A · Guided Split" style="position:absolute;left:0px;top:140px;width:720px;height:420px;border-radius:14px;background:#ffffff;border:1px solid #e5e7eb;box-shadow:0 8px 24px rgba(0,0,0,0.06);padding:24px;display:flex;flex-direction:column;gap:12px;font-family:Inter,sans-serif;color:#111827"><div style="font-size:15px;font-weight:700">Switch models mid-thread</div><div style="font-size:13px;color:#6b7280">Clean split review with prose on the left and linked diffs on the right.</div></div>` +
+      `<div data-name="Label · Direction B" style="position:absolute;left:760px;top:96px;width:720px;height:28px;display:flex;align-items:center;gap:10px;font-family:Inter,sans-serif">` +
+        `<span style="padding:3px 8px;border-radius:5px;background:#ea580c;color:#fff;font-size:11px;font-weight:700">DIRECTION B</span>` +
+        `<span style="font-size:13px;font-weight:600;color:#111827">Paired Chapters · Scrolling tour beside diffs</span>` +
+      `</div>` +
+      `<div data-name="Direction B · Linear Paired Chapters" style="position:absolute;left:760px;top:140px;width:720px;height:420px;border-radius:14px;background:#ffffff;border:1px solid #e5e7eb;box-shadow:0 8px 24px rgba(0,0,0,0.06);padding:24px;display:flex;flex-direction:column;gap:12px;font-family:Inter,sans-serif;color:#111827"><div style="font-size:15px;font-weight:700">In-place model handoff</div><div style="font-size:13px;color:#6b7280">Each chapter pairs narrative prose beside its code diff.</div></div>` +
+      `<div data-name="Standalone Screen" style="position:absolute;left:0px;top:640px;width:460px;height:260px;border-radius:14px;background:#ffffff;border:1px solid #e5e7eb;box-shadow:0 8px 24px rgba(0,0,0,0.06);padding:24px;display:flex;flex-direction:column;gap:10px;font-family:Inter,sans-serif;color:#111827"><div style="font-size:15px;font-weight:700">Standalone Card</div><div style="font-size:13px;color:#6b7280">Clear space above keeps its canvas frame label visible.</div></div>`,
+    );
+    await S(page, async () => {
+      const st = await import("/ui/store.js" as string);
+      st.setTheme("light");
+      const cv = await import("/ui/board-canvas.js" as string);
+      cv.zoomTo(0.55);
+      const bs = await import("/ui/board-state.js" as string);
+      bs.bset({ view: { x: 60, y: 70, z: 0.55 } });
+    });
+    await page.waitForTimeout(350);
+
+    const byName = (name: string) => Object.values(boards.getBoard(b.id).nodes).find((n) => n.name === name)!.id;
+    const idRow = byName("Row title · Review ideation");
+    const idCapA = byName("Label · Direction A");
+    const idSubA = byName("Subtitle A");
+    const idScrA = byName("Direction A · Guided Split");
+    const idScrB = byName("Direction B · Linear Paired Chapters");
+    const idFree = byName("Standalone Screen");
+
+    // Select child text inside Label A (same scenario as the cluttered screenshot!)
+    await sel(page, [idSubA]);
+    await page.waitForTimeout(250);
+    await picture(page, "labels-clean-no-overlap");
+
+    const labelOpacity = async (id: string) =>
+      page.locator(`.bd-label[data-label="${id}"]`).evaluate((el) => ({
+        opacity: getComputedStyle(el).opacity,
+        autoHide: el.classList.contains("auto-hide"),
+        pill: el.classList.contains("pill"),
+      }));
+    const stRow = await labelOpacity(idRow);
+    const stCapA = await labelOpacity(idCapA);
+    const stScrA = await labelOpacity(idScrA);
+    const stScrB = await labelOpacity(idScrB);
+    const stFree = await labelOpacity(idFree);
+    if (!stRow.autoHide || stRow.opacity !== "0") return `expected quiet Row title label hidden, got ${JSON.stringify(stRow)}`;
+    if (!stCapA.autoHide || stCapA.opacity !== "0") return `expected quiet Label A hidden, got ${JSON.stringify(stCapA)}`;
+    if (!stScrA.autoHide || !stScrA.pill || stScrA.opacity !== "0") return `expected colliding Screen A label auto-hidden with pill, got ${JSON.stringify(stScrA)}`;
+    if (!stScrB.autoHide || !stScrB.pill || stScrB.opacity !== "0") return `expected colliding Screen B label auto-hidden with pill, got ${JSON.stringify(stScrB)}`;
+    if (stFree.autoHide || stFree.opacity !== "1") return `expected clear Standalone Screen label visible, got ${JSON.stringify(stFree)}`;
+
+    // Selecting Screen A reveals its frosted pill label cleanly!
+    await sel(page, [idScrA]);
+    await page.waitForTimeout(250);
+    await picture(page, "labels-selected-frosted-pill");
+    const stScrASel = await labelOpacity(idScrA);
+    if (stScrASel.opacity !== "1" || !stScrASel.pill) return `expected selected colliding Screen A label to reveal as frosted pill, got ${JSON.stringify(stScrASel)}`;
+
+    // Zoom menu "Frame labels" toggle hides ALL frame labels cleanly, then restores them.
+    await page.locator(".bd-zoom").click();
+    await page.waitForSelector("[data-toggle-labels]");
+    await picture(page, "labels-zoom-menu-toggle");
+    await page.locator("[data-toggle-labels]").click();
+    await page.waitForTimeout(200);
+    const countOff = await page.locator(".bd-label").count();
+    if (countOff !== 0) return `expected Frame labels toggle off to hide all labels, found ${countOff}`;
+    await page.locator("[data-toggle-labels]").click();
+    await page.waitForTimeout(200);
+    const countOn = await page.locator(".bd-label").count();
+    if (countOn < 3) return `expected Frame labels toggle back on to restore labels, found ${countOn}`;
+
+    boards.deleteBoard(b.id);
+    return "ok";
+  },
 };
 
 const engines = { chromium, webkit } as const;

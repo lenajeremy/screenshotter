@@ -1,7 +1,7 @@
 // The board's right panel: a layer's CSS in plain words (layout, size, flex, fill, border, shadow,
 // type), the board's tokens when nothing is selected, and artboard sizes while drawing a frame.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { attrText, camel, cleanAttrs, componentSetOf, parseVariantName, findVariant, freeSpot, inFlow, instanceRootOf, instancesOf, instancesOfSet, isFlex, newId, pageOf, parseHtml, parseStyle, pxValue, renameTokenOps, round, serializeSvg, sizeWord, styleText, subtree, variantDuplicatesOf, variantPropertiesOf, variantPropsOf, variantsOf, vectorName, videoSettings } from "./board-core.js";
+import { attrText, camel, cleanAttrs, componentSetOf, defNode, parseLibraryNodeId, parseVariantName, findVariant, freeSpot, inFlow, instanceRootOf, instancesOf, instancesOfSet, isFlex, newId, pageOf, parseHtml, parseStyle, pxValue, renameTokenOps, round, serializeSvg, sizeWord, styleText, subtree, variantDuplicatesOf, variantPropertiesOf, variantPropsOf, variantsOf, vectorName, videoSettings } from "./board-core.js";
 import { B, CANVAS_ONLY, bset, commit as commitOps, currentPage, node, select, useBoard } from "./board-state.js";
 import { elOf, fit, localSize, markExplicitAbsolute, placeOf, scalePlan, shiftSteps, srcUrl, toggleVideo, useVideo, vectorSpace, vectorStep, worldBox } from "./board-canvas.js";
 import { addVariant, addVariantProperty, alignSelection, canAlign, canCombineAsVariants, combineAsVariants, deleteVariantProperty, detachCopy, dissolveComponentSet, distributeSelection, flattenVector, flipSelection, formatTransform, goToComponent, layerIcon, placeCopy, renameVariantProperty, resetCopy, rotateBy90, selectCopies, setFlex, setVariantProps, splitVector, stopComponent, swapVariant, swapVariantsBatch, transformOf } from "./board.js";
@@ -18,6 +18,7 @@ import { ShaderChooser, ShaderFill } from "./board-shaders.js";
 import { openGenerateImage } from "./image-gen.js";
 import { EffectsSection } from "./board-effects.js";
 import { InteractionsSection } from "./board-interactions.js";
+import { libraryUpdatesFor, openLibrariesModal, useBoardLibraries } from "./board-libraries.js";
 import { noteTilt } from "./shapes.js";
 import {
   canBooleanSelection,
@@ -557,9 +558,9 @@ function ComponentSection() {
     if (instRoots.length === list.length) {
       const sets = instRoots.map((n) => componentSetOf(B.board, n.instanceOf));
       const sharedSetId = sets[0] && sets.every((s) => s === sets[0]) ? sets[0] : null;
-      if (sharedSetId && node(sharedSetId)?.isComponentSet) {
+      if (sharedSetId && defNode(B.board, sharedSetId)?.isComponentSet) {
         const props = variantPropertiesOf(B.board, sharedSetId);
-        return html`<${Section} title=${compTitle("instance", `${plural(instRoots.length, "copy", "copies")} of ${node(sharedSetId).name}`)}>
+        return html`<${Section} title=${compTitle("instance", `${plural(instRoots.length, "copy", "copies")} of ${defNode(B.board, sharedSetId).name}`)}>
           <div class="bd-comp" data-comp-section="multi-instance">
             ${props.map((p) => {
               const vals = instRoots.map((r) => variantPropsOf(B.board, r.instanceOf)[p.name] ?? "");
@@ -653,18 +654,28 @@ function ComponentSection() {
 
   // A copy (or a layer in one): its variant, the component it's a copy of, and what it changes.
   if (root) {
-    const main = node(node(root).instanceOf);
+    const instOfId = node(root).instanceOf;
+    const main = defNode(B.board, instOfId);
+    const libParsed = parseLibraryNodeId(instOfId);
+    const libLink = libParsed ? B.board.libraries?.find((l) => l.id === libParsed.libraryId) : null;
+    const libUpd = libParsed ? libraryUpdatesFor(libParsed.libraryId) : null;
     const instSetId = main ? componentSetOf(B.board, main.id) : undefined;
-    const isVariantInst = Boolean(instSetId && instSetId !== main?.id && node(instSetId)?.isComponentSet);
+    const instSetNode = instSetId ? defNode(B.board, instSetId) : undefined;
+    const isVariantInst = Boolean(instSetId && instSetId !== main?.id && instSetNode?.isComponentSet);
     const props = isVariantInst ? variantPropertiesOf(B.board, instSetId) : [];
     const curProps = isVariantInst && main ? variantPropsOf(B.board, main.id) : {};
     const changed = subtree(B.board, id).flatMap((x) => node(x).overrides ?? []);
     const words = [...new Set(changed.map((k) => (k === "text" ? "words" : k === "src" ? "picture" : k.replace(/^style\./, "").replace(/[A-Z]/g, (c) => " " + c.toLowerCase()))))];
-    const titleName = isVariantInst ? node(instSetId).name : main?.name ?? "a component";
-    const swapOpts = root === id ? swapTargetsFor(B.board) : [];
+    const titleName = isVariantInst ? instSetNode.name : main?.name ?? "a component";
+    const swapOpts = root === id && !libParsed ? swapTargetsFor(B.board) : [];
     const currentSwapVal = isVariantInst ? instSetId : main?.id ?? "";
-    return html`<${Section} title=${compTitle("instance", root === id ? titleName : `In ${titleName}`)} right=${html`<button class="bd-comp-link" title="Select the main component" onClick=${() => goToComponent(id)}>Go to main</button>`}>
+    return html`<${Section} title=${compTitle("instance", root === id ? titleName : `In ${titleName}`)} right=${html`<button class="bd-comp-link" title=${libLink ? `Open main component in ${libLink.name}` : "Select the main component"} onClick=${() => goToComponent(id)}>Go to main</button>`}>
       <div class="bd-comp" data-comp-section="instance">
+        ${libLink && html`<div class="bd-comp-lib-src">
+          <${Icon} n="book" s=${11} />
+          <span title=${`From ${libLink.name}`}>${libLink.name}</span>
+          ${libUpd && html`<button class="bd-comp-upd-pill" title=${`Review update to v${libUpd.toVersion}`} onClick=${() => openLibrariesModal({ boardId: B.id, focus: "updates" })}>Update</button>`}
+        </div>`}
         ${isVariantInst && props.map((p) => html`<${VariantControl} key=${p.name} prop=${p} value=${curProps[p.name] ?? ""} onPick=${(val) => {
           const hit = findVariant(B.board, instSetId, { ...curProps, [p.name]: val }, p.name);
           if (hit && hit.id !== main.id) swapVariant(root, hit.id);
@@ -2929,17 +2940,44 @@ function CssSection() {
 
 function BoardPanel() {
   const b = useBoard(PANEL_SKIPS);
+  const libs = useBoardLibraries(b.id);
   const page = currentPage();
   const [adding, setAdding] = useState(false);
   const tokens = b.board.tokens;
+  const localTokens = tokens.filter((t) => !t.libraryId);
+  const libLinks = b.board.libraries ?? [];
+  const libGroups = libLinks
+    .map((l) => ({ link: l, items: tokens.filter((t) => t.libraryId === l.id) }))
+    .filter((g) => g.items.length > 0);
   const uses = tokenUses(b.board);
   const setToken = (name, value, key) => commit([{ op: "token", name, value }], { key: key ? `token:${name}` : null, label: "Token" });
   return html`<div class="panel-head bd-ihead"><span class="ico"><${Icon} n="page" s=${15} /></span><h2>${b.board.pages.length > 1 ? (page?.name ?? b.board.name) : b.board.name}</h2><span class="sub">${page?.children.length ?? 0} artboard${page?.children.length === 1 ? "" : "s"}</span></div>
     <div class="panel-body bd-insp">
       <${Section} title="Tokens" count=${tokens.length || undefined} right=${html`<button class="icon-btn sm" title="Add a token" onClick=${() => setAdding(true)}><${Icon} n="plus" s=${14} /></button>`}>
-        ${!tokens.length && !adding && html`<p class="bd-note">Name a colour, size or font once and use it on any layer.</p>`}
-        ${tokens.map((t) => html`<${TokenRow} key=${t.name} t=${t} tokens=${tokens} uses=${uses.get(t.name)} onChange=${(v) => setToken(t.name, v, true)} onRemove=${() => setToken(t.name, null)} onRename=${(to) => renameToken(t.name, to)} />`)}
+        ${!localTokens.length && !libGroups.length && !adding && html`<p class="bd-note">Name a colour, size or font once and use it on any layer.</p>`}
+        ${localTokens.map((t) => html`<${TokenRow} key=${t.name} t=${t} tokens=${tokens} uses=${uses.get(t.name)} onChange=${(v) => setToken(t.name, v, true)} onRemove=${() => setToken(t.name, null)} onRename=${(to) => renameToken(t.name, to)} />`)}
         ${adding && html`<${NewToken} onDone=${(name, value) => (setAdding(false), name && setToken(name, value || "#000000"))} />`}
+        ${libGroups.map(({ link, items }) => html`<div key=${link.id} class="bd-lib-tok-group">
+          <div class="bd-lib-tok-head">
+            <${Icon} n="book" s=${11} />
+            <span class="nm" title=${link.name}>${link.name}</span>
+            <span class="cnt">${items.length}</span>
+            <button class="bd-lib-tok-link" title="Manage this Design System" onClick=${() => openLibrariesModal({ boardId: b.id })}>Library</button>
+          </div>
+          ${items.map((t) => html`<${TokenRow} key=${t.name} t=${t} tokens=${tokens} uses=${uses.get(t.name)} fromLibrary=${link.name} onChange=${(v) => setToken(t.name, v, true)} onRemove=${() => setToken(t.name, null)} onRename=${(to) => renameToken(t.name, to)} />`)}
+        </div>`)}
+      <//>
+      <${Section} title="Design Systems" count=${libLinks.length || undefined} right=${html`<button class="bd-comp-link" onClick=${() => openLibrariesModal({ boardId: b.id })}>Manage</button>`}>
+        ${b.board.library && html`<p class="bd-note">Published as a Design System (v${b.board.library.publishedVersion}${b.board.library.isDefault ? " · Default" : ""}).</p>`}
+        ${!libLinks.length && !b.board.library && html`<p class="bd-note">Share colors, fonts, and components across boards.</p>`}
+        ${libLinks.map((l) => {
+          const upd = libs.updates.find((u) => u.libraryId === l.id);
+          return html`<button key=${l.id} class="bd-lib-mini" title=${upd ? `Update to v${upd.toVersion} available` : `Manage ${l.name}`} onClick=${() => openLibrariesModal({ boardId: b.id, focus: upd ? "updates" : null })}>
+            <${Icon} n="book" s=${12} />
+            <span class="nm">${l.name}</span>
+            ${upd ? html`<span class="bd-lib-mini-upd">v${upd.toVersion}</span>` : html`<span class="sub">v${l.version}</span>`}
+          </button>`;
+        })}
       <//>
       <${Section} title="Shortcuts" collapsible open=${false} id="board-keys">
         <dl class="bd-keys">
@@ -2991,22 +3029,22 @@ function renameToken(from, to) {
   }
 }
 
-function TokenRow({ t, tokens, uses = [], onChange, onRemove, onRename }) {
+function TokenRow({ t, tokens, uses = [], fromLibrary, onChange, onRemove, onRename }) {
   // A colour, or a var() of another token that comes to one.
   const color = Boolean(tokenColor(t.value, tokens));
   const [draft, setDraft] = useState(null);
   const [naming, setNaming] = useState(null);
   const n = uses.length;
-  return html`<div class="bd-token">
-    ${naming !== null
+  return html`<div class="bd-token ${fromLibrary ? "from-lib" : ""}">
+    ${naming !== null && !fromLibrary
       ? html`<input class="input bd-mono bd-token-name" autoFocus value=${naming} aria-label="Token name"
           onInput=${(e) => setNaming(e.target.value.replace(/[^A-Za-z0-9_-]/g, "-"))}
           onKeyDown=${(e) => (e.stopPropagation(), e.key === "Enter" && e.target.blur(), e.key === "Escape" && setNaming(null))}
           onBlur=${() => (naming !== null && onRename(naming), setNaming(null))} />`
-      : html`<button class="bd-token-name" title=${`${t.name}: click to rename it (everywhere it's used)`} onClick=${() => setNaming(t.name.slice(2))}><code>${t.name.slice(2)}</code></button>`}
+      : html`<button class="bd-token-name" title=${fromLibrary ? `${t.name} (from ${fromLibrary}): editing its value detaches a local override on this board` : `${t.name}: click to rename it (everywhere it's used)`} onClick=${() => !fromLibrary && setNaming(t.name.slice(2))}><code>${t.name.slice(2)}</code></button>`}
     ${color ? html`<${BoardColor} value=${t.value} tokens=${tokens.filter((x) => x.name !== t.name)} onMakeToken=${null} allowAuto=${false} onChange=${(c) => c && onChange(c)} />` : html`<input class="input bd-mono" value=${draft ?? t.value} onInput=${(e) => setDraft(e.target.value)} onKeyDown=${(e) => (e.stopPropagation(), e.key === "Enter" && e.target.blur())} onBlur=${() => (draft !== null && draft.trim() && onChange(draft.trim()), setDraft(null))} />`}
     <button class="bd-uses" disabled=${!n} title=${n ? `Used by ${n} layer${n === 1 ? "" : "s"}: click to select ${n === 1 ? "it" : "them"}` : "No layer uses it yet"} onClick=${() => selectUses(uses)}>${n}×</button>
-    <button class="icon-btn sm" title="Remove" onClick=${onRemove}><${Icon} n="x" s=${12} /></button>
+    ${!fromLibrary && html`<button class="icon-btn sm" title="Remove" onClick=${onRemove}><${Icon} n="x" s=${12} /></button>`}
   </div>`;
 }
 

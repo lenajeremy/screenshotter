@@ -30,7 +30,8 @@ import {
   shareSettingsOf,
   type BoardRow,
 } from "./entitlements.js";
-import { emptyBoard, newId, type Board } from "./shared/core.js";
+import { applyOps, emptyBoard, enableLibraryOps, newId, type Board } from "./shared/core.js";
+import { defaultLibrariesFor } from "./libraries.js";
 
 /** Largest board accepted whole (a board brought from the Mac with everything in it). */
 export const BOARD_LIMIT = 20 * 1024 * 1024;
@@ -257,14 +258,14 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const u = requireUser(c);
     await claimPendingCollaboratorInvites(pool, u.id, u.email);
     // Kept beside each document by a trigger (db.ts), so listing never unpacks the documents.
-    const metaSql = `b.page_count as "pageCount", b.first_artboard_id as "firstArtboardId", b.artboard_count as "artboardCount"`;
+    const metaSql = `b.page_count as "pageCount", b.first_artboard_id as "firstArtboardId", b.artboard_count as "artboardCount", (l.board_id is not null) as "isLibrary", l.version as "libraryVersion", coalesce(l.is_default, false) as "libraryDefault"`;
     // ?previews=0 (the Mac app's list): no drawn previews, so no board documents are read.
     const previews = c.req.query("previews") !== "0";
     const [personalRes, sharedRes, teamRes] = await Promise.all([
       pool.query(
         `select b.id, b.name, b.rev, b.comment_rev as "commentRev", b.link_enabled as "linkEnabled", b.allow_comments as "allowComments",
                 b.allow_inspect as "allowInspect", b.allow_export as "allowExport", b.updated_at as "updatedAt", ${metaSql}
-         from boards b where b.team_id is null and b.owner_id = $1 order by b.updated_at desc`,
+         from boards b left join libraries l on l.board_id = b.id where b.team_id is null and b.owner_id = $1 order by b.updated_at desc`,
         [u.id],
       ),
       pool.query(
@@ -272,6 +273,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
                 u.name as "ownerName", u.email as "ownerEmail", u.image as "ownerImage", bc.role, b.updated_at as "updatedAt", ${metaSql}
          from board_collaborators bc
          join boards b on b.id = bc.board_id
+         left join libraries l on l.board_id = b.id
          left join "user" u on u.id = b.owner_id
          where bc.user_id = $1 and b.team_id is null
          order by b.updated_at desc`,
@@ -284,6 +286,7 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
          from boards b
          join member m on m."organizationId" = b.team_id and m."userId" = $1
          join organization o on o.id = b.team_id
+         left join libraries l on l.board_id = b.id
          order by b.updated_at desc`,
         [u.id],
       ),
@@ -348,10 +351,30 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const now = new Date().toISOString();
     const base = emptyBoard(id, body.data.name, now);
     const given = body.data.board as Partial<Board> | undefined;
-    const doc: Board = given
-      ? { ...base, pages: given.pages ?? base.pages, nodes: given.nodes ?? {}, tokens: given.tokens ?? [], fonts: given.fonts ?? [], shaders: given.shaders ?? [], id, name: body.data.name, rev: 0 }
+    let doc: Board = given
+      ? {
+          ...base,
+          pages: given.pages ?? base.pages,
+          nodes: given.nodes ?? {},
+          tokens: given.tokens ?? [],
+          fonts: given.fonts ?? [],
+          shaders: given.shaders ?? [],
+          ...(given.library ? { library: given.library } : {}),
+          ...(given.libraries?.length ? { libraries: given.libraries } : {}),
+          ...(given.libraryNodes && Object.keys(given.libraryNodes).length ? { libraryNodes: given.libraryNodes } : {}),
+          id,
+          name: body.data.name,
+          rev: 0,
+        }
       : base;
     if (given && (!Array.isArray(doc.pages) || typeof doc.nodes !== "object")) throw new HttpError(400, "That isn't a board.");
+    if (!given) {
+      const defaults = await defaultLibrariesFor(pool, { ownerId: u.id });
+      for (const pkg of defaults) {
+        const ops = enableLibraryOps(doc, pkg);
+        if (ops.length) doc = applyOps(doc, ops).board;
+      }
+    }
     await pool.query(
       `insert into boards (id, team_id, owner_id, name, rev, doc, created_by) values ($1, null, $2, $3, 0, $4, $2)`,
       [id, u.id, body.data.name, JSON.stringify(doc)],
@@ -432,8 +455,9 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const u = requireUser(c);
     await member(u.id, c.req.param("team"));
     const r = await pool.query(
-      `select id, name, rev, comment_rev as "commentRev", link_enabled as "linkEnabled", updated_at as "updatedAt"
-       from boards where team_id = $1 order by updated_at desc`,
+      `select b.id, b.name, b.rev, b.comment_rev as "commentRev", b.link_enabled as "linkEnabled", b.updated_at as "updatedAt",
+              (l.board_id is not null) as "isLibrary", l.version as "libraryVersion", coalesce(l.is_default, false) as "libraryDefault"
+       from boards b left join libraries l on l.board_id = b.id where b.team_id = $1 order by b.updated_at desc`,
       [c.req.param("team")],
     );
     return c.json({ boards: r.rows });
@@ -454,10 +478,30 @@ export function boardRoutes(auth: Auth, pool: pg.Pool, files: Files, live?: Live
     const now = new Date().toISOString();
     const base = emptyBoard(id, body.data.name, now);
     const given = body.data.board as Partial<Board> | undefined;
-    const doc: Board = given
-      ? { ...base, pages: given.pages ?? base.pages, nodes: given.nodes ?? {}, tokens: given.tokens ?? [], fonts: given.fonts ?? [], shaders: given.shaders ?? [], id, name: body.data.name, rev: 0 }
+    let doc: Board = given
+      ? {
+          ...base,
+          pages: given.pages ?? base.pages,
+          nodes: given.nodes ?? {},
+          tokens: given.tokens ?? [],
+          fonts: given.fonts ?? [],
+          shaders: given.shaders ?? [],
+          ...(given.library ? { library: given.library } : {}),
+          ...(given.libraries?.length ? { libraries: given.libraries } : {}),
+          ...(given.libraryNodes && Object.keys(given.libraryNodes).length ? { libraryNodes: given.libraryNodes } : {}),
+          id,
+          name: body.data.name,
+          rev: 0,
+        }
       : base;
     if (given && (!Array.isArray(doc.pages) || typeof doc.nodes !== "object")) throw new HttpError(400, "That isn't a board.");
+    if (!given) {
+      const defaults = await defaultLibrariesFor(pool, { teamId: team });
+      for (const pkg of defaults) {
+        const ops = enableLibraryOps(doc, pkg);
+        if (ops.length) doc = applyOps(doc, ops).board;
+      }
+    }
     await pool.query(
       `insert into boards (id, team_id, owner_id, name, rev, doc, created_by) values ($1, $2, $3, $4, 0, $5, $3)`,
       [id, team, u.id, body.data.name, JSON.stringify(doc)],

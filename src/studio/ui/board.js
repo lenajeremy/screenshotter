@@ -4,9 +4,9 @@ import { Component } from "preact";
 import { looksLikeUrl, openImportWebsite } from "./web-import.js";
 import { openGenerateImage } from "./image-gen.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, collectTokensForNodes, collectTokensForStyle, combineAsVariantsOps, componentOps, componentSetOf, copyTree, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, mainOf, newId, nodeHtml, parseHtml, plainText, preparePasteTokens, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, tokensStyleTag, uncomponentOps, uncomponentSetOps } from "./board-core.js";
+import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, collectTokensForNodes, collectTokensForStyle, combineAsVariantsOps, componentOps, componentSetOf, copyTree, defNode, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, isLibraryNodeId, mainOf, newId, nodeHtml, parseHtml, plainText, preparePasteTokens, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, tokensStyleTag, uncomponentOps, uncomponentSetOps } from "./board-core.js";
 import { maskGroupOps, maskOps, maskRuns, parseVariantName } from "./board-core.js";
-import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, onBoard, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, undo, useBoard, useBoardPick } from "./board-state.js";
+import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, onBoard, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, toggleShowLabels, undo, useBoard, useBoardPick } from "./board-state.js";
 import { BoardCanvas, canvasEl, elOf, finishText, fit, placeNew, placeOf, shiftSteps, toWorld, worldBox, zoomBy, zoomTo } from "./board-canvas.js";
 import { Inspector } from "./board-inspector.js";
 import { AgentDot, AgentPanel, boardOpened } from "./board-agent.js";
@@ -522,6 +522,11 @@ function RightHead() {
           ["Fit the page", "⇧1", () => fit()],
           ["Zoom to selection", "⇧2", () => fit(B.sel)],
         ].map(([label, kbd, run]) => html`<button class="ctx-item" onClick=${() => (run(), setZoomOpen(false))}><span class="ctx-label">${label}</span><span class="ctx-kbd">${kbd}</span></button>`)}
+        <div class="ctx-sep"></div>
+        <button class="ctx-item" role="menuitemcheckbox" aria-checked=${b.showLabels} data-toggle-labels="1" onClick=${() => toggleShowLabels()}>
+          <span class="ctx-label">Frame labels</span>
+          <span class="ctx-kbd">${b.showLabels ? html`<${Icon} n="check" s=${12} />` : ""}</span>
+        </button>
       </div>
     <//>`}
     ${exporting && html`<${ExportPopover} anchor=${exportBtn.current} onClose=${() => setExporting(false)} />`}
@@ -1818,7 +1823,7 @@ function pasteLayers(from) {
     const live = sameBoard ? B.board.nodes[id] : null;
     const c = live?.isComponent || live?.isComponentSet ? copyTree(B.board, id, null) : cloneTree(fake, id, null);
     for (const n of Object.values(c.nodes)) {
-      if ((n.master && !B.board.nodes[n.master]) || (n.instanceOf && !B.board.nodes[n.instanceOf]?.isComponent)) {
+      if ((n.master && !defNode(B.board, n.master)) || (n.instanceOf && !defNode(B.board, n.instanceOf)?.isComponent)) {
         delete n.master;
         delete n.instanceOf;
         delete n.overrides;
@@ -2104,7 +2109,12 @@ export function placeCopy(main, { into } = {}) {
 export function goToComponent(id) {
   const n = node(id);
   const r = instanceRootOf(B.board, id);
-  const main = r ? node(node(r).instanceOf) : n?.isComponent && n.parent && node(n.parent)?.isComponentSet ? node(n.parent) : null;
+  const instOf = r ? node(r)?.instanceOf : null;
+  if (instOf && isLibraryNodeId(instOf)) {
+    void import("./board-libraries.js").then((m) => m.goToLibraryComponent(instOf));
+    return;
+  }
+  const main = r ? node(instOf) : n?.isComponent && n.parent && node(n.parent)?.isComponentSet ? node(n.parent) : null;
   if (!main) return;
   const page = B.board.pages.find((p) => p.children.includes(rootOf(B.board, main.id)));
   if (page && page.id !== B.page) bset({ page: page.id });

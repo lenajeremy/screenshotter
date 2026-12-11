@@ -217,6 +217,28 @@ create table if not exists board_comment_messages (
 alter table board_comment_messages add column if not exists mentions jsonb;
 create index if not exists board_comment_messages_thread on board_comment_messages (thread_id, created_at asc);
 create index if not exists board_comment_messages_board on board_comment_messages (board_id, created_at asc);
+
+-- Published Design Systems (Libraries): any Personal or Team board published for reuse across projects.
+create table if not exists libraries (
+  board_id text primary key references boards(id) on delete cascade,
+  team_id text references organization(id) on delete cascade,
+  owner_id text references "user"(id) on delete set null,
+  name text not null,
+  version integer not null default 1,
+  is_default boolean not null default false,
+  hash text not null default '',
+  token_count integer not null default 0,
+  font_count integer not null default 0,
+  shader_count integer not null default 0,
+  component_count integer not null default 0,
+  component_names jsonb not null default '[]'::jsonb,
+  package jsonb not null,
+  published_by text references "user"(id) on delete set null,
+  published_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists libraries_team on libraries (team_id, published_at desc);
+create index if not exists libraries_owner on libraries (owner_id, published_at desc);
 `;
 
 /** Bring the database up to date: Better Auth's tables, then the server's own. */

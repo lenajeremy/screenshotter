@@ -46,6 +46,8 @@ export interface ShaderSpec {
 export interface BoardShader {
   name: string;
   code: string;
+  /** Source Design System board ID when attached via an enabled library. */
+  libraryId?: string;
 }
 
 export type ShaderParamKind = "number" | "color" | "choice";

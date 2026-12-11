@@ -30,9 +30,11 @@ import {
   CloudError,
   authToken,
   cloudFetch,
+  cloudSupportsLibraries,
   createCloudComment,
   fetchCloudBoard,
   fetchCloudComments,
+  markCloudLibrariesSupported,
   replyCloudComment,
   resolveCloudComment,
   rewriteOpsAssets,
@@ -288,7 +290,8 @@ export async function openCloudBoard(
         writePendingSync(fetched.id, toPersisted(surviving));
       }
     }
-    writeSyncedBoard(displayBoard);
+    const supportsLibs = await cloudSupportsLibraries();
+    displayBoard = writeSyncedBoard(displayBoard, { preserveLocalLibraries: !supportsLibs });
     scheduleBoardThumb(fetched.id, 300);
 
     // Hydrate synced comments in the background so local MCP tools see them immediately.
@@ -580,7 +583,8 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
           room.outbound = rebased.surviving;
           writePendingSync(room.boardId, toPersisted(room.outbound));
         }
-        writeSyncedBoard(finalDoc);
+        const supportsLibs = await cloudSupportsLibraries();
+        finalDoc = writeSyncedBoard(finalDoc, { preserveLocalLibraries: !supportsLibs });
         emit(room, { t: "welcome", ...roomState(room), board: finalDoc });
       } else if (Array.isArray(msg.changes) && msg.changes.length) {
         let board: Board | null = null;
@@ -658,10 +662,24 @@ async function handleServerMessage(room: LiveRoom, msg: any) {
     }
     case "reject": {
       const idx = room.outbound.findIndex((b) => b.id === msg.id);
+      const rejected = idx >= 0 ? room.outbound[idx] : undefined;
       if (idx >= 0) {
         room.outbound.splice(idx, 1);
-        writePendingSync(room.boardId, toPersisted(room.outbound));
       }
+      if (rejected?.ops.some(isLibraryOp) && /unknown op|library/i.test(String(msg.reason ?? ""))) {
+        markCloudLibrariesSupported(false, room.baseUrl);
+        const compat = rejected.ops.filter((o) => !isLibraryOp(o));
+        if (compat.length) {
+          room.outbound.unshift({ ...rejected, ops: compat, sent: false });
+        }
+        room.outbound = room.outbound
+          .map((b) => ({ ...b, ops: b.ops.filter((o) => !isLibraryOp(o)) }))
+          .filter((b) => b.ops.length > 0);
+        writePendingSync(room.boardId, toPersisted(room.outbound));
+        await resyncFromServer(room);
+        break;
+      }
+      if (idx >= 0) writePendingSync(room.boardId, toPersisted(room.outbound));
       await resyncFromServer(room, msg.reason || "A change conflicted with another edit.");
       break;
     }
@@ -710,7 +728,8 @@ async function resyncFromServer(room: LiveRoom, rejectReason?: string) {
       room.outbound = rebased.surviving;
       writePendingSync(room.boardId, toPersisted(room.outbound));
     }
-    writeSyncedBoard(displayBoard);
+    const supportsLibs = await cloudSupportsLibraries();
+    displayBoard = writeSyncedBoard(displayBoard, { preserveLocalLibraries: !supportsLibs });
     emit(room, { t: rejectReason ? "reject" : "sync", reason: rejectReason, rev: fetched.rev, board: displayBoard, pendingCount: room.outbound.length });
     if (room.outbound.length) void flushOutbound(room);
   } catch {
@@ -734,6 +753,8 @@ function scheduleFlushRetry(room: LiveRoom) {
   room.flushRetryTimer.unref?.();
 }
 
+const isLibraryOp = (op: Op): boolean => op.op === "libraryMeta" || op.op === "libraryLink" || op.op === "libraryNodes";
+
 async function flushOutbound(room: LiveRoom) {
   if (!room.ws || room.ws.readyState !== WebSocket.OPEN) return;
   if (room.flushRetryTimer) {
@@ -746,6 +767,25 @@ async function flushOutbound(room: LiveRoom) {
     const batch = room.outbound.find((b) => !b.sent);
     if (!batch || batch.uploading) return;
     batch.uploading = true;
+    // Older cloud servers don't know libraryMeta/libraryLink/libraryNodes yet: keep them locally
+    // without triggering a WS reject that would wipe local Design System state.
+    if (batch.ops.some(isLibraryOp)) {
+      const supportsLibs = await cloudSupportsLibraries();
+      if (!supportsLibs) {
+        batch.ops = batch.ops.filter((o) => !isLibraryOp(o));
+        if (!batch.ops.length) {
+          batch.uploading = false;
+          const idx = room.outbound.indexOf(batch);
+          if (idx >= 0) {
+            room.outbound.splice(idx, 1);
+            writePendingSync(room.boardId, toPersisted(room.outbound));
+          }
+          emit(room, { t: "status", status: room.status, pendingCount: room.outbound.length });
+          continue;
+        }
+        writePendingSync(room.boardId, toPersisted(room.outbound));
+      }
+    }
     try {
       // Rewrite any local file references lazily right before sending (supports offline image pastes & imports).
       const rewritten = await rewriteOpsAssets({ teamId: room.teamId, boardId: room.boardId }, batch.ops);

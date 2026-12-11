@@ -57,11 +57,27 @@ import {
   sizeWord,
   subtree,
   cleanInteractions,
+  defNode,
+  isLibraryNodeId,
+  parseLibraryNodeId,
   treeText,
   type Board,
+  type LibraryPackage,
   type Op,
   type AgentTouch,
 } from "./core.js";
+import {
+  applyDefaultLibrariesToNewBoard,
+  checkBoardLibraryUpdates,
+  disableLibraryOnBoard,
+  enableLibraryOnBoard,
+  listAllLibraries,
+  publishBoardAsLibrary,
+  resolveLibraryPackage,
+  setBoardLibraryDefault,
+  unpublishBoardAsLibrary,
+  updateLibraryOnBoard,
+} from "./libraries.js";
 import {
   componentDetails,
   componentHints,
@@ -198,7 +214,7 @@ export const BOARD_INSTRUCTIONS = `Boards (live HTML/CSS UI design canvas watche
 - Build incrementally: board_create (scratchpad: true adds a page to the person's scratchpad), then board_write_html for an artboard (explicit width/height like 390×844 or 1440×900, or height:fit-content) and target frames one visual group per call.
 - Design quality: before designing a site, page, screen, component or illustration, read board_design_guide; make creative decisions yourself and explain them in comments.
 - HTML & CSS: inline styles only (style="…") — no classes, no <style>, no scripts. Flexbox for 1D, CSS Grid for 2D (grid-template-columns, gap, grid-column/row, grid-template-areas). Block elements become flex columns; text in p/h1–h6/span; <img> for images; inline <svg> for icons.
-- Edit, verify & finish: board_edit edits layers in place (style, text, rename, move, duplicate, delete, scale, tokens, components/variants/swap/copy, vector/path/boolean/transform, mask, shader, effects, interact, shape, checkpoint/restore). board_read returns overview, tree (measure: true for real boxes), html, tokens, components, shaders, effects or versions. Always board_screenshot after meaningful changes to fix overflow/alignment, then call board_done (saves a version in history named by \`summary\`; checkpoint before big edits).
+- Edit, verify & finish: board_edit edits layers in place (style, text, rename, move, duplicate, delete, scale, tokens, components/variants/swap/copy/library, vector/path/boolean/transform, mask, shader, effects, interact, shape, checkpoint/restore). board_read returns overview, tree (measure: true for real boxes), html, tokens, components, shaders, effects or versions. Always board_screenshot after meaningful changes to fix overflow/alignment, then call board_done (saves a version in history named by \`summary\`; checkpoint before big edits).
 - Comments: call board_listen once when starting so comments reach you while idle (background task in Claude Code / Antigravity; handle, reply via board_comment / \`replies\`, then call board_listen again). Never resolve threads — only the user does.
 - Imports, vectors, masks, effects, media & shaders: board_import_website (live page → layers), board_import_figma (.fig or URL). Inline <svg> imports as editable vector parts (board_edit vector/split/flatten); path/boolean/transform for Bezier shapes & PathKit booleans. data-mask ("alpha"|"vector"|"luminance") or board_edit mask for Figma masks. 16 optical/layer effects via data-glass / data-effects / board_edit effects (board_read what: "effects"). <video src="…" autoplay loop muted>. <img src="unsplash:query"> (or "#2") for free photos; AI images (gpt-image:/nano-banana:/board_generate_image) last choice unless asked. Built-in assets: sticker:<name>, art:<name>, board_edit shape (type "note" = signed sticky note; remove when obsolete). GPU WebGL shaders: data-shader="preset" or board_edit shader (board_read what: "shaders" lists all ${SHADER_PRESETS.length} presets + params; custom GLSL with uTime/uRes/uPx and // @param/@color/@choice comments). Prototypes: data-link / data-interactions or board_edit interact (click/hover/press/enter → navigate/back/overlay/variant/toggle/scroll/url).`;
 
@@ -539,6 +555,13 @@ const ChangeSchema = z.discriminatedUnion("do", [
   }),
   z.object({ do: z.literal("detach"), id: z.string().describe("A copy of a component, to make ordinary layers.") }),
   z.object({ do: z.literal("reset"), id: z.string().describe("A copy (or a layer in one) to make match its component again.") }),
+  z.object({
+    do: z.literal("library"),
+    action: z.enum(["list", "enable", "disable", "update", "publish", "unpublish", "default"]).describe('Manage shared Design Systems: "list", "enable", "disable", "update", "publish", "unpublish", or "default".'),
+    library: z.string().optional().describe("Design System board id or name (for enable, disable, update)."),
+    scope: z.enum(["personal", "team"]).optional().describe('With publish: "personal" or "team".'),
+    isDefault: z.boolean().optional().describe("With publish or default: auto-enable this Design System on new boards."),
+  }),
 ]);
 
 /**
@@ -582,10 +605,11 @@ const CHANGE_DO_VALUES = [
   "restore",
   "detach",
   "reset",
+  "library",
 ] as const;
 
 const ChangeInputSchema = z.object({
-  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "shape", "mask", "shader", "effects", "interact", "path", "boolean", "transform", "checkpoint", or "restore".'),
+  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "library", "shape", "mask", "shader", "effects", "interact", "path", "boolean", "transform", "checkpoint", or "restore".'),
   id: z.string().optional().describe("Target layer, page, or component id."),
   ids: z.array(z.string()).optional().describe("Target layer ids (for style, vector, scale, delete, visibility, lock, mask, boolean, transform)."),
   name: z.string().optional().describe('Name for page, token ("--brand" or "brand"), artboard, rename, shape, shader, path, or boolean result.'),
@@ -668,6 +692,10 @@ const ChangeInputSchema = z.object({
   removeId: z.string().optional().describe("For interact: remove one interaction by its id."),
   note: z.string().optional().describe("For checkpoint: longer description."),
   version: z.string().optional().describe('For restore: version id from board_read what: "versions".'),
+  action: z.string().optional().describe('For library: "list", "enable", "disable", "update", "publish", "unpublish", or "default".'),
+  library: z.string().optional().describe("For library: Design System id or name."),
+  scope: z.string().optional().describe('For library publish: "personal" or "team".'),
+  isDefault: z.boolean().optional().describe("For library publish/default: auto-enable on new boards."),
 });
 
 function styleOf(map: Record<string, string | number | null>): Record<string, string | null> {
@@ -920,8 +948,20 @@ export function registerBoardTools(server: McpServer) {
           return [text({ id: board.id, name: board.name, page, note: `A new page on the scratchpad. Pass page: "${page.id}" to board_write_html (no target) for its artboards: without it they go on the first page.` })];
         }
         const b = createBoard(a.name, "agent");
-        changeBoard(b.id, workingOps(b, [], await whoAmI()), "agent");
-        return [text({ id: b.id, name: b.name, page: b.pages[0], note: "Empty. Add an artboard with board_write_html (no target) or board_edit { do: \"artboard\" }." })];
+        const defaults = await applyDefaultLibrariesToNewBoard(b.id, { by: "agent" });
+        const fresh = findBoard(b.id);
+        changeBoard(fresh.id, workingOps(fresh, [], await whoAmI()), "agent");
+        return [
+          text({
+            id: fresh.id,
+            name: fresh.name,
+            page: fresh.pages[0],
+            ...(defaults.length ? { libraries: defaults } : {}),
+            note: defaults.length
+              ? `Enabled default Design System${defaults.length === 1 ? "" : "s"} (${defaults.join(", ")}). Call board_components and board_tokens before writing UI so you reuse its styles and components.`
+              : 'Empty. Add an artboard with board_write_html (no target) or board_edit { do: "artboard" }.',
+          }),
+        ];
       }, false, true),
   );
 
@@ -1009,12 +1049,18 @@ export function registerBoardTools(server: McpServer) {
       }),
   );
 
+  const enabledLibrariesFor = async (board: Board): Promise<LibraryPackage[]> => {
+    if (!board.libraries?.length) return [];
+    const pkgs = await Promise.all(board.libraries.map((l) => resolveLibraryPackage(l.id)));
+    return pkgs.filter((p): p is LibraryPackage => Boolean(p));
+  };
+
   server.registerTool(
     "board_components",
     {
       title: "List or inspect board components",
       description:
-        'List a board\'s reusable components (sizes, variants, editable text/image slots, and copy counts), or inspect one component in full with its layer ids, variants, and placement syntax. Always call this before designing on an existing board so you reuse components (<component name="…"> in board_write_html, or board_edit copy) instead of rebuilding repeated UI elements.',
+        'List a board\'s reusable components (including components from enabled Design Systems — sizes, variants, editable text/image slots, and copy counts), or inspect one component in full with its layer ids, variants, and placement syntax. Always call this before designing on an existing board so you reuse components (<component name="…"> in board_write_html, or board_edit copy) instead of rebuilding repeated UI elements.',
       inputSchema: z.object({
         board: BoardRef,
         component: z.string().optional().describe('Component name or id to inspect in full (e.g. "Button"). Omit to list all components on the board.'),
@@ -1024,9 +1070,10 @@ export function registerBoardTools(server: McpServer) {
     (a) =>
       guard(async () => {
         const b = findBoard(a.board);
+        const libs = await enabledLibrariesFor(b);
         componentsChecked.add(b.id);
-        if (a.component) return [text(componentDetails(b, a.component, a.variant))];
-        return [text(componentList(b))];
+        if (a.component) return [text(componentDetails(b, a.component, a.variant, libs))];
+        return [text(componentList(b, libs))];
       }),
   );
 
@@ -1055,7 +1102,11 @@ export function registerBoardTools(server: McpServer) {
         const ids = a.node ? [a.node] : page.children;
         if (what === "overview") {
           const s = summarizeBoard(b);
-          const comps = componentsOf(b);
+          const libs = await enabledLibrariesFor(b);
+          const comps = componentsOf(b, libs);
+          const updates = b.libraries?.length ? await checkBoardLibraryUpdates(b) : [];
+          const avail = await listAllLibraries().catch(() => []);
+          const unenabled = avail.filter((l) => l.id !== b.id && !b.libraries?.some((e) => e.id === l.id));
           return [
             text({
               id: b.id,
@@ -1063,7 +1114,11 @@ export function registerBoardTools(server: McpServer) {
               rev: b.rev,
               pages: s.pages,
               tokens: b.tokens,
-              ...(comps.length ? { componentCount: comps.length, components: componentWords(b), componentsHint: "Call board_components to see variants, slots, and placement syntax before writing UI." } : {}),
+              ...(b.library ? { publishedAsLibrary: { version: b.library.publishedVersion, scope: b.library.scope, isDefault: Boolean(b.library.isDefault) } } : {}),
+              ...(b.libraries?.length ? { libraries: b.libraries.map((l) => ({ id: l.id, name: l.name, version: l.version, scope: l.scope })) } : {}),
+              ...(updates.length ? { libraryUpdates: updates.map((u) => ({ id: u.libraryId, name: u.libraryName, from: u.fromVersion, to: u.toVersion })) } : {}),
+              ...(!b.libraries?.length && unenabled.length ? { availableLibraries: unenabled.slice(0, 8).map((l) => ({ id: l.id, name: l.name, scope: l.scope, components: l.componentCount, tokens: l.tokenCount })) } : {}),
+              ...(comps.length ? { componentCount: comps.length, components: componentWords(b, 40, libs), componentsHint: "Call board_components to see variants, slots, and placement syntax before writing UI." } : {}),
               ...(b.shaders?.length ? { shaderPresets: b.shaders.map((x) => x.name) } : {}),
               layers: s.layers,
               editedAt: b.updatedAt,
@@ -1072,8 +1127,9 @@ export function registerBoardTools(server: McpServer) {
           ];
         }
         if (what === "components") {
+          const libs = await enabledLibrariesFor(b);
           componentsChecked.add(b.id);
-          return [text(componentList(b))];
+          return [text(componentList(b, libs))];
         }
         if (what === "tokens") return [text(b.tokens.length ? b.tokens : "No tokens yet. Add one with board_edit { do: \"token\", name, value }.")];
         if (what === "versions") {
@@ -1163,7 +1219,8 @@ export function registerBoardTools(server: McpServer) {
             if (mode === "replace") extra.push({ op: "delete", ids: [t.id] });
           }
         } else if (page && !b.pages.some((p) => p.id === page)) throw new Error(`There's no page ${page} on this board.`);
-        const placer = componentPlacer(b);
+        const libs = await enabledLibrariesFor(b);
+        const placer = componentPlacer(b, libs);
         const made = addHtmlOps(a.html, parent, { page, index, component: placer.component });
         if (!made.roots.length) throw new Error("The HTML had nothing to draw (no elements or words).");
         inlineBuiltins(made.nodes, made.warnings);
@@ -1191,7 +1248,8 @@ export function registerBoardTools(server: McpServer) {
             left += (pxValue(s.width) ?? 400) + 120;
           }
         }
-        let work = applyOps(b, expandOps(b, made.ops)).board;
+        const libCacheOps: Op[] = Object.keys(placer.libraryNodes).length ? [{ op: "libraryNodes", nodes: placer.libraryNodes }] : [];
+        let work = applyOps(b, expandOps(b, [...libCacheOps, ...made.ops])).board;
         const overrideOps: Op[] = [];
         if (placer.changes.length) {
           await partChangeOps(work, placer.changes, overrideOps, photos, made.warnings);
@@ -1203,7 +1261,7 @@ export function registerBoardTools(server: McpServer) {
           repOps.push(...rep.ops);
           made.warnings.push(...rep.notes);
         }
-        const ops: Op[] = [...made.ops, ...overrideOps, ...repOps, ...extra];
+        const ops: Op[] = [...libCacheOps, ...made.ops, ...overrideOps, ...repOps, ...extra];
         // Replacing: the new layers go where the old one was, before it's removed.
         const changed = changeBoard(b.id, ops, "agent");
         const after = changed.board;
@@ -1213,13 +1271,13 @@ export function registerBoardTools(server: McpServer) {
           else if (m?.mask && inFlow(after, id)) made.warnings.push(`The mask "${m.name}" (#${id}) is placed by its frame's flex or grid layout, so where it is can't be told from its CSS: give it position:absolute with left, top, width and height (and the layers it masks too), or board_edit mask it with them to make a mask group.`);
         }
         changeBoard(b.id, workingOps(after, writtenLayers(after, made.roots), await whoAmI(), "write"), "agent");
-        const hints = componentHints(b, made, placer.placed, parent);
+        const hints = componentHints(b, made, placer.placed, parent, libs);
         if (placer.used.size) {
           componentsChecked.add(b.id);
-        } else if (!componentsChecked.has(b.id) && componentsOf(b).length > 0 && !hints.length) {
+        } else if (!componentsChecked.has(b.id) && componentsOf(b, libs).length > 0 && !hints.length) {
           componentsChecked.add(b.id);
-          const allComps = componentsOf(b);
-          hints.push(`This board already has ${allComps.length} reusable component${allComps.length === 1 ? "" : "s"} (${componentWords(b, 12)}). Call board_components before adding more UI so you reuse them with <component name="…">.`);
+          const allComps = componentsOf(b, libs);
+          hints.push(`This board already has ${allComps.length} reusable component${allComps.length === 1 ? "" : "s"} (${componentWords(b, 12, libs)}). Call board_components before adding more UI so you reuse them with <component name="…">.`);
         }
         const out: Content = [
           text({
@@ -1505,36 +1563,68 @@ export function registerBoardTools(server: McpServer) {
             case "swap": {
               const inst = need(c.id);
               if (!inst.instanceOf) throw new Error(`${inst.name} isn't a copy of a component.`);
+              const libs = await enabledLibrariesFor(b);
               let targetId = c.to;
               let swapNote: string | undefined;
               if (targetId) {
-                const target = b.nodes[targetId] ?? findComponent(b, targetId);
+                const target = defNode(b, targetId) ?? findComponent(b, targetId, [], libs);
+                const parsedLib = parseLibraryNodeId(target.id);
+                if (parsedLib) {
+                  const pkg = libs.find((l) => l.id === parsedLib.libraryId);
+                  const lc = pkg?.components.find((x) => x.refId === target.id || Boolean(x.nodes[target.id]));
+                  if (lc) {
+                    const patch: Record<string, BoardNode> = {};
+                    for (const [k, v] of Object.entries(lc.nodes)) if (!b.libraryNodes?.[k]) patch[k] = structuredClone(v);
+                    if (Object.keys(patch).length) {
+                      const lop: Op = { op: "libraryNodes", nodes: patch };
+                      ops.push(lop);
+                      b = applyOps(b, [lop]).board;
+                    }
+                  }
+                }
                 if (target.isComponentSet || (c.variant && componentSetOf(b, target.id))) {
-                  const pick = pickVariant(b, target, c.variant);
+                  const pick = pickVariant(b, target, c.variant, undefined, libs);
                   targetId = pick.id;
                   swapNote = pick.note;
                 } else {
                   targetId = target.id;
                 }
               } else if (c.variant) {
-                const main = b.nodes[inst.instanceOf];
+                const main = defNode(b, inst.instanceOf);
                 if (!main || !componentSetOf(b, inst.instanceOf)) throw new Error(`${inst.name}'s component isn't part of a component set.`);
-                const pick = pickVariant(b, main, c.variant, inst.instanceOf);
+                const pick = pickVariant(b, main, c.variant, inst.instanceOf, libs);
                 targetId = pick.id;
                 swapNote = pick.note;
               }
               if (!targetId) throw new Error("Give `to` (target variant/component name or id) or `variant` (property values) to swap to.");
-              need(targetId);
+              if (!defNode(b, targetId)) throw new Error(`There's no component ${targetId} on this board.`);
               ops.push(...swapVariantOps(b, c.id, targetId));
               touched.push(c.id);
               results.push({ swapped: c.id, to: targetId, ...(swapNote ? { note: swapNote } : {}) });
               break;
             }
             case "copy": {
-              const m = findComponent(b, c.of);
-              const pick = pickVariant(b, m, c.variant);
+              const libs = await enabledLibrariesFor(b);
+              const m = findComponent(b, c.of, [], libs);
+              if (isLibraryNodeId(m.id)) {
+                const parsedLib = parseLibraryNodeId(m.id)!;
+                const pkg = libs.find((l) => l.id === parsedLib.libraryId);
+                const lc = pkg?.components.find((x) => x.refId === m.id || Boolean(x.nodes[m.id]));
+                if (lc) {
+                  const patch: Record<string, BoardNode> = {};
+                  for (const [k, v] of Object.entries(lc.nodes)) {
+                    if (JSON.stringify(b.libraryNodes?.[k] ?? null) !== JSON.stringify(v)) patch[k] = structuredClone(v);
+                  }
+                  if (Object.keys(patch).length) {
+                    const lop: Op = { op: "libraryNodes", nodes: patch };
+                    ops.push(lop);
+                    b = applyOps(b, [lop]).board;
+                  }
+                }
+              }
+              const pick = pickVariant(b, m, c.variant, undefined, libs);
               const sourceId = pick.id;
-              const compLabel = b.nodes[componentSetOf(b, m.id) ?? m.id]?.name ?? m.name;
+              const compLabel = defNode(b, componentSetOf(b, m.id) ?? m.id)?.name ?? m.name;
               let parent: string | null;
               let index: number | undefined;
               let page: string | undefined;
@@ -1548,9 +1638,9 @@ export function registerBoardTools(server: McpServer) {
                 if (need(c.into).type !== "frame") throw new Error(`${b.nodes[c.into].name} isn't a frame.`);
                 parent = c.into;
                 index = c.index;
-              } else if (c.into === "page" || !m.parent || m.isComponentSet || componentSetOf(b, m.id)) {
+              } else if (c.into === "page" || isLibraryNodeId(m.id) || !m.parent || m.isComponentSet || componentSetOf(b, m.id)) {
                 parent = null;
-                page = pageOf(b, m.id)?.id;
+                page = isLibraryNodeId(m.id) ? b.pages[0]?.id : pageOf(b, m.id)?.id;
               } else {
                 parent = m.parent;
                 index = siblingsOf(b, m.id).indexOf(m.id) + 1;
@@ -1930,6 +2020,71 @@ export function registerBoardTools(server: McpServer) {
               ops.push(...resetOps(b, c.id));
               results.push({ reset: c.id });
               break;
+            case "library": {
+              const flushBeforeLib = () => {
+                if (ops.length) {
+                  b = changeBoard(b.id, ops.splice(0), "agent").board;
+                  applied = 0;
+                }
+              };
+              const findLibId = async (ref: string | undefined): Promise<string> => {
+                if (!ref?.trim()) throw new Error('Give `library` (Design System id or name).');
+                const all = await listAllLibraries();
+                const byId = all.find((l) => l.id === ref);
+                if (byId) return byId.id;
+                const low = ref.trim().toLowerCase();
+                const byName = all.filter((l) => l.name.trim().toLowerCase() === low);
+                if (byName.length === 1) return byName[0].id;
+                if (byName.length > 1) throw new Error(`Multiple Design Systems are named "${ref}": pass its id (${byName.map((x) => x.id).join(", ")}).`);
+                throw new Error(`No Design System called "${ref}" was found.`);
+              };
+              if (c.action === "list") {
+                const all = await listAllLibraries();
+                const updates = await checkBoardLibraryUpdates(b);
+                results.push({ libraries: all, enabled: b.libraries ?? [], updates });
+                break;
+              }
+              flushBeforeLib();
+              if (c.action === "publish") {
+                const pub = await publishBoardAsLibrary(b.id, { scope: c.scope, isDefault: c.isDefault });
+                b = pub.board;
+                results.push({ published: b.id, version: pub.pkg.version, scope: pub.pkg.scope, isDefault: Boolean(pub.pkg.isDefault), components: pub.pkg.components.length, tokens: pub.pkg.tokens.length });
+              } else if (c.action === "unpublish") {
+                b = (await unpublishBoardAsLibrary(b.id)) ?? findBoard(b.id);
+                results.push({ unpublished: b.id });
+              } else if (c.action === "default") {
+                const sum = await setBoardLibraryDefault(b.id, Boolean(c.isDefault));
+                b = findBoard(b.id);
+                results.push({ library: b.id, isDefault: Boolean(sum?.isDefault) });
+              } else if (c.action === "enable") {
+                const libId = await findLibId(c.library);
+                const r = await enableLibraryOnBoard(b.id, libId, "agent");
+                b = r.board;
+                results.push({ enabled: r.pkg.id, name: r.pkg.name, version: r.pkg.version, tokens: r.pkg.tokens.length, components: r.pkg.components.length });
+              } else if (c.action === "disable") {
+                const libId = b.libraries?.find((l) => l.id === c.library || l.name.toLowerCase() === (c.library ?? "").trim().toLowerCase())?.id ?? (await findLibId(c.library));
+                const r = disableLibraryOnBoard(b.id, libId, "agent");
+                b = r.board;
+                results.push({ disabled: libId });
+              } else if (c.action === "update") {
+                if (c.library) {
+                  const libId = b.libraries?.find((l) => l.id === c.library || l.name.toLowerCase() === c.library!.trim().toLowerCase())?.id ?? (await findLibId(c.library));
+                  const r = await updateLibraryOnBoard(b.id, libId, { by: "agent" });
+                  b = r.board;
+                  results.push({ updated: libId, from: r.diff.fromVersion, to: r.diff.toVersion, componentsUpdated: r.diff.componentsUpdated.length });
+                } else {
+                  const updates = await checkBoardLibraryUpdates(b);
+                  const done: Array<Record<string, unknown>> = [];
+                  for (const u of updates) {
+                    const r = await updateLibraryOnBoard(b.id, u.libraryId, { by: "agent" });
+                    b = r.board;
+                    done.push({ id: u.libraryId, name: u.libraryName, from: u.fromVersion, to: u.toVersion });
+                  }
+                  results.push({ updatedAll: done });
+                }
+              }
+              break;
+            }
           }
           // Later changes in the batch work from this one: a copy placed after its component was
           // restyled takes the new style, and layers made earlier in the batch can be found.

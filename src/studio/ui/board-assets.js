@@ -11,6 +11,7 @@ import { Section, html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { shapeInBox } from "./shapes.js";
 import { ShaderAssets, shaderAssetLayers } from "./board-shaders.js";
+import { openLibrariesModal, placeLibraryComponent, useBoardLibraries } from "./board-libraries.js";
 import { S, api, fail, fileUrl, thumbUrl, useStore } from "./store.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -114,6 +115,7 @@ function clickTarget() {
 /** Put an asset on the board: dropped at a point, or clicked (into the selected frame). */
 export async function addAsset(a, { at, into, ev } = {}) {
   if (a.kind === "component") return placeCopy(a.id, into !== undefined ? { into } : {});
+  if (a.kind === "libraryComponent") return placeLibraryComponent(a.libraryId, a.componentId, { at, into });
   if (a.kind === "shader" && !at) {
     // With a frame selected, a shader is its fill.
     const s = B.sel.filter((id) => node(id)?.type === "frame");
@@ -172,6 +174,7 @@ function ShapeTile({ k, tint }) {
 export function AssetsPanel() {
   const b = useBoard(CANVAS_ONLY);
   const s = useStore();
+  const libs = useBoardLibraries(b.id);
   const [tint, setTint] = useState(() => localStorage.getItem("board:tint") || "#ff3b30");
   const [pictures, setPictures] = useState([]);
   useEffect(() => {
@@ -192,8 +195,22 @@ export function AssetsPanel() {
   const sets = Object.values(b.board.nodes).filter((n) => n.isComponentSet && variantsOf(b.board, n.id).length > 0);
   const mains = Object.values(b.board.nodes).filter((n) => n.isComponent && !(n.parent && b.board.nodes[n.parent]?.isComponentSet));
   const compCount = sets.length + mains.length;
-  // The board's own components come first: on a design system board they're what Assets is for.
+  const enabledLibs = b.board.libraries ?? [];
+  const updateCount = libs.updates.length;
+  const isPublished = Boolean(b.board.library);
+  // The board's own components and enabled Design Systems come first.
   return html`<div class="bd-assets">
+    <div class="bd-lib-bar">
+      <button class="btn sm bd-lib-btn" data-open-libraries="1" title="Manage Design Systems (shared colors, fonts, and components)" onClick=${() => openLibrariesModal({ boardId: b.id })}>
+        <${Icon} n="book" s=${13} />
+        <span>Libraries</span>
+        ${enabledLibs.length > 0 && html`<span class="bd-lib-pill">${enabledLibs.length}</span>`}
+        ${isPublished && !enabledLibs.length && html`<span class="bd-lib-pill pub">v${b.board.library.publishedVersion}</span>`}
+      </button>
+      ${updateCount > 0 && html`<button class="btn sm primary bd-lib-upd-btn" data-lib-updates-btn="1" title="Review and apply Design System updates" onClick=${() => openLibrariesModal({ boardId: b.id, focus: "updates" })}>
+        Update${updateCount > 1 ? ` (${updateCount})` : ""}
+      </button>`}
+    </div>
     ${compCount > 0 &&
     html`<${Section} title="Components" count=${compCount} collapsible id="bd-a-comps">
       ${sets.map((m) => {
@@ -202,6 +219,36 @@ export function AssetsPanel() {
       })}
       ${mains.map((m) => html`<${Tile} key=${m.id} a=${{ kind: "component", id: m.id }} title="Click to place a copy, or drag it onto the canvas" class="row comp"><${Icon} n="component" s=${14} /><span class="nm">${m.name}</span><//>`)}
     <//>`}
+    ${enabledLibs.map((link) => {
+      const pkg = libs.packages.get(link.id);
+      const comps = pkg?.components ?? [];
+      const upd = libs.updates.find((u) => u.libraryId === link.id);
+      return html`<${Section}
+        key=${link.id}
+        title=${link.name}
+        count=${comps.length || undefined}
+        collapsible
+        id=${`bd-a-lib-${link.id}`}
+        right=${upd
+          ? html`<button class="bd-lib-sec-upd" title=${`Update available (v${upd.toVersion})`} onClick=${() => openLibrariesModal({ boardId: b.id, focus: "updates" })}>v${upd.toVersion}</button>`
+          : html`<span class="bd-lib-sec-ico" title="Shared Design System"><${Icon} n="book" s=${12} /></span>`}
+      >
+        ${!pkg
+          ? html`<p class="bd-note">Loading Design System…</p>`
+          : !comps.length
+            ? html`<p class="bd-note">No components in this Design System (theme styles and fonts are active).</p>`
+            : comps.map((c) => html`<${Tile}
+                key=${c.refId}
+                a=${{ kind: "libraryComponent", libraryId: link.id, componentId: c.refId }}
+                title=${`${c.name} (from ${link.name}): click to place, or drag onto the canvas`}
+                class="row comp lib"
+              >
+                <${Icon} n=${c.isSet ? "componentSet" : "component"} s=${14} />
+                <span class="nm">${c.name}</span>
+                ${c.isSet && html`<span class="bd-var-count">${c.variantCount} variant${c.variantCount === 1 ? "" : "s"}</span>`}
+              <//>`)}
+      <//>`;
+    })}
     <${Section} title="AI image" collapsible id="bd-a-ai">
       <p class="bd-note">Generate or edit images with GPT Image and Gemini Nano Banana.</p>
       <button class="btn sm block" onClick=${() => openGenerateImage({ board: b.id })}><${Icon} n="wand" s=${13} />Generate image…</button>

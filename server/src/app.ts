@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import { makeAuth } from "./auth.js";
 import { boardRoutes, sessionOf } from "./boards.js";
 import { commentRoutes } from "./comments.js";
+import { libraryRoutes } from "./libraries.js";
 import type { Config } from "./config.js";
 import { makePool, migrate } from "./db.js";
 import { Bucket, Files } from "./files.js";
@@ -68,6 +69,7 @@ export async function startServer(config: Config) {
   const comments = commentRoutes(auth, pool, config, live);
   app.route("/api/images", imageRoutes(auth, pool, config));
   app.route("/api/boards", comments.app);
+  app.route("/api", libraryRoutes(auth, pool));
   app.route("/api", boardRoutes(auth, pool, files, live));
   app.route("/", pageRoutes(auth, pool, config));
   // The website (landing page, Downloads): whatever the routes above don't answer.

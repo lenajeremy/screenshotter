@@ -885,6 +885,68 @@ check(
   `the owner deletes the team: its board, its members and its files (rows and bucket) are gone, other teams stay (${byOwner.status}, board ${boardAfter}, files ${rowsAfter}/${doomedKeys()})`,
 );
 
+// Shared Team Design Systems (Libraries): publish, list, fetch, team board badge, default auto-enable on new team boards, and unpublish.
+{
+  const dsCreate = await call(`/api/teams/${teamId}/boards`, { body: { name: "Team Design System" }, token: alice });
+  const dsBoardId = dsCreate.json.id;
+  const dsPkg = {
+    id: dsBoardId,
+    name: "Team Design System",
+    version: 1,
+    hash: "h-v1",
+    tokens: [{ name: "--brand", value: "#7c3aed" }],
+    fonts: [],
+    shaders: [],
+    components: [
+      {
+        id: "btn1",
+        refId: `lib:${dsBoardId}:btn1`,
+        name: "PrimaryButton",
+        isSet: false,
+        variantCount: 1,
+        nodes: {
+          [`lib:${dsBoardId}:btn1`]: { id: `lib:${dsBoardId}:btn1`, type: "frame", name: "PrimaryButton", parent: null, isComponent: true, style: { background: "var(--brand)", padding: "10px 16px" }, children: [] },
+        },
+      },
+    ],
+  };
+  const pub = await call(`/api/libraries/${dsBoardId}/publish`, { body: { isDefault: true, package: dsPkg }, token: alice });
+  const listBob = await call("/api/libraries", { token: bob });
+  const fetchBob = await call(`/api/libraries/${dsBoardId}`, { token: bob });
+  const teamBoardsBob = await call(`/api/teams/${teamId}/boards`, { token: bob });
+  const dsRow = teamBoardsBob.json.boards?.find((b: any) => b.id === dsBoardId);
+  check(
+    pub.status === 200 &&
+      pub.json.library?.version === 1 &&
+      pub.json.library?.isDefault === true &&
+      listBob.json.libraries?.some((l: any) => l.id === dsBoardId && l.componentCount === 1) &&
+      fetchBob.json.library?.components?.length === 1 &&
+      dsRow?.isLibrary === true &&
+      dsRow?.libraryDefault === true,
+    "a team Design System publishes, appears to teammates with Library metadata, and returns its package",
+  );
+  // Creating a brand-new team board automatically attaches the team's default Design System!
+  const newProj = await call(`/api/teams/${teamId}/boards`, { body: { name: "Sprint Project" }, token: bob });
+  const newProjDoc = await call(`/api/boards/${newProj.json.id}`, { token: bob });
+  check(
+    newProj.status === 201 &&
+      newProjDoc.json.doc?.libraries?.some((l: any) => l.id === dsBoardId && l.version === 1) &&
+      newProjDoc.json.doc?.tokens?.some((t: any) => t.name === "--brand" && t.value === "#7c3aed" && t.libraryId === dsBoardId),
+    "creating a new team board automatically enables the team's default Design System and its theme tokens",
+  );
+  // Non-member cannot read the team's Design System.
+  const carolLib = await call(`/api/libraries/${dsBoardId}`, { token: carol });
+  check(carolLib.status === 403, `someone outside the team can't read its Design System (${carolLib.status})`);
+  // Unpublish removes library entry while keeping the board itself intact.
+  const unpub = await call(`/api/libraries/${dsBoardId}`, { method: "DELETE", token: alice });
+  const boardStillThere = await call(`/api/boards/${dsBoardId}`, { token: alice });
+  const afterUnpub = await call("/api/libraries", { token: bob });
+  check(
+    unpub.status === 200 && boardStillThere.status === 200 && !afterUnpub.json.libraries?.some((l: any) => l.id === dsBoardId),
+    "unpublishing a Design System removes it from libraries while keeping the board itself intact",
+  );
+}
+
 // The preview: every account has Pro and every team has Team; a team started now is the preview's.
 await server.close();
 server = await startServer(readConfig({ ...env, PLANS: "preview" }));

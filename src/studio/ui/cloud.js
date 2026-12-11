@@ -383,7 +383,7 @@ export function MoveToTeamModal({ Sheet }) {
 
 const matches = (b, q) => !q.trim() || b.name.toLowerCase().includes(q.trim().toLowerCase());
 
-export function TeamBoardsGrid({ team, q }) {
+export function TeamBoardsGrid({ team, q, filter = "all" }) {
   const s = useStore();
   const boards = s.teamBoards[team.id];
   const [renaming, setRenaming] = useState(null);
@@ -403,8 +403,16 @@ export function TeamBoardsGrid({ team, q }) {
       <button class="btn primary sm" onClick=${() => newTeamBoard(team)}><${Icon} n="plus" s=${13} w=${2.2} />New team board</button>
     </div>`;
 
-  const list = boards.filter((b) => matches(b, q));
-  if (!list.length) return html`<div class="sp-empty"><${Icon} n="search" s=${22} /><b>No boards match “${q.trim()}”</b></div>`;
+  const byKind = filter === "libraries" ? boards.filter((b) => b.isLibrary) : boards;
+  if (filter === "libraries" && !byKind.length)
+    return html`<div class="sp-empty big" data-empty-libraries="1">
+      <div class="art"><${Icon} n="book" s=${22} /></div>
+      <b>No Design Systems in ${team.name} yet</b>
+      <span>Open any board in ${team.name} and publish it from Assets → Libraries so the whole team shares one style.</span>
+    </div>`;
+
+  const list = byKind.filter((b) => matches(b, q));
+  if (!list.length) return html`<div class="sp-empty"><${Icon} n="search" s=${22} /><b>No ${filter === "libraries" ? "Design Systems" : "boards"} match “${q.trim()}”</b></div>`;
 
   return html`<div class="sp-grid">${list.map(
     (b) => html`<${TeamBoardCard} key=${b.id} b=${b} team=${team} renaming=${renaming === b.id} onRename=${setRenaming} />`,
@@ -412,14 +420,21 @@ export function TeamBoardsGrid({ team, q }) {
 }
 
 /** Every team's boards as one list, newest first, each card tagged with its team: "Shared with you". */
-export function SharedBoardsGrid({ teams, q }) {
+export function SharedBoardsGrid({ teams, q, filter = "all" }) {
   const s = useStore();
   const [renaming, setRenaming] = useState(null);
   const all = teams
     .flatMap((t) => (s.teamBoards[t.id] ?? []).map((b) => ({ b, team: t })))
     .sort((x, y) => String(y.b.updatedAt ?? "").localeCompare(String(x.b.updatedAt ?? "")));
-  const list = all.filter(({ b }) => matches(b, q));
-  if (!list.length) return html`<div class="sp-empty"><${Icon} n="search" s=${22} /><b>No boards match “${q.trim()}”</b></div>`;
+  const byKind = filter === "libraries" ? all.filter(({ b }) => b.isLibrary) : all;
+  if (filter === "libraries" && !byKind.length)
+    return html`<div class="sp-empty big" data-empty-libraries="1">
+      <div class="art"><${Icon} n="book" s=${22} /></div>
+      <b>No shared Design Systems yet</b>
+      <span>Publish any team board as a Design System from Assets → Libraries to see it here.</span>
+    </div>`;
+  const list = byKind.filter(({ b }) => matches(b, q));
+  if (!list.length) return html`<div class="sp-empty"><${Icon} n="search" s=${22} /><b>No ${filter === "libraries" ? "Design Systems" : "boards"} match “${q.trim()}”</b></div>`;
   return html`<div class="sp-grid">${list.map(
     ({ b, team }) => html`<${TeamBoardCard} key=${b.id} b=${b} team=${team} tag renaming=${renaming === b.id} onRename=${setRenaming} />`,
   )}</div>`;
@@ -478,6 +493,7 @@ function TeamBoardCard({ b, team, renaming, onRename, tag = false }) {
               setTall(e.target.naturalHeight / e.target.naturalWidth > 2.4);
             }} />`
         : html`<span class="bd-thumb-empty"><${Icon} n="users" s=${22} /></span>`}
+      ${b.isLibrary && html`<span class="sp-badge library" data-library-badge="1" title=${`Published Design System${b.libraryVersion ? ` (v${b.libraryVersion})` : ""}${b.libraryDefault ? " · Default for new boards" : ""}`}><${Icon} n="book" s=${11} />Library</span>`}
       ${tag && html`<span class="sp-team-tag" title=${`In ${team.name}`}><${TeamMark} team=${team} /><span>${team.name}</span></span>`}
     </div>
     <div class="sp-info">
@@ -491,6 +507,7 @@ function TeamBoardCard({ b, team, renaming, onRename, tag = false }) {
               }}
               onBlur=${(e) => rename(e.target.value.trim()).then(() => onRename(null))} />`
           : html`<b title=${b.name}>${b.name}</b>`}
+        ${b.isLibrary && html`<span class="sp-badge library inline" data-library-badge-inline="1"><${Icon} n="book" s=${10} />Library</span>`}
         ${tag && html`<span class="sp-team-tag inline"><${TeamMark} team=${team} /><span>${team.name}</span></span>`}
         <span class="sp-meta"><span>Rev ${b.rev}</span><span>Edited ${when(b.updatedAt)}</span></span>
       </div>

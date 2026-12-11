@@ -14,6 +14,13 @@ function savedLeftWidth() {
     return null;
   }
 }
+function savedShowLabels() {
+  try {
+    return localStorage.getItem("board:show-labels") !== "0";
+  } catch {
+    return true;
+  }
+}
 /** How narrow and how wide the left panel can be dragged. */
 export const LEFT_MIN = 240;
 export const LEFT_MAX = 560;
@@ -51,6 +58,8 @@ export const B = {
   working: [],
   leftOpen: true,
   rightOpen: true,
+  /** Show top-level frame names on the canvas (persisted in localStorage; colliding labels still auto-hide). */
+  showLabels: savedShowLabels(),
   /** The width the left panel was dragged to (kept on this Mac), or null for the usual 248. */
   leftW: savedLeftWidth(),
   /** An insertion line or a drop target while dragging. */
@@ -116,6 +125,14 @@ export function notify(keys) {
     for (const [l, ignore] of listeners) if (all || !ignore || keys.some((k) => !ignore.has(k))) l();
   });
 }
+export function toggleShowLabels() {
+  const next = !B.showLabels;
+  try {
+    localStorage.setItem("board:show-labels", next ? "1" : "0");
+  } catch {}
+  bset({ showLabels: next });
+}
+
 export function bset(patch) {
   const p = typeof patch === "function" ? patch(B) : patch;
   Object.assign(B, p);

@@ -2185,7 +2185,10 @@ function applyOps(input, ops) {
     pages: input.pages.slice(),
     tokens: input.tokens.slice(),
     ...input.fonts ? { fonts: input.fonts.slice() } : {},
-    ...input.shaders ? { shaders: input.shaders.slice() } : {}
+    ...input.shaders ? { shaders: input.shaders.slice() } : {},
+    ...input.library ? { library: { ...input.library } } : {},
+    ...input.libraries ? { libraries: input.libraries.map((l) => ({ ...l })) } : {},
+    ...input.libraryNodes ? { libraryNodes: { ...input.libraryNodes } } : {}
   };
   const copied = /* @__PURE__ */ new Set();
   const mut = (id) => {
@@ -2407,12 +2410,20 @@ function applyOps(input, ops) {
         const name = op.name.startsWith("--") ? op.name : `--${op.name}`;
         if (!/^--[A-Za-z0-9_-]+$/.test(name)) throw new OpError(`"${op.name}" can't be a token name: use letters, digits, - and _.`);
         const i = board.tokens.findIndex((t) => t.name === name);
-        if (i >= 0) undo.push({ op: "token", name, value: board.tokens[i].value, index: i });
-        else undo.push({ op: "token", name, value: null });
+        if (i >= 0) {
+          const prev = board.tokens[i];
+          undo.push({ op: "token", name, value: prev.value, index: i, libraryId: prev.libraryId ?? null });
+        } else {
+          undo.push({ op: "token", name, value: null });
+        }
         if (op.value === null) {
           if (i >= 0) board.tokens.splice(i, 1);
-        } else if (i >= 0) board.tokens[i] = { name, value: op.value };
-        else board.tokens.splice(op.index ?? board.tokens.length, 0, { name, value: op.value });
+        } else {
+          const nextLib = op.libraryId === void 0 ? void 0 : op.libraryId || void 0;
+          const nextTok = nextLib ? { name, value: op.value, libraryId: nextLib } : { name, value: op.value };
+          if (i >= 0) board.tokens[i] = nextTok;
+          else board.tokens.splice(op.index ?? board.tokens.length, 0, nextTok);
+        }
         break;
       }
       case "font": {
@@ -2436,6 +2447,40 @@ function applyOps(input, ops) {
       case "shaderPreset":
         undo.push(...shaderPresetStep(board, op));
         break;
+      case "libraryMeta": {
+        undo.push({ op: "libraryMeta", meta: board.library ? { ...board.library } : null });
+        if (op.meta) board.library = { ...op.meta };
+        else delete board.library;
+        break;
+      }
+      case "libraryLink": {
+        const list = (board.libraries ?? []).slice();
+        const i = list.findIndex((l) => l.id === op.id);
+        undo.push({ op: "libraryLink", id: op.id, link: i >= 0 ? { ...list[i] } : null });
+        if (!op.link) {
+          if (i >= 0) list.splice(i, 1);
+        } else if (i >= 0) {
+          list[i] = { ...op.link, id: op.id };
+        } else {
+          list.push({ ...op.link, id: op.id });
+        }
+        if (list.length) board.libraries = list;
+        else delete board.libraries;
+        break;
+      }
+      case "libraryNodes": {
+        const cur = { ...board.libraryNodes ?? {} };
+        const revNodes = {};
+        for (const [nid, val] of Object.entries(op.nodes ?? {})) {
+          revNodes[nid] = cur[nid] ? structuredClone(cur[nid]) : null;
+          if (val === null) delete cur[nid];
+          else cur[nid] = { ...val, style: settleStyle(val.style ?? {}) };
+        }
+        undo.push({ op: "libraryNodes", nodes: revNodes });
+        if (Object.keys(cur).length) board.libraryNodes = cur;
+        else delete board.libraryNodes;
+        break;
+      }
       case "rename":
         undo.push({ op: "rename", name: board.name });
         board.name = op.name.slice(0, 120) || board.name;
@@ -2466,7 +2511,10 @@ function applyOps(input, ops) {
           tokens: board.tokens.slice(),
           name: board.name,
           ...op.shaders ? { shaders: board.shaders?.slice() ?? [] } : {},
-          ...op.fonts ? { fonts: board.fonts?.slice() ?? [] } : {}
+          ...op.fonts ? { fonts: board.fonts?.slice() ?? [] } : {},
+          ...op.library !== void 0 ? { library: board.library ? { ...board.library } : null } : {},
+          ...op.libraries !== void 0 ? { libraries: board.libraries?.map((l) => ({ ...l })) ?? [] } : {},
+          ...op.libraryNodes !== void 0 ? { libraryNodes: { ...board.libraryNodes ?? {} } } : {}
         });
         if (!op.pages?.length) throw new OpError("A board keeps at least one page.");
         board.pages = op.pages.map((p) => ({ ...p, children: p.children.slice() }));
@@ -2480,6 +2528,18 @@ function applyOps(input, ops) {
         if (op.fonts) {
           if (op.fonts.length) board.fonts = op.fonts.slice();
           else delete board.fonts;
+        }
+        if (op.library !== void 0) {
+          if (op.library) board.library = { ...op.library };
+          else delete board.library;
+        }
+        if (op.libraries !== void 0) {
+          if (op.libraries.length) board.libraries = op.libraries.map((l) => ({ ...l }));
+          else delete board.libraries;
+        }
+        if (op.libraryNodes !== void 0) {
+          if (Object.keys(op.libraryNodes).length) board.libraryNodes = { ...op.libraryNodes };
+          else delete board.libraryNodes;
         }
         copied.clear();
         pageCopied.clear();
@@ -2501,16 +2561,20 @@ function applyOps(input, ops) {
   }
   return { board, inverse: inverse.reverse().flat() };
 }
+function defNode(board, id) {
+  if (!id) return void 0;
+  return board.nodes[id] ?? board.libraryNodes?.[id];
+}
 function followingCopy(board, id, parent, rootAsInstance) {
   const nodes = {};
   const map = {};
   const copy = (x, p, top) => {
-    const n = board.nodes[x];
+    const n = defNode(board, x);
     const nid = newId();
     map[x] = nid;
     const { isComponent: _c, isComponentSet: _cs, variantProps: _vp, variantOrder: _vo, instanceOf: _i, overrides: _o, ...rest } = n;
     nodes[nid] = { ...rest, id: nid, parent: p, style: { ...n.style }, master: x, ...top && rootAsInstance ? { instanceOf: rootAsInstance } : {}, ...n.children ? { children: [] } : {}, ...n.attrs ? { attrs: { ...n.attrs } } : {} };
-    if (n.children) nodes[nid].children = n.children.filter((c) => board.nodes[c]).map((c) => copy(c, nid, false));
+    if (n.children) nodes[nid].children = n.children.filter((c) => defNode(board, c)).map((c) => copy(c, nid, false));
     return nid;
   };
   const root = copy(id, parent, true);
@@ -2567,28 +2631,28 @@ function formatVariantName(props, order) {
   return keys.filter((k) => props[k] !== void 0 && props[k] !== "").map((k) => `${k}=${props[k]}`).join(", ");
 }
 function componentSetOf(board, id) {
-  const n = board.nodes[id];
+  const n = defNode(board, id);
   if (!n) return void 0;
   if (n.isComponentSet) return n.id;
-  if (n.isComponent && n.parent && board.nodes[n.parent]?.isComponentSet) return n.parent;
+  if (n.isComponent && n.parent && defNode(board, n.parent)?.isComponentSet) return n.parent;
   return void 0;
 }
 function variantsOf(board, setId) {
-  const s = board.nodes[setId];
+  const s = defNode(board, setId);
   if (!s?.isComponentSet) return [];
-  return (s.children ?? []).map((c) => board.nodes[c]).filter((c) => Boolean(c?.isComponent));
+  return (s.children ?? []).map((c) => defNode(board, c)).filter((c) => Boolean(c?.isComponent));
 }
 function defaultVariantOf(board, setId) {
   return variantsOf(board, setId)[0];
 }
 function variantPropsOf(board, variantId) {
-  const n = board.nodes[variantId];
+  const n = defNode(board, variantId);
   if (!n) return {};
   if (n.variantProps && Object.keys(n.variantProps).length) return { ...n.variantProps };
   return parseVariantName(n.name);
 }
 function variantOrderOf(board, setId) {
-  const s = board.nodes[setId];
+  const s = defNode(board, setId);
   if (!s?.isComponentSet) return [];
   const order = [...s.variantOrder ?? []];
   for (const v of variantsOf(board, setId)) {
@@ -2649,18 +2713,19 @@ function applySavedOverridesToNode(node, saved) {
     else node[k] = v;
   }
 }
-function swapVariantOps(board, instanceId, targetVariantId) {
+function swapVariantOps(board, instanceId, targetVariantId, opts) {
   const inst = board.nodes[instanceId];
   if (!inst?.instanceOf) throw new OpError(`${inst?.name ?? instanceId} isn't a copy of a component.`);
+  const prevBoard = opts?.oldBoard ?? board;
   let targetId = targetVariantId;
-  if (board.nodes[targetId]?.isComponentSet) {
+  if (defNode(board, targetId)?.isComponentSet) {
     const def = defaultVariantOf(board, targetId);
-    if (!def) throw new OpError(`${board.nodes[targetId]?.name ?? targetId} has no variants yet.`);
+    if (!def) throw new OpError(`${defNode(board, targetId)?.name ?? targetId} has no variants yet.`);
     targetId = def.id;
   }
-  const target = board.nodes[targetId];
+  const target = defNode(board, targetId);
   if (!target?.isComponent) throw new OpError(`${target?.name ?? targetId} isn't a component.`);
-  if (inst.instanceOf === targetId) return [];
+  if (inst.instanceOf === targetId && !opts?.force) return [];
   for (const a of ancestors(board, instanceId)) {
     if (a === targetId || board.nodes[a]?.isComponent && componentDependsOn(board, targetId, a)) {
       throw new OpError(selfCopyMessage(board, targetId));
@@ -2672,13 +2737,13 @@ function swapVariantOps(board, instanceId, targetVariantId) {
   const walkOld = (id, prefix) => {
     const dn = board.nodes[id];
     if (!dn) return;
-    const mName = dn.master && board.nodes[dn.master]?.name || dn.name;
+    const mName = dn.master && defNode(prevBoard, dn.master)?.name || dn.name;
     const p = prefix ? `${prefix}/${mName}` : mName;
     const ordKey = `${mName}\0${dn.type}`;
     const ord = oldOrdCount.get(ordKey) ?? 0;
     oldOrdCount.set(ordKey, ord + 1);
     const saved = captureNodeOverrides(dn);
-    if (saved) descOverrides.push({ path: p, name: mName, type: dn.type, ordinal: ord, saved, used: false });
+    if (saved) descOverrides.push({ master: dn.master, path: p, name: mName, type: dn.type, ordinal: ord, saved, used: false });
     for (const cid of dn.children ?? []) walkOld(cid, p);
   };
   for (const cid of inst.children ?? []) walkOld(cid, "");
@@ -2710,13 +2775,13 @@ function swapVariantOps(board, instanceId, targetVariantId) {
     }
     if (Object.keys(attrs).length) rootSet.attrs = attrs;
   }
-  const oldSet = componentSetOf(board, inst.instanceOf);
+  const oldSet = componentSetOf(prevBoard, inst.instanceOf);
   const newSet = componentSetOf(board, targetId);
   for (const f of FIELDS) {
     if (rootOverrideSet.has(f)) continue;
     if (f === "name") {
-      const oldDefaultName = oldSet && board.nodes[oldSet]?.name || board.nodes[inst.instanceOf]?.name;
-      const newDefaultName = newSet && board.nodes[newSet]?.name || target.name;
+      const oldDefaultName = oldSet && defNode(prevBoard, oldSet)?.name || defNode(prevBoard, inst.instanceOf)?.name;
+      const newDefaultName = newSet && defNode(board, newSet)?.name || target.name;
       if (inst.name === oldDefaultName && newDefaultName && newDefaultName !== inst.name) rootSet.name = newDefaultName;
       continue;
     }
@@ -2729,7 +2794,11 @@ function swapVariantOps(board, instanceId, targetVariantId) {
   const ops = [rootSet];
   if (inst.children?.length) ops.push({ op: "delete", ids: inst.children.slice(), sync: true });
   const newOrdCount = /* @__PURE__ */ new Map();
-  const matchOverride = (p, mName, type, ord) => {
+  const matchOverride = (master, p, mName, type, ord) => {
+    if (master) {
+      const byMaster = descOverrides.find((o) => !o.used && o.master === master && o.type === type);
+      if (byMaster) return byMaster.used = true, byMaster;
+    }
     const exact = descOverrides.find((o) => !o.used && o.path === p && o.type === type);
     if (exact) return exact.used = true, exact;
     const byOrd = descOverrides.find((o) => !o.used && o.name === mName && o.type === type && o.ordinal === ord);
@@ -2741,7 +2810,7 @@ function swapVariantOps(board, instanceId, targetVariantId) {
   const swapMap = { [targetId]: instanceId };
   const addedTrees = [];
   for (const mc of target.children ?? []) {
-    if (!board.nodes[mc]) continue;
+    if (!defNode(board, mc)) continue;
     const t = followingCopy(board, mc, instanceId);
     for (const dn of Object.values(t.nodes)) {
       if (dn.master) swapMap[dn.master] = dn.id;
@@ -2749,12 +2818,12 @@ function swapVariantOps(board, instanceId, targetVariantId) {
     const walkNew = (nid, prefix) => {
       const dn = t.nodes[nid];
       if (!dn) return;
-      const mName = dn.master && board.nodes[dn.master]?.name || dn.name;
+      const mName = dn.master && defNode(board, dn.master)?.name || dn.name;
       const p = prefix ? `${prefix}/${mName}` : mName;
       const ordKey = `${mName}\0${dn.type}`;
       const ord = newOrdCount.get(ordKey) ?? 0;
       newOrdCount.set(ordKey, ord + 1);
-      const hit = matchOverride(p, mName, dn.type, ord);
+      const hit = matchOverride(dn.master, p, mName, dn.type, ord);
       if (hit) applySavedOverridesToNode(dn, hit.saved);
       for (const cid of dn.children ?? []) walkNew(cid, p);
     };
@@ -3170,14 +3239,16 @@ function shaderPresetStep(board, op) {
   const list = (board.shaders ?? []).slice();
   const i = list.findIndex((s) => s.name === name);
   if (op.code !== null && i < 0 && presetOf(name)) throw new OpError(`"${name}" is one of the built-in shader presets: give yours another name.`);
-  const undo = [i >= 0 ? { op: "shaderPreset", name, code: list[i].code, index: i } : { op: "shaderPreset", name, code: null }];
+  const undo = [i >= 0 ? { op: "shaderPreset", name, code: list[i].code, index: i, libraryId: list[i].libraryId ?? null } : { op: "shaderPreset", name, code: null }];
   if (op.code === null) {
     if (i >= 0) list.splice(i, 1);
   } else {
     const code = cleanShaderCode(op.code);
     if (!code.trim()) throw new OpError("A shader preset needs its code.");
-    if (i >= 0) list[i] = { name, code };
-    else list.splice(Math.max(0, Math.min(list.length, op.index ?? list.length)), 0, { name, code });
+    const nextLib = op.libraryId === void 0 ? void 0 : op.libraryId || void 0;
+    const entry = nextLib ? { name, code, libraryId: nextLib } : { name, code };
+    if (i >= 0) list[i] = entry;
+    else list.splice(Math.max(0, Math.min(list.length, op.index ?? list.length)), 0, entry);
   }
   if (list.length) board.shaders = list;
   else delete board.shaders;

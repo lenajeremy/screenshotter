@@ -106,6 +106,8 @@ export interface BoardPage {
 export interface BoardToken {
   name: string;
   value: string;
+  /** Source Design System board ID when synced from an enabled library. */
+  libraryId?: string;
 }
 
 /**
@@ -122,6 +124,99 @@ export interface BoardFont {
   /** The font file (woff2, woff, ttf or otf), in the library. */
   src: string;
   unicodeRange?: string;
+  /** Source Design System board ID when synced from an enabled library. */
+  libraryId?: string;
+}
+
+/** Metadata stored on a board when THIS board is published as a Design System (library). */
+export interface BoardLibraryMeta {
+  publishedVersion: number;
+  publishedAt: string;
+  scope: "personal" | "team";
+  teamId?: string;
+  isDefault?: boolean;
+  /** Deterministic hash of published theme, fonts, shaders and components (detects unpublished edits). */
+  publishedHash?: string;
+}
+
+/** An external Design System enabled on this board. */
+export interface BoardLibraryLink {
+  id: string;
+  name: string;
+  version: number;
+  scope: "personal" | "team";
+  teamId?: string;
+  syncedAt: string;
+}
+
+/** A single published top-level component or component set inside a LibraryPackage. */
+export interface LibraryComponent {
+  /** Original top-level component or component set ID on the source Design System board. */
+  id: string;
+  /** Prefixed node ID used inside consumer boards (`lib:<libraryId>:<id>`). */
+  refId: string;
+  name: string;
+  isSet: boolean;
+  variantCount: number;
+  properties?: Array<{ name: string; values: string[] }>;
+  width?: number;
+  height?: number;
+  /** Complete self-contained subtree keyed by prefixed `lib:<libraryId>:<origId>`. */
+  nodes: Record<string, BoardNode>;
+}
+
+/** A published Design System snapshot (stored locally and optionally synced to the cloud server). */
+export interface LibraryPackage {
+  id: string;
+  name: string;
+  version: number;
+  publishedAt: string;
+  publishedBy?: string;
+  scope: "personal" | "team";
+  teamId?: string;
+  teamName?: string;
+  isDefault?: boolean;
+  hash: string;
+  tokens: BoardToken[];
+  fonts: BoardFont[];
+  shaders: BoardShader[];
+  components: LibraryComponent[];
+}
+
+/** Lightweight summary of a published Design System (no component node subtrees). */
+export interface LibrarySummary {
+  id: string;
+  name: string;
+  version: number;
+  publishedAt: string;
+  scope: "personal" | "team";
+  teamId?: string;
+  teamName?: string;
+  isDefault?: boolean;
+  hash?: string;
+  tokenCount: number;
+  fontCount: number;
+  shaderCount: number;
+  componentCount: number;
+  componentNames?: string[];
+}
+
+/** What changed between an enabled Design System's last synced state on a board and a newer LibraryPackage. */
+export interface LibraryUpdateDiff {
+  libraryId: string;
+  libraryName: string;
+  fromVersion: number;
+  toVersion: number;
+  tokensAdded: BoardToken[];
+  tokensUpdated: Array<{ name: string; from: string; to: string }>;
+  tokensRemoved: string[];
+  fontsAdded: BoardFont[];
+  fontsRemoved: BoardFont[];
+  shadersAdded: string[];
+  shadersUpdated: string[];
+  shadersRemoved: string[];
+  componentsUpdated: Array<{ refId: string; name: string; copyCount: number; removed?: boolean }>;
+  hasChanges: boolean;
 }
 
 export interface Board {
@@ -144,6 +239,12 @@ export interface Board {
   fonts?: BoardFont[];
   /** Shaders saved on the board as its own presets, to place again. */
   shaders?: BoardShader[];
+  /** Present when this board is published as a Design System (library). */
+  library?: BoardLibraryMeta;
+  /** External Design Systems enabled on this board. */
+  libraries?: BoardLibraryLink[];
+  /** Cached definitions of external Design System components placed on this board (`lib:<libId>:<origId>`). */
+  libraryNodes?: Record<string, BoardNode>;
 }
 
 /**
@@ -2305,18 +2406,24 @@ export type Op =
   | { op: "deletePage"; id: string }
   | { op: "movePage"; id: string; index: number }
   /** Set a design token (null removes it). */
-  | { op: "token"; name: string; value: string | null; index?: number }
+  | { op: "token"; name: string; value: string | null; index?: number; libraryId?: string | null }
   /** Add a typeface to the board, or (remove) take it off. One per family, weight, style and range. */
   | { op: "font"; font: BoardFont; remove?: boolean }
   /** Save a shader as one of the board's own presets, or change one (null code removes it). */
-  | { op: "shaderPreset"; name: string; code: string | null; index?: number }
+  | { op: "shaderPreset"; name: string; code: string | null; index?: number; libraryId?: string | null }
+  /** Publish, update, or unpublish THIS board as a Design System (library). */
+  | { op: "libraryMeta"; meta: BoardLibraryMeta | null }
+  /** Enable, update, or disable an external Design System link on this board. */
+  | { op: "libraryLink"; id: string; link: BoardLibraryLink | null }
+  /** Upsert or delete cached external Design System component definitions (`lib:<libId>:<origId>`). */
+  | { op: "libraryNodes"; nodes: Record<string, BoardNode | null> }
   | { op: "rename"; name: string }
   /** Mark artboards as being worked on by an agent (null clears them; no ids clears all). */
   | { op: "working"; ids?: string[]; at: string | null }
   /** Remember an agent that worked on the board (and on which artboards). */
   | { op: "agent"; agent: Omit<BoardAgent, "firstAt" | "lastAt" | "artboards" | "last">; artboards?: string[]; at: string; touch?: Omit<AgentTouch, "at"> }
   /** The whole design at once (how the Studio undoes a change an agent made). */
-  | { op: "replace"; pages: BoardPage[]; nodes: Record<string, BoardNode>; tokens: BoardToken[]; name?: string; shaders?: BoardShader[]; fonts?: BoardFont[] };
+  | { op: "replace"; pages: BoardPage[]; nodes: Record<string, BoardNode>; tokens: BoardToken[]; name?: string; shaders?: BoardShader[]; fonts?: BoardFont[]; library?: BoardLibraryMeta | null; libraries?: BoardLibraryLink[]; libraryNodes?: Record<string, BoardNode> };
 
 export class OpError extends Error {}
 
@@ -2331,6 +2438,9 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
     tokens: input.tokens.slice(),
     ...(input.fonts ? { fonts: input.fonts.slice() } : {}),
     ...(input.shaders ? { shaders: input.shaders.slice() } : {}),
+    ...(input.library ? { library: { ...input.library } } : {}),
+    ...(input.libraries ? { libraries: input.libraries.map((l) => ({ ...l })) } : {}),
+    ...(input.libraryNodes ? { libraryNodes: { ...input.libraryNodes } } : {}),
   };
   const copied = new Set<string>();
   const mut = (id: string): BoardNode => {
@@ -2559,12 +2669,20 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
         const name = op.name.startsWith("--") ? op.name : `--${op.name}`;
         if (!/^--[A-Za-z0-9_-]+$/.test(name)) throw new OpError(`"${op.name}" can't be a token name: use letters, digits, - and _.`);
         const i = board.tokens.findIndex((t) => t.name === name);
-        if (i >= 0) undo.push({ op: "token", name, value: board.tokens[i].value, index: i });
-        else undo.push({ op: "token", name, value: null });
+        if (i >= 0) {
+          const prev = board.tokens[i];
+          undo.push({ op: "token", name, value: prev.value, index: i, libraryId: prev.libraryId ?? null });
+        } else {
+          undo.push({ op: "token", name, value: null });
+        }
         if (op.value === null) {
           if (i >= 0) board.tokens.splice(i, 1);
-        } else if (i >= 0) board.tokens[i] = { name, value: op.value };
-        else board.tokens.splice(op.index ?? board.tokens.length, 0, { name, value: op.value });
+        } else {
+          const nextLib = op.libraryId === undefined ? undefined : op.libraryId || undefined;
+          const nextTok: BoardToken = nextLib ? { name, value: op.value, libraryId: nextLib } : { name, value: op.value };
+          if (i >= 0) board.tokens[i] = nextTok;
+          else board.tokens.splice(op.index ?? board.tokens.length, 0, nextTok);
+        }
         break;
       }
       case "font": {
@@ -2588,6 +2706,40 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
       case "shaderPreset":
         undo.push(...shaderPresetStep(board, op));
         break;
+      case "libraryMeta": {
+        undo.push({ op: "libraryMeta", meta: board.library ? { ...board.library } : null });
+        if (op.meta) board.library = { ...op.meta };
+        else delete board.library;
+        break;
+      }
+      case "libraryLink": {
+        const list = (board.libraries ?? []).slice();
+        const i = list.findIndex((l) => l.id === op.id);
+        undo.push({ op: "libraryLink", id: op.id, link: i >= 0 ? { ...list[i] } : null });
+        if (!op.link) {
+          if (i >= 0) list.splice(i, 1);
+        } else if (i >= 0) {
+          list[i] = { ...op.link, id: op.id };
+        } else {
+          list.push({ ...op.link, id: op.id });
+        }
+        if (list.length) board.libraries = list;
+        else delete board.libraries;
+        break;
+      }
+      case "libraryNodes": {
+        const cur = { ...(board.libraryNodes ?? {}) };
+        const revNodes: Record<string, BoardNode | null> = {};
+        for (const [nid, val] of Object.entries(op.nodes ?? {})) {
+          revNodes[nid] = cur[nid] ? structuredClone(cur[nid]) : null;
+          if (val === null) delete cur[nid];
+          else cur[nid] = { ...val, style: settleStyle(val.style ?? {}) };
+        }
+        undo.push({ op: "libraryNodes", nodes: revNodes });
+        if (Object.keys(cur).length) board.libraryNodes = cur;
+        else delete board.libraryNodes;
+        break;
+      }
       case "rename":
         undo.push({ op: "rename", name: board.name });
         board.name = op.name.slice(0, 120) || board.name;
@@ -2621,6 +2773,9 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
           name: board.name,
           ...(op.shaders ? { shaders: board.shaders?.slice() ?? [] } : {}),
           ...(op.fonts ? { fonts: board.fonts?.slice() ?? [] } : {}),
+          ...(op.library !== undefined ? { library: board.library ? { ...board.library } : null } : {}),
+          ...(op.libraries !== undefined ? { libraries: board.libraries?.map((l) => ({ ...l })) ?? [] } : {}),
+          ...(op.libraryNodes !== undefined ? { libraryNodes: { ...(board.libraryNodes ?? {}) } } : {}),
         });
         if (!op.pages?.length) throw new OpError("A board keeps at least one page.");
         board.pages = op.pages.map((p) => ({ ...p, children: p.children.slice() }));
@@ -2634,6 +2789,18 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
         if (op.fonts) {
           if (op.fonts.length) board.fonts = op.fonts.slice();
           else delete board.fonts;
+        }
+        if (op.library !== undefined) {
+          if (op.library) board.library = { ...op.library };
+          else delete board.library;
+        }
+        if (op.libraries !== undefined) {
+          if (op.libraries.length) board.libraries = op.libraries.map((l) => ({ ...l }));
+          else delete board.libraries;
+        }
+        if (op.libraryNodes !== undefined) {
+          if (Object.keys(op.libraryNodes).length) board.libraryNodes = { ...op.libraryNodes };
+          else delete board.libraryNodes;
         }
         copied.clear();
         pageCopied.clear();
@@ -2662,6 +2829,29 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
 // Components: a main layer and its copies. A copy is real layers (so it draws, exports and reads
 // like any other), each linked to the component's layer it follows. A change to the component is
 // made in every copy too, except where the copy was changed itself.
+
+/** Prefix for shadow component definitions imported from an external Design System (`lib:<libraryId>:<nodeId>`). */
+export const LIBRARY_NODE_PREFIX = "lib:";
+
+/** Build the board-local shadow ID for a node inside a published Design System. */
+export const libraryNodeId = (libraryId: string, nodeId: string) => `${LIBRARY_NODE_PREFIX}${libraryId}:${nodeId}`;
+
+/** Parse a shadow library node ID (`lib:<libraryId>:<nodeId>`), or null for ordinary local nodes. */
+export function parseLibraryNodeId(id: string | undefined | null): { libraryId: string; nodeId: string } | null {
+  if (!id || !id.startsWith(LIBRARY_NODE_PREFIX)) return null;
+  const rest = id.slice(LIBRARY_NODE_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  return { libraryId: rest.slice(0, sep), nodeId: rest.slice(sep + 1) };
+}
+
+export const isLibraryNodeId = (id: string | undefined | null): boolean => Boolean(parseLibraryNodeId(id));
+
+/** Look up a component/variant definition node in either the board's own layers or its cached Design System definitions. */
+export function defNode(board: Board, id: string | undefined | null): BoardNode | undefined {
+  if (!id) return undefined;
+  return board.nodes[id] ?? board.libraryNodes?.[id];
+}
 
 /** The component a layer is part of (itself or the nearest one around it). */
 export function mainOf(board: Board, id: string): string | undefined {
@@ -2729,12 +2919,12 @@ function followingCopy(board: Board, id: string, parent: string | null, rootAsIn
   const nodes: Record<string, BoardNode> = {};
   const map: Record<string, string> = {};
   const copy = (x: string, p: string | null, top: boolean): string => {
-    const n = board.nodes[x];
+    const n = defNode(board, x)!;
     const nid = newId();
     map[x] = nid;
     const { isComponent: _c, isComponentSet: _cs, variantProps: _vp, variantOrder: _vo, instanceOf: _i, overrides: _o, ...rest } = n;
     nodes[nid] = { ...rest, id: nid, parent: p, style: { ...n.style }, master: x, ...(top && rootAsInstance ? { instanceOf: rootAsInstance } : {}), ...(n.children ? { children: [] } : {}), ...(n.attrs ? { attrs: { ...n.attrs } } : {}) };
-    if (n.children) nodes[nid].children = n.children.filter((c) => board.nodes[c]).map((c) => copy(c, nid, false));
+    if (n.children) nodes[nid].children = n.children.filter((c) => defNode(board, c)).map((c) => copy(c, nid, false));
     return nid;
   };
   const root = copy(id, parent, true);
@@ -2747,16 +2937,16 @@ function followingCopy(board: Board, id: string, parent: string | null, rootAsIn
 /** A new copy of a component (or of a component set's default variant). */
 export function instanceTree(board: Board, main: string, parent: string | null): { id: string; nodes: Record<string, BoardNode> } {
   let targetId = main;
-  if (board.nodes[main]?.isComponentSet) {
+  if (defNode(board, main)?.isComponentSet) {
     const def = defaultVariantOf(board, main);
-    if (!def) throw new OpError(`${board.nodes[main]?.name ?? main} has no variants yet.`);
+    if (!def) throw new OpError(`${defNode(board, main)?.name ?? main} has no variants yet.`);
     targetId = def.id;
   }
-  if (!board.nodes[targetId]?.isComponent) throw new OpError(`${board.nodes[targetId]?.name ?? targetId} isn't a component.`);
+  if (!defNode(board, targetId)?.isComponent) throw new OpError(`${defNode(board, targetId)?.name ?? targetId} isn't a component.`);
   const t = followingCopy(board, targetId, parent, targetId);
   const root = t.nodes[t.id];
   const setId = componentSetOf(board, targetId);
-  if (setId && setId !== targetId && board.nodes[setId]) root.name = board.nodes[setId].name;
+  if (setId && setId !== targetId && defNode(board, setId)) root.name = defNode(board, setId)!.name;
   // Where the component sits isn't part of it.
   for (const k of PLACEMENT) delete root.style[k];
   return t;
@@ -2826,7 +3016,7 @@ function changedKeys(before: BoardNode, op: Extract<Op, { op: "set" }>): string[
 }
 
 const inCopyMessage = (board: Board, root: string) =>
-  `This is a copy of the component “${board.nodes[board.nodes[root].instanceOf ?? ""]?.name ?? "?"}”: layers inside it can be changed or hidden, not added, moved or deleted. Change the component to change every copy, or detach this one.`;
+  `This is a copy of the component “${defNode(board, board.nodes[root].instanceOf ?? "")?.name ?? "?"}”: layers inside it can be changed or hidden, not added, moved or deleted. Change the component to change every copy, or detach this one.`;
 
 /** True if component `compId` transitively contains an instance of `targetCompId` (prevents mutual cycles A → B → A). */
 function componentDependsOn(board: Board, compId: string, targetCompId: string): boolean {
@@ -3133,7 +3323,7 @@ export function resetOps(board: Board, id: string): Op[] {
   for (const x of subtree(board, id)) {
     const n = board.nodes[x];
     if (!n.master || !n.overrides?.length) continue;
-    const m = board.nodes[n.master];
+    const m = defNode(board, n.master);
     if (!m) continue;
     const p: Extract<Op, { op: "set" }> = { op: "set", id: x, overrides: null, sync: true };
     for (const k of n.overrides) {
@@ -3275,18 +3465,18 @@ export function formatVariantName(props: Record<string, string>, order?: string[
 
 /** The component set a node is (or belongs to as a direct variant). */
 export function componentSetOf(board: Board, id: string): string | undefined {
-  const n = board.nodes[id];
+  const n = defNode(board, id);
   if (!n) return undefined;
   if (n.isComponentSet) return n.id;
-  if (n.isComponent && n.parent && board.nodes[n.parent]?.isComponentSet) return n.parent;
+  if (n.isComponent && n.parent && defNode(board, n.parent)?.isComponentSet) return n.parent;
   return undefined;
 }
 
 /** Direct child components (variants) of a component set. */
 export function variantsOf(board: Board, setId: string): BoardNode[] {
-  const s = board.nodes[setId];
+  const s = defNode(board, setId);
   if (!s?.isComponentSet) return [];
-  return (s.children ?? []).map((c) => board.nodes[c]).filter((c): c is BoardNode => Boolean(c?.isComponent));
+  return (s.children ?? []).map((c) => defNode(board, c)).filter((c): c is BoardNode => Boolean(c?.isComponent));
 }
 
 /** The default (first) variant of a component set. */
@@ -3309,7 +3499,7 @@ export function instancesOfSet(board: Board, setId: string): string[] {
 
 /** A variant's property map, falling back to parsing its name if `variantProps` wasn't set. */
 export function variantPropsOf(board: Board, variantId: string): Record<string, string> {
-  const n = board.nodes[variantId];
+  const n = defNode(board, variantId);
   if (!n) return {};
   if (n.variantProps && Object.keys(n.variantProps).length) return { ...n.variantProps };
   return parseVariantName(n.name);
@@ -3317,7 +3507,7 @@ export function variantPropsOf(board: Board, variantId: string): Record<string, 
 
 /** Ordered list of property names in a component set. */
 export function variantOrderOf(board: Board, setId: string): string[] {
-  const s = board.nodes[setId];
+  const s = defNode(board, setId);
   if (!s?.isComponentSet) return [];
   const order: string[] = [...(s.variantOrder ?? [])];
   for (const v of variantsOf(board, setId)) {
@@ -3829,18 +4019,24 @@ function applySavedOverridesToNode(node: BoardNode, saved: SavedOverrides) {
  * exact placement on the canvas/layout, and every user override on matching layers (matched by
  * master-name path, falling back to layer name + type).
  */
-export function swapVariantOps(board: Board, instanceId: string, targetVariantId: string): Op[] {
+export function swapVariantOps(
+  board: Board,
+  instanceId: string,
+  targetVariantId: string,
+  opts?: { force?: boolean; oldBoard?: Board },
+): Op[] {
   const inst = board.nodes[instanceId];
   if (!inst?.instanceOf) throw new OpError(`${inst?.name ?? instanceId} isn't a copy of a component.`);
+  const prevBoard = opts?.oldBoard ?? board;
   let targetId = targetVariantId;
-  if (board.nodes[targetId]?.isComponentSet) {
+  if (defNode(board, targetId)?.isComponentSet) {
     const def = defaultVariantOf(board, targetId);
-    if (!def) throw new OpError(`${board.nodes[targetId]?.name ?? targetId} has no variants yet.`);
+    if (!def) throw new OpError(`${defNode(board, targetId)?.name ?? targetId} has no variants yet.`);
     targetId = def.id;
   }
-  const target = board.nodes[targetId];
+  const target = defNode(board, targetId);
   if (!target?.isComponent) throw new OpError(`${target?.name ?? targetId} isn't a component.`);
-  if (inst.instanceOf === targetId) return [];
+  if (inst.instanceOf === targetId && !opts?.force) return [];
 
   // Prevent cycles if this instance sits inside another component master.
   for (const a of ancestors(board, instanceId)) {
@@ -3852,6 +4048,7 @@ export function swapVariantOps(board: Board, instanceId: string, targetVariantId
   // 1. Capture root & descendant overrides from the current instance before swapping.
   const rootSaved = captureNodeOverrides(inst);
   interface DescOverride {
+    master?: string;
     path: string;
     name: string;
     type: NodeType;
@@ -3864,13 +4061,13 @@ export function swapVariantOps(board: Board, instanceId: string, targetVariantId
   const walkOld = (id: string, prefix: string) => {
     const dn = board.nodes[id];
     if (!dn) return;
-    const mName = (dn.master && board.nodes[dn.master]?.name) || dn.name;
+    const mName = (dn.master && defNode(prevBoard, dn.master)?.name) || dn.name;
     const p = prefix ? `${prefix}/${mName}` : mName;
     const ordKey = `${mName}\0${dn.type}`;
     const ord = oldOrdCount.get(ordKey) ?? 0;
     oldOrdCount.set(ordKey, ord + 1);
     const saved = captureNodeOverrides(dn);
-    if (saved) descOverrides.push({ path: p, name: mName, type: dn.type, ordinal: ord, saved, used: false });
+    if (saved) descOverrides.push({ master: dn.master, path: p, name: mName, type: dn.type, ordinal: ord, saved, used: false });
     for (const cid of dn.children ?? []) walkOld(cid, p);
   };
   for (const cid of inst.children ?? []) walkOld(cid, "");
@@ -3905,14 +4102,14 @@ export function swapVariantOps(board: Board, instanceId: string, targetVariantId
     }
     if (Object.keys(attrs).length) rootSet.attrs = attrs;
   }
-  const oldSet = componentSetOf(board, inst.instanceOf);
+  const oldSet = componentSetOf(prevBoard, inst.instanceOf);
   const newSet = componentSetOf(board, targetId);
   for (const f of FIELDS) {
     if (rootOverrideSet.has(f)) continue;
     if (f === "name") {
       // Keep custom instance name; if swapping across different sets/components and name matched old component/set, update cleanly.
-      const oldDefaultName = (oldSet && board.nodes[oldSet]?.name) || board.nodes[inst.instanceOf]?.name;
-      const newDefaultName = (newSet && board.nodes[newSet]?.name) || target.name;
+      const oldDefaultName = (oldSet && defNode(prevBoard, oldSet)?.name) || defNode(prevBoard, inst.instanceOf)?.name;
+      const newDefaultName = (newSet && defNode(board, newSet)?.name) || target.name;
       if (inst.name === oldDefaultName && newDefaultName && newDefaultName !== inst.name) rootSet.name = newDefaultName;
       continue;
     }
@@ -3928,7 +4125,11 @@ export function swapVariantOps(board: Board, instanceId: string, targetVariantId
   if (inst.children?.length) ops.push({ op: "delete", ids: inst.children.slice(), sync: true });
 
   const newOrdCount = new Map<string, number>();
-  const matchOverride = (p: string, mName: string, type: NodeType, ord: number): DescOverride | undefined => {
+  const matchOverride = (master: string | undefined, p: string, mName: string, type: NodeType, ord: number): DescOverride | undefined => {
+    if (master) {
+      const byMaster = descOverrides.find((o) => !o.used && o.master === master && o.type === type);
+      if (byMaster) return (byMaster.used = true), byMaster;
+    }
     const exact = descOverrides.find((o) => !o.used && o.path === p && o.type === type);
     if (exact) return (exact.used = true), exact;
     const byOrd = descOverrides.find((o) => !o.used && o.name === mName && o.type === type && o.ordinal === ord);
@@ -3941,7 +4142,7 @@ export function swapVariantOps(board: Board, instanceId: string, targetVariantId
   const swapMap: Record<string, string> = { [targetId]: instanceId };
   const addedTrees: Array<{ id: string; nodes: Record<string, BoardNode> }> = [];
   for (const mc of target.children ?? []) {
-    if (!board.nodes[mc]) continue;
+    if (!defNode(board, mc)) continue;
     const t = followingCopy(board, mc, instanceId);
     for (const dn of Object.values(t.nodes)) {
       if (dn.master) swapMap[dn.master] = dn.id;
@@ -3949,12 +4150,12 @@ export function swapVariantOps(board: Board, instanceId: string, targetVariantId
     const walkNew = (nid: string, prefix: string) => {
       const dn = t.nodes[nid];
       if (!dn) return;
-      const mName = (dn.master && board.nodes[dn.master]?.name) || dn.name;
+      const mName = (dn.master && defNode(board, dn.master)?.name) || dn.name;
       const p = prefix ? `${prefix}/${mName}` : mName;
       const ordKey = `${mName}\0${dn.type}`;
       const ord = newOrdCount.get(ordKey) ?? 0;
       newOrdCount.set(ordKey, ord + 1);
-      const hit = matchOverride(p, mName, dn.type, ord);
+      const hit = matchOverride(dn.master, p, mName, dn.type, ord);
       if (hit) applySavedOverridesToNode(dn, hit.saved);
       for (const cid of dn.children ?? []) walkNew(cid, p);
     };
@@ -5499,14 +5700,16 @@ function shaderPresetStep(board: Board, op: Extract<Op, { op: "shaderPreset" }>)
   const list = (board.shaders ?? []).slice();
   const i = list.findIndex((s) => s.name === name);
   if (op.code !== null && i < 0 && presetOf(name)) throw new OpError(`"${name}" is one of the built-in shader presets: give yours another name.`);
-  const undo: Op[] = [i >= 0 ? { op: "shaderPreset", name, code: list[i].code, index: i } : { op: "shaderPreset", name, code: null }];
+  const undo: Op[] = [i >= 0 ? { op: "shaderPreset", name, code: list[i].code, index: i, libraryId: list[i].libraryId ?? null } : { op: "shaderPreset", name, code: null }];
   if (op.code === null) {
     if (i >= 0) list.splice(i, 1);
   } else {
     const code = cleanShaderCode(op.code);
     if (!code.trim()) throw new OpError("A shader preset needs its code.");
-    if (i >= 0) list[i] = { name, code };
-    else list.splice(Math.max(0, Math.min(list.length, op.index ?? list.length)), 0, { name, code });
+    const nextLib = op.libraryId === undefined ? undefined : op.libraryId || undefined;
+    const entry: BoardShader = nextLib ? { name, code, libraryId: nextLib } : { name, code };
+    if (i >= 0) list[i] = entry;
+    else list.splice(Math.max(0, Math.min(list.length, op.index ?? list.length)), 0, entry);
   }
   if (list.length) board.shaders = list;
   else delete board.shaders;
@@ -5530,4 +5733,654 @@ export function saveShaderPresetOps(board: Board, id: string, name: string): Op[
     { op: "shaderPreset", name: slug, code },
     { op: "set", id, shader: { ...n.shader, preset: slug, code } },
   ];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Design Systems (Libraries): publish any board once, enable across personal & team boards,
+// place linked components & variants, diff updates, and apply safe override-preserving updates.
+
+function fnvHash(str: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 255);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
+/** Package every publishable top-level component and component set on a board into self-contained subtrees. */
+function extractLibraryComponents(board: Board): LibraryComponent[] {
+  const libId = board.id;
+  const tops: BoardNode[] = [];
+  const walk = (id: string) => {
+    const n = board.nodes[id];
+    if (!n || n.instanceOf) return;
+    const isTopSet = Boolean(n.isComponentSet && variantsOf(board, n.id).length > 0);
+    const isTopComp = Boolean(n.isComponent && !componentSetOf(board, n.id));
+    if (isTopSet || isTopComp) {
+      tops.push(n);
+      return;
+    }
+    for (const c of n.children ?? []) walk(c);
+  };
+  for (const p of board.pages) for (const id of p.children) walk(id);
+
+  const out: LibraryComponent[] = [];
+  for (const top of tops) {
+    const refId = libraryNodeId(libId, top.id);
+    const nodes: Record<string, BoardNode> = {};
+    const idMap: Record<string, string> = {};
+    const copySub = (origId: string, parentRef: string | null, depth: number) => {
+      const src = board.nodes[origId];
+      if (!src) return;
+      const mapped = libraryNodeId(libId, origId);
+      idMap[origId] = mapped;
+      const isRoot = depth === 0;
+      const isVariantChild = depth === 1 && Boolean(top.isComponentSet && src.isComponent);
+      const style: Style = { ...src.style };
+      if (isRoot || isVariantChild) {
+        for (const k of PLACEMENT) delete style[k];
+      }
+      const clean: BoardNode = {
+        ...src,
+        id: mapped,
+        parent: parentRef,
+        style,
+        ...(src.children ? { children: [] } : {}),
+        ...(src.attrs ? { attrs: { ...src.attrs } } : {}),
+      };
+      // Strip nested instance links inside published component internals so every packaged component is cycle-free and self-contained.
+      delete clean.instanceOf;
+      delete clean.master;
+      delete clean.overrides;
+      if (!isRoot && !isVariantChild) {
+        delete clean.isComponent;
+        delete clean.isComponentSet;
+        delete clean.variantProps;
+        delete clean.variantOrder;
+      }
+      nodes[mapped] = clean;
+      if (src.children?.length) {
+        const kids: string[] = [];
+        for (const c of src.children) {
+          if (!board.nodes[c]) continue;
+          if (top.isComponentSet && depth === 0 && !board.nodes[c].isComponent) continue;
+          copySub(c, mapped, depth + 1);
+          kids.push(libraryNodeId(libId, c));
+        }
+        clean.children = kids;
+      }
+    };
+    copySub(top.id, null, 0);
+    for (const nd of Object.values(nodes)) {
+      if (nd.interactions?.length) nd.interactions = remapInteractions(nd.interactions, idMap);
+    }
+    const isSet = Boolean(top.isComponentSet);
+    const vars = isSet ? variantsOf(board, top.id) : [top];
+    const face = vars[0] ?? top;
+    const props = isSet ? variantPropertiesOf(board, top.id).map((p) => ({ name: p.name, values: p.values })) : undefined;
+    out.push({
+      id: top.id,
+      refId,
+      name: top.name,
+      isSet,
+      variantCount: vars.length,
+      ...(props?.length ? { properties: props } : {}),
+      ...(pxValue(face.style.width) !== undefined ? { width: Math.round(pxValue(face.style.width)!) } : {}),
+      ...(pxValue(face.style.height) !== undefined ? { height: Math.round(pxValue(face.style.height)!) } : {}),
+      nodes,
+    });
+  }
+  return out;
+}
+
+/** Deterministic content hash of everything a board would publish as a Design System (detects unpublished edits). */
+export function libraryContentHash(board: Board): string {
+  const tokens = board.tokens.map((t) => ({ name: t.name, value: t.value }));
+  const fonts = (board.fonts ?? []).map((f) => ({ family: f.family, weight: f.weight ?? "", style: f.style ?? "", stretch: f.stretch ?? "", src: f.src, unicodeRange: f.unicodeRange ?? "" }));
+  const shaders = (board.shaders ?? []).map((s) => ({ name: s.name, code: s.code }));
+  const components = extractLibraryComponents(board);
+  return fnvHash(JSON.stringify({ name: board.name, tokens, fonts, shaders, components }));
+}
+
+/** Build a complete, self-contained published LibraryPackage from a board. */
+export function packageBoardLibrary(
+  board: Board,
+  opts: {
+    version: number;
+    scope: "personal" | "team";
+    teamId?: string;
+    teamName?: string;
+    isDefault?: boolean;
+    publishedBy?: string;
+    publishedAt?: string;
+  },
+): LibraryPackage {
+  const tokens: BoardToken[] = board.tokens.map((t) => ({ name: t.name, value: t.value }));
+  const fonts: BoardFont[] = (board.fonts ?? []).map(({ libraryId: _l, ...rest }) => ({ ...rest }));
+  const shaders: BoardShader[] = (board.shaders ?? []).map((s) => ({ name: s.name, code: s.code }));
+  const components = extractLibraryComponents(board);
+  const hash = fnvHash(JSON.stringify({ name: board.name, tokens, fonts, shaders, components }));
+  return {
+    id: board.id,
+    name: board.name,
+    version: opts.version,
+    publishedAt: opts.publishedAt ?? new Date().toISOString(),
+    ...(opts.publishedBy ? { publishedBy: opts.publishedBy } : {}),
+    scope: opts.scope,
+    ...(opts.teamId ? { teamId: opts.teamId } : {}),
+    ...(opts.teamName ? { teamName: opts.teamName } : {}),
+    ...(opts.isDefault ? { isDefault: true } : {}),
+    hash,
+    tokens,
+    fonts,
+    shaders,
+    components,
+  };
+}
+
+/** Lightweight summary of a published LibraryPackage (safe for listing without large component subtrees). */
+export function summarizeLibraryPackage(pkg: LibraryPackage): LibrarySummary {
+  return {
+    id: pkg.id,
+    name: pkg.name,
+    version: pkg.version,
+    publishedAt: pkg.publishedAt,
+    scope: pkg.scope,
+    ...(pkg.teamId ? { teamId: pkg.teamId } : {}),
+    ...(pkg.teamName ? { teamName: pkg.teamName } : {}),
+    ...(pkg.isDefault ? { isDefault: true } : {}),
+    hash: pkg.hash,
+    tokenCount: pkg.tokens.length,
+    fontCount: pkg.fonts.length,
+    shaderCount: pkg.shaders.length,
+    componentCount: pkg.components.length,
+    componentNames: pkg.components.map((c) => c.name).slice(0, 40),
+  };
+}
+
+/** Find all placed instance root IDs on `board` whose `instanceOf` comes from `libraryId`. */
+export function libraryInstancesOf(board: Board, libraryId: string): string[] {
+  const prefix = `${LIBRARY_NODE_PREFIX}${libraryId}:`;
+  const out: string[] = [];
+  for (const n of Object.values(board.nodes)) {
+    if (n.instanceOf?.startsWith(prefix)) out.push(n.id);
+  }
+  return out;
+}
+
+/** Collect every CSS variable name referenced anywhere in `board.nodes` (plus transitive token refs). */
+function usedTokenNamesOnBoard(board: Board, ignoreTokenNames?: Set<string>): Set<string> {
+  const used = new Set<string>();
+  const addFrom = (s: string | undefined) => {
+    if (s && s.includes("var(")) for (const name of varNamesIn(s)) used.add(name);
+  };
+  for (const n of Object.values(board.nodes)) {
+    for (const v of Object.values(n.style)) addFrom(v);
+    for (const name of nonStyleVarRefs(n)) used.add(name);
+  }
+  const byName = new Map(board.tokens.map((t) => [t.name, t.value]));
+  const queue = [...used];
+  while (queue.length) {
+    const cur = queue.pop()!;
+    if (ignoreTokenNames?.has(cur)) continue;
+    const val = byName.get(cur);
+    if (!val || !val.includes("var(")) continue;
+    for (const dep of varNamesIn(val)) {
+      if (!used.has(dep)) {
+        used.add(dep);
+        queue.push(dep);
+      }
+    }
+  }
+  return used;
+}
+
+/** Ops to enable a published Design System on `board` (attaches link, non-conflicting tokens, fonts & shaders). */
+export function enableLibraryOps(board: Board, pkg: LibraryPackage): Op[] {
+  if (pkg.id === board.id) return [];
+  const ops: Op[] = [
+    {
+      op: "libraryLink",
+      id: pkg.id,
+      link: {
+        id: pkg.id,
+        name: pkg.name,
+        version: pkg.version,
+        scope: pkg.scope,
+        ...(pkg.teamId ? { teamId: pkg.teamId } : {}),
+        syncedAt: new Date().toISOString(),
+      },
+    },
+  ];
+  const existingTokens = new Map(board.tokens.map((t) => [t.name, t]));
+  for (const t of pkg.tokens) {
+    const cur = existingTokens.get(t.name);
+    if (!cur) {
+      ops.push({ op: "token", name: t.name, value: t.value, libraryId: pkg.id });
+    } else if (cur.libraryId === pkg.id && cur.value !== t.value) {
+      ops.push({ op: "token", name: t.name, value: t.value, libraryId: pkg.id });
+    }
+  }
+  const existingFonts = new Set((board.fonts ?? []).map(fontKey));
+  for (const f of pkg.fonts) {
+    if (!existingFonts.has(fontKey(f))) {
+      ops.push({ op: "font", font: { ...f, libraryId: pkg.id } });
+    }
+  }
+  const existingShaders = new Set((board.shaders ?? []).map((s) => s.name));
+  for (const s of pkg.shaders) {
+    if (!existingShaders.has(s.name) && !presetOf(s.name)) {
+      ops.push({ op: "shaderPreset", name: s.name, code: s.code, libraryId: pkg.id });
+    }
+  }
+  return ops;
+}
+
+/** Find a LibraryComponent in `pkg` by original ID, prefixed refId, variant ID, or name. */
+export function findLibraryComponent(pkg: LibraryPackage, ref: string): LibraryComponent | undefined {
+  const exact = pkg.components.find((c) => c.refId === ref || c.id === ref || Boolean(c.nodes[ref]));
+  if (exact) return exact;
+  const low = ref.trim().toLowerCase();
+  return pkg.components.find((c) => c.name.trim().toLowerCase() === low);
+}
+
+/**
+ * Ops to place a copy of a component (or specific variant) from a Design System onto `board`.
+ * Lazily caches the component's definition into `board.libraryNodes` in the same undoable batch.
+ */
+export function placeLibraryComponentOps(
+  board: Board,
+  pkg: LibraryPackage,
+  compRefOrId: string,
+  parent: string | null,
+  opts: { page?: string; index?: number; variantId?: string; spot?: { left: number; top: number } } = {},
+): { id: string; ops: Op[] } {
+  const comp = findLibraryComponent(pkg, compRefOrId);
+  if (!comp) throw new OpError(`Component "${compRefOrId}" isn't in the "${pkg.name}" Design System.`);
+  const ops: Op[] = [];
+  if (!board.libraries?.some((l) => l.id === pkg.id)) {
+    ops.push(...enableLibraryOps(board, pkg));
+  }
+  // Cache/refresh only this component's nodes in board.libraryNodes.
+  const nodesPatch: Record<string, BoardNode> = {};
+  for (const [k, v] of Object.entries(comp.nodes)) {
+    if (JSON.stringify(board.libraryNodes?.[k] ?? null) !== JSON.stringify(v)) {
+      nodesPatch[k] = structuredClone(v);
+    }
+  }
+  if (Object.keys(nodesPatch).length) ops.push({ op: "libraryNodes", nodes: nodesPatch });
+  const sim = ops.length ? applyOps(board, ops).board : board;
+  const targetRef = opts.variantId
+    ? (comp.nodes[opts.variantId] ? opts.variantId : comp.nodes[libraryNodeId(pkg.id, opts.variantId)] ? libraryNodeId(pkg.id, opts.variantId) : comp.refId)
+    : comp.refId;
+  const tree = instanceTree(sim, targetRef, parent);
+  if (opts.spot) {
+    Object.assign(tree.nodes[tree.id].style, {
+      left: `${Math.round(opts.spot.left)}px`,
+      top: `${Math.round(opts.spot.top)}px`,
+    });
+  }
+  ops.push({
+    op: "add",
+    nodes: tree.nodes,
+    ids: [tree.id],
+    parent,
+    page: parent ? undefined : opts.page ?? sim.pages[0]?.id,
+    index: opts.index,
+  });
+  return { id: tree.id, ops };
+}
+
+/** Compute what changed between `board`'s current synced library state and a newer `LibraryPackage`. */
+export function diffLibraryUpdate(board: Board, pkg: LibraryPackage): LibraryUpdateDiff {
+  const link = board.libraries?.find((l) => l.id === pkg.id);
+  const fromVersion = link?.version ?? 0;
+
+  const boardTokens = new Map(board.tokens.map((t) => [t.name, t]));
+  const pkgTokens = new Map(pkg.tokens.map((t) => [t.name, t]));
+  const tokensAdded: BoardToken[] = [];
+  const tokensUpdated: Array<{ name: string; from: string; to: string }> = [];
+  const tokensRemoved: string[] = [];
+  for (const t of pkg.tokens) {
+    const cur = boardTokens.get(t.name);
+    if (!cur) tokensAdded.push(t);
+    else if (cur.libraryId === pkg.id && cur.value !== t.value) tokensUpdated.push({ name: t.name, from: cur.value, to: t.value });
+  }
+  for (const t of board.tokens) {
+    if (t.libraryId === pkg.id && !pkgTokens.has(t.name)) tokensRemoved.push(t.name);
+  }
+
+  const curFonts = new Map((board.fonts ?? []).map((f) => [fontKey(f), f]));
+  const pkgFonts = new Map(pkg.fonts.map((f) => [fontKey(f), f]));
+  const fontsAdded: BoardFont[] = [];
+  const fontsRemoved: BoardFont[] = [];
+  for (const [k, f] of pkgFonts) if (!curFonts.has(k)) fontsAdded.push(f);
+  for (const [k, f] of curFonts) if (f.libraryId === pkg.id && !pkgFonts.has(k)) fontsRemoved.push(f);
+
+  const curShaders = new Map((board.shaders ?? []).map((s) => [s.name, s]));
+  const pkgShaders = new Map(pkg.shaders.map((s) => [s.name, s]));
+  const shadersAdded: string[] = [];
+  const shadersUpdated: string[] = [];
+  const shadersRemoved: string[] = [];
+  for (const [name, s] of pkgShaders) {
+    const cur = curShaders.get(name);
+    if (!cur && !presetOf(name)) shadersAdded.push(name);
+    else if (cur?.libraryId === pkg.id && cur.code !== s.code) shadersUpdated.push(name);
+  }
+  for (const [name, s] of curShaders) {
+    if (s.libraryId === pkg.id && !pkgShaders.has(name)) shadersRemoved.push(name);
+  }
+
+  // Group placed instances from this library by their top-level component/set refId.
+  const copyCounts = new Map<string, number>();
+  for (const instId of libraryInstancesOf(board, pkg.id)) {
+    const inst = board.nodes[instId];
+    if (!inst?.instanceOf) continue;
+    const topRef = componentSetOf(board, inst.instanceOf) ?? inst.instanceOf;
+    copyCounts.set(topRef, (copyCounts.get(topRef) ?? 0) + 1);
+  }
+
+  const componentsUpdated: Array<{ refId: string; name: string; copyCount: number; removed?: boolean }> = [];
+  const pkgByRef = new Map(pkg.components.map((c) => [c.refId, c]));
+  for (const [topRef, copyCount] of copyCounts) {
+    const nextComp = pkgByRef.get(topRef);
+    if (!nextComp) {
+      const oldDef = board.libraryNodes?.[topRef];
+      componentsUpdated.push({ refId: topRef, name: oldDef?.name ?? topRef, copyCount, removed: true });
+      continue;
+    }
+    // Compare cached subtree for this topRef against nextComp.nodes.
+    const oldSub: Record<string, BoardNode> = {};
+    const collectOld = (id: string) => {
+      const dn = board.libraryNodes?.[id];
+      if (!dn) return;
+      oldSub[id] = dn;
+      for (const c of dn.children ?? []) collectOld(c);
+    };
+    collectOld(topRef);
+    const oldKeys = Object.keys(oldSub).sort();
+    const newKeys = Object.keys(nextComp.nodes).sort();
+    let changed = oldKeys.length !== newKeys.length || oldKeys.some((k, i) => k !== newKeys[i]);
+    if (!changed) {
+      for (const k of newKeys) {
+        if (JSON.stringify(oldSub[k]) !== JSON.stringify(nextComp.nodes[k])) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) componentsUpdated.push({ refId: topRef, name: nextComp.name, copyCount });
+  }
+
+  const hasChanges =
+    fromVersion < pkg.version ||
+    link?.name !== pkg.name ||
+    tokensAdded.length > 0 ||
+    tokensUpdated.length > 0 ||
+    tokensRemoved.length > 0 ||
+    fontsAdded.length > 0 ||
+    fontsRemoved.length > 0 ||
+    shadersAdded.length > 0 ||
+    shadersUpdated.length > 0 ||
+    shadersRemoved.length > 0 ||
+    componentsUpdated.length > 0;
+
+  return {
+    libraryId: pkg.id,
+    libraryName: pkg.name,
+    fromVersion,
+    toVersion: pkg.version,
+    tokensAdded,
+    tokensUpdated,
+    tokensRemoved,
+    fontsAdded,
+    fontsRemoved,
+    shadersAdded,
+    shadersUpdated,
+    shadersRemoved,
+    componentsUpdated,
+    hasChanges,
+  };
+}
+
+/**
+ * Apply an update from a newer `LibraryPackage` onto `board` as ONE atomic, undoable op batch.
+ * Preserves every user override on placed copies (custom text, hidden slots, custom colors, placement)
+ * and never deletes still-used tokens or removed-component instances (detaches them safely instead).
+ */
+export function applyLibraryUpdateOps(
+  board: Board,
+  pkg: LibraryPackage,
+  opts: { tokens?: boolean; fonts?: boolean; shaders?: boolean; components?: string[] } = {},
+): Op[] {
+  const doTokens = opts.tokens !== false;
+  const doFonts = opts.fonts !== false;
+  const doShaders = opts.shaders !== false;
+  const filterComps = opts.components ? new Set(opts.components) : null;
+
+  const ops: Op[] = [];
+  let sim = board;
+  const push = (step: Op[]) => {
+    if (!step.length) return;
+    ops.push(...step);
+    sim = applyOps(sim, step).board;
+  };
+
+  push([
+    {
+      op: "libraryLink",
+      id: pkg.id,
+      link: {
+        id: pkg.id,
+        name: pkg.name,
+        version: pkg.version,
+        scope: pkg.scope,
+        ...(pkg.teamId ? { teamId: pkg.teamId } : {}),
+        syncedAt: new Date().toISOString(),
+      },
+    },
+  ]);
+
+  if (doTokens) {
+    const used = usedTokenNamesOnBoard(sim);
+    const curTokens = new Map(sim.tokens.map((t) => [t.name, t]));
+    const pkgTokens = new Map(pkg.tokens.map((t) => [t.name, t]));
+    const tokenOps: Op[] = [];
+    for (const t of pkg.tokens) {
+      const cur = curTokens.get(t.name);
+      if (!cur || (cur.libraryId === pkg.id && cur.value !== t.value)) {
+        tokenOps.push({ op: "token", name: t.name, value: t.value, libraryId: pkg.id });
+      }
+    }
+    for (const t of sim.tokens) {
+      if (t.libraryId === pkg.id && !pkgTokens.has(t.name)) {
+        if (used.has(t.name)) {
+          // Keep still-used tokens as local tokens so layers never lose their color.
+          tokenOps.push({ op: "token", name: t.name, value: t.value, libraryId: null });
+        } else {
+          tokenOps.push({ op: "token", name: t.name, value: null });
+        }
+      }
+    }
+    push(tokenOps);
+  }
+
+  if (doFonts) {
+    const curFonts = new Map((sim.fonts ?? []).map((f) => [fontKey(f), f]));
+    const pkgFonts = new Map(pkg.fonts.map((f) => [fontKey(f), f]));
+    const fontOps: Op[] = [];
+    for (const [k, f] of pkgFonts) {
+      if (!curFonts.has(k)) fontOps.push({ op: "font", font: { ...f, libraryId: pkg.id } });
+    }
+    for (const [k, f] of curFonts) {
+      if (f.libraryId === pkg.id && !pkgFonts.has(k)) fontOps.push({ op: "font", font: f, remove: true });
+    }
+    push(fontOps);
+  }
+
+  if (doShaders) {
+    const curShaders = new Map((sim.shaders ?? []).map((s) => [s.name, s]));
+    const pkgShaders = new Map(pkg.shaders.map((s) => [s.name, s]));
+    const shaderOps: Op[] = [];
+    for (const [name, s] of pkgShaders) {
+      const cur = curShaders.get(name);
+      if ((!cur && !presetOf(name)) || (cur?.libraryId === pkg.id && cur.code !== s.code)) {
+        shaderOps.push({ op: "shaderPreset", name, code: s.code, libraryId: pkg.id });
+      }
+    }
+    for (const [name, s] of curShaders) {
+      if (s.libraryId === pkg.id && !pkgShaders.has(name)) {
+        if (shaderUsers(sim, name).length) {
+          shaderOps.push({ op: "shaderPreset", name, code: s.code, libraryId: null });
+        } else {
+          shaderOps.push({ op: "shaderPreset", name, code: null });
+        }
+      }
+    }
+    push(shaderOps);
+  }
+
+  // Update placed instances & their cached libraryNodes definitions.
+  const preInstances = libraryInstancesOf(sim, pkg.id);
+  const pkgByRef = new Map(pkg.components.map((c) => [c.refId, c]));
+  const usedTopRefs = new Set<string>();
+  const instTargets: Array<{ instId: string; topRef: string; oldInstOf: string }> = [];
+  for (const instId of preInstances) {
+    const inst = sim.nodes[instId];
+    if (!inst?.instanceOf) continue;
+    const topRef = componentSetOf(sim, inst.instanceOf) ?? inst.instanceOf;
+    if (filterComps && !filterComps.has(topRef)) continue;
+    usedTopRefs.add(topRef);
+    instTargets.push({ instId, topRef, oldInstOf: inst.instanceOf });
+  }
+
+  if (usedTopRefs.size) {
+    const oldSnapshot = sim;
+    const nodesPatch: Record<string, BoardNode | null> = {};
+    // Collect obsolete shadow nodes for each updated topRef and write new ones.
+    for (const topRef of usedTopRefs) {
+      const oldSubIds: string[] = [];
+      const collectOld = (id: string) => {
+        const dn = sim.libraryNodes?.[id];
+        if (!dn) return;
+        oldSubIds.push(id);
+        for (const c of dn.children ?? []) collectOld(c);
+      };
+      collectOld(topRef);
+      const nextComp = pkgByRef.get(topRef);
+      if (!nextComp) {
+        for (const id of oldSubIds) nodesPatch[id] = null;
+      } else {
+        for (const id of oldSubIds) if (!nextComp.nodes[id]) nodesPatch[id] = null;
+        for (const [k, v] of Object.entries(nextComp.nodes)) nodesPatch[k] = structuredClone(v);
+      }
+    }
+    if (Object.keys(nodesPatch).length) push([{ op: "libraryNodes", nodes: nodesPatch }]);
+
+    for (const { instId, topRef, oldInstOf } of instTargets) {
+      if (!sim.nodes[instId]?.instanceOf) continue;
+      const nextComp = pkgByRef.get(topRef);
+      if (!nextComp) {
+        // Component was deleted from the Design System -> detach safely without deleting user layers.
+        push(detachOps(sim, instId));
+        continue;
+      }
+      let nextTarget = oldInstOf;
+      if (!defNode(sim, nextTarget)?.isComponent) {
+        // Variant was deleted -> fall back to default variant in set (or standalone root).
+        const def = nextComp.isSet ? defaultVariantOf(sim, nextComp.refId) : defNode(sim, nextComp.refId);
+        if (!def) {
+          push(detachOps(sim, instId));
+          continue;
+        }
+        nextTarget = def.id;
+      }
+      push(swapVariantOps(sim, instId, nextTarget, { force: true, oldBoard: oldSnapshot }));
+    }
+  }
+
+  // Prune any orphaned libraryNodes from pkg.id with zero remaining instances.
+  push(pruneUnusedLibraryNodesOps(sim, pkg.id));
+  return ops;
+}
+
+/** Remove cached `libraryNodes` subtrees that have zero remaining instances on `board`. */
+export function pruneUnusedLibraryNodesOps(board: Board, libraryId?: string): Op[] {
+  if (!board.libraryNodes) return [];
+  const keep = new Set<string>();
+  const markSub = (id: string) => {
+    if (keep.has(id)) return;
+    const dn = board.libraryNodes?.[id];
+    if (!dn) return;
+    keep.add(id);
+    for (const c of dn.children ?? []) markSub(c);
+  };
+  for (const n of Object.values(board.nodes)) {
+    if (!n.instanceOf || !isLibraryNodeId(n.instanceOf)) continue;
+    const topRef = componentSetOf(board, n.instanceOf) ?? n.instanceOf;
+    markSub(topRef);
+  }
+  const patch: Record<string, null> = {};
+  const prefix = libraryId ? `${LIBRARY_NODE_PREFIX}${libraryId}:` : LIBRARY_NODE_PREFIX;
+  for (const id of Object.keys(board.libraryNodes)) {
+    if (id.startsWith(prefix) && !keep.has(id)) patch[id] = null;
+  }
+  return Object.keys(patch).length ? [{ op: "libraryNodes", nodes: patch }] : [];
+}
+
+/**
+ * Disable an external Design System on `board` safely:
+ * - Removes the library link
+ * - Detaches any placed copies from that library so designs stay visually intact
+ * - Drops unused library tokens/fonts/shaders, while keeping still-referenced ones as local board tokens/shaders
+ */
+export function disableLibraryOps(board: Board, libraryId: string): Op[] {
+  const ops: Op[] = [];
+  let sim = board;
+  const push = (step: Op[]) => {
+    if (!step.length) return;
+    ops.push(...step);
+    sim = applyOps(sim, step).board;
+  };
+  if (sim.libraries?.some((l) => l.id === libraryId)) {
+    push([{ op: "libraryLink", id: libraryId, link: null }]);
+  }
+  for (const instId of libraryInstancesOf(sim, libraryId)) {
+    push(detachOps(sim, instId));
+  }
+  const dropNodes: Record<string, null> = {};
+  const prefix = `${LIBRARY_NODE_PREFIX}${libraryId}:`;
+  for (const id of Object.keys(sim.libraryNodes ?? {})) {
+    if (id.startsWith(prefix)) dropNodes[id] = null;
+  }
+  if (Object.keys(dropNodes).length) push([{ op: "libraryNodes", nodes: dropNodes }]);
+
+  const used = usedTokenNamesOnBoard(sim);
+  const tokenOps: Op[] = [];
+  for (const t of sim.tokens) {
+    if (t.libraryId !== libraryId) continue;
+    if (used.has(t.name)) tokenOps.push({ op: "token", name: t.name, value: t.value, libraryId: null });
+    else tokenOps.push({ op: "token", name: t.name, value: null });
+  }
+  push(tokenOps);
+
+  const fontOps: Op[] = [];
+  for (const f of sim.fonts ?? []) {
+    if (f.libraryId === libraryId) fontOps.push({ op: "font", font: f, remove: true });
+  }
+  push(fontOps);
+
+  const shaderOps: Op[] = [];
+  for (const s of sim.shaders ?? []) {
+    if (s.libraryId !== libraryId) continue;
+    if (shaderUsers(sim, s.name).length) shaderOps.push({ op: "shaderPreset", name: s.name, code: s.code, libraryId: null });
+    else shaderOps.push({ op: "shaderPreset", name: s.name, code: null });
+  }
+  push(shaderOps);
+  return ops;
 }
