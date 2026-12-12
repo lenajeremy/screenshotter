@@ -12,7 +12,7 @@
  *   5. Non-channel MCP child (Codex) receives comments instantly via `board_wait_comments`.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -22,9 +22,11 @@ const studioFile = path.join(tmp, "studio.json");
 process.env.SCREENSHOTTER_OUTPUT_DIR = tmp;
 process.env.SCREENSHOTTER_STUDIO_FILE = studioFile;
 process.env.SCREENSHOTTER_NO_ACCOUNT = "1";
-// Agents name themselves from Claude Code's session records: an empty set, so the session this runs
-// in (if any) doesn't lend them its name.
+// Agents name themselves from Claude Code's session records or tmux: clear both, so the session
+// this runs in (if any) doesn't lend them its name.
 process.env.CLAUDE_CONFIG_DIR = path.join(tmp, "claude-home");
+delete process.env.TMUX;
+delete process.env.TMUX_PANE;
 
 // A stand-in for the `claude` command: the MCP server looks at the Claude Code process above it to
 // see whether it was started with Glassine as a channel. It runs the server as its child.
@@ -114,15 +116,20 @@ class McpHarness {
   private notifWaiters: Array<{ test: (n: any) => boolean; resolve: (n: any) => void }> = [];
 
   /** `claude`: started under the stand-in `claude` (or `launcher`) command with these flags (else straight from Node). */
-  constructor(envExtra: Record<string, string> = {}, claude?: string[], launcher = fakeClaude) {
+  constructor(envExtra: Record<string, string | undefined> = {}, claude?: string[], launcher = fakeClaude, opts?: { cwd?: string }) {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      SCREENSHOTTER_OUTPUT_DIR: tmp,
+      SCREENSHOTTER_STUDIO_FILE: studioFile,
+      SCREENSHOTTER_NO_ACCOUNT: "1",
+    };
+    for (const [k, v] of Object.entries(envExtra)) {
+      if (v === undefined) delete env[k];
+      else env[k] = v;
+    }
     this.proc = spawn(claude ? launcher : process.execPath, claude ?? [path.resolve("dist/index.js")], {
-      env: {
-        ...process.env,
-        SCREENSHOTTER_OUTPUT_DIR: tmp,
-        SCREENSHOTTER_STUDIO_FILE: studioFile,
-        SCREENSHOTTER_NO_ACCOUNT: "1",
-        ...envExtra,
-      },
+      cwd: opts?.cwd,
+      env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc.stdout.setEncoding("utf8");
@@ -592,6 +599,48 @@ await agyPrint.init("antigravity-client", "v1.0.0");
 const printListen = await Promise.race([agyPrint.callTool("board_listen", {}), new Promise((r) => setTimeout(() => r("(still waiting)"), 4000))]);
 check(String(printListen).includes("can't run board_listen in the background"), `A one-shot agy -p run gets board_listen's answer at once (${String(printListen).slice(0, 60)})`);
 agyPrint.kill();
+
+// 10. Launching the MCP server in a project directory without SCREENSHOTTER_OUTPUT_DIR writes its
+// agent presence file to Studio's library (never <project>/screenshots/.studio/agents) and removes it on exit.
+{
+  const projectDir = path.join(tmp, "sample-project");
+  mkdirSync(projectDir, { recursive: true });
+  const projAgent = new McpHarness({ SCREENSHOTTER_OUTPUT_DIR: undefined }, undefined, fakeClaude, { cwd: projectDir });
+  await projAgent.init("antigravity-client", "v1.0.0");
+  const pidFile = path.join(tmp, ".studio", "agents", `${projAgent.proc.pid}.json`);
+  const inStudio = await waitFor(async () => existsSync(pidFile));
+  const cleanBeforeExit = readdirSync(projectDir).length === 0;
+  const exited = new Promise<void>((resolve) => projAgent.proc.once("exit", () => resolve()));
+  projAgent.proc.stdin.end();
+  await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
+  projAgent.kill();
+  const removedOnExit = await waitFor(async () => !existsSync(pidFile));
+  check(
+    inStudio && cleanBeforeExit && removedOnExit && readdirSync(projectDir).length === 0,
+    "MCP server in a project directory writes agent presence in Studio's library, cleans it on exit, and creates no files in the project",
+  );
+  // Even without studio.json yet (before Studio has ever opened), never create screenshots/ in the project.
+  const fakeHome = path.join(tmp, "fake-home");
+  mkdirSync(fakeHome, { recursive: true });
+  const noStudioAgent = new McpHarness(
+    { SCREENSHOTTER_OUTPUT_DIR: undefined, SCREENSHOTTER_STUDIO_FILE: path.join(tmp, "missing-studio.json"), HOME: fakeHome, USERPROFILE: fakeHome },
+    undefined,
+    fakeClaude,
+    { cwd: projectDir },
+  );
+  await noStudioAgent.init("antigravity-client", "v1.0.0");
+  const fallbackPid = path.join(fakeHome, "Pictures", "Glassine", ".studio", "agents", `${noStudioAgent.proc.pid}.json`);
+  const inFallback = await waitFor(async () => existsSync(fallbackPid));
+  const exited2 = new Promise<void>((resolve) => noStudioAgent.proc.once("exit", () => resolve()));
+  noStudioAgent.proc.stdin.end();
+  await Promise.race([exited2, new Promise((r) => setTimeout(r, 3000))]);
+  noStudioAgent.kill();
+  const removedFallback = await waitFor(async () => !existsSync(fallbackPid));
+  check(
+    inFallback && removedFallback && readdirSync(projectDir).length === 0,
+    "Without studio.json, MCP server falls back to ~/Pictures/Glassine instead of creating screenshots/ in the project",
+  );
+}
 
 studio.close();
 rmSync(tmp, { recursive: true, force: true });

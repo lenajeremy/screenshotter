@@ -346,7 +346,7 @@ function handleSocket(ws: WebSocket) {
         byId.set(connectionId, conn);
         byPid.set(pid, conn);
       }
-      ws.send(JSON.stringify({ t: "welcome", connectionId, name: conn.info.name, namedBy: conn.info.namedBy, idempotent: true }));
+      ws.send(JSON.stringify({ t: "welcome", ...(typeof msg.seq === "number" ? { seq: msg.seq } : {}), connectionId, name: conn.info.name, namedBy: conn.info.namedBy, idempotent: true }));
       return;
     }
 

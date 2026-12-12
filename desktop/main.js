@@ -58,6 +58,7 @@ async function mcp() {
   const args = process.argv.slice(process.argv.indexOf("mcp") + 1);
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1", SCREENSHOTTER_APP_NAME: NAME, SCREENSHOTTER_PRODUCT_NAME: PRODUCT };
   env.SCREENSHOTTER_STUDIO_FILE ||= STUDIO_FILE;
+  env.SCREENSHOTTER_OUTPUT_DIR ||= outputFolder();
   const keys = await savedKeys();
   if (!env.UNSPLASH_ACCESS_KEY && keys.unsplash) env.UNSPLASH_ACCESS_KEY = keys.unsplash;
   if (!env.FIGMA_TOKEN && keys.figma) env.FIGMA_TOKEN = keys.figma;

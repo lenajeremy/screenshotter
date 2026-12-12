@@ -61,7 +61,8 @@ let supportsChannelPush = false;
 let sessionDiscoveryPromise: Promise<void> | null = null;
 let claudeSessionFile: string | null = null;
 let sessionPollTimer: NodeJS.Timeout | null = null;
-let welcomeWaiters: Array<() => void> = [];
+let welcomeWaiters: Array<{ minSeq: number; resolve: () => void }> = [];
+let helloSeq = 0;
 
 let ws: WebSocket | null = null;
 let connectedPort: number | null = null;
@@ -83,7 +84,7 @@ function isUsableSessionName(s: string): boolean {
   if (!s || GENERIC_SESSION_NAMES.has(s.toLowerCase())) return false;
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return false;
   if (/^[0-9a-f]{12,}$/i.test(s)) return false;
-  if (/^(?:session|sess|conv|thread|pane|win)[-_:]?[0-9a-f-]{8,}$/i.test(s)) return false;
+  if (/^(?:session|sess|conv|thread|pane|win|resume)[-_:]?[0-9a-f-]{8,}$/i.test(s)) return false;
   return true;
 }
 
@@ -240,13 +241,16 @@ export async function setBridgeAgentName(name: string, boardId?: string): Promis
   const connected = await ensureBridgeConnected(boardId);
   if (connected && ws && ws.readyState === WebSocket.OPEN) {
     await new Promise<void>((resolve) => {
+      const targetSeq = sendHello();
       const t = setTimeout(resolve, 1000);
       t.unref?.();
-      welcomeWaiters.push(() => {
-        clearTimeout(t);
-        resolve();
+      welcomeWaiters.push({
+        minSeq: targetSeq,
+        resolve: () => {
+          clearTimeout(t);
+          resolve();
+        },
       });
-      sendHello();
     });
   }
   return effectiveAgentName();
@@ -379,13 +383,15 @@ function sendJson(msg: Record<string, unknown>): boolean {
   }
 }
 
-function sendHello() {
+function sendHello(): number {
   syncClientVersionFromServer();
   refreshClaudeSessionName();
+  const seq = ++helloSeq;
   const namedBy = currentNamedBy();
   const outboundName = namedBy === "explicit" ? explicitName ?? "" : namedBy === "session" ? sessionName ?? "" : "";
   sendJson({
     t: "hello",
+    seq,
     connectionId,
     pid: process.pid,
     kind: agentKind,
@@ -400,6 +406,7 @@ function sendHello() {
       wakeMode: wakeMode(),
     },
   });
+  return seq;
 }
 
 function scheduleReconnect() {
@@ -749,11 +756,11 @@ export function ensureBridgeConnected(boardId?: string): Promise<boolean> {
   const port = ep?.port;
   if (!port) return Promise.resolve(false);
 
-  if (ws && ws.readyState === WebSocket.OPEN && connectedPort === port) {
+  if (ws && ws.readyState === WebSocket.OPEN && isWelcomed && connectedPort === port) {
     if (isNewBoard && boardId) sendJson({ t: "attach", boardId });
     return Promise.resolve(true);
   }
-  if (ws && ws.readyState === WebSocket.CONNECTING && connectedPort === port && connectPromise) {
+  if (ws && (ws.readyState === WebSocket.CONNECTING || (ws.readyState === WebSocket.OPEN && !isWelcomed)) && connectedPort === port && connectPromise) {
     return connectPromise;
   }
 
@@ -807,7 +814,13 @@ export function ensureBridgeConnected(boardId?: string): Promise<boolean> {
           if (msg.namedBy === "user") userRenamedByStudio = true;
         }
         clearTimeout(timeout);
-        for (const w of welcomeWaiters.splice(0)) w();
+        const ackSeq = typeof msg.seq === "number" ? msg.seq : Infinity;
+        for (let i = welcomeWaiters.length - 1; i >= 0; i--) {
+          if (ackSeq >= welcomeWaiters[i].minSeq) {
+            const [w] = welcomeWaiters.splice(i, 1);
+            w.resolve();
+          }
+        }
         for (const queued of pendingBoardOps.splice(0)) sendJson(queued);
         finish(true);
         return;
@@ -921,7 +934,7 @@ export function closeBridgeClient(): void {
     clearInterval(sessionPollTimer);
     sessionPollTimer = null;
   }
-  for (const w of welcomeWaiters.splice(0)) w();
+  for (const w of welcomeWaiters.splice(0)) w.resolve();
   for (const w of waiters.splice(0)) {
     clearTimeout(w.timer);
     w.resolve([]);

@@ -9,6 +9,7 @@ import { libraryFolder } from "../util/files.js";
 
 const dir = () => path.join(libraryFolder(), ".studio", "agents");
 const mine = () => path.join(dir(), `${process.pid}.json`);
+let written: string | null = null;
 
 /** What an agent calls itself (its MCP client name), as people know it. */
 export function agentLabel(client: string | undefined): string {
@@ -28,13 +29,22 @@ export function agentLabel(client: string | undefined): string {
 export function noteConnected(client: { name?: string; version?: string } | undefined) {
   try {
     mkdirSync(dir(), { recursive: true });
-    writeFileSync(mine(), JSON.stringify({ pid: process.pid, client: client?.name ?? "", label: agentLabel(client?.name), since: new Date().toISOString() }));
+    const target = mine();
+    if (written && written !== target) rmSync(written, { force: true });
+    writeFileSync(target, JSON.stringify({ pid: process.pid, client: client?.name ?? "", label: agentLabel(client?.name), since: new Date().toISOString() }));
+    written = target;
   } catch {
     // No library yet: nothing to show.
   }
 }
 export function noteGone() {
-  rmSync(mine(), { force: true });
+  const target = written;
+  written = null;
+  try {
+    if (target) rmSync(target, { force: true });
+    const current = mine();
+    if (current !== target) rmSync(current, { force: true });
+  } catch {}
 }
 
 const alive = (pid: number) => {

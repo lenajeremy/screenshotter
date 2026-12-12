@@ -3,6 +3,8 @@ import { closeBridgeClient, configureBridgeClient, ensureBridgeConnected } from 
 import { serveOverStdio } from "./agent/mcp-wire.js";
 import { closeBrowser } from "./render/browser.js";
 import { createServer } from "./server.js";
+import { outputRoot, useLibrary } from "./util/files.js";
+import { studioFolder } from "./util/studio.js";
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
@@ -39,6 +41,10 @@ async function main() {
   if (process.platform !== "darwin") {
     console.error("Screenshotter is made for macOS; boards may still work here.");
   }
+  // Point the library at Studio's folder before registering agent presence: serveStdio creates the
+  // MCP server lazily on the first message, after onClient runs noteConnected.
+  useLibrary(process.env.SCREENSHOTTER_PIN_LIBRARY === "1" ? outputRoot : studioFolder);
+
   // Once the agent says who it is (initialize, or the first request on 2026-07-28): live agent
   // presence, and the singleton process-bound WS bridge to Studio.
   const { noteConnected, noteGone } = await import("./board/agents-live.js");

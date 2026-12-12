@@ -9,7 +9,7 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { generateCloudImage, type CloudImageAspect, type CloudImageProvider } from "../cloud/client.js";
 import { resolvePhoto } from "../render/photos.js";
-import { ensureDir, outputRoot, slug, timestamp } from "../util/files.js";
+import { ensureDir, libraryFolder, slug, timestamp } from "../util/files.js";
 import { adoptImage } from "./store.js";
 import { pxValue, type BoardNode } from "./core.js";
 
@@ -43,7 +43,7 @@ export async function aiPicture(ref: string, box: { width: number; height: numbe
   const provider: CloudImageProvider = scheme === "nano-banana" || scheme === "gemini" ? "gemini" : "openai";
   const got = await generateCloudImage({ prompt, provider, aspect: nearestAspect(box.width, box.height) });
   const ext = got.mimeType === "image/jpeg" ? ".jpg" : got.mimeType === "image/webp" ? ".webp" : ".png";
-  const dir = ensureDir(path.join(outputRoot(), "images"));
+  const dir = ensureDir(path.join(libraryFolder(), "images"));
   const file = path.join(dir, `ai-${slug(prompt.slice(0, 32)) || provider}-${timestamp()}${ext}`);
   writeFileSync(file, got.bytes);
   return { src: adoptImage(file).src, credit: `Generated with ${got.model || provider}` };

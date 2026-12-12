@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { fileNameOf, outputRoot, resolveUserPath, slug } from "../util/files.js";
+import { fileNameOf, libraryFolder, resolveUserPath, slug } from "../util/files.js";
 import { fromFileRef } from "../util/platform.js";
 import {
   applyOps,
@@ -2162,7 +2162,7 @@ export function registerBoardTools(server: McpServer) {
         if (!ids.length) throw new Error("Nothing to export: the page is empty.");
         const format = a.format ?? "png";
         const { images } = await drawLayers(b, ids, { scale: a.scale ?? 2, format, transparent: format === "png" });
-        const folder = a.output ? path.resolve(a.output) : path.join(outputRoot(), "boards", slug(b.name) || b.id);
+        const folder = a.output ? path.resolve(a.output) : path.join(libraryFolder(), "boards", slug(b.name) || b.id);
         mkdirSync(folder, { recursive: true });
         const files: string[] = [];
         ids.forEach((id, i) => {
@@ -2555,7 +2555,7 @@ export function registerBoardTools(server: McpServer) {
           reference,
         });
         const ext = got.mimeType === "image/jpeg" ? ".jpg" : got.mimeType === "image/webp" ? ".webp" : ".png";
-        const dir = ensureDir(path.join(outputRoot(), "images"));
+        const dir = ensureDir(path.join(libraryFolder(), "images"));
         const file = path.join(dir, `ai-${slug(a.prompt.slice(0, 32)) || provider}-${timestamp()}${ext}`);
         writeFileSync(file, got.bytes);
         const adopted = adoptImage(file).src;

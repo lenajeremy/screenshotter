@@ -61,16 +61,23 @@ export function noteStudioFolder(folder: string, port?: number) {
   }
 }
 
+/** Default library folder when no Studio note exists yet: explicit SCREENSHOTTER_OUTPUT_DIR, else ~/Pictures/<app>. */
+function defaultLibraryFolder(): string {
+  if (process.env.SCREENSHOTTER_OUTPUT_DIR) return outputRoot();
+  const name = (process.env.SCREENSHOTTER_APP_NAME || "Glassine").replace(/[^A-Za-z0-9 ._-]/g, "") || "Glassine";
+  return path.join(os.homedir(), "Pictures", name);
+}
+
 /** Read the last Studio note (folder + local bridge port). */
 export function studioEndpoint(): StudioEndpoint | null {
   const envPort = Number(process.env.SCREENSHOTTER_STUDIO_PORT ?? 0);
   const raw = readMostRecentStudioNote();
   if (raw) {
-    const folder = raw.folder && existsSync(raw.folder) ? raw.folder : outputRoot();
+    const folder = raw.folder && existsSync(raw.folder) ? raw.folder : defaultLibraryFolder();
     const port = envPort > 0 ? envPort : Number.isInteger(raw.port) ? raw.port : undefined;
     return { folder, port, pid: raw.pid, at: raw.at };
   }
-  if (envPort > 0) return { folder: outputRoot(), port: envPort };
+  if (envPort > 0) return { folder: defaultLibraryFolder(), port: envPort };
   return null;
 }
 
@@ -100,9 +107,9 @@ export async function studioApi<T = any>(route: string, body?: unknown, timeoutM
   return out as T;
 }
 
-/** The folder of the Studio last opened on this computer, else this process's own output folder. */
+/** The folder of the Studio last opened on this computer, else the default Glassine library folder. */
 export function studioFolder(): string {
   const raw = readMostRecentStudioNote();
   if (raw?.folder && existsSync(raw.folder)) return raw.folder;
-  return outputRoot();
+  return defaultLibraryFolder();
 }
