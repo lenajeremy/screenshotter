@@ -162,6 +162,7 @@ export function syncElementEffects(el, n, board) {
   const opts = {
     baseBackdropFilter: st.backdropFilter ?? st.WebkitBackdropFilter ?? "",
     baseFilter: st.filter ?? "",
+    baseBoxShadow: st.boxShadow && st.boxShadow !== "none" ? st.boxShadow : "",
     hasUserShadow: Boolean(st.boxShadow && st.boxShadow !== "none"),
     tokenKey,
     styleHint,
@@ -222,7 +223,7 @@ function LightPad({ angle, intensity, onChange }) {
   const li = Math.min(100, Math.max(0, intensity ?? 80)) / 100;
   const px = 50 + Math.cos(rad) * li * 36;
   const py = 50 + Math.sin(rad) * li * 36;
-  const gradAngle = Math.round((angle ?? -60) + 90);
+  const gradAngle = Math.round((angle ?? -55) + 270);
   return html`<div class="bd-fx-light">
     <span class="bd-fx-light-lbl">Light</span>
     <div class="bd-fx-pad" ref=${ref} onPointerDown=${down} title="Drag to aim the glass rim light angle and intensity"
@@ -256,8 +257,12 @@ function EffectPopover({ id, index, fx, list, anchor, Color, commit, onClose }) 
 
   const otherParams = def.type === "glass" ? def.params.filter((p) => p.key !== "style" && p.key !== "lightAngle" && p.key !== "lightIntensity") : def.params;
   const applyGlassStyle = (nextStyle) => {
-    const preset = GLASS_PRESETS[nextStyle];
-    patch(preset ? { ...preset, style: nextStyle } : { style: nextStyle }, null);
+    // Switch material style while preserving the user's custom depth, refraction, light, splay, dispersion, and elevation.
+    const changes = { style: nextStyle };
+    const curFrost = Number(fx.frost ?? 4);
+    if (nextStyle === "frosted" && curFrost < 20) changes.frost = GLASS_PRESETS.frosted.frost;
+    else if (nextStyle === "clear" && fx.style === "frosted" && curFrost >= 30 && curFrost <= 46) changes.frost = GLASS_PRESETS.clear.frost;
+    patch(changes, null);
   };
 
   return html`<${Popover} anchor=${anchor} onClose=${onClose} width=${278} align="end" avoid=${frameEl(id)} class="bd-fx-pop">

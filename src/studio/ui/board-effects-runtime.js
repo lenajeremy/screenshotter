@@ -320,8 +320,10 @@
       const rad = (Number(fx.lightAngle ?? -60) * Math.PI) / 180;
       const lx = Math.cos(rad);
       const ly = Math.sin(rad);
+      const depth = clamp(Number(fx.depth ?? 62) / 100, 0, 1);
+      const splay = clamp(Number(fx.splay ?? 0) / 100, 0, 1);
       const maxR = Math.min(W, H) * 0.5;
-      const strokeW = clamp(0.62 + maxR * 0.008, 0.58, 1.35);
+      const strokeW = clamp(0.55 + maxR * 0.006 * (0.25 + 0.75 * depth) + splay * 0.45, 0.55, 1.6);
       const skipDist = strokeW * 6.5 + 3;
       const innerX0 = skipDist, innerX1 = W - skipDist;
       const innerY0 = skipDist, innerY1 = H - skipDist;
@@ -329,8 +331,9 @@
       const scaleX = W / sW;
       const scaleY = H / sH;
       const peak = strokeW * 0.52;
-      const halfW = strokeW * 0.62;
+      const halfW = strokeW * (0.58 + 0.45 * splay);
       const invHalfW = 1 / halfW;
+      const bevelAmt = clamp((depth - 0.08) / 0.42, 0, 1);
       for (let j = 0; j < sH; j++) {
         const y = (j + 0.5) * scaleY;
         const yInner = hasInner && y > innerY0 && y < innerY1;
@@ -347,11 +350,11 @@
           // Razor-sharp twin opposing diagonal specular arcs (Apple iOS 26 / Figma Liquid Glass)
           const primary = dot > 0 ? Math.pow(dot, 3.6) + Math.pow(dot, 12) * 0.45 : 0;
           const opposite = dot < 0 ? Math.pow(-dot, 4.2) * 0.62 + Math.pow(-dot, 12) * 0.25 : 0;
-          const ambient = 0.14 * (0.42 + 0.58 * absDot);
+          const ambient = 0.16 * (0.55 + 0.45 * absDot);
           const uDist = (sd - peak) * invHalfW;
-          const razor = Math.exp(-(uDist * uDist)) * (ambient + (0.95 * primary + 0.85 * opposite) * curveGain);
+          const razor = Math.exp(-(uDist * uDist)) * (ambient + (0.45 + 0.50 * bevelAmt) * (primary + 0.85 * opposite) * curveGain);
           const causticU = (sd - strokeW * 2.4) / Math.max(1.2, strokeW * 1.45);
-          const caustic = Math.exp(-(causticU * causticU)) * (primary * 0.11 + opposite * 0.065);
+          const caustic = Math.exp(-(causticU * causticU)) * (primary * 0.11 + opposite * 0.065) * bevelAmt;
           const a = (razor + caustic) * li;
           if (a < 0.004) continue;
           const idx = (rowOff + i) * 4;
@@ -506,7 +509,7 @@
         const maxR = Math.min(W, H) * 0.5;
         // Strictly monotonic C1 dome profile: u(s) = s + (a/p)*(1-s)^p with a <= 0.92 guarantees
         // du/ds = 1 - a*(1-s)^(p-1) >= 0.08 > 0 everywhere -> ZERO folding creases or mirrored tears!
-        const bevel = Math.max(6, maxR * (0.12 + 0.43 * depth + 0.18 * splay));
+        const bevel = Math.max(1.5, maxR * (0.03 + 0.52 * depth + 0.22 * splay));
         const power = 2.85 - splay * 1.05; // 2.85 tight glossy rim -> 1.80 broad dome splay
         const maxDisp = Math.min(bevel * ((refr * 0.92) / power), 68);
         // feDisplacementMap applies scale * (channel/255 - 0.5), so scale = 2 * maxDisp gives exact pixel displacement
@@ -1175,11 +1178,12 @@ void main() {
   float localRad = (uShape == 1) ? maxR : ((p.y > 0.0) ? rrQ.y : rrQ.x);
   float roundness = smoothstep(0.0, 22.0, localRad);
 
-  // Keep bevel tight and square-faithful when corners are sharp (0px radius); open into full curved meniscus on rounded/pill shapes.
-  float rawBevel = clamp(maxR * (0.18 + 0.44 * uDepth + 0.30 * uSplay), 6.0, maxR);
+  // Scale bevel smoothly from wafer-thin 1.5px hairline (Depth = 0) to full sculpted crystal meniscus (Depth = 1).
+  float depthEase = pow(uDepth, 1.15);
+  float rawBevel = clamp(maxR * (0.025 + 0.575 * depthEase + 0.32 * uSplay), 1.5, maxR);
   float sharpCap = max(12.0, localRad * 1.35 + 12.0);
   float bevel = mix(min(rawBevel, sharpCap), rawBevel, roundness);
-  float flatPow = 1.0 / mix(1.4, 1.0, uSplay);
+  float flatPow = 1.0 / mix(1.45, 0.92, uSplay);
 
   // Symmetric central-difference normal & outward edge direction following the exact shape boundary.
   float eps = max(0.40, 0.75 / pxPerCss);
@@ -1202,100 +1206,117 @@ void main() {
     shapeSdf(p + vec2(0.0, epsB), halfSize) - shapeSdf(p - vec2(0.0, epsB), halfSize)
   ) + vec2(1e-6));
 
-  // Circular Glisse bezel pull curve using TRUE edge distance d (sharp corners stay sharp, rounded corners stay rounded).
-  float bezelW = clamp(bevel * mix(0.68, 1.0, uSplay), 6.0, maxR);
+  // Circular Glisse bezel pull curve using TRUE edge distance d (scales cleanly down to thin 1.5px rim).
+  float bezelW = clamp(bevel * mix(0.68, 1.0, uSplay), 1.5, maxR);
   float bx = clamp(d / bezelW, 0.0, 1.0);
   float bezelPull = 1.0 - sqrt(max((2.0 - bx) * bx, 0.0));
-  float edgeSmooth = 1.0 - smoothstep(0.0, bevel * mix(0.55, 0.92, uSplay), d);
+  float edgeSmooth = 1.0 - smoothstep(0.0, max(1.5, bevel * mix(0.55, 0.94, uSplay)), d);
   float pull = mix(bezelPull, pow(edgeSmooth, 1.65), 0.35);
 
   float texPxPerCss = min(uTexPx.x / max(uTexRect.z, 1.0), uTexPx.y / max(uTexRect.w, 1.0));
   float lodShift = max(log2(max(texPxPerCss / 2.27, 0.25)), 0.0);
 
-  // Subtle center lens magnification when splay > 0, plus curved bezel pull.
-  vec2 magnified = p / (1.0 + uSplay * 0.16 * h);
-  float refractPx = clamp(bevel * (0.42 + 0.94 * uRefraction), 0.0, uPad * 0.94);
+  // Center lens magnification when splay > 0, plus true 0..100% curved bezel pull (0 = zero bend).
+  vec2 magnified = p / (1.0 + uSplay * 0.24 * h * (0.25 + 0.75 * uRefraction));
+  float refractPx = clamp(bevel * (1.36 * uRefraction), 0.0, uPad * 0.94);
   vec2 bend = -bendDir * refractPx * pull;
   vec2 baseAt = halfSize + magnified + bend;
 
-  // Effective frost: Frosted style ensures silky quartz diffusion even if user left frost low.
-  float effFrost = (uStyle == 1) ? max(uFrost, 0.28) : uFrost;
-  float frostCardAmt = (uStyle == 1) ? clamp(0.58 + effFrost * 0.95, 0.0, 1.0) : smoothstep(0.24, 0.56, effFrost) * 0.78;
+  // Frost responds continuously from 0..100 in EVERY style (no hidden floor at 28).
+  float effFrost = uFrost;
+  float frostCardAmt = (uStyle == 1)
+    ? clamp(0.32 + effFrost * 0.68, 0.0, 1.0)
+    : smoothstep(0.22, 0.60, effFrost) * 0.76;
   float clearAmt = 1.0 - frostCardAmt * 0.85;
+  // Smooth ramp from thin flat glass (0..0.12) to thick sculptural 3D bevel (0.45..1.0).
+  float bevelSculpt = smoothstep(0.06, 0.45, uDepth);
 
-  vec2 spread = bend * (uDispersion * 0.34);
-  bool doSplit = dot(spread, spread) * texPxPerCss * texPxPerCss >= 0.22;
+  vec2 spread = bend * (uDispersion * 0.64);
+  bool doSplit = uDispersion > 0.005 && dot(spread, spread) * texPxPerCss * texPxPerCss >= 0.04;
 
   vec3 col;
-  if (effFrost > 0.045) {
+  // Clear sample (used at Frost = 0 and blended smoothly over Frost 0..6 so there is no jump).
+  float edgeLod = mix(0.10 + effFrost * 2.4, 0.16 + (1.65 + 0.80 * uDepth) * bevelSculpt, pow(pull, 1.3)) + lodShift;
+  vec3 clearCol;
+  if (doSplit) {
+    float wide = max(log2(max(length(spread) * texPxPerCss / 5.5, 1.0)), edgeLod * 0.82);
+    vec3 a = sampleLodPx(baseAt + spread, wide);
+    vec3 b = sampleLodPx(baseAt + spread * 0.6667, wide);
+    vec3 c = sampleLodPx(baseAt + spread * 0.3333, wide);
+    vec3 m = sampleLodPx(baseAt, wide);
+    vec3 f = sampleLodPx(baseAt - spread * 0.3333, wide);
+    vec3 g = sampleLodPx(baseAt - spread * 0.6667, wide);
+    vec3 k = sampleLodPx(baseAt - spread, wide);
+    clearCol = vec3(
+      (a.r + b.r * 0.6667 + c.r * 0.3333) * 0.5,
+      (b.g * 0.3333 + c.g * 0.6667 + m.g + f.g * 0.6667 + g.g * 0.3333) / 3.0,
+      (f.b * 0.3333 + g.b * 0.6667 + k.b) * 0.5
+    );
+  } else {
+    clearCol = sampleLodPx(baseAt, edgeLod);
+  }
+
+  if (effFrost > 0.005) {
     // Refract-before-frost: blur is gathered around the ALREADY-BENT coordinates so vibrant
-    // shapes behind a frosted card's rim stay luminous & bent along the edge (like iOS 26 / Glisse).
-    float sigma = pow(effFrost, 1.12) * 17.5;
+    // shapes behind a frosted card's rim stay luminous & bent along the edge.
+    float sigma = pow(effFrost, 1.15) * 18.0;
+    vec3 blurCol;
     if (doSplit) {
-      col = vec3(
-        frostedAt(baseAt + spread * 0.78, sigma, texPxPerCss).r,
+      blurCol = vec3(
+        frostedAt(baseAt + spread * 0.82, sigma, texPxPerCss).r,
         frostedAt(baseAt, sigma, texPxPerCss).g,
-        frostedAt(baseAt - spread * 0.78, sigma, texPxPerCss).b
+        frostedAt(baseAt - spread * 0.82, sigma, texPxPerCss).b
       );
     } else {
-      col = frostedAt(baseAt, sigma, texPxPerCss);
+      blurCol = frostedAt(baseAt, sigma, texPxPerCss);
     }
-    // Glossy edge polish on lightly frosted glass lets crisp rim refraction peek through.
-    float rimPolish = (1.0 - smoothstep(0.05, 0.34, effFrost)) * pow(pull, 2.2) * 0.38;
+    float blurBlend = smoothstep(0.005, 0.06, effFrost);
+    col = mix(clearCol, blurCol, blurBlend);
+    // Glossy edge polish on lightly frosted deep glass lets crisp rim refraction peek through.
+    float rimPolish = (1.0 - smoothstep(0.06, 0.38, effFrost)) * pow(pull, 2.2) * 0.34 * bevelSculpt;
     if (rimPolish > 0.01) {
-      float pLod = mix(0.25, 1.45, pow(pull, 1.25)) + lodShift;
+      float pLod = mix(0.20, 1.35, pow(pull, 1.25)) + lodShift;
       col = mix(col, sampleLodPx(baseAt, pLod), rimPolish);
     }
   } else {
-    // Clear liquid glass: razor-clear center plateau transitioning to softly diffused thick bevel,
-    // with 7-tap continuous spectral dispersion along the bend pull.
-    float edgeLod = mix(0.22 + effFrost * 3.2, 1.85 + 0.75 * uDepth, pow(pull, 1.3)) + lodShift;
-    if (doSplit) {
-      float wide = max(log2(max(length(spread) * texPxPerCss / 3.0, 1.0)), edgeLod);
-      vec3 a = sampleLodPx(baseAt + spread, wide);
-      vec3 b = sampleLodPx(baseAt + spread * 0.6667, wide);
-      vec3 c = sampleLodPx(baseAt + spread * 0.3333, wide);
-      vec3 m = sampleLodPx(baseAt, wide);
-      vec3 f = sampleLodPx(baseAt - spread * 0.3333, wide);
-      vec3 g = sampleLodPx(baseAt - spread * 0.6667, wide);
-      vec3 k = sampleLodPx(baseAt - spread, wide);
-      col = vec3(
-        (a.r + b.r * 0.6667 + c.r * 0.3333) * 0.5,
-        (b.g * 0.3333 + c.g * 0.6667 + m.g + f.g * 0.6667 + g.g * 0.3333) / 3.0,
-        (f.b * 0.3333 + g.b * 0.6667 + k.b) * 0.5
-      );
-    } else {
-      col = sampleLodPx(baseAt, edgeLod);
-    }
+    col = clearCol;
   }
 
-  // Optical glass vibrancy (1.22x clear -> 1.50x frosted, matching Apple/Glisse luminous quartz).
+  // Optical glass vibrancy scaled cleanly with refraction, depth, and frost (neutral when all 0).
   float rawLum = dot(col, LUMA);
-  float sat = mix(1.22, 1.50, clamp(effFrost * 2.4, 0.0, 1.0)) + pow(pull, 2.0) * 0.16 * uRefraction;
+  float baseSat = mix(1.0, 1.20, clamp(uRefraction * 0.65 + uDepth * 0.35, 0.0, 1.0));
+  float sat = mix(baseSat, 1.46, clamp(effFrost * 2.2, 0.0, 1.0)) + pow(pull, 2.0) * 0.16 * uRefraction * bevelSculpt;
   col = clamp(mix(vec3(rawLum), col, sat), 0.0, 1.0);
 
   // Sample ambient underlying scene brightness via a single high-LOD mip fetch.
   float sceneLum = dot(sampleLodPx(halfSize, 5.0), LUMA);
   float onLight = smoothstep(0.36, 0.70, sceneLum);
 
-  // Gentle top-to-bottom studio softbox dome reflection (gives instant 3D curvature).
-  float nx = p.x / max(halfSize.x, 1.0);
-  float ny = p.y / max(halfSize.y, 1.0);
-  float topAmt = ((1.0 - smoothstep(-0.08, 0.78, ny)) * (1.0 - nx * 0.12) * 0.17 + 0.014) * (0.45 + 0.55 * uLightIntensity) * clearAmt;
-  col *= dim3(vec3(1.0) - vec3(1.0, 1.0, 0.74) * topAmt);
+  // Directional light vector (with subtle 40% cursor lean when interactive in Preview/Play).
+  vec2 effLight = normalize(mix(uLightDir, uCursorDir, clamp(uCursorMix, 0.0, 1.0) * 0.40) + vec2(1e-6));
+  float lightCos = dot(dir, effLight);
+  float facing = clamp(lightCos, 0.0, 1.0);
+  float away = clamp(-lightCos, 0.0, 1.0);
+  float side = clamp(abs(dir.x * effLight.y - dir.y * effLight.x), 0.0, 1.0);
+
+  // Directional studio softbox dome reflection (rotates with Light angle, scales 0..100% with Light intensity & Depth).
+  vec2 normPos = p / max(max(halfSize.x, halfSize.y), 1.0);
+  float lightSide = dot(normPos, effLight);
+  float domeAmt = (smoothstep(-0.78, 0.65, lightSide) * 0.14 + 0.012) * uLightIntensity * clearAmt * (0.25 + 0.75 * bevelSculpt);
+  col *= dim3(vec3(1.0) - vec3(1.0, 1.0, 0.76) * domeAmt);
 
   // Material tinting: Clear veil, Frosted airy/smoked card, or vivid Tinted crystal.
   float tLum = dot(uTint.rgb, LUMA);
   float tChroma = max(uTint.r, max(uTint.g, uTint.b)) - min(uTint.r, min(uTint.g, uTint.b));
-  float bevelThin = 1.0 - pow(pull, 1.75) * 0.56 * (0.35 + 0.65 * uRefraction);
+  float bevelThin = 1.0 - pow(pull, 1.75) * 0.56 * uRefraction * bevelSculpt;
 
   if (uStyle == 1) {
-    // Frosted card mode (like Istanbul 16° / Thursday 10): airy milky white on light scenes,
-    // rich smoked charcoal on dark scenes, thinning cleanly along the rim so refracted colors glow!
+    // Frosted card mode: airy milky veil on light scenes, rich smoked veil on dark scenes, scaling cleanly with Frost.
     bool hasCustomTint = uTint.a > 0.02 && (tChroma >= 0.12 || (onLight > 0.5 && tLum < 0.75) || (onLight <= 0.5 && tLum > 0.45));
     vec3 cardRgb = hasCustomTint ? uTint.rgb : mix(vec3(0.157, 0.157, 0.175), vec3(0.995, 0.995, 1.0), onLight);
-    float baseCover = hasCustomTint ? clamp(uTint.a, 0.25, 0.84) : mix(0.56, 0.78, onLight);
-    float effA = clamp(baseCover * (1.0 - pow(pull, 1.55) * 0.64), 0.0, 0.90);
+    float frostCoverScale = 0.38 + 0.62 * clamp(effFrost * 1.8, 0.0, 1.0);
+    float baseCover = (hasCustomTint ? clamp(uTint.a, 0.22, 0.84) : mix(0.54, 0.76, onLight)) * frostCoverScale;
+    float effA = clamp(baseCover * (1.0 - pow(pull, 1.55) * 0.62 * bevelSculpt), 0.0, 0.90);
     if (tChroma >= 0.14 && hasCustomTint) {
       vec3 normT = cardRgb / max(max(cardRgb.r, max(cardRgb.g, cardRgb.b)), 0.001);
       vec3 trans = col * mix(vec3(1.0), normT * 0.92 + 0.08, effA * 0.55);
@@ -1307,11 +1328,16 @@ void main() {
       vec3 lifted = mix(col, max(col, cardRgb), effA * 0.58);
       col = mix(lifted, cardRgb, effA * 0.76);
     }
-  } else if (uStyle == 2 && uTint.a > 0.005) {
-    // Tinted crystal glass: stays luminous & vivid on both dark and light scenes while thinning cleanly at the curved rim.
-    float bodyCover = clamp(max(uTint.a * 1.35, 0.66) * (1.0 - pow(pull, 1.75) * 0.36), 0.28, 0.94);
-    vec3 litTint = mix(uTint.rgb, clamp(uTint.rgb * 1.14 + vec3(0.04), 0.0, 1.0), pow(pull, 2.0) * 0.45);
-    col = mix(col, litTint, bodyCover);
+  } else if (uStyle == 2) {
+    // Tinted crystal glass: respects user fill color/opacity while giving rich chromatic absorption (even on unfilled frames).
+    bool hasFill = uTint.a > 0.005;
+    vec3 tintRgb = hasFill ? uTint.rgb : mix(vec3(0.32, 0.58, 0.98), vec3(0.16, 0.36, 0.78), onLight);
+    float rawA = hasFill ? uTint.a : 0.36;
+    float bodyCover = clamp((rawA * 1.15 + 0.18) * (1.0 - pow(pull, 1.75) * 0.36 * bevelSculpt), 0.18, 0.92);
+    vec3 normT = tintRgb / max(max(tintRgb.r, max(tintRgb.g, tintRgb.b)), 0.001);
+    vec3 trans = col * mix(vec3(1.0), normT * 0.88 + 0.12, bodyCover * 0.62);
+    vec3 litTint = mix(tintRgb, clamp(tintRgb * 1.14 + vec3(0.04), 0.0, 1.0), pow(pull, 2.0) * 0.42 * bevelSculpt);
+    col = mix(trans, litTint, bodyCover * 0.76);
   } else if (uTint.a > 0.002) {
     // Clear glass: subtle optical tinting (guards against accidental opaque default grey fill).
     bool isDefaultNeutral = tChroma < 0.05 && tLum > 0.65 && tLum < 0.92 && uTint.a > 0.85;
@@ -1330,31 +1356,28 @@ void main() {
     }
   }
 
-  // 3-band 3D inner bevel volume shading (gives solid crystal depth like liquidglass.onemorethink.dev).
-  float up = clamp(-dir.y, 0.0, 1.0);
-  float right = clamp(dir.x, 0.0, 1.0);
-  float left = clamp(-dir.x, 0.0, 1.0);
-  float down = clamp(dir.y, 0.0, 1.0);
-  float inner = (0.075 + 0.052 * uDepth) * (1.0 - frostCardAmt * 0.78) * (0.48 + 0.52 * onLight);
-  if (inner > 0.002) {
-    // Band 1: tight inner rim bevel lip
+  // 3-band 3D inner bevel volume shading: rotates with Light angle and scales smoothly to ZERO at Depth = 0.
+  float inner = (0.132 * pow(uDepth, 1.35)) * (1.0 - frostCardAmt * 0.78) * (0.48 + 0.52 * onLight) * (0.25 + 0.75 * uLightIntensity);
+  if (inner > 0.002 && bevel > 2.5) {
+    // Band 1: tight inner rim bevel lip on lit & grazing edges
     float innerBand = smoothstep(bevel * -0.20, bevel * -0.024, sd);
-    col *= dimf(1.0 - innerBand * (up + left * 0.6 + right * 0.3 + down * 0.15) * inner * 2.1);
-    // Band 2: broad sculptural side-thickness band
+    col *= dimf(1.0 - innerBand * (facing * 0.95 + side * 0.45 + away * 0.22) * inner * 2.1);
+    // Band 2: sculptural side-thickness band along grazing wall
     float deepBand = smoothstep(bevel * -0.73, bevel * -0.13, sd);
-    col *= dimf(1.0 - deepBand * left * inner * 1.85);
+    col *= dimf(1.0 - deepBand * side * inner * 1.65);
     // Band 3: soft internal dark refractive ring at 0.44 * bevel
     float rx = (sd + bevel * 0.44) / max(bevel * 0.26, 1.0);
     float ring = exp(-rx * rx);
-    col *= dimf(1.0 - ring * (right * 0.88 + up * 0.50 + left * 0.40 + down * 0.30) * inner * 1.45);
+    col *= dimf(1.0 - ring * (away * 0.78 + facing * 0.48 + side * 0.36) * inner * 1.45);
   }
 
-  // Rim environment mirroring: the curved bevel mirrors vibrant neighbouring objects just outside the edge.
-  float mirrorDepth = clamp(bevel * 0.58, 7.0, 26.0);
+  // Rim environment mirroring: scales cleanly to ZERO when Depth is thin so thin-rim pills stay crisp & unbloated.
+  float mirrorScale = smoothstep(0.08, 0.42, uDepth) * smoothstep(0.04, 0.25, uRefraction);
+  float mirrorDepth = clamp(bevel * 0.56, 1.5, 26.0);
   float into = clamp(d / mirrorDepth, 0.0, 1.0);
-  float mirrorReach = min(uPad * 0.78, max(24.0, maxR * 0.65));
+  float mirrorReach = min(uPad * 0.78, max(20.0, maxR * 0.65));
   vec3 bounce = vec3(1.0);
-  if (uStyle != 2 && into < 1.0 && uRefraction > 0.04) {
+  if (uStyle != 2 && into < 1.0 && mirrorScale > 0.01) {
     float look = mirrorReach * (1.0 - into);
     vec2 rimAt = halfSize + p - dir * sd;
     vec2 across = vec2(-dir.y, dir.x) * 4.5;
@@ -1377,41 +1400,47 @@ void main() {
     float much = min(max(max(abs(differs.r), abs(differs.g)), abs(differs.b)), 1.0);
     vec3 hue = differs / max(max(max(abs(differs.r), abs(differs.g)), abs(differs.b)), 1e-4);
     float mBand = pow(1.0 - into, 2.2) * (0.28 + 0.14 * frostCardAmt) * smoothstep(0.0, 2.2, d);
-    float mAmt = clamp(mBand * much, 0.0, 0.46);
+    float mAmt = clamp(mBand * much * mirrorScale, 0.0, 0.46);
     col *= 1.0 - max(-hue, 0.0) * mAmt * 0.26;
     col += max(clamp(under + hue, 0.0, 1.0) - col, 0.0) * mAmt;
   }
 
-  // Directional studio specular rim + Fresnel + subtle 40% cursor lean when active in Preview/Play.
-  vec2 effLight = normalize(mix(uLightDir, uCursorDir, clamp(uCursorMix, 0.0, 1.0) * 0.40) + vec2(1e-6));
-  float lightCos = dot(dir, effLight);
-  float facing = clamp(lightCos, 0.0, 1.0);
-  float away = clamp(-lightCos, 0.0, 1.0);
-  float rimW = max(1.05 / pxPerCss, 0.72);
-  float rimLine = 1.0 - smoothstep(0.0, rimW * 1.65, abs(sd + rimW * 1.6));
+  // Specular rim: razor-thin 1px translucent glass hairline at low Depth (like "December"),
+  // building smoothly into a sculpted dual-arc 3D crystal bevel lip as Depth increases (like "November").
+  float hairW = max(0.95 / pxPerCss, 0.72);
+  float hairLine = exp(-pow((d - hairW * 0.55) / max(hairW * 0.62, 0.35 / pxPerCss), 2.0));
+
+  float rimW = max(1.05 / pxPerCss, 0.72) * (1.0 + uSplay * 0.85);
+  float rimLine = 1.0 - smoothstep(0.0, rimW * 1.65, abs(sd + rimW * 1.55));
   float fresnel = pow(clamp(1.0 - N.z, 0.0, 1.0), 5.0);
 
-  // Dual opposing arcs + studio bounce tint on shadow side.
-  float rimDir = facing * facing * 0.92 + away * away * 0.56 + down * down * 0.14;
-  vec3 rimCol = mix(vec3(1.0), bounce, down * 0.45 + away * 0.55);
+  // Dual opposing specular arcs (primary lit side clearly leads; softer opposing bounce arc follows).
+  float rimDir = facing * facing * 0.98 + away * away * 0.36;
+  vec3 rimCol = mix(vec3(1.0), bounce, away * 0.55 + side * 0.20);
   if (uDispersion > 0.02) {
     float prismPhase = dir.x * effLight.y - dir.y * effLight.x;
-    vec3 prismTint = vec3(1.0 + prismPhase * 0.13, 1.0, 1.0 - prismPhase * 0.13);
-    rimCol = mix(rimCol, clamp(rimCol * prismTint, 0.0, 1.0), uDispersion * 0.48 * (facing + away));
+    vec3 prismTint = vec3(1.0 + prismPhase * 0.18, 1.0, 1.0 - prismPhase * 0.18);
+    rimCol = mix(rimCol, clamp(rimCol * prismTint, 0.0, 1.0), uDispersion * 0.58 * (facing + away));
   }
   float rimGain = uLightIntensity * mix(0.68, 0.95, 1.0 - onLight * 0.25);
-  col += rimCol * (rimLine * rimDir * rimGain + fresnel * facing * 0.065 * uLightIntensity);
+  // Hairline glass perimeter scales gently with Light intensity so thin-depth pills keep a refined 1px outline.
+  float hairAmp = (0.20 + 0.42 * (facing + away * 0.42)) * mix(1.0, 0.55, bevelSculpt) * rimGain;
+  // Sculpted inner rim arc & Fresnel scale with Depth.
+  float thickRimAmp = (rimLine * rimDir * rimGain + fresnel * facing * 0.075 * uLightIntensity) * bevelSculpt;
+  col += rimCol * (hairLine * hairAmp + thickRimAmp);
 
-  // Warm internal caustic pooling softly inside the lower rim.
-  float causticAmt = 0.11 * uLightIntensity * (1.0 - frostCardAmt * 0.55);
-  col += vec3(1.0, 0.92, 0.85) * smoothstep(0.70, 0.98, depth) * down * causticAmt;
+  // Warm internal caustic pooling softly inside the rim opposite the light (scales with Depth & Light).
+  float causticAmt = 0.11 * uLightIntensity * bevelSculpt * (1.0 - frostCardAmt * 0.55);
+  col += vec3(1.0, 0.92, 0.85) * smoothstep(0.70, 0.98, depth) * away * causticAmt;
 
-  // Glisse / iOS 26 razor 1.25px outer diagonal bezel lip shine (brightest at d = 0, bowed subtly).
+  // Glisse / iOS 26 razor outer diagonal bezel lip shine (primary lit pole brightest, softer opposite bounce).
   float toLight = abs(dot(dir, effLight));
-  float along = d / (1.28 * sqrt(max(1.0, toLight)));
-  if (along < 1.0) {
-    float bezelShine = mix(0.62, 0.84, 1.0 - onLight * 0.35) * uLightIntensity * (1.0 - frostCardAmt * 0.30);
-    col = mix(col, vec3(1.0), clamp(bezelShine * pow(min(1.0, toLight), 1.5) * (1.0 - pow(along, 1.5)), 0.0, 0.92));
+  float dirShine = pow(facing, 1.45) + pow(away, 2.2) * 0.42;
+  float lipW = mix(0.85, 1.35 + uSplay * 0.55, bevelSculpt);
+  float along = d / (lipW * sqrt(max(1.0, toLight)));
+  if (along < 1.0 && uLightIntensity > 0.005) {
+    float bezelShine = mix(0.64, 0.88, 1.0 - onLight * 0.35) * uLightIntensity * (1.0 - frostCardAmt * 0.30) * mix(0.28, 1.0, bevelSculpt);
+    col = mix(col, vec3(1.0), clamp(bezelShine * dirShine * (1.0 - pow(along, 1.5)), 0.0, 0.92));
   }
 
   // Adaptive hairline separation on bright light surfaces so clear glass stays crisp on white paper
@@ -1550,11 +1579,11 @@ void main() {
                     * smoothstep(halfSize.y - localRad * 1.15, halfSize.y - localRad * 0.2, abs(p.y));
       float isPillCap = (localRad > maxR * 0.85) ? max(cornerMix, capZone * 0.85) : cornerMix;
 
-      // Apple iOS 26 / Figma Liquid Glass heightfield:
-      // Pristine flat/clear interior plateau with a steep, optically thick convex meniscus bevel.
-      float bevel = clamp(maxR * (0.14 + 0.34 * uDepth + 0.38 * uSplay), 5.0, maxR);
+      // Apple iOS 26 / Figma Liquid Glass heightfield: scales cleanly from thin 1.5px rim to thick meniscus.
+      float bevel = clamp(maxR * (0.025 + 0.50 * pow(uDepth, 1.15) + 0.34 * uSplay), 1.5, maxR);
       float t = clamp(d / bevel, 0.0, 1.0);
       float u = 1.0 - t;
+      float bevelSculpt = smoothstep(0.06, 0.45, uDepth);
 
       // h(t) = (1 - u^n)^(1/n): n = 4.6 (crisp flat-face liquid bevel) .. 2.0 (broad spherical dome)
       float nExp = mix(4.6, 2.0, uSplay);
@@ -1566,7 +1595,7 @@ void main() {
       // 3D outward surface normal on the curved glass meniscus
       vec3 N = normalize(vec3(outN * slope * (0.98 + 1.18 * uRefraction), 1.0));
       float refrStrength = uRefraction * (0.34 + 0.66 * uDepth);
-      float rayDist = bevel * (0.24 + 0.72 * refrStrength) * (0.34 + 0.66 * domeH);
+      float rayDist = bevel * (0.96 * refrStrength) * (0.34 + 0.66 * domeH);
 
       // Polished outer bevel stays crisper than the frosted interior slab (real optical glass rim gleam)
       float edgeCrisp = pow(u, 3.2) * (1.0 - uFrost * 0.48) * (0.32 + 0.68 * uRefraction) * 0.42;
@@ -1597,10 +1626,10 @@ void main() {
         col = acc / max(wSum, vec3(1e-4));
       }
 
-      // Subtle outer-edge meniscus internal reflection: wraps live surrounding color into the curved lip
-      float rimPickMask = pow(u, 4.5) * (0.11 + 0.17 * uRefraction) * (0.30 + 0.70 * uDepth);
+      // Subtle outer-edge meniscus internal reflection: wraps live surrounding color into the curved lip (scales to 0 on thin rims)
+      float rimPickMask = pow(u, 4.5) * (0.28 * uRefraction) * bevelSculpt;
       if (rimPickMask > 0.005) {
-        float pickDist = clamp(bevel * 0.34, 2.5, min(uPad * 0.75, 16.0));
+        float pickDist = clamp(bevel * 0.34, 2.0, min(uPad * 0.75, 16.0));
         vec3 edgeExt = sampleBackdrop(px + outN * pickDist, 0.45);
         col = mix(col, edgeExt, rimPickMask);
       }
@@ -1656,14 +1685,14 @@ void main() {
       float oppositeHot = pow(max(0.0, -lDot), 14.0) * 0.32;
       float curveGain = mix(0.58, 1.24, isPillCap);
 
-      // Crisp micro-dark refractive trough tucked just inside the bright 1px lip (gives instant 3D glass thickness)
+      // Crisp micro-dark refractive trough tucked just inside the bright 1px lip (scales to 0 on thin rims)
       float troughU = (d - strokeW * 2.15) / max(0.95, strokeW * 1.25);
-      float trough = exp(-(troughU * troughU)) * (0.12 * grazingSide + 0.035) * (0.35 + 0.65 * uDepth) * (1.0 - uFrost * 0.58);
+      float trough = exp(-(troughU * troughU)) * (0.12 * grazingSide + 0.035) * bevelSculpt * (1.0 - uFrost * 0.58);
       col *= (1.0 - trough);
 
-      // Delicate colored internal caustic right inside the lip (glows with refracted light, NOT muddy white fog)
+      // Delicate colored internal caustic right inside the lip (scales to 0 on thin rims)
       float causticU = (d - strokeW * 2.5) / max(1.4, min(bevel * 0.15, 4.0));
-      float caustic = exp(-(causticU * causticU)) * (primary * 0.22 + opposite * 0.13) * uLightIntensity;
+      float caustic = exp(-(causticU * causticU)) * (primary * 0.22 + opposite * 0.13) * uLightIntensity * bevelSculpt;
       vec3 causticColor = mix(col * 1.3 + vec3(0.07), vec3(1.0), 0.26);
       col = clamp(col + causticColor * caustic * 0.38, 0.0, 1.0);
 
@@ -1953,10 +1982,13 @@ void main() {
       outCtx.globalCompositeOperation = "destination-in";
       outCtx.drawImage(maskImg, 0, 0, outW, outH);
       if (geom.svgInfo?.rimImg) {
-        outCtx.globalCompositeOperation = "source-atop";
-        outCtx.globalAlpha = clamp(Number(fx.lightIntensity ?? 85) / 100, 0.15, 1) * 0.82;
-        outCtx.drawImage(geom.svgInfo.rimImg, 0, 0, outW, outH);
-        outCtx.globalAlpha = 1;
+        const li = clamp(Number(fx.lightIntensity ?? 85) / 100, 0, 1);
+        if (li > 0.005) {
+          outCtx.globalCompositeOperation = "source-atop";
+          outCtx.globalAlpha = li * 0.82;
+          outCtx.drawImage(geom.svgInfo.rimImg, 0, 0, outW, outH);
+          outCtx.globalAlpha = 1;
+        }
       }
     }
     outCtx.globalCompositeOperation = "source-over";
@@ -2137,12 +2169,32 @@ void main() {
     return out;
   }
 
-  function parseGradientStops(parts) {
-    const stops = parts.map((p) => {
-      const m = /^(.*)\s+(-?[\d.]+)(%|px)$/.exec(p);
-      if (m) return { color: m[1].trim(), pos: m[3] === "%" ? parseFloat(m[2]) / 100 : null };
-      return { color: p.trim(), pos: null };
-    });
+  function parseGradientStops(parts, axisLen = 0) {
+    const stops = [];
+    for (const rawPart of parts) {
+      const p = rawPart.trim();
+      // Support CSS double-position stops like `#fff 10px 20px` or `#fff 10% 20%` as well as single stops.
+      const m2 = /^(.*)\s+(-?[\d.]+)(%|px|deg|turn|rad)\s+(-?[\d.]+)(%|px|deg|turn|rad)$/i.exec(p);
+      const toFrac = (val, unit) => {
+        const n = parseFloat(val);
+        const u = unit.toLowerCase();
+        if (u === "%") return n / 100;
+        if (u === "px") return axisLen > 0 ? n / axisLen : null;
+        if (u === "deg") return n / 360;
+        if (u === "turn") return n;
+        if (u === "rad") return n / (Math.PI * 2);
+        return null;
+      };
+      if (m2) {
+        const col = m2[1].trim();
+        stops.push({ color: col, pos: toFrac(m2[2], m2[3]) });
+        stops.push({ color: col, pos: toFrac(m2[4], m2[5]) });
+        continue;
+      }
+      const m = /^(.*)\s+(-?[\d.]+)(%|px|deg|turn|rad)$/i.exec(p);
+      if (m) stops.push({ color: m[1].trim(), pos: toFrac(m[2], m[3]) });
+      else stops.push({ color: p, pos: null });
+    }
     if (!stops.length) return [];
     if (stops[0].pos === null) stops[0].pos = 0;
     if (stops[stops.length - 1].pos === null) stops[stops.length - 1].pos = 1;
@@ -2175,10 +2227,38 @@ void main() {
     return stops;
   }
 
+  function addStops(g, stops, repeating) {
+    if (!stops.length) return;
+    if (!repeating) {
+      for (const s of stops) {
+        try { g.addColorStop(clamp(s.pos, 0, 1), s.color); } catch {}
+      }
+      return;
+    }
+    const p0 = stops[0].pos;
+    const p1 = stops[stops.length - 1].pos;
+    const period = p1 - p0;
+    if (period <= 1e-4) {
+      try { g.addColorStop(0, stops[stops.length - 1].color); g.addColorStop(1, stops[stops.length - 1].color); } catch {}
+      return;
+    }
+    const kStart = Math.floor((0 - p1) / period);
+    const kEnd = Math.min(kStart + 80, Math.ceil((1 - p0) / period));
+    for (let k = kStart; k <= kEnd; k++) {
+      const off = k * period;
+      for (const s of stops) {
+        const pos = s.pos + off;
+        if (pos < -0.02 || pos > 1.02) continue;
+        try { g.addColorStop(clamp(pos, 0, 1), s.color); } catch {}
+      }
+    }
+  }
+
   function paintBgLayer(ctx, layerStr, x, y, w, h, cs, onAssetLoad) {
     if (!layerStr || layerStr === "none") return;
-    if (layerStr.startsWith("linear-gradient(")) {
-      const inner = layerStr.slice(16, -1);
+    const isRepLinear = layerStr.startsWith("repeating-linear-gradient(");
+    if (isRepLinear || layerStr.startsWith("linear-gradient(")) {
+      const inner = layerStr.slice(isRepLinear ? 26 : 16, -1);
       const parts = splitTopLevel(inner, ",");
       if (parts.length < 2) return;
       let deg = 180;
@@ -2210,15 +2290,14 @@ void main() {
       const L = (Math.abs(w * dx) + Math.abs(h * dy)) * 0.5;
       const cx = x + w * 0.5, cy = y + h * 0.5;
       const g = ctx.createLinearGradient(cx - dx * L, cy - dy * L, cx + dx * L, cy + dy * L);
-      for (const s of parseGradientStops(parts.slice(stopStart))) {
-        try { g.addColorStop(clamp(s.pos, 0, 1), s.color); } catch {}
-      }
+      addStops(g, parseGradientStops(parts.slice(stopStart), L * 2), isRepLinear);
       ctx.fillStyle = g;
       ctx.fillRect(x, y, w, h);
       return;
     }
-    if (layerStr.startsWith("radial-gradient(")) {
-      const inner = layerStr.slice(16, -1);
+    const isRepRadial = layerStr.startsWith("repeating-radial-gradient(");
+    if (isRepRadial || layerStr.startsWith("radial-gradient(")) {
+      const inner = layerStr.slice(isRepRadial ? 26 : 16, -1);
       const parts = splitTopLevel(inner, ",");
       if (parts.length < 2) return;
       let cx = x + w * 0.5, cy = y + h * 0.5;
@@ -2255,12 +2334,46 @@ void main() {
       ctx.translate(cx, cy);
       ctx.scale(rx / maxR, ry / maxR);
       const g = ctx.createRadialGradient(0, 0, 0, 0, 0, maxR);
-      for (const s of parseGradientStops(parts.slice(stopStart))) {
-        try { g.addColorStop(clamp(s.pos, 0, 1), s.color); } catch {}
-      }
+      addStops(g, parseGradientStops(parts.slice(stopStart), maxR), isRepRadial);
       ctx.fillStyle = g;
       ctx.fillRect(-maxR * 2, -maxR * 2, maxR * 4, maxR * 4);
       ctx.restore();
+      return;
+    }
+    const isRepConic = layerStr.startsWith("repeating-conic-gradient(");
+    if ((isRepConic || layerStr.startsWith("conic-gradient(")) && typeof ctx.createConicGradient === "function") {
+      const inner = layerStr.slice(isRepConic ? 25 : 15, -1);
+      const parts = splitTopLevel(inner, ",");
+      if (parts.length < 2) return;
+      let startDeg = 0;
+      let cx = x + w * 0.5, cy = y + h * 0.5;
+      let stopStart = 0;
+      const first = parts[0].trim();
+      if (/^(from|at)\b/i.test(first)) {
+        const fromM = /\bfrom\s+(-?[\d.]+)(deg|rad|turn)?/i.exec(first);
+        if (fromM) {
+          const n = parseFloat(fromM[1]);
+          const u = (fromM[2] || "deg").toLowerCase();
+          startDeg = u === "rad" ? (n * 180) / Math.PI : u === "turn" ? n * 360 : n;
+        }
+        const atM = /\bat\s+([^\s]+)(?:\s+([^\s]+))?/i.exec(first);
+        const parsePos = (tok, base, len) => {
+          if (!tok || tok === "center") return base + len * 0.5;
+          if (tok === "left" || tok === "top") return base;
+          if (tok === "right" || tok === "bottom") return base + len;
+          if (tok.endsWith("%")) return base + (parseFloat(tok) / 100) * len;
+          return base + (parseFloat(tok) || 0);
+        };
+        if (atM) {
+          cx = parsePos(atM[1], x, w);
+          cy = parsePos(atM[2] || "50%", y, h);
+        }
+        stopStart = 1;
+      }
+      const g = ctx.createConicGradient(((startDeg - 90) * Math.PI) / 180, cx, cy);
+      addStops(g, parseGradientStops(parts.slice(stopStart), 0), isRepConic);
+      ctx.fillStyle = g;
+      ctx.fillRect(x, y, w, h);
       return;
     }
     if (layerStr.startsWith("url(")) {
@@ -3396,9 +3509,9 @@ void main() {
       if (s <= 0.01 || !geom) return { box: "", drop: "" };
       const minDim = Math.min(geom.W || 100, geom.H || 100);
       const isCard = minDim > 90;
-      const a1 = (isCard ? 0.095 : 0.13) * s;
-      const a2 = (isCard ? 0.075 : 0.085) * s;
-      const a3 = 0.055 * s;
+      const a1 = (isCard ? 0.16 : 0.22) * s;
+      const a2 = (isCard ? 0.11 : 0.14) * s;
+      const a3 = 0.08 * s;
       const box = isCard
         ? `0 ${Math.round(14 * s)}px ${Math.round(32 * s)}px rgba(0, 0, 0, ${a1.toFixed(3)}), 0 ${Math.round(24 * s)}px ${Math.round(52 * s)}px rgba(0, 0, 0, ${a2.toFixed(3)}), 0 2px 6px rgba(0, 0, 0, ${a3.toFixed(3)})`
         : `0 ${Math.round(8 * s)}px ${Math.round(20 * s)}px rgba(0, 0, 0, ${a1.toFixed(3)}), 0 ${Math.round(2 * s)}px ${Math.round(6 * s)}px rgba(0, 0, 0, ${a2.toFixed(3)})`;
@@ -3409,10 +3522,10 @@ void main() {
     function applyCss() {
       const baseBack = curOpts.baseBackdropFilter || "";
       const baseLayer = curOpts.baseFilter || "";
+      const baseShadow = curOpts.baseBoxShadow !== undefined ? curOpts.baseBoxShadow : savedHasUserShadow ? savedBoxShadow : "";
       const nextBack = behindId ? `url(#${behindId})${baseBack ? ` ${baseBack}` : ""}` : baseBack;
       const isSvgShape = Boolean(glActive && lastGeom?.svgInfo);
-      const userHasShadow = curOpts.hasUserShadow !== undefined ? Boolean(curOpts.hasUserShadow) : savedHasUserShadow;
-      const elev = glActive && glGlassFx && !userHasShadow ? glassElevationCss(lastGeom, glGlassFx) : { box: "", drop: "" };
+      const elev = glActive && glGlassFx ? glassElevationCss(lastGeom, glGlassFx) : { box: "", drop: "" };
       let nextLayer = layerId ? `url(#${layerId})${baseLayer ? ` ${baseLayer}` : ""}` : baseLayer;
       if (isSvgShape && elev.drop) nextLayer = nextLayer ? `${nextLayer} ${elev.drop}` : elev.drop;
       if (el.style.backdropFilter !== nextBack) {
@@ -3420,11 +3533,12 @@ void main() {
         el.style.webkitBackdropFilter = nextBack;
       }
       if (el.style.filter !== nextLayer) el.style.filter = nextLayer;
-      if (glActive && !isSvgShape && !userHasShadow && elev.box) {
-        if (el.style.boxShadow !== elev.box) el.style.boxShadow = elev.box;
+      if (glActive && !isSvgShape && elev.box) {
+        const combined = baseShadow ? `${baseShadow}, ${elev.box}` : elev.box;
+        if (el.style.boxShadow !== combined) el.style.boxShadow = combined;
         appliedBoxShadow = true;
       } else if (appliedBoxShadow) {
-        el.style.boxShadow = savedBoxShadow;
+        el.style.boxShadow = baseShadow;
         appliedBoxShadow = false;
       }
     }
