@@ -63,12 +63,10 @@
   const parsedColorCache = new Map();
   function parseColor(css, el) {
     let val = String(css || "#ffffff").trim();
-    if (/^var\(/i.test(val) && el) {
-      const m = /var\(\s*(--[\w-]+)\s*(?:,\s*([^)]+))?\)/.exec(val);
-      if (m) {
-        const resolved = getComputedStyle(el).getPropertyValue(m[1]).trim();
-        val = resolved || (m[2] ? m[2].trim() : "#ffffff");
-      }
+    // A token on its own, or inside another colour (a faded one is color-mix(in srgb, var(--brand) 40%, transparent)).
+    if (/var\(/i.test(val) && el) {
+      const cs = getComputedStyle(el);
+      val = val.replace(/var\(\s*(--[\w-]+)\s*(?:,\s*([^)]+))?\)/g, (_m, name, fallback) => cs.getPropertyValue(name).trim() || fallback?.trim() || "#ffffff");
     }
     const cached = parsedColorCache.get(val);
     if (cached) return cached;

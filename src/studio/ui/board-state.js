@@ -1,7 +1,7 @@
 // Boards in the Studio: the open board, what's selected, undo, and keeping in step with the board
 // on disk, which agents change too (their changes show up within a second, as steps you can undo).
 import { useEffect, useReducer, useRef } from "preact/hooks";
-import { OpError, applyOps, expandOps, pxValue, rootOf } from "./board-core.js";
+import { OpError, PLACEMENT, applyOps, expandOps, pxValue, rootOf } from "./board-core.js";
 import { shapeInBox } from "./shapes.js";
 import { S, api, fail, set, toast } from "./store.js";
 
@@ -285,6 +285,24 @@ let lastKey = null;
 let lastAt = 0;
 
 /**
+ * Working out what a change means for components goes over every layer, twice: too slow to do at each
+ * step of a drag. A run of changes to the styles of layers that no copy follows doesn't need it, once
+ * any copy those layers are in has noted that they're its own now. Which layers nothing follows is
+ * found at the run's first step, and kept for as long as nobody else changes the board.
+ */
+let run = null;
+const onlyStyle = (op) => op.op === "set" && op.style && Object.keys(op).every((k) => k === "op" || k === "id" || k === "style");
+function unfollowed(board, ops, key) {
+  if (!key || !ops.every(onlyStyle)) return null;
+  if (run?.key === key && run.board === board && ops.every((op) => run.ids.has(op.id))) return run.ids;
+  const ids = new Set(ops.map((op) => op.id));
+  for (const id in board.nodes) if (ids.has(board.nodes[id].master)) return null;
+  return ids;
+}
+/** Whether a layer is in no copy, or its copy has already noted all this changes (where a copy itself sits isn't noted). */
+const noted = (n, { style, svg }) => n && (!n.master || ((svg === undefined || n.overrides?.includes("svg")) && Object.keys(style).every((k) => n.overrides?.includes(`style.${k}`) || (n.instanceOf && PLACEMENT.includes(k)))));
+
+/**
  * Change the board. `key` merges a run of changes to the same thing (a number being scrubbed, a
  * colour being dragged) into one step of undo.
  */
@@ -297,8 +315,13 @@ export function commit(ops, { key = null, label } = {}) {
   let res;
   try {
     // Shapes are drawn to their new size, and components' copies follow, in the same step.
-    ops = expandOps(B.board, withShapes(B.board, ops));
-    res = applyOps(B.board, ops);
+    const board = B.board;
+    const alone = unfollowed(board, ops, key);
+    ops = withShapes(board, ops);
+    const plain = alone && ops.every((op) => noted(board.nodes[op.id], op));
+    if (!plain) ops = expandOps(board, ops);
+    res = applyOps(board, ops);
+    run = alone && { key, board: res.board, ids: alone };
   } catch (e) {
     if (e instanceof OpError) toast({ kind: "info", title: "That can't be done here", text: e.message, timeout: 7000 });
     else fail(e, "Couldn't change the board");

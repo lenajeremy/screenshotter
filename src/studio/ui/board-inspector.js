@@ -8,10 +8,10 @@ import { addVariant, addVariantProperty, alignSelection, canAlign, canCombineAsV
 import { maskSelection, removeMask, setMaskType, useAsMask } from "./board.js";
 import { maskOf, maskedBy } from "./board-core.js";
 import { styleWords, wordState, words } from "./board-canvas.js";
-import { ColorButton, ColorPicker, Dropdown, Num, Popover, Section, Seg, Slider, Switch, html, normalizeColor, resolveVars, tokenColor, tokenRef } from "./controls.js";
+import { ColorButton, ColorPicker, Dropdown, Num, Popover, Section, Seg, Slider, Switch, followDrag, html, normalizeColor, percent, resolveVars, splitAlpha, tokenColor, tokenRef } from "./controls.js";
 import { FontField, shownFamily } from "./board-fonts.js";
 import { Icon } from "./icons.js";
-import { api, fail, fileUrl, toast } from "./store.js";
+import { api, clamp, fail, fileUrl, toast } from "./store.js";
 import { areaRects, areasValid, gridOf, gridPatch, isGrid, parsePlacement, parseTracks, placementCss, placementSpan, trackArgs, trackKind, trackLabel } from "./board-core.js";
 import { AXES as GRID_AXES, changeGrids, gridGeometry, inGrid, insertTrackOps, layoutOf, moveTrackOps, removeTrackOps, setLayout, trackCountOps, trackSizeOps } from "./board-grid.js";
 import { ShaderChooser, ShaderFill } from "./board-shaders.js";
@@ -87,7 +87,7 @@ import {
   unclaimedStyleEntries,
 } from "./board-css.js";
 import { inheritedStyle, inlineSizes, lengthPx, partsPatch, readStyle, scopeOf, sizeToken, variableOwner } from "./board-cascade.js";
-import { covers, detachFill, fillSwatch, fillsOf, fillsStyle, imageCss, isColorValue, splitTop } from "./board-fills.js";
+import { colorAt, covers, detachFill, fillSwatch, fillsOf, fillsStyle, imageCss, isColorValue, placeStops, splitTop } from "./board-fills.js";
 import { getVertex, hasClosedLoop, incidentSegments, isStraightSegment } from "./board-vector-math.js";
 
 /** What the panel doesn't draw from: the view and the pointer (it does show the words picked in a text). */
@@ -1405,11 +1405,16 @@ const solidSwatch = (c) => `linear-gradient(${c}, ${c})`;
 const kindName = (f) => `${f.repeating ? "Repeating " : ""}${f.kind}`.replace(/^./, (c) => c.toUpperCase());
 const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 const fillLabel = (f) =>
-  f.kind === "solid" ? tokenTag(f.color) ?? f.color : f.kind === "token" ? html`<span class="cb-token">${f.token.slice(2)}</span>` : f.kind === "image" ? (f.url ?? "").split("/").pop() || "Picture" : f.kind === "css" ? f.name ?? "CSS" : kindName(f);
+  f.kind === "solid" ? tokenTag(splitAlpha(f.color, scope()).color) ?? splitAlpha(f.color, scope()).color : f.kind === "token" ? html`<span class="cb-token">${f.token.slice(2)}</span>` : f.kind === "image" ? (f.url ?? "").split("/").pop() || "Picture" : f.kind === "css" ? f.name ?? "CSS" : kindName(f);
 /** What a token's fills are: "4 gradients", "Picture". */
 const tokenHolds = (layers) => (layers.every((l) => l.kind === "image") ? (layers.length === 1 ? "Picture" : count(layers.length, "picture")) : layers.length === 1 ? (layers[0].kind === "css" ? layers[0].name ?? "CSS" : kindName(layers[0])) : layers.some((l) => l.kind === "image") ? count(layers.length, "layer") : count(layers.length, "gradient"));
+/** How strong a see-through colour is, for a row: "40%", or nothing for one in full. */
+const strength = (c) => {
+  const { alpha } = splitAlpha(c, scope());
+  return alpha < 1 ? percent(alpha) : "";
+};
 const fillSub = (f) =>
-  f.kind === "token" ? tokenHolds(f.layers) : f.kind === "image" ? { cover: "Fill", contain: "Fit", auto: "Tile" }[f.size ?? "cover"] ?? "Tile" : f.kind !== "solid" && !covers(f) ? "Tile" : f.kind === "linear" ? `${round(f.angle, 1)}°` : f.kind === "css" ? (f.name ? "CSS" : "") : f.stops ? `${f.stops.length} colours` : "";
+  f.kind === "solid" ? strength(f.color) : f.kind === "token" ? tokenHolds(f.layers) : f.kind === "image" ? { cover: "Fill", contain: "Fit", auto: "Tile" }[f.size ?? "cover"] ?? "Tile" : f.kind !== "solid" && !covers(f) ? "Tile" : f.kind === "linear" ? `${round(f.angle, 1)}°` : f.kind === "css" ? (f.name ? "CSS" : "") : f.stops ? `${f.stops.length} colours` : "";
 
 /**
  * A row's popover for a value that comes whole from a token (a background of gradients, a shadow): what
@@ -1519,33 +1524,96 @@ function RadialSize({ f, set }) {
     </div>`}`;
 }
 
+// How near a press has to be to a colour on the bar to mean that colour, not a new one (px).
+const STOP_REACH = 12;
+
+/**
+ * A gradient's colours. The bar shows where they sit: press one (or just beside it) to edit it, drag
+ * it along, press an empty part to add one there. The list says the same in words, and the picker
+ * under it changes whichever is chosen.
+ */
 function Gradient({ f, set }) {
-  const stops = f.stops;
-  if (!stops?.length) return null;
   const [active, setActive] = useState(0);
-  const at = (i) => stops[i].pos ?? Math.round((i / Math.max(1, stops.length - 1)) * 100);
-  const cur = Math.max(0, Math.min(active, stops.length - 1));
-  const setStop = (i, patch, key) => set({ stops: stops.map((x, j) => (j === i ? { ...x, pos: at(j), ...patch } : x)) }, key && `s${i}${key}`);
   const bar = useRef();
-  // The stops sit on a strip of the gradient: drag one along it, click the strip to add one.
-  const dragStop = (i) => (e) => {
+  if (!f.stops?.length) return null;
+  const vars = scope();
+  const stops = placeStops(f.stops);
+  const cur = Math.max(0, Math.min(active, stops.length - 1));
+  const put = (next, key) => set({ stops: next }, key);
+  const setStop = (i, patch, key) => put(stops.map((x, j) => (j === i ? { ...x, ...patch } : x)), `s${i}${key}`);
+  /** Put one of `list` at `pos`, in order with the others, and keep it the one being edited. */
+  const moveStop = (list, i, pos, key) => {
+    const rest = list.filter((_, j) => j !== i);
+    // Dragged onto another one, it stays on the side it came from.
+    const before = rest.filter((x, j) => x.pos < pos || (x.pos === pos && j < i)).length;
+    put([...rest.slice(0, before), { ...list[i], pos }, ...rest.slice(before)], key);
+    setActive(before);
+    return before;
+  };
+  const removeStop = (i) => {
+    if (stops.length <= 2) return;
+    put(stops.filter((_, j) => j !== i));
+    setActive(Math.max(0, i < cur || i === stops.length - 1 ? cur - 1 : cur));
+  };
+  const addStop = (pos) => {
+    const i = stops.filter((x) => x.pos <= pos).length;
+    const next = [...stops.slice(0, i), { color: colorAt(stops, pos, vars, f.space), pos }, ...stops.slice(i)];
+    put(next);
+    setActive(i);
+    return [next, i];
+  };
+  // The list's own +: halfway along the widest gap, where there's room to see it.
+  const addInGap = () => {
+    let best = 1;
+    for (let i = 2; i < stops.length; i++) if (stops[i].pos - stops[i - 1].pos > stops[best].pos - stops[best - 1].pos) best = i;
+    addStop(Math.round((stops[best].pos + stops[best - 1].pos) / 2));
+  };
+  const press = (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const r = bar.current.getBoundingClientRect();
+    const posAt = (x) => Math.round(clamp(((x - r.left) / r.width) * 100, 0, 100));
+    const away = stops.map((x) => Math.abs(r.left + (clamp(x.pos, 0, 100) / 100) * r.width - e.clientX));
+    const near = Math.min(...away);
+    // Two in the same place: the one already chosen, or the last, which is drawn on top.
+    let i = away[cur] === near ? cur : away.lastIndexOf(near);
+    let list = stops;
+    if (near > STOP_REACH) [list, i] = addStop(posAt(e.clientX));
+    else setActive(i);
+    const before = stops;
+    const from = e.clientX;
+    const start = list[i].pos;
+    let moved = false;
+    let at = i;
+    const focus = () => requestAnimationFrame(() => bar.current?.querySelector(`[data-stop="${at}"]`)?.focus());
+    followDrag({
+      move: (ev) => {
+        // A press that wobbles is still a press.
+        if (!moved && Math.abs(ev.clientX - from) < 3) return;
+        moved = true;
+        at = moveStop(list, i, clamp(start + Math.round(((ev.clientX - from) / r.width) * 100), 0, 100), "drag");
+      },
+      done: focus,
+      cancel: () => {
+        if (moved || list !== before) put(before, "drag");
+        setActive(Math.min(i, before.length - 1));
+      },
+    });
+  };
+  const keys = (e) => {
+    const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
+    if (step) {
+      const at = moveStop(stops, cur, clamp(stops[cur].pos + step * (e.shiftKey ? 10 : 1), 0, 100), "keys");
+      requestAnimationFrame(() => bar.current?.querySelector(`[data-stop="${at}"]`)?.focus());
+    } else if (e.key === "Delete" || e.key === "Backspace") removeStop(cur);
+    else return;
+    // Not the layer's: Delete here takes out a colour, not the layer.
     e.preventDefault();
     e.stopPropagation();
-    setActive(i);
-    const r = bar.current.getBoundingClientRect();
-    const move = (ev) => setStop(i, { pos: Math.round(Math.max(0, Math.min(100, ((ev.clientX - r.left) / r.width) * 100))) }, "drag");
-    const up = () => (removeEventListener("pointermove", move), removeEventListener("pointerup", up));
-    addEventListener("pointermove", move);
-    addEventListener("pointerup", up);
-  };
-  const addAt = (e) => {
-    const r = bar.current.getBoundingClientRect();
-    const pos = Math.round(((e.clientX - r.left) / r.width) * 100);
-    set({ stops: [...stops.map((x, j) => ({ ...x, pos: at(j) })), { color: stops[cur].color, pos }].sort((a, b) => a.pos - b.pos) });
   };
   return html`<div class="bd-grad">
-    <div class="bd-grad-bar" ref=${bar} style=${{ background: `linear-gradient(90deg, ${stops.map((x, i) => `${paint(x.color)} ${at(i)}%`).join(", ")}), ${CHECK}` }} onPointerDown=${addAt} title="Click to add a colour">
-      ${stops.map((x, i) => html`<i class=${i === cur ? "on" : ""} style=${{ left: `${at(i)}%`, background: paint(x.color) }} onPointerDown=${dragStop(i)}></i>`)}
+    <div class="bd-grad-bar" ref=${bar} style=${{ background: `linear-gradient(90deg${f.space ? ` ${f.space}` : ""}, ${stops.map((x) => `${paint(x.color)} ${x.pos}%`).join(", ")}), ${CHECK}` }} onPointerDown=${press} onKeyDown=${keys} title="Click an empty part to add a colour there">
+      ${stops.map((x, i) => html`<button type="button" class=${i === cur ? "on" : ""} data-stop=${i} aria-pressed=${i === cur} aria-label=${`Colour ${i + 1} of ${stops.length}, at ${round(x.pos, 1)}%`} title="Click to edit this colour, drag to move it" style=${{ left: `${clamp(x.pos, 0, 100)}%`, "--stop": paint(x.color) }} onFocus=${() => i !== cur && setActive(i)}></button>`)}
     </div>
     ${f.kind === "radial"
       ? html`<${Seg} value=${f.shape} options=${[{ value: "circle", label: "Circle" }, { value: "ellipse", label: "Ellipse" }]} onChange=${(v) => set({ shape: v, w: undefined, h: undefined, r: undefined })} />`
@@ -1556,11 +1624,22 @@ function Gradient({ f, set }) {
       <${Num} label="Y" title="Where its centre is, down the layer" unit="%" digits=${1} value=${f.y} onChange=${(v) => set({ y: v ?? 50 }, "y")} />
     </div>`}
     ${f.kind === "radial" && html`<${RadialSize} f=${f} set=${set} />`}
-    <div class="bd-stop-head"><span>Colour ${cur + 1} of ${stops.length}</span>
-      <${Num} label="" unit="%" title="Where it sits along the gradient" value=${at(cur)} min=${0} max=${100} onChange=${(v) => setStop(cur, { pos: v ?? 0 }, "p")} />
-      <button class="icon-btn sm" title="Remove this colour" disabled=${stops.length <= 2} onClick=${() => (set({ stops: stops.filter((_, j) => j !== cur) }), setActive(0))}><${Icon} n="trash" s=${12} /></button>
+    <div class="bd-stops-head"><span>Colours</span><button class="icon-btn sm" title="Add a colour" data-stop-add onClick=${addInGap}><${Icon} n="plus" s=${14} /></button></div>
+    <div class="bd-stops">
+      ${stops.map((x, i) => {
+        const { color, alpha } = splitAlpha(x.color, vars);
+        return html`<div class="bd-stop ${i === cur ? "on" : ""}" data-stop-row=${i} onFocusIn=${() => i !== cur && setActive(i)}>
+          <${Num} label="" unit="%" title="Where it sits along the gradient" digits=${1} value=${x.pos} min=${0} max=${100} onChange=${(v) => moveStop(stops, i, v ?? 0, `p${i}`)} />
+          <button type="button" class="bd-stop-color" aria-pressed=${i === cur} title="Edit this colour below" onClick=${() => setActive(i)}>
+            <span class="bd-swatch" style=${{ background: `${solidSwatch(paint(x.color))}, ${CHECK}` }}></span>
+            <span class="lbl">${tokenTag(color) ?? color}</span>
+            <span class="sub">${percent(alpha)}</span>
+          </button>
+          <button class="icon-btn sm" title=${stops.length <= 2 ? "A gradient needs two colours" : "Remove this colour"} disabled=${stops.length <= 2} onClick=${() => removeStop(i)}><${Icon} n="minus" s=${14} /></button>
+        </div>`;
+      })}
     </div>
-    <${BoardPicker} value=${stops[cur].color} onChange=${(c) => c && setStop(cur, { color: c }, "c")} />
+    <${BoardPicker} key=${`stop${cur}`} value=${stops[cur].color} onChange=${(c) => c && setStop(cur, { color: c }, "c")} />
   </div>`;
 }
 
@@ -1868,12 +1947,15 @@ function FiltersSection() {
 }
 
 // Selection colours: every colour used in the selection, tokens too, to change them all at once.
-const COLOR_RE = /#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)|oklch\([^)]*\)|var\(\s*--[A-Za-z0-9_-]+\s*\)/gi;
+// A faded token (color-mix(in srgb, var(--brand) 40%, transparent)) is one colour, not the token inside it.
+const COLOR_RE = /color-mix\(\s*in\s+[a-z\d-]+\s*,\s*var\(\s*--[A-Za-z0-9_-]+\s*\)\s+[\d.]+%\s*,\s*transparent\s*\)|#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)|oklch\([^)]*\)|var\(\s*--[A-Za-z0-9_-]+\s*\)/gi;
 const HAS_COLOR = new RegExp(COLOR_RE.source, "i");
 /** A token keeps its name as written (names are case-sensitive in CSS); a colour is the same in any case. */
-const isVar = (c) => /^var\(/i.test(c);
+const isVar = (c) => /^(var|color-mix)\(/i.test(c) && c.includes("var(");
 function SelectionColors() {
   const list = ids();
+  // What a run of changes to one colour started from, and what it last wrote (see `replace`).
+  const run = useRef(null);
   const found = new Map();
   const add = (c, use) => {
     const key = isVar(c) ? c : c.toLowerCase();
@@ -1886,9 +1968,10 @@ function SelectionColors() {
     return resolved ? isColorValue(resolved) : Boolean(styleProp && COLOR_STYLE_PROP.test(styleProp));
   };
   const scan = (v, use, styleProp) => {
+    let nth = 0;
     for (const m of String(v ?? "").matchAll(COLOR_RE)) {
       if (isVar(m[0]) && !isColorToken(m[0], styleProp, use.id)) continue;
-      add(m[0], use);
+      add(m[0], { ...use, nth: nth++ });
     }
   };
   for (const id of list)
@@ -1904,25 +1987,46 @@ function SelectionColors() {
       if (n.shape) for (const k of ["fill", "stroke", "labelColor"]) if (typeof n.shape[k] === "string" && HAS_COLOR.test(n.shape[k])) add(n.shape[k], { id: x, k: `shape.${k}` });
     }
   if (found.size < 2) return null;
-  const replace = (from, to, key) => {
-    const ops = new Map();
+  /** A use's whole value (a style's, the text it's in…), and the edit that sets it. */
+  const valueAt = ({ id, k }) => {
+    const n = node(id);
+    return k === "text" ? n?.text : k === "defs" ? n?.defs : k.startsWith("attrs.") ? n?.attrs?.[k.slice(6)] : k.startsWith("shape.") ? n?.shape?.[k.slice(6)] : n?.style[k];
+  };
+  /**
+   * Change one colour everywhere it's used. A drag changes it many times, so each change starts from
+   * the values the first one found: passing over a colour another layer has doesn't join the two.
+   */
+  const replace = (c, to) => {
+    const r = run.current;
+    const going = r && (c === r.from || c === r.now) && [...r.wrote].every(([use, v]) => valueAt(use) === v);
+    if (!going) {
+      // Once for each value, however many times the colour is in it.
+      const uses = [...new Map((found.get(c) ?? []).map((u) => [`${u.id} ${u.k}`, u])).values()];
+      run.current = { from: c, was: new Map(uses.map((u) => [u, valueAt(u)])), wrote: new Map() };
+    }
+    const { from, was, wrote } = run.current;
     const esc = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const re = new RegExp(from.startsWith("#") ? `${esc}(?![0-9a-f])` : esc, isVar(from) ? "g" : "gi");
-    const swap = (v) => v.replace(re, to);
-    for (const { id, k } of found.get(from)) {
-      const n = node(id);
+    const swap = (v) => v.replace(re, () => to);
+    const ops = new Map();
+    for (const [use, v] of was) {
+      if (v === undefined || v === null || !node(use.id)) continue;
+      const { id, k } = use;
       const op = ops.get(id) ?? { op: "set", id };
-      if (k === "text") op.text = (op.text ?? n.text).replace(/\bstyle\s*=\s*"([^"]*)"/gi, (_m, inner) => `style="${swap(inner)}"`);
-      else if (k === "defs") op.defs = swap(op.defs ?? n.defs);
-      else if (k.startsWith("attrs.")) (op.attrs ??= {})[k.slice(6)] = swap(op.attrs?.[k.slice(6)] ?? n.attrs[k.slice(6)]);
-      else if (k.startsWith("shape.")) op.shape = { ...(op.shape ?? n.shape), [k.slice(6)]: to };
-      else (op.style ??= {})[k] = swap(op.style?.[k] ?? n.style[k]);
+      const next = k.startsWith("shape.") ? to : k === "text" ? v.replace(/\bstyle\s*=\s*"([^"]*)"/gi, (_m, inner) => `style="${swap(inner)}"`) : swap(String(v));
+      if (k === "text") op.text = next;
+      else if (k === "defs") op.defs = next;
+      else if (k.startsWith("attrs.")) (op.attrs ??= {})[k.slice(6)] = next;
+      else if (k.startsWith("shape.")) op.shape = { ...(op.shape ?? node(id).shape), [k.slice(6)]: next };
+      else (op.style ??= {})[k] = next;
+      wrote.set(use, next);
       ops.set(id, op);
     }
-    commit([...ops.values()], { key: `selcolor:${key}`, label: "Colour" });
+    run.current.now = isVar(to) ? to : to.toLowerCase();
+    commit([...ops.values()], { key: `selcolor:${from}`, label: "Colour" });
   };
   return html`<${Section} title="Selection colours" count=${found.size} collapsible open=${false} id="board-selcolors">
-    ${[...found.entries()].slice(0, 12).map(([c, uses]) => html`<div class="bd-selcolor" key=${c}><${BoardColor} value=${c} tokens=${scopeOf(B.board, uses[0].id)} allowAuto=${false} onChange=${(to) => to && replace(c, to, c)} /><span class="n">${uses.length}×</span></div>`)}
+    ${[...found.entries()].slice(0, 12).map(([c, uses]) => html`<div class="bd-selcolor" key=${`${uses[0].id} ${uses[0].k} ${uses[0].nth ?? 0}`}><${BoardColor} value=${c} tokens=${scopeOf(B.board, uses[0].id)} allowAuto=${false} onChange=${(to) => to && replace(c, to)} /><span class="n">${uses.length}×</span></div>`)}
   <//>`;
 }
 

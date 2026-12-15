@@ -384,7 +384,7 @@ function statusOf(st, spec) {
 /** One parameter's control: a slider, a colour (with the board's tokens) or its words. */
 function Param({ p, value, own, Color, onChange }) {
   if (p.kind === "color")
-    return html`<div class="row" data-param=${p.key}><label title=${p.uniform}>${p.label}</label><${Color} value=${own ?? p.default} allowAuto=${false} onChange=${(c) => onChange(c ?? null, p.key)} /></div>`;
+    return html`<div class="row" data-param=${p.key}><label title=${p.uniform}>${p.label}</label><${Color} value=${own ?? p.default} allowAuto=${false} opaque=${p.glsl !== "vec4"} onChange=${(c) => onChange(c ?? null, p.key)} /></div>`;
   if (p.kind === "choice") {
     const opts = (p.options ?? []).map((o) => ({ value: o, label: shaderLabel(o) }));
     return html`<div class="row" data-param=${p.key}><label title=${p.uniform}>${p.label}</label>${opts.length <= 3 ? html`<${Seg} value=${value} options=${opts} onChange=${(v) => onChange(v)} />` : html`<${Dropdown} value=${value} options=${opts} onChange=${(v) => onChange(v)} />`}</div>`;

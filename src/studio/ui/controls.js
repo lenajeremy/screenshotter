@@ -641,7 +641,12 @@ function readRgba(c) {
 }
 const toHex = (r, g, b) => "#" + [r, g, b].map((v) => Math.round(clamp(v, 0, 255)).toString(16).padStart(2, "0")).join("");
 /** A colour as the picker writes it: #rrggbb, or rgba() when it's see-through. */
-const toColor = ([r, g, b], a = 1) => (a < 1 ? `rgba(${[r, g, b].map((v) => Math.round(clamp(v, 0, 255))).join(", ")}, ${Math.round(a * 1000) / 1000})` : toHex(r, g, b));
+export const toColor = ([r, g, b], a = 1) => {
+  const c = [r, g, b].map((v) => Math.round(clamp(v, 0, 255)));
+  if (a >= 1) return toHex(...c);
+  // Black at 0% is how a browser writes "no colour", which a fill list leaves out: in this spelling it stays a fill.
+  return a <= 0 && !c.some(Boolean) ? "rgb(0 0 0 / 0)" : `rgba(${c.join(", ")}, ${Math.round(a * 1000) / 1000})`;
+};
 function rgbToHsv([r, g, b]) {
   r /= 255;
   g /= 255;
@@ -668,6 +673,7 @@ const PRESETS = ["#ffffff", "#f4f4f5", "#a1a1aa", "#3f3f46", "#0b0b0d", "#ff5d5d
 // Colour clipboard and eyedropper
 
 let probe;
+const canvas = () => (probe ??= document.createElement("canvas").getContext("2d"));
 /**
  * Read any CSS colour someone might paste: "ff5fa2", "#F5A", "rgb(255 95 162)", "hotpink",
  * a quoted value from code… Opaque colours come back as #rrggbb; translucent ones as rgba().
@@ -676,7 +682,7 @@ export function normalizeColor(text) {
   let s = String(text ?? "").trim().replace(/^['"`]+|['"`;,]+$/g, "").trim();
   if (!s || s.length > 64) return null;
   if (/^[0-9a-f]{3}([0-9a-f]{3})?([0-9a-f]{2})?$/i.test(s)) s = `#${s}`;
-  probe ??= document.createElement("canvas").getContext("2d");
+  canvas();
   // Two different sentinels tell "invalid" (fillStyle unchanged) from a genuine match.
   probe.fillStyle = "#010203";
   probe.fillStyle = s;
@@ -686,6 +692,19 @@ export function normalizeColor(text) {
   const b = probe.fillStyle;
   if (a !== b) return null;
   return a.startsWith("#") ? a.toLowerCase() : a.replace(/\s+/g, " ");
+}
+
+/** Any CSS colour's red, green, blue and alpha (oklch(), color-mix() and names too), or null. Its tokens must be worked out first. */
+export function rgbaOf(c) {
+  const s = String(c ?? "").trim();
+  if (!s) return null;
+  const plain = readRgba(s) ?? readRgba(normalizeColor(s));
+  if (plain) return plain;
+  // Mixed with itself in sRGB, a colour comes back as its sRGB numbers.
+  canvas().fillStyle = "#010203";
+  probe.fillStyle = `color-mix(in srgb, ${s}, ${s})`;
+  const m = /^color\(srgb ([-\d.e]+) ([-\d.e]+) ([-\d.e]+)(?: \/ ([-\d.e]+))?\)$/i.exec(probe.fillStyle);
+  return m ? [...m.slice(1, 4).map((v) => clamp(Number(v) * 255, 0, 255)), clamp(Number(m[4] ?? 1), 0, 1)] : null;
 }
 
 export const canPickColor = Boolean(native || window.EyeDropper);
@@ -780,6 +799,28 @@ export function tokenColor(value, tokens) {
   return r ? normalizeColor(r) : null;
 }
 
+/**
+ * A colour and how strong it is, apart: "rgba(255, 0, 0, 0.4)" is #ff0000 at 0.4. A faded token
+ * (color-mix(in srgb, var(--brand) 40%, transparent)) is var(--brand) at 0.4, so it's still the token.
+ */
+export function splitAlpha(value, tokens) {
+  const s = String(value ?? "").trim();
+  const mix = /^color-mix\(\s*in\s+[a-z\d-]+\s*,\s*(var\(.+\))\s+([\d.]+)%\s*,\s*transparent\s*\)$/i.exec(s);
+  if (mix && tokenRef(mix[1])) return { color: mix[1], alpha: clamp(Number(mix[2]) / 100, 0, 1) };
+  if (tokenRef(s)) return { color: s, alpha: 1 };
+  const rgba = rgbaOf(tokens ? resolveVars(s, tokens) : s);
+  return rgba && rgba[3] < 1 ? { color: toHex(...rgba), alpha: rgba[3] } : { color: s, alpha: 1 };
+}
+
+/** The same colour at another strength (0 to 1). A token stays the token. */
+function withAlpha(value, a, tokens) {
+  const { color } = splitAlpha(value, tokens);
+  if (tokenRef(color)) return a >= 1 ? color : `color-mix(in srgb, ${color} ${Math.round(a * 1000) / 10}%, transparent)`;
+  const rgba = rgbaOf(tokens ? resolveVars(color, tokens) : color);
+  return rgba ? toColor(rgba, a) : value;
+}
+export const percent = (a) => `${Math.round(a * 100)}%`;
+
 /** The tokens whose value is a colour (or a var() that comes to one), each with that colour. */
 export function colorTokens(tokens) {
   const map = tokenMap(tokens);
@@ -814,39 +855,51 @@ export async function readClipboardColor(tokens) {
 /**
  * A colour picker. With `tokens` (a board's) it also lists the colour tokens to pick, which it
  * writes as `var(--name)`, and with `onMakeToken(name, colour)` it can make one from the colour.
+ * Its opacity has a slider and a field of its own; `opaque` leaves them out, for a colour that's
+ * drawn solid whatever its alpha.
  */
-export function ColorPicker({ value: given, onChange, tokens, onMakeToken }) {
+export function ColorPicker({ value: given, onChange, tokens, onMakeToken, opaque = false }) {
   // A token shows as the colour it stands for; changing that colour makes it a plain one again.
-  const ref = tokens ? tokenRef(given) : null;
-  const value = ref ? tokenColor(given, tokens) ?? undefined : given;
-  // A see-through colour keeps how see-through it is as its colour is changed here.
-  const rgba = readRgba(value);
-  const alpha = rgba?.[3] ?? 1;
+  // Changing only its opacity keeps the token.
+  const part = splitAlpha(given, tokens);
+  const ref = tokens ? tokenRef(part.color) : null;
+  // A faded token's colour is read from the token itself: mixed down to 0% it comes out black.
+  const own = rgbaOf(tokens ? resolveVars(ref ? part.color : given, tokens) : given);
+  const rgba = own && ref ? [...own.slice(0, 3), own[3] * part.alpha] : own;
+  const hex = rgba && toHex(...rgba);
+  const alpha = ref ? part.alpha : rgba?.[3] ?? 1;
+  const shown = hex ?? given;
   const [hsv, setHsv] = useState(() => rgbToHsv(rgba?.slice(0, 3) ?? [255, 255, 255]));
-  const [text, setText] = useState(value ?? "#ffffff");
+  const [text, setText] = useState(shown ?? "#ffffff");
   const [picking, setPicking] = useState(false);
+  // Where the opacity's handle is while it's dragged: under the pointer, not at the nearest whole percent.
+  const [held, setHeld] = useState(null);
   useEffect(() => {
-    const cur = toHex(...hsvToRgb(...hsv));
-    const next = readRgba(value);
-    if (next && toHex(...next) !== cur) setHsv(rgbToHsv(next.slice(0, 3)));
-    setText(value ?? "");
-  }, [value, given]);
-  const emit = (next, live, a = alpha) => {
+    if (hex && hex !== toHex(...hsvToRgb(...hsv))) setHsv(rgbToHsv(rgba.slice(0, 3)));
+    setText(shown ?? "");
+  }, [hex, given]);
+  // A see-through colour stays as see-through when its colour is changed. One at 0% comes back in
+  // full, or choosing a colour for it would show nothing.
+  const emit = (next, live, a = rgba?.[3] || 1) => {
     setHsv(next);
-    const c = toColor(hsvToRgb(...next), a);
-    setText(c);
-    onChange(c, live);
+    const c = hsvToRgb(...next);
+    setText(toHex(...c));
+    onChange(toColor(c, a), live);
   };
-  /** Apply a colour from outside the picker (paste, eyedropper, typed), with its own alpha. */
+  const fade = (a, live) => {
+    const to = Math.round(clamp(a, 0, 1) * 100) / 100;
+    onChange(ref ? withAlpha(part.color, to, tokens) : toColor(rgba ?? hsvToRgb(...hsv), to), live);
+  };
+  /** Apply a colour from outside the picker (paste, eyedropper, typed): with its own alpha if it has one. */
   const apply = (c) => {
     const v = readRgba(c);
-    if (v) emit(rgbToHsv(v.slice(0, 3)), undefined, v[3]);
+    if (v) emit(rgbToHsv(v.slice(0, 3)), undefined, v[3] < 1 ? v[3] : undefined);
     else {
       setText(c);
       onChange(c);
     }
   };
-  const drag = (el, fn) => (ev) => {
+  const drag = (el, fn, done) => (ev) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
     const r = el.current.getBoundingClientRect();
@@ -856,9 +909,11 @@ export function ColorPicker({ value: given, onChange, tokens, onMakeToken }) {
     go(ev);
     followDrag({
       move: go,
+      done,
       cancel: () => {
+        done?.();
         setHsv(hsv0);
-        setText(given0 ?? "");
+        setText(shown ?? "");
         onChange(given0, true);
       },
     });
@@ -871,16 +926,31 @@ export function ColorPicker({ value: given, onChange, tokens, onMakeToken }) {
   };
   const sv = useRef();
   const hue = useRef();
+  const strip = useRef();
   const [H, Sa, V] = hsv;
+  const solid = toHex(...hsvToRgb(H, Sa, V));
   // A token copies as its var(), so pasting it into another of the board's fields keeps the token.
-  const current = ref ? `var(${ref})` : hexToRgb(value) ? value.toLowerCase() : value;
+  const current = ref || !hexToRgb(given) ? given : given.toLowerCase();
   return html`<div class="cp">
     <div class="cp-sv" ref=${sv} style=${{ background: `hsl(${H}, 100%, 50%)` }} onPointerDown=${drag(sv, (x, y) => emit([H, x, 1 - y], true))}>
-      <div class="cp-dot" style=${{ left: Sa * 100 + "%", top: (1 - V) * 100 + "%", background: toHex(...hsvToRgb(H, Sa, V)) }}></div>
+      <div class="cp-dot" style=${{ left: Sa * 100 + "%", top: (1 - V) * 100 + "%", background: solid }}></div>
     </div>
     <div class="cp-hue" ref=${hue} onPointerDown=${drag(hue, (x) => emit([x * 360, Sa, V], true))}>
       <div class="cp-dot" style=${{ left: (H / 360) * 100 + "%", background: `hsl(${H}, 100%, 50%)` }}></div>
     </div>
+    ${!opaque &&
+    html`<div class="cp-alpha" ref=${strip} role="slider" tabindex="0" aria-label="Opacity" aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.round(alpha * 100)} aria-valuetext=${percent(alpha)} title="Opacity"
+      style=${{ background: `linear-gradient(90deg, transparent, ${solid}), var(--check-sm)` }}
+      onPointerDown=${drag(strip, (x) => (setHeld(x), fade(x, true)), () => setHeld(null))}
+      onKeyDown=${(e) => {
+        const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        e.stopPropagation();
+        fade(alpha + (step * (e.shiftKey ? 10 : 1)) / 100, true);
+      }}>
+      <div class="cp-dot" style=${{ left: (held ?? alpha) * 100 + "%", background: `linear-gradient(${toColor(hsvToRgb(H, Sa, V), alpha)}, ${toColor(hsvToRgb(H, Sa, V), alpha)}), var(--check-sm)` }}></div>
+    </div>`}
     <div class="cp-row">
       ${canPickColor &&
       html`<button class="icon-btn sm cp-tool ${picking ? "on" : ""}" title="Pick a colour from the screen (eyedropper)" onClick=${pick}><${Icon} n="eyedropper" s=${14} /></button>`}
@@ -901,10 +971,11 @@ export function ColorPicker({ value: given, onChange, tokens, onMakeToken }) {
           const c = readColor(v, tokens);
           if (c) apply(c);
           else {
-            setText(value ?? "");
+            setText(shown ?? "");
             toast({ kind: "warn", title: `“${v.slice(0, 30)}” isn't a colour`, text: tokens ? "Try a hex like #ff5fa2, rgb(255 95 162), or a token's name." : "Try a hex like #ff5fa2, or rgb(255 95 162)." });
           }
         }} />
+      ${!opaque && html`<div class="cp-pct"><${Num} label="" unit="%" title="Opacity" value=${Math.round(alpha * 100)} min=${0} max=${100} placeholder="100" onChange=${(v, live) => fade((v ?? 100) / 100, live)} /></div>`}
       <button class="icon-btn sm cp-tool" title="Copy colour" disabled=${!current} onClick=${() => copyColor(current)}><${Icon} n="copy" s=${14} /></button>
       <button class="icon-btn sm cp-tool" title="Paste a colour (hex, rgb or name)" onClick=${async () => {
         const c = await readClipboardColor(tokens);
@@ -916,7 +987,7 @@ export function ColorPicker({ value: given, onChange, tokens, onMakeToken }) {
       onMake=${onMakeToken &&
       ((name) => {
         // The colour as the picker has it: a token's own colour, or what's been picked.
-        onMakeToken(name, normalizeColor(value ?? "") ?? toHex(...hsvToRgb(...hsv)));
+        onMakeToken(name, rgba ? toColor(rgba, rgba[3]) : solid);
         onChange(`var(${name})`);
       })} />`}
     <div class="cp-presets">${PRESETS.map((c) => html`<button style=${{ background: c }} title=${c} onClick=${() => emit(rgbToHsv(hexToRgb(c)))}></button>`)}</div>
@@ -971,12 +1042,14 @@ function TokenChips({ tokens, current, onPick, onMake }) {
  * ⌘C / ⌘V work while it has focus. With `tokens` (a board's), a `var(--name)` value shows as the
  * token's name and colour, and the picker offers the tokens (and `onMakeToken`, making one).
  */
-export function ColorButton({ value, onChange, auto = "Auto", allowAuto = true, autoColor, tokens, onMakeToken }) {
+export function ColorButton({ value, onChange, auto = "Auto", allowAuto = true, autoColor, tokens, onMakeToken, opaque = false }) {
   const ref = useRef();
   const [open, setOpen] = useState(false);
   const shown = value || autoColor;
-  const token = tokens ? tokenRef(value) : null;
+  const token = tokens ? tokenRef(splitAlpha(value, tokens).color) : null;
   const swatch = tokens && shown ? resolveVars(shown, tokens).trim() : shown;
+  // A see-through colour reads as its colour and how strong it is.
+  const { color: solid, alpha } = splitAlpha(shown, tokens);
   const paste = async () => {
     const c = await readClipboardColor(tokens);
     if (c) onChange(c);
@@ -1011,8 +1084,9 @@ export function ColorButton({ value, onChange, auto = "Auto", allowAuto = true, 
   return html`<div class="color-field" onKeyDown=${keys} onCopy=${onCopy} onPaste=${onPaste}>
     <button class="color-btn ${value ? "" : "auto"}" ref=${ref} onClick=${() => setOpen(!open)}
       title=${token ? (missing ? `There's no token called ${token} on this board` : `var(${token}): ${tokens.find((t) => t.name === token)?.value ?? ""}`) : undefined}>
-      <span class="chip-color" style=${{ background: swatch || "repeating-conic-gradient(#333 0 25%, #222 0 50%) 0 0 / 8px 8px" }}></span>
-      <span class="grow">${token ? html`<span class="cb-token ${missing ? "missing" : ""}">${token.slice(2)}</span>` : value || auto}</span>
+      <span class="chip-color" style=${{ background: (swatch && alpha < 1 ? `linear-gradient(${swatch}, ${swatch}), var(--check-sm)` : swatch) || "repeating-conic-gradient(#333 0 25%, #222 0 50%) 0 0 / 8px 8px" }}></span>
+      <span class="grow">${token ? html`<span class="cb-token ${missing ? "missing" : ""}">${token.slice(2)}</span>` : value ? solid : auto}</span>
+      ${value && !opaque && alpha < 1 && html`<span class="pct">${percent(alpha)}</span>`}
     </button>
     <span class="cf-tools">
       ${shown && html`<button class="icon-btn sm" title=${`Copy ${shown}`} onClick=${() => copyColor(shown)}><${Icon} n="copy" s=${12} /></button>`}
@@ -1021,7 +1095,7 @@ export function ColorButton({ value, onChange, auto = "Auto", allowAuto = true, 
   </div>
     ${open &&
     html`<${Popover} anchor=${ref.current} onClose=${() => setOpen(false)} width=${252}>
-      <${ColorPicker} value=${value ?? autoColor} onChange=${onChange} tokens=${tokens} onMakeToken=${onMakeToken} />
+      <${ColorPicker} value=${value ?? autoColor} onChange=${onChange} tokens=${tokens} onMakeToken=${onMakeToken} opaque=${opaque} />
       ${allowAuto &&
       value &&
       html`<div style=${{ padding: "0 6px 6px" }}><button class="btn sm ghost block" onClick=${() => {

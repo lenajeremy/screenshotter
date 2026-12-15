@@ -1785,10 +1785,28 @@ export function fit(ids, { instant = false, extraBoxes = [], maxZoom = null } = 
 // ---------------------------------------------------------------------------------------------
 // Drawing the board
 
+/**
+ * Run `look` as `deps` change, but not at every step of a run of changes (a colour or a size being
+ * dragged): it goes over every layer. A change on its own, or another `key`, is looked at straight away.
+ */
+function useSettled(look, key, deps) {
+  const last = useRef({ key: undefined, at: 0 });
+  useEffect(() => {
+    if (B.dragging) return;
+    const go = () => {
+      last.current = { key, at: performance.now() };
+      look();
+    };
+    if (last.current.key !== key || performance.now() - last.current.at > 1000) return void go();
+    const t = setTimeout(go, 150);
+    return () => clearTimeout(t);
+  }, deps);
+}
+
 const loaded = new Set();
 function useFonts(board, page) {
-  useEffect(() => {
-    if (!board || !page || B.dragging) return;
+  useSettled(() => {
+    if (!board || !page) return;
     // The board's own typefaces (a website's, brought in with it), from the library.
     const faces = fontFaceCss(board, srcUrl);
     let own = document.getElementById("bd-fonts");
@@ -1810,7 +1828,7 @@ function useFonts(board, page) {
       document.head.appendChild(l);
     }
     // Looked for again only when the layers change: not at every frame of a pan or a pinch.
-  }, [board?.nodes, board?.tokens, board?.fonts, page]);
+  }, `${board?.id} ${page?.id}`, [board?.nodes, board?.tokens, board?.fonts, page]);
 }
 
 function svgMarkup(svg, overflow) {
@@ -2093,10 +2111,10 @@ function MaskScope({ mask, ids, editing, vecSvg }) {
 
 /** Web fonts a text mask uses, fetched into its picture (an SVG drawn as an image can't load them itself). */
 function useMaskFonts(board) {
-  useEffect(() => {
-    if (!board || B.dragging) return;
+  useSettled(() => {
+    if (!board) return;
     if (Object.values(board.nodes).some((n) => n.mask && n.type === "text")) loadMaskFonts(board).catch(() => undefined);
-  }, [board?.nodes]);
+  }, board?.id, [board?.nodes]);
 }
 
 /** A text layer being typed in: the browser edits it; the words go back on Escape or a click away. */
