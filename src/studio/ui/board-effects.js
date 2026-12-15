@@ -227,7 +227,7 @@ function EffectPopover({ id, index, fx, list, anchor, Color, commit, onClose }) 
         if (p.kind === "color") {
           return html`<div class="row" key=${p.key} data-fx-param=${p.key}>
             <label>${p.label}</label>
-            <${Color} value=${val} onChange=${(c, live) => c && patch({ [p.key]: c }, live ? p.key : null)} />
+            <${Color} value=${val} opaque=${def.type !== "glass"} onChange=${(c, live) => c && patch({ [p.key]: c }, live ? p.key : null)} />
           </div>`;
         }
         if (p.kind === "choice") {

@@ -2827,22 +2827,221 @@ const CHECKS: Record<string, Check> = {
     const back = `${await rows()} ${await draws()}`;
     return back === `${first} ${before}` ? "ok" : `undone, it shows ${back.slice(0, 200)}`;
   },
-  async "TEMP repro gradient"(page) {
+  async "on a board, a gradient's colours are chosen, added, moved and removed on its bar"(page) {
     const t = await openTestBoard(page);
     const phone = t.byName("Phone");
     await S(page, async (id: string) => { const s = await import("/ui/board-state.js" as string); s.commit([{ op: "set", id, style: { background: "linear-gradient(90deg, #ff0000 0%, #0000ff 100%)", backgroundColor: null } }]); s.select(id); }, phone);
     await page.waitForTimeout(400);
-    const bg = () => boards.getBoard(t.id).nodes[phone].style.background;
     await page.locator(".bd-right section", { has: page.locator("h3", { hasText: /^Fill$/ }) }).locator(".bd-prow-main").first().click();
     await page.waitForTimeout(300);
     const bar = (await page.locator(".bd-grad-bar").boundingBox())!;
-    const out: string[] = [`bar ${Math.round(bar.width)}x${Math.round(bar.height)}`];
-    const say = async (what: string) => { await page.waitForTimeout(350); out.push(`${what}: ${(await page.locator(".bd-stop-head span").first().textContent())} picker ${await page.locator(".pop .cp input").inputValue()} | ${bg()}`); };
-    await say("start");
-    await page.mouse.click(bar.x + bar.width, bar.y + bar.height / 2); await say("click on the last stop");
-    await page.mouse.click(bar.x + bar.width - 11, bar.y + bar.height / 2); await say("click 11px beside it");
-    await page.mouse.click(bar.x + bar.width / 2, bar.y + bar.height / 2); await say("click the middle");
-    return out.join("\n   ");
+    const at = (pct: number, dx = 0): [number, number] => [bar.x + (bar.width * pct) / 100 + dx, bar.y + bar.height / 2];
+    /** What the gradient is, which colour is chosen, and what the picker is on. */
+    const now = async () => {
+      await page.waitForTimeout(400);
+      const css = await S(page, async (id: string) => { const n = (await import("/ui/board-state.js" as string)).node(id); return n ? String(n.style.backgroundImage ?? n.style.background) : "gone"; }, phone);
+      const on = await page.locator(".bd-grad-bar button.on").getAttribute("data-stop");
+      const row = await page.locator(".bd-stop.on").getAttribute("data-stop-row");
+      return `${css.replace(/^linear-gradient\(90deg, |\)( center.*)?$/g, "")} | ${on === row ? on : `${on} on the bar, ${row} in the list`} | ${await page.locator(".pop .cp .cp-row input").first().inputValue()}`;
+    };
+    const steps: Array<[string, () => Promise<unknown>, string]> = [
+      ["to start", async () => {}, "#ff0000 0%, #0000ff 100% | 0 | #ff0000"],
+      ["pressing the last colour", () => page.mouse.click(...at(100)), "#ff0000 0%, #0000ff 100% | 1 | #0000ff"],
+      ["pressing just beside the first", () => page.mouse.click(...at(0, 11)), "#ff0000 0%, #0000ff 100% | 0 | #ff0000"],
+      // The colour it adds is the one that was showing there, and it's the one being edited.
+      ["pressing an empty part", () => page.mouse.click(...at(50)), "#ff0000 0%, #800080 50%, #0000ff 100% | 1 | #800080"],
+      ["typing a colour", async () => { const f = page.locator(".pop .cp .cp-row input").first(); await f.fill("#00ff00"); await f.press("Enter"); }, "#ff0000 0%, #00ff00 50%, #0000ff 100% | 1 | #00ff00"],
+      ["dragging it past the last", async () => { await page.locator('.bd-stop[data-stop-row="2"] .num input').fill("80"); await page.locator('.bd-stop[data-stop-row="2"] .num input').press("Enter"); await page.waitForTimeout(300); await page.mouse.move(...at(50)); await page.mouse.down(); await page.mouse.move(...at(70), { steps: 4 }); await page.mouse.move(...at(90), { steps: 4 }); await page.mouse.up(); }, "#ff0000 0%, #0000ff 80%, #00ff00 90% | 2 | #00ff00"],
+      ["choosing one in the list", () => page.locator('.bd-stop[data-stop-row="1"] .bd-stop-color').click(), "#ff0000 0%, #0000ff 80%, #00ff00 90% | 1 | #0000ff"],
+      ["the arrow keys", async () => { await page.mouse.click(...at(80)); await page.waitForTimeout(150); await page.keyboard.press("ArrowLeft"); await page.keyboard.press("Shift+ArrowLeft"); }, "#ff0000 0%, #0000ff 69%, #00ff00 90% | 1 | #0000ff"],
+      ["Delete", () => page.keyboard.press("Delete"), "#ff0000 0%, #00ff00 90% | 1 | #00ff00"],
+      // Two are the least it can have; the key still isn't the layer's.
+      ["Delete with two left", async () => { await page.mouse.click(...at(0)); await page.waitForTimeout(150); await page.keyboard.press("Delete"); }, "#ff0000 0%, #00ff00 90% | 0 | #ff0000"],
+      // Both the same for a moment: it's still a gradient, with its editor open.
+      ["making both the same", async () => { const f = page.locator(".pop .cp .cp-row input").first(); await f.fill("#00ff00"); await f.press("Enter"); }, "#00ff00 0%, #00ff00 90% | 0 | #00ff00"],
+      ["the list's +", () => page.locator("[data-stop-add]").click(), "#00ff00 0%, #00ff00 45%, #00ff00 90% | 1 | #00ff00"],
+    ];
+    for (const [what, act, want] of steps) {
+      await act();
+      const got = await now();
+      if (got !== want) return `${what}: ${got}, not ${want}`;
+      if (what === "typing a colour") await picture(page, "gradient-editor");
+    }
+    return "ok";
+  },
+  async "on a board, a colour's opacity has a slider: on fills, strokes, words, gradients and tokens"(page) {
+    const t = await openTestBoard(page);
+    const phone = t.byName("Phone");
+    const style = (k: string) => S(page, async (a: { id: string; k: string }) => String((await import("/ui/board-state.js" as string)).node(a.id)?.style[a.k] ?? ""), { id: phone, k });
+    const put = (ops: object[]) => S(page, async (a: { ops: object[]; id: string }) => { const s = await import("/ui/board-state.js" as string); s.commit(a.ops); s.select(a.id); }, { ops, id: phone });
+    const section = (name: string) => page.locator(".bd-right section", { has: page.locator("h3", { hasText: new RegExp(`^${name}$`) }) });
+    /** Drag the open picker's slider to a place along it (0 to 1). */
+    const slide = async (to: number) => {
+      const b = (await page.locator(".pop .cp-alpha").boundingBox())!;
+      await page.mouse.move(b.x + b.width * 0.9, b.y + b.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(b.x + b.width * 0.7, b.y + b.height / 2, { steps: 3 });
+      await page.mouse.move(b.x + b.width * to, b.y + b.height / 2, { steps: 3 });
+      await page.mouse.up();
+      await page.waitForTimeout(400);
+    };
+    const pct = () => page.locator(".pop .cp-pct input").inputValue();
+    const hex = () => page.locator(".pop .cp .cp-row input").first().inputValue();
+    const fillRow = async () => (await section("Fill").locator(".bd-prow-main").first().textContent())!.replace(/\s+/g, " ").trim();
+
+    // A solid fill.
+    await put([{ op: "token", name: "--brand", value: "#7c5cff" }, { op: "set", id: phone, style: { background: null, backgroundColor: "#ff5500", border: "2px solid #112233" } }]);
+    await page.waitForTimeout(400);
+    await section("Fill").locator(".bd-prow-main").first().click();
+    await page.waitForTimeout(250);
+    if ((await pct()) !== "100") return `a solid colour's opacity reads ${await pct()}`;
+    await slide(0.4);
+    if ((await style("backgroundColor")) !== "rgba(255, 85, 0, 0.4)") return `the slider at 40% made the fill ${await style("backgroundColor")}`;
+    if ((await hex()) !== "#ff5500" || (await pct()) !== "40") return `at 40% the picker shows ${await hex()} and ${await pct()}%`;
+    if (!/^#ff5500 ?40%$/.test(await fillRow())) return `at 40% the row says "${await fillRow()}"`;
+    await picture(page, "opacity-fill");
+    // Another colour keeps the 40%.
+    await page.locator(".pop .cp .cp-row input").first().fill("#0055ff");
+    await page.locator(".pop .cp .cp-row input").first().press("Enter");
+    await page.waitForTimeout(400);
+    if ((await style("backgroundColor")) !== "rgba(0, 85, 255, 0.4)") return `a new colour at 40% is ${await style("backgroundColor")}`;
+    await page.locator(".pop .cp-pct input").fill("75");
+    await page.locator(".pop .cp-pct input").press("Enter");
+    await page.waitForTimeout(400);
+    if ((await style("backgroundColor")) !== "rgba(0, 85, 255, 0.75)") return `75 typed made it ${await style("backgroundColor")}`;
+    // Black all the way down is still a fill, with its picker open, and a colour chosen at 0% shows.
+    await put([{ op: "set", id: phone, style: { backgroundColor: "#000000" } }]);
+    await page.waitForTimeout(400);
+    await slide(0);
+    if ((await page.locator(".pop .cp-alpha").count()) !== 1 || (await pct()) !== "0") return `black dragged to 0% lost its fill (${await style("backgroundColor")})`;
+    await page.locator(".pop .cp-presets button").nth(5).click();
+    await page.waitForTimeout(400);
+    if ((await style("backgroundColor")) !== "#ff5d5d") return `a colour chosen at 0% is ${await style("backgroundColor")}`;
+    // A token stays the token.
+    await page.locator(".pop .cp-token", { hasText: "brand" }).click();
+    await page.waitForTimeout(300);
+    await slide(0.5);
+    if ((await style("backgroundColor")) !== "color-mix(in srgb, var(--brand) 50%, transparent)") return `a token at 50% is ${await style("backgroundColor")}`;
+    if (!/^brand ?50%$/.test(await fillRow())) return `a token at 50% says "${await fillRow()}"`;
+    const drawn = await S(page, (id: string) => getComputedStyle(document.querySelector(`.bd-world [data-bid="${id}"]`)!).backgroundColor, phone);
+    if (!/^color\(srgb 0\.486\d* 0\.360\d* 1 \/ 0\.5\)$/.test(drawn)) return `a token at 50% draws ${drawn}`;
+    // All the way down and back in one drag, the picker stays on the token's colour.
+    const place = () => page.locator(".pop .cp-sv .cp-dot").evaluate((el) => `${parseFloat((el as HTMLElement).style.left).toFixed(0)},${parseFloat((el as HTMLElement).style.top).toFixed(0)}`);
+    const before = `${await hex()} at ${await place()}`;
+    const track = (await page.locator(".pop .cp-alpha").boundingBox())!;
+    await page.mouse.move(track.x + track.width * 0.5, track.y + 6);
+    await page.mouse.down();
+    for (const k of [0.2, 0.01, -0.1, 0.01, 0.3]) {
+      await page.mouse.move(track.x + track.width * k, track.y + 6);
+      await page.waitForTimeout(60);
+      if (`${await hex()} at ${await place()}` !== before) return `at ${await pct()}% a token's picker went from ${before} to ${await hex()} at ${await place()}`;
+    }
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+    await slide(1);
+    if ((await style("backgroundColor")) !== "var(--brand)") return `a token back at 100% is ${await style("backgroundColor")}`;
+    await page.keyboard.press("Escape");
+
+    // The stroke, and a colour written another way keeps its colour.
+    await section("Stroke").locator(".color-btn").click();
+    await page.waitForTimeout(250);
+    await slide(0.3);
+    const border = await S(page, (id: string) => getComputedStyle(document.querySelector(`.bd-world [data-bid="${id}"]`)!).borderTopColor, phone);
+    if (border !== "rgba(17, 34, 51, 0.3)") return `the stroke at 30% draws ${border}`;
+    const said = (await section("Stroke").locator(".color-btn").textContent())!.replace(/\s+/g, " ").trim();
+    if (!/^#112233 ?30%$/.test(said)) return `the stroke at 30% says "${said}"`;
+    await picture(page, "opacity-stroke");
+    await page.keyboard.press("Escape");
+    await put([{ op: "set", id: phone, style: { backgroundColor: "oklch(0.7 0.15 200)" } }]);
+    await page.waitForTimeout(400);
+    await section("Fill").locator(".bd-prow-main").first().click();
+    await page.waitForTimeout(250);
+    const was = await hex();
+    await slide(0.5);
+    if (was === "#ffffff" || (await hex()) !== was || (await pct()) !== "50") return `oklch() read ${was}, and at half strength ${await hex()} ${await pct()}%`;
+    await page.keyboard.press("Escape");
+
+    // Words.
+    const title = Object.values(boards.getBoard(t.id).nodes).find((n) => n.type === "text" && n.text === "Today")!.id;
+    await sel(page, [title]);
+    await page.waitForTimeout(300);
+    await section("Text").locator(".color-btn").first().click();
+    await page.waitForTimeout(250);
+    await slide(0.6);
+    const words = await S(page, (id: string) => getComputedStyle(document.querySelector(`.bd-world [data-bid="${id}"]`)!).color, title);
+    if (!/, 0\.6\)$/.test(words)) return `words at 60% draw ${words}`;
+    await page.keyboard.press("Escape");
+
+    // A gradient's faded end: choosing a colour for it shows.
+    await put([{ op: "set", id: phone, style: { backgroundColor: null, background: "linear-gradient(90deg, #ff0000 0%, #ff000000 100%)" } }]);
+    await page.waitForTimeout(400);
+    await section("Fill").locator(".bd-prow-main").first().click();
+    await page.waitForTimeout(250);
+    await page.locator('.bd-stop[data-stop-row="1"] .bd-stop-color').click();
+    await page.waitForTimeout(250);
+    if ((await pct()) !== "0") return `the faded end reads ${await pct()}%`;
+    await page.locator(".pop .cp-presets button").nth(8).click();
+    await page.waitForTimeout(400);
+    const g = (await style("backgroundImage")) || (await style("background"));
+    if (!g.includes("#4ade80 100%")) return `a colour chosen for the faded end made ${g}`;
+    await slide(0.2);
+    const g2 = (await style("backgroundImage")) || (await style("background"));
+    if (!g2.includes("rgba(74, 222, 128, 0.2) 100%")) return `the end at 20% made ${g2}`;
+    await page.keyboard.press("Escape");
+
+    // A component's colour dragged: its copies follow at every step, and one undo takes it all back.
+    const row = t.byName("Row Three");
+    await put([{ op: "set", id: row, isComponent: true }]);
+    await S(page, async (a: { id: string; into: string }) => (await import("/ui/board.js" as string)).placeCopy(a.id, { into: a.into }), { id: row, into: phone });
+    await page.waitForTimeout(300);
+    const copy = Object.values(boards.getBoard(t.id).nodes).find((n) => n.instanceOf === row);
+    if (!copy) return "couldn't make a copy of a component";
+    await sel(page, [row]);
+    await page.waitForTimeout(300);
+    const mainWas = boards.getBoard(t.id).nodes[row].style.background ?? boards.getBoard(t.id).nodes[row].style.backgroundColor;
+    await section("Fill").locator(".bd-prow-main").first().click();
+    await page.waitForTimeout(250);
+    await slide(0.45);
+    const both = () => S(page, (ids: string[]) => ids.map((id) => getComputedStyle(document.querySelector(`.bd-world [data-bid="${id}"]`)!).backgroundColor).join(" | "), [row, copy.id]);
+    if ((await both()) !== "rgba(255, 255, 255, 0.45) | rgba(255, 255, 255, 0.45)") return `a component dragged to 45% and its copy: ${await both()}`;
+    await page.keyboard.press("Escape");
+    await S(page, async () => (await import("/ui/board-state.js" as string)).undo());
+    await page.waitForTimeout(400);
+    if ((await both()) !== "rgb(255, 255, 255) | rgb(255, 255, 255)") return `one undo left ${await both()} (it was ${mainWas})`;
+
+    // A layer inside the copy: its colour becomes the copy's own, and a change to the component leaves it alone.
+    await sel(page, [copy.id]);
+    await page.waitForTimeout(300);
+    await section("Fill").locator(".bd-prow-main").first().click();
+    await page.waitForTimeout(250);
+    await slide(0.25);
+    if ((await both()) !== "rgb(255, 255, 255) | rgba(255, 255, 255, 0.25)") return `a copy dragged to 25%: ${await both()}`;
+    await page.keyboard.press("Escape");
+    await put([{ op: "set", id: row, style: { background: null, backgroundColor: "#00ff00" } }]);
+    await page.waitForTimeout(400);
+    if ((await both()) !== "rgb(0, 255, 0) | rgba(255, 255, 255, 0.25)") return `then its component turned green: ${await both()}`;
+
+    // Selection colours: the picker stays open for the whole drag, and passing a colour another layer has doesn't join them.
+    const one = t.byName("Row One");
+    const two = t.byName("Row Two");
+    await put([{ op: "set", id: phone, style: { background: null, backgroundImage: null, backgroundColor: "#336699" } }, { op: "set", id: one, style: { background: null, backgroundColor: "rgba(51, 102, 153, 0.6)" } }, { op: "set", id: two, style: { background: null, backgroundColor: "#336699" } }]);
+    await page.waitForTimeout(400);
+    const colours = page.locator(".bd-right section", { has: page.locator("h3", { hasText: /^Selection colours/ }) });
+    if (!(await colours.locator(".color-btn").count())) await colours.locator(".section-head").click();
+    await page.waitForTimeout(250);
+    await colours.locator(".color-btn", { hasText: "#336699" }).first().click();
+    await page.waitForTimeout(250);
+    const strip = (await page.locator(".pop .cp-alpha").boundingBox())!;
+    await page.mouse.move(strip.x + strip.width * 0.9, strip.y + 6);
+    await page.mouse.down();
+    for (const k of [0.8, 0.6, 0.4]) {
+      await page.mouse.move(strip.x + strip.width * k, strip.y + 6, { steps: 2 });
+      await page.waitForTimeout(80);
+    }
+    await page.mouse.up();
+    await page.waitForTimeout(400);
+    const bgs = [phone, two, one].map((id) => boards.getBoard(t.id).nodes[id].style.backgroundColor).join(" | ");
+    return bgs === "rgba(51, 102, 153, 0.4) | rgba(51, 102, 153, 0.4) | rgba(51, 102, 153, 0.6)" ? "ok" : `Selection colours dragged to 40% made ${bgs}`;
   },
   async "on a board, text shows the size and colour it draws with, wherever they come from"(page) {
     const t = await openTestBoard(page);
@@ -3230,6 +3429,8 @@ const CHECKS: Record<string, Check> = {
       await wait();
       const t1 = parseFloat(pop.style.top);
       if (Math.abs(t0 - 50 - t1) > 2) bad.push(`scrolled 50 px, the popover moved ${t0 - t1} px`);
+      // A popover ignores the first 250 ms of scrolling away (a trackpad still coasting as it opens).
+      await wait(300);
       box.scrollTop = 500;
       await wait();
       if (!gone) bad.push("the popover stayed open with its anchor scrolled out of sight");

@@ -3,7 +3,7 @@
 // the rows are what the canvas draws, top first, and a fill nobody changed goes back as it was.
 import { round } from "./board-core.js";
 import { splitSpace } from "./board-css.js";
-import { normalizeColor, resolveVars, tokenRef } from "./controls.js";
+import { normalizeColor, resolveVars, rgbaOf, toColor, tokenRef } from "./controls.js";
 
 /** A list split at its top-level commas (not the ones inside brackets or quotes). */
 export function splitTop(v) {
@@ -133,8 +133,42 @@ export function parseImage(css, scope) {
   if (!stops || stops.length < 2) return asCss(name);
   out.stops = stops;
   // A one-colour gradient is a solid fill drawn above others.
-  if (stops.every((x) => x.color === stops[0].color) && !out.repeating) return { kind: "solid", color: stops[0].color, raw };
+  // A solid is written as a gradient of one colour, with no places. One with places is a gradient someone is still choosing colours for.
+  if (stops.every((x) => x.color === stops[0].color && x.pos === undefined) && !out.repeating) return { kind: "solid", color: stops[0].color, raw };
   return out;
+}
+
+/**
+ * A gradient's colours with where each one sits, as CSS works it out: the first at 0% and the last at
+ * 100% unless they say, the ones between spread evenly, and none before the one it follows.
+ */
+export function placeStops(stops) {
+  const pos = stops.map((x) => x.pos);
+  pos[0] ??= 0;
+  pos[pos.length - 1] ??= 100;
+  let most = -Infinity;
+  for (let i = 0; i < pos.length; i++) if (pos[i] !== undefined) most = pos[i] = Math.max(most, pos[i]);
+  for (let i = 1; i < pos.length; i++) {
+    if (pos[i] !== undefined) continue;
+    let j = i;
+    while (pos[j] === undefined) j++;
+    const from = pos[i - 1];
+    for (let k = i; k < j; k++) pos[k] = from + ((pos[j] - from) * (k - i + 1)) / (j - i + 1);
+  }
+  return stops.map((x, i) => ({ ...x, pos: round(pos[i], 2) }));
+}
+
+/** The colour a gradient shows at `pos` (its stops already placed), so a colour added there changes nothing yet. */
+export function colorAt(stops, pos, scope, space) {
+  const after = stops.findIndex((x) => x.pos >= pos);
+  if (after === 0) return stops[0].color;
+  if (after < 0) return stops[stops.length - 1].color;
+  const [a, b] = [stops[after - 1], stops[after]];
+  if (a.color === b.color || pos === b.pos) return b.color;
+  const [p, q] = [a, b].map((x) => resolveVars(x.color, scope).trim() || "transparent");
+  const t = (pos - a.pos) / (b.pos - a.pos);
+  const mid = rgbaOf(`color-mix(${space || "in srgb"}, ${p}, ${q} ${round(t * 100, 2)}%)`);
+  return mid ? toColor(mid, mid[3]) : a.color;
 }
 
 /** A fill as a background image. One nobody changed is as it was written. */
