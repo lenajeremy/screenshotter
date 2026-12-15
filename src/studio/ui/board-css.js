@@ -713,6 +713,39 @@ export function parseRadii(style = {}) {
   return { values, unit, uniform };
 }
 
+export const CORNER_SHAPE_KEYS = ["cornerTopLeftShape", "cornerTopRightShape", "cornerBottomRightShape", "cornerBottomLeftShape"];
+
+export function parseCornerSmoothing(style = {}) {
+  const s = style ?? {};
+  const longhands = CORNER_SHAPE_KEYS.map((k) => String(s[k] ?? "").trim()).filter(Boolean);
+  if (longhands.length) {
+    const uniq = [...new Set(longhands.map((v) => v.toLowerCase()))];
+    if (uniq.length > 1 || longhands.length < 4) return { smoothing: null, custom: longhands.join(" ") };
+    return parseCornerSmoothing({ cornerShape: uniq[0] });
+  }
+  const raw = String(s.cornerShape ?? "").trim();
+  if (!raw || raw.toLowerCase() === "round") return { smoothing: 0, custom: null };
+  const low = raw.toLowerCase();
+  if (low === "squircle") return { smoothing: 60, custom: null };
+  const se = /^superellipse\(\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*\)$/.exec(low);
+  if (se) {
+    const k = Number(se[1]);
+    if (Number.isFinite(k) && k >= 1 && k <= 2.75) {
+      return { smoothing: Math.max(0, Math.min(100, Math.round((k - 1) * 60))), custom: null };
+    }
+  }
+  return { smoothing: null, custom: raw };
+}
+
+export function cornerSmoothingToStyle(pct) {
+  const p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  const shape = p <= 0 ? null : p === 60 ? "squircle" : `superellipse(${round(1 + p / 60, 2)})`;
+  return {
+    cornerShape: shape,
+    ...Object.fromEntries(CORNER_SHAPE_KEYS.map((k) => [k, null])),
+  };
+}
+
 export function radiiToStyle(values, unit = "px") {
   const same = values.every((x) => x === values[0]);
   const fmt = (x) => `${round(Math.max(0, x), 2)}${unit}`;
@@ -1006,6 +1039,10 @@ export function claimedStyleKeys(n, board) {
   if (n.type !== "text") {
     claimed.add("borderRadius");
     for (const k of RADIUS_KEYS) claimed.add(k);
+    if (parseCornerSmoothing(n.style).custom === null) {
+      claimed.add("cornerShape");
+      for (const k of CORNER_SHAPE_KEYS) claimed.add(k);
+    }
   }
 
   // FillSection (shown on frames, not text/image/video/svg)
@@ -1128,6 +1165,7 @@ export const CSS_PROP_SUGGESTIONS = [
   "min-height",
   "max-height",
   "aspect-ratio",
+  "corner-shape",
   "z-index",
   "position",
   "inset",

@@ -117,7 +117,7 @@ export function syncElementEffects(el, n, board) {
   }
   const tokenKey = board?.tokens?.map((t) => `${t.name}=${t.value}`).join("|") ?? "";
   const st = n.style || {};
-  const styleHint = `${st.width || ""}|${st.height || ""}|${st.borderRadius || ""}|${st.borderTopLeftRadius || ""}|${st.borderTopRightRadius || ""}|${st.borderBottomRightRadius || ""}|${st.borderBottomLeftRadius || ""}|${st.background || ""}|${st.backgroundColor || ""}|${st.boxShadow || ""}`;
+  const styleHint = `${st.width || ""}|${st.height || ""}|${st.borderRadius || ""}|${st.borderTopLeftRadius || ""}|${st.borderTopRightRadius || ""}|${st.borderBottomRightRadius || ""}|${st.borderBottomLeftRadius || ""}|${st.cornerShape || ""}|${st.background || ""}|${st.backgroundColor || ""}|${st.boxShadow || ""}`;
   const posHint = `${st.left || ""}|${st.top || ""}|${st.right || ""}|${st.bottom || ""}|${st.transform || ""}`;
   const opts = {
     baseBackdropFilter: st.backdropFilter ?? st.WebkitBackdropFilter ?? "",

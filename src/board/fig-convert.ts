@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { libraryFolder } from "../util/files.js";
+import { cornerShapeFromSmoothing } from "./core.js";
 import type { FigArchive } from "./fig-file.js";
 import { ellipseOutline, lineOutline, networkOutline, rectOutline, starOutline, type Outline } from "./fig-geometry.js";
 import { fallbackFamilyOf, fontItalicOf, fontStretchOf, fontWeightOf } from "./fig-fonts.js";
@@ -71,12 +72,78 @@ export function copiedRoots(d: FigDoc): FNode[] {
 // ---------------------------------------------------------------------------------------------
 // Components: an instance is its component's layers, with the instance's overrides
 
-type Ov = { path: string[]; props: Record<string, any> };
+type Ov = { path: string[]; props: Record<string, any>; preScaledBy?: number };
 const SKIP_FROM_SYMBOL = new Set(["guid", "id", "key", "parentIndex", "transform", "name", "children", "type", "symbolData", "derivedSymbolData", "overrideKey", "phase", "isPublishable", "componentKey", "sharedSymbolReference", "publishID", "symbolDescription", "componentPropDefs", "variantPropSpecs", "sortPosition", "version"]);
 const ovProps = (o: Record<string, any>) => {
   const { guidPath: _g, ...rest } = o;
   return rest;
 };
+
+/** Scale a node's dimensional properties (cloning nested objects) for Figma's `uniformScaleFactor`. */
+function scaleNodeProps(o: Record<string, any>, s: number, scaleTransform = true) {
+  if (Math.abs(s - 1) <= 1e-4) return;
+  if (o.size) o.size = { x: (o.size.x ?? 0) * s, y: (o.size.y ?? 0) * s };
+  if (scaleTransform && o.transform) o.transform = { ...o.transform, m02: (o.transform.m02 ?? 0) * s, m12: (o.transform.m12 ?? 0) * s };
+  for (const k of [
+    "stackSpacing", "stackCounterSpacing",
+    "stackHorizontalPadding", "stackVerticalPadding", "stackPaddingRight", "stackPaddingBottom",
+    "gridRowGap", "gridColumnGap",
+    "minWidth", "maxWidth", "minHeight", "maxHeight",
+    "cornerRadius", "rectangleTopLeftCornerRadius", "rectangleTopRightCornerRadius",
+    "rectangleBottomRightCornerRadius", "rectangleBottomLeftCornerRadius",
+    "strokeWeight", "borderTopWeight", "borderRightWeight", "borderBottomWeight", "borderLeftWeight",
+    "fontSize", "paragraphSpacing", "paragraphIndent",
+  ]) {
+    if (typeof o[k] === "number") o[k] = o[k] * s;
+  }
+  if (o.lineHeight?.units === "PIXELS" && typeof o.lineHeight.value === "number") {
+    o.lineHeight = { ...o.lineHeight, value: o.lineHeight.value * s };
+  }
+  if (o.letterSpacing?.units === "PIXELS" && typeof o.letterSpacing.value === "number") {
+    o.letterSpacing = { ...o.letterSpacing, value: o.letterSpacing.value * s };
+  }
+  if (Array.isArray(o.dashPattern)) o.dashPattern = o.dashPattern.map((v: number) => v * s);
+  if (Array.isArray(o.effects)) {
+    o.effects = o.effects.map((e: any) => {
+      if (!e || typeof e !== "object") return e;
+      const c = { ...e };
+      if (typeof c.radius === "number") c.radius *= s;
+      if (typeof c.startRadius === "number") c.startRadius *= s;
+      if (typeof c.spread === "number") c.spread *= s;
+      if (typeof c.refractionRadius === "number") c.refractionRadius *= s;
+      if (c.offset && typeof c.offset === "object") c.offset = { x: (c.offset.x ?? 0) * s, y: (c.offset.y ?? 0) * s };
+      return c;
+    });
+  }
+  if (Array.isArray(o.textData?.styleOverrideTable)) {
+    o.textData = {
+      ...o.textData,
+      styleOverrideTable: o.textData.styleOverrideTable.map((r: any) => {
+        if (!r || typeof r !== "object") return r;
+        const c = { ...r };
+        if (typeof c.fontSize === "number") c.fontSize *= s;
+        if (typeof c.paragraphSpacing === "number") c.paragraphSpacing *= s;
+        if (typeof c.paragraphIndent === "number") c.paragraphIndent *= s;
+        if (c.lineHeight?.units === "PIXELS" && typeof c.lineHeight.value === "number") c.lineHeight = { ...c.lineHeight, value: c.lineHeight.value * s };
+        if (c.letterSpacing?.units === "PIXELS" && typeof c.letterSpacing.value === "number") c.letterSpacing = { ...c.letterSpacing, value: c.letterSpacing.value * s };
+        return c;
+      }),
+    };
+  }
+  if (Array.isArray(o.derivedTextData?.baselines)) {
+    o.derivedTextData = {
+      ...o.derivedTextData,
+      baselines: o.derivedTextData.baselines.map((b: any) => ({
+        ...b,
+        ...(typeof b.lineHeight === "number" ? { lineHeight: b.lineHeight * s } : {}),
+        ...(typeof b.width === "number" ? { width: b.width * s } : {}),
+      })),
+    };
+  }
+  o._scale = (o._scale ?? 1) * s;
+  if ((o.fillGeometry ?? []).length) o._fillGeomScale = (o._fillGeomScale ?? 1) * s;
+  if ((o.strokeGeometry ?? []).length) o._strokeGeomScale = (o._strokeGeomScale ?? 1) * s;
+}
 
 /** An override on a node: a style chosen in it replaces the paints (or type) the component had. */
 function overrideWith(n: FNode, props: Record<string, any>) {
@@ -98,7 +165,7 @@ function propValue(a: any): { boolValue?: boolean; textValue?: any; guidValue?: 
 }
 
 /** A copy of `n` with its instances expanded: the component's layers, overridden as the instance says. */
-export function resolveTree(d: FigDoc, n: FNode, scope: Ov[] = [], prefix = "", depth = 0, propVals: Map<string, ReturnType<typeof propValue>> = new Map()): FNode {
+export function resolveTree(d: FigDoc, n: FNode, scope: Ov[] = [], prefix = "", depth = 0, propVals: Map<string, ReturnType<typeof propValue>> = new Map(), scale = 1): FNode {
   const out: FNode = { ...n, id: prefix + n.id, children: [] };
   const hadTextChars = out.textData?.characters;
   // Apply component property bindings from enclosing instance(s) before explicit symbol/derived overrides.
@@ -117,26 +184,58 @@ export function resolveTree(d: FigDoc, n: FNode, scope: Ov[] = [], prefix = "", 
     }
   }
   let scopeSetDerivedText = false;
-  for (const o of scope) {
-    if (o.path.length === 1 && o.path[0] === n.key) {
+  const matched = scope.filter((o) => o.path.length === 1 && o.path[0] === n.key);
+  // 1. Apply unscaled symbolOverrides first (same coordinate space as `n`).
+  for (const o of matched) {
+    if ((o.preScaledBy ?? 1) === 1) {
       if (o.props.derivedTextData) scopeSetDerivedText = true;
       overrideWith(out, o.props);
     }
   }
   if (propChangedText && !scopeSetDerivedText) delete out.derivedTextData;
+  // 2. Scale node + unscaled overrides into the enclosing scaled instance's space.
+  if (Math.abs(scale - 1) > 1e-4) scaleNodeProps(out, scale);
+  // 3. Apply already-scaled derivedSymbolData overrides (scaling only by any remaining outer scale).
+  for (const o of matched) {
+    const pre = o.preScaledBy ?? 1;
+    if (pre === 1) continue;
+    const rem = scale / pre;
+    const props = Math.abs(rem - 1) > 1e-4 ? (() => { const p = { ...o.props }; scaleNodeProps(p, rem); return p; })() : o.props;
+    if (props.derivedTextData) scopeSetDerivedText = true;
+    overrideWith(out, props);
+    if (o.props.fillGeometry) out._fillGeomScale = Math.abs(rem - 1) > 1e-4 ? rem : 1;
+    if (o.props.strokeGeometry) out._strokeGeomScale = Math.abs(rem - 1) > 1e-4 ? rem : 1;
+  }
   if (out.type === "INSTANCE" && depth < 24) {
     const symId = gid(out.overriddenSymbolID ?? out.symbolData?.symbolID);
     const sym = d.byId.get(symId);
+    const rawSf = out.symbolData?.uniformScaleFactor;
+    const ownScale = typeof rawSf === "number" && Number.isFinite(rawSf) && rawSf > 0 && Math.abs(rawSf - 1) > 1e-4 ? rawSf : 1;
+    const childScale = scale * ownScale;
     // Overrides from instances around this one reach inside it by paths that start with it.
-    const down = scope.filter((o) => o.path.length > 1 && o.path[0] === n.key).map((o) => ({ path: o.path.slice(1), props: o.props }));
-    const own = [...(out.symbolData?.symbolOverrides ?? []), ...(out.derivedSymbolData ?? [])].map((o: any) => ({ path: (o.guidPath?.guids ?? []).map(gid), props: ovProps(o) }));
-    const inner = [...own, ...down];
+    const down = scope.filter((o) => o.path.length > 1 && o.path[0] === n.key).map((o) => ({ path: o.path.slice(1), props: o.props, preScaledBy: o.preScaledBy }));
+    const ownOvs: Ov[] = (out.symbolData?.symbolOverrides ?? []).map((o: any) => ({ path: (o.guidPath?.guids ?? []).map(gid), props: ovProps(o), preScaledBy: 1 }));
+    const ownDerived: Ov[] = (out.derivedSymbolData ?? []).map((o: any) => ({ path: (o.guidPath?.guids ?? []).map(gid), props: ovProps(o), preScaledBy: ownScale }));
+    const inner = [...ownOvs, ...ownDerived, ...down];
     if (sym) {
       const base: Record<string, any> = {};
       for (const [k, v] of Object.entries(sym)) if (!SKIP_FROM_SYMBOL.has(k)) base[k] = v;
+      // Apply unscaled overrides targeting the symbol root onto `base`, then scale `base` to match
+      // this instance's scale so unscaled symbolOverrides (e.g. `size`) never clobber `out.size`.
+      for (const o of ownOvs) if (o.path.length === 1 && o.path[0] === sym.key) overrideWith(base as FNode, o.props);
+      if (Math.abs(childScale - 1) > 1e-4) scaleNodeProps(base, childScale, false);
       const mine: Record<string, any> = {};
       for (const [k, v] of Object.entries(out)) if (v !== undefined && k !== "children") mine[k] = v;
       Object.assign(out, base, mine);
+      // Enclosing outer overrides targeting this symbol root win over `mine`.
+      for (const o of down) {
+        if (o.path.length === 1 && o.path[0] === sym.key) {
+          const pre = o.preScaledBy ?? 1;
+          const rem = childScale / pre;
+          const props = Math.abs(rem - 1) > 1e-4 ? (() => { const p = { ...o.props }; scaleNodeProps(p, rem, false); return p; })() : o.props;
+          overrideWith(out, props);
+        }
+      }
       // Merge component property defaults from the symbol, then overrides from this instance (and enclosing exposed props).
       const nextProps = new Map(propVals);
       for (const def of sym.componentPropDefs ?? []) {
@@ -149,12 +248,11 @@ export function resolveTree(d: FigDoc, n: FNode, scope: Ov[] = [], prefix = "", 
         const v = propValue(a);
         if (k && v) nextProps.set(k, v);
       }
-      for (const o of inner) if (o.path.length === 1 && o.path[0] === sym.key) overrideWith(out, o.props);
-      out.children = sym.children.map((c) => resolveTree(d, c, inner, `${out.id}/`, depth + 1, nextProps));
+      out.children = sym.children.map((c) => resolveTree(d, c, inner, `${out.id}/`, depth + 1, nextProps, childScale));
       return out;
     }
   }
-  out.children = n.children.map((c) => resolveTree(d, c, scope, prefix, depth + 1, propVals));
+  out.children = n.children.map((c) => resolveTree(d, c, scope, prefix, depth + 1, propVals, scale));
   return out;
 }
 
@@ -400,24 +498,61 @@ function lookCss(c: Ctx, n: FNode, out: Record<string, string>, text = false, w 
     out.WebkitTextStroke = `${px(outside ? sw * 2 : sw)} ${col}`;
     if (outside) out.paintOrder = "stroke fill";
   } else if (!text && sp.length && (sw > 0 || n.borderStrokeWeightsIndependent)) {
-    for (let i = sp.length - 1; i >= 0; i--) {
-      const col = rgba(sp[i].color, sp[i].opacity ?? 1);
-      if (n.dashPattern?.length && i === sp.length - 1) out.outline = `${px(sw)} dashed ${col}`;
-      else if (n.borderStrokeWeightsIndependent) {
-        const t = n.borderTopWeight ?? 0;
-        const r = n.borderRightWeight ?? 0;
-        const b = n.borderBottomWeight ?? 0;
-        const l = n.borderLeftWeight ?? 0;
-        if (t) shadows.push(`inset 0 ${px(t)} 0 0 ${col}`);
-        if (b) shadows.push(`inset 0 ${px(-b)} 0 0 ${col}`);
-        if (l) shadows.push(`inset ${px(l)} 0 0 0 ${col}`);
-        if (r) shadows.push(`inset ${px(-r)} 0 0 0 ${col}`);
-      } else if (n.strokeAlign === "OUTSIDE") shadows.push(`0 0 0 ${px(sw)} ${col}`);
-      else if (n.strokeAlign === "CENTER") shadows.push(`inset 0 0 0 ${px(sw / 2)} ${col}`, `0 0 0 ${px(sw / 2)} ${col}`);
-      else shadows.push(`inset 0 0 0 ${px(sw)} ${col}`);
+    // Auto-layout frame with "Strokes: Included in layout" (`bordersTakeSpace: true`): CSS `border`
+    // takes layout space just like Figma's border-box model.
+    if (n.bordersTakeSpace && anyLayout(n) && (n.strokeAlign ?? "INSIDE") === "INSIDE") {
+      const topPaint = sp[sp.length - 1];
+      const topCol = rgba(topPaint.color, topPaint.opacity ?? 1);
+      const bStyle = n.dashPattern?.length ? "dashed" : "solid";
+      if (n.borderStrokeWeightsIndependent) {
+        const sides: Array<[string, number]> = [
+          ["Top", n.borderTopWeight ?? 0],
+          ["Right", n.borderRightWeight ?? 0],
+          ["Bottom", n.borderBottomWeight ?? 0],
+          ["Left", n.borderLeftWeight ?? 0],
+        ];
+        for (const [side, v] of sides) if (v > 0) out[`border${side}`] = `${px(v)} ${bStyle} ${topCol}`;
+      } else if (sw > 0) {
+        out.border = `${px(sw)} ${bStyle} ${topCol}`;
+      }
+      out.boxSizing = "border-box";
+      for (let i = sp.length - 2; i >= 0; i--) {
+        const col = rgba(sp[i].color, sp[i].opacity ?? 1);
+        if (n.borderStrokeWeightsIndependent) {
+          const t = n.borderTopWeight ?? 0;
+          const r = n.borderRightWeight ?? 0;
+          const b = n.borderBottomWeight ?? 0;
+          const l = n.borderLeftWeight ?? 0;
+          if (t) shadows.push(`inset 0 ${px(t)} 0 0 ${col}`);
+          if (b) shadows.push(`inset 0 ${px(-b)} 0 0 ${col}`);
+          if (l) shadows.push(`inset ${px(l)} 0 0 0 ${col}`);
+          if (r) shadows.push(`inset ${px(-r)} 0 0 0 ${col}`);
+        } else shadows.push(`inset 0 0 0 ${px(sw)} ${col}`);
+      }
+    } else {
+      for (let i = sp.length - 1; i >= 0; i--) {
+        const col = rgba(sp[i].color, sp[i].opacity ?? 1);
+        if (n.dashPattern?.length && i === sp.length - 1) out.outline = `${px(sw)} dashed ${col}`;
+        else if (n.borderStrokeWeightsIndependent) {
+          const t = n.borderTopWeight ?? 0;
+          const r = n.borderRightWeight ?? 0;
+          const b = n.borderBottomWeight ?? 0;
+          const l = n.borderLeftWeight ?? 0;
+          if (t) shadows.push(`inset 0 ${px(t)} 0 0 ${col}`);
+          if (b) shadows.push(`inset 0 ${px(-b)} 0 0 ${col}`);
+          if (l) shadows.push(`inset ${px(l)} 0 0 0 ${col}`);
+          if (r) shadows.push(`inset ${px(-r)} 0 0 0 ${col}`);
+        } else if (n.strokeAlign === "OUTSIDE") shadows.push(`0 0 0 ${px(sw)} ${col}`);
+        else if (n.strokeAlign === "CENTER") shadows.push(`inset 0 0 0 ${px(sw / 2)} ${col}`, `0 0 0 ${px(sw / 2)} ${col}`);
+        else shadows.push(`inset 0 0 0 ${px(sw)} ${col}`);
+      }
     }
   }
-  const fx: any[] = shown((styleNode(c, n.styleIdForEffect)?.effects ?? n.effects) as any[]);
+  const fxStyle = styleNode(c, n.styleIdForEffect);
+  const fxScale = fxStyle && n._scale && Math.abs(n._scale - 1) > 1e-4 ? n._scale : 1;
+  const fx: any[] = shown((fxStyle?.effects ?? n.effects) as any[]).map((e) =>
+    fxScale === 1 ? e : { ...e, ...(typeof e.radius === "number" ? { radius: e.radius * fxScale } : {}), ...(typeof e.startRadius === "number" ? { startRadius: e.startRadius * fxScale } : {}), ...(typeof e.spread === "number" ? { spread: e.spread * fxScale } : {}), ...(e.offset ? { offset: { x: (e.offset.x ?? 0) * fxScale, y: (e.offset.y ?? 0) * fxScale } } : {}) },
+  );
   const fillsNow = shown(paints(c, n, "fill"));
   const clipped = BOXES.has(n.type) && n.frameMaskDisabled === false && !n.resizeToFit;
   const alphaShadowHost = !text && !fillsNow.length && !sp.length && !clipped && (n.children ?? []).some((k) => k.visible !== false);
@@ -468,18 +603,22 @@ function lookCss(c: Ctx, n: FNode, out: Record<string, string>, text = false, w 
       const r = [n.rectangleTopLeftCornerRadius, n.rectangleTopRightCornerRadius, n.rectangleBottomRightCornerRadius, n.rectangleBottomLeftCornerRadius].map((v) => v ?? 0);
       if (r.some((v) => v)) out.borderRadius = r.map(px).join(" ");
     } else if (n.cornerRadius) out.borderRadius = px(n.cornerRadius);
+    if (out.borderRadius) {
+      const shape = cornerShapeFromSmoothing(n.cornerSmoothing);
+      if (shape) out.cornerShape = shape;
+    }
   }
   if (n.opacity !== undefined && n.opacity < 1) out.opacity = num(n.opacity);
   if (n.blendMode && BLEND[n.blendMode]) out.mixBlendMode = BLEND[n.blendMode];
 }
 
 /** Figma's stored path commands (0 close, 1 move, 2 line, 3 quadratic, 4 cubic; float32 points) as SVG. */
-function pathData(buf: Buffer | undefined): string {
+function pathData(buf: Buffer | undefined, scale = 1): string {
   if (!buf) return "";
   const out: string[] = [];
   let p = 0;
   const f = () => {
-    const v = buf.readFloatLE(p);
+    const v = buf.readFloatLE(p) * scale;
     p += 4;
     return num(v);
   };
@@ -598,7 +737,7 @@ const composed = (c: Ctx, n: FNode) => n.type === "BOOLEAN_OPERATION" && !stored
 
 /** The areas a shape fills, with their winding rules (and a vector region's own style). */
 function fillPaths(c: Ctx, n: FNode): Array<{ d: string; rule: string; styleID?: number }> {
-  if (stored(n)) return (n.fillGeometry ?? []).map((g: any) => ({ d: pathData(c.d.blob(g.commandsBlob)), rule: g.windingRule ?? "NONZERO" })).filter((g: { d: string }) => g.d);
+  if (stored(n)) return (n.fillGeometry ?? []).map((g: any) => ({ d: pathData(c.d.blob(g.commandsBlob), n._fillGeomScale ?? 1), rule: g.windingRule ?? "NONZERO" })).filter((g: { d: string }) => g.d);
   return (outline(c, n)?.fills ?? []).filter((f) => f.d);
 }
 const ruleAttr = (rule?: string) => (rule === "ODD" || rule === "EVENODD" ? ' fill-rule="evenodd"' : "");
@@ -783,7 +922,7 @@ function shapePaths(c: Ctx, n: FNode, defs: string[]): string {
     if (!o) {
       // Figma's own outline of the stroke, filled.
       for (const g of n.strokeGeometry ?? []) {
-        const d = pathData(c.d.blob(g.commandsBlob));
+        const d = pathData(c.d.blob(g.commandsBlob), n._strokeGeomScale ?? 1);
         if (d) out.push(wrap(`<path d="${d}" fill="${sp.fill}"${op !== undefined ? ` fill-opacity="${num(op)}"` : ""}/>`));
       }
       continue;
@@ -855,11 +994,17 @@ function svgNode(c: Ctx, n: FNode, defs: string[]): string {
 
 const TEXT_KEYS = ["fontName", "fontSize", "lineHeight", "letterSpacing", "textCase", "textDecoration"];
 /** A node's (or run's) type: its shared text style's when it uses one this file holds, else its own. */
-function withTextStyle(c: Ctx, s: any): any {
+function withTextStyle(c: Ctx, s: any, scale = 1): any {
   const style = styleNode(c, s?.styleIdForText);
   if (!style) return s;
   const out = { ...s };
-  for (const k of TEXT_KEYS) if (style[k] !== undefined) out[k] = style[k];
+  const sc = Math.abs(scale - 1) > 1e-4 ? scale : 1;
+  for (const k of TEXT_KEYS) {
+    if (style[k] === undefined) continue;
+    if (sc !== 1 && k === "fontSize" && typeof style[k] === "number") out[k] = style[k] * sc;
+    else if (sc !== 1 && (k === "lineHeight" || k === "letterSpacing") && style[k]?.units === "PIXELS" && typeof style[k].value === "number") out[k] = { ...style[k], value: style[k].value * sc };
+    else out[k] = style[k];
+  }
   return out;
 }
 
@@ -873,7 +1018,8 @@ function fontMetaFor(node: any, fam: string, style: string): any | undefined {
 
 /** A run's text style as CSS: family, weight, stretch, size, spacing, line height, case, decoration, colour. */
 function textStyleCss(c: Ctx, s0: any, out: Record<string, string>, base?: any) {
-  const s = withTextStyle(c, s0);
+  const sc = base?._scale ?? s0?._scale ?? 1;
+  const s = withTextStyle(c, s0, sc);
   const fam = s.fontName?.family;
   if (fam) {
     const styleName = s.fontName.style ?? "";
@@ -891,7 +1037,7 @@ function textStyleCss(c: Ctx, s0: any, out: Record<string, string>, base?: any) 
     if (!c.fonts.has(fam)) c.fonts.set(fam, new Set());
     c.fonts.get(fam)!.add(`${w}${italic ? "i" : ""}`);
   }
-  const size = s.fontSize ?? withTextStyle(c, base)?.fontSize;
+  const size = s.fontSize ?? withTextStyle(c, base, sc)?.fontSize;
   if (s.fontSize) out.fontSize = px(s.fontSize);
   if (s.letterSpacing && size) out.letterSpacing = s.letterSpacing.units === "PERCENT" ? px((s.letterSpacing.value / 100) * size) : px(s.letterSpacing.value);
   if (s.lineHeight && size) {
@@ -1395,8 +1541,23 @@ export function nodeHtml(c: Ctx, n0: FNode, parent: FNode | null, extraStyle?: R
       st.alignSelf = "stretch";
       row ? (fixH = false) : (fixW = false);
       // A layer that fills a column which hugs its content doesn't widen the column (in Figma the
-      // others set its width); CSS would count its own content in.
-      if (!row && hugs(parent.stackCounterSizing)) st.contain = "inline-size";
+      // other siblings set its width); CSS would count its own content in. Only apply `contain:
+      // inline-size` when non-stretch flow siblings actually cover this layer's width — otherwise
+      // a single-child or all-stretch hug column (e.g. a pill button) collapses to 0px + padding.
+      if (!row && hugs(parent.stackCounterSizing)) {
+        const flowKids = parent.children.filter((k) => k.visible !== false && k.type !== "SLICE" && k.stackPositioning !== "ABSOLUTE");
+        const nonStretch = flowKids.filter((k) => k.stackChildAlignSelf !== "STRETCH");
+        const maxNonStretchW = nonStretch.reduce((m, k) => Math.max(m, k.size?.x ?? 0), 0);
+        if (nonStretch.length > 0 && maxNonStretchW >= w - 1) {
+          st.contain = "inline-size";
+        } else if (!autoLayout(n) || !hasFlowKids) {
+          if (!isText || (n.textAutoResize ?? "NONE") !== "WIDTH_AND_HEIGHT") fixW = true;
+        } else if (n.stackMode === "VERTICAL" && !hugs(n.stackCounterSizing)) {
+          st.minWidth = px(w);
+        } else if (n.stackMode === "HORIZONTAL" && isSpaceBetween(n.stackPrimaryAlignItems)) {
+          st.minWidth = px(w);
+        }
+      }
     }
     st.flexShrink = "0";
   }

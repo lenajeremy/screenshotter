@@ -306,7 +306,18 @@ const UNITLESS = new Set(["opacity", "zIndex", "fontWeight", "lineHeight", "flex
 
 const EDGES = ["Top", "Right", "Bottom", "Left"] as const;
 const CORNERS = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
+const CORNER_SHAPES = ["cornerTopLeftShape", "cornerTopRightShape", "cornerBottomRightShape", "cornerBottomLeftShape"];
 const LINE = ["Width", "Style", "Color"] as const;
+
+/** Map Figma-style corner smoothing (0..1, where 0.6 is an iOS squircle) to CSS corner-shape. */
+export function cornerShapeFromSmoothing(smoothing: number | undefined): string | undefined {
+  if (typeof smoothing !== "number" || !Number.isFinite(smoothing) || smoothing <= 0.005) return undefined;
+  const pct = Math.max(0, Math.min(100, Math.round(smoothing * 100)));
+  if (pct <= 0) return undefined;
+  if (pct === 60) return "squircle";
+  const k = Math.round((1 + pct / 60) * 100) / 100;
+  return `superellipse(${k})`;
+}
 
 /**
  * The properties each CSS shorthand sets. A shorthand resets all of them, the ones it doesn't mention
@@ -319,6 +330,7 @@ export const SHORTHANDS: Record<string, string[]> = {
   ...Object.fromEntries(EDGES.map((e) => [`border${e}`, LINE.map((l) => `border${e}${l}`)])),
   ...Object.fromEntries(LINE.map((l) => [`border${l}`, EDGES.map((e) => `border${e}${l}`)])),
   borderRadius: CORNERS,
+  cornerShape: CORNER_SHAPES,
   outline: ["outlineWidth", "outlineStyle", "outlineColor"],
   padding: EDGES.map((e) => `padding${e}`),
   margin: EDGES.map((e) => `margin${e}`),

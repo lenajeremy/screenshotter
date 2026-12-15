@@ -2441,6 +2441,25 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   );
   // Clean up default flag so it doesn't affect any later tests.
   await call("board_edit", { board: dsId, changes: [{ do: "library", action: "unpublish" }] });
+
+  // --- Squircle / corner-shape: Figma smoothing mapping, HTML round-trip, shorthand cascade ---
+  check(
+    core.cornerShapeFromSmoothing(0) === undefined &&
+      core.cornerShapeFromSmoothing(0.6) === "squircle" &&
+      core.cornerShapeFromSmoothing(1) === "superellipse(2.67)",
+    "cornerShapeFromSmoothing maps 0% to unset, 60% iOS to squircle, and 100% to superellipse(2.67)",
+  );
+  const sqBoard = (await call("board_create", { name: "Squircle Test" })).json.id;
+  const sqRoot = (await call("board_write_html", {
+    board: sqBoard,
+    html: `<div data-name="SquircleCard" style="width:240px;height:160px;background:#18181b;border-radius:36px;corner-shape:squircle"></div>`,
+  })).json.created[0].id;
+  const sqNode = store.getBoard(sqBoard).nodes[sqRoot];
+  const sqHtml = core.nodeHtml(store.getBoard(sqBoard), sqRoot, { ids: false });
+  check(
+    sqNode.style.cornerShape === "squircle" && sqHtml.includes("corner-shape:squircle"),
+    "corner-shape: squircle round-trips cleanly through HTML and board storage",
+  );
 }
 designServer.close();
 

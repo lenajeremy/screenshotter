@@ -1180,6 +1180,7 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-flex-opts { display: flex; gap: 14px; }
 .bd-pads, .bd-radius { display: grid; grid-template-columns: 1fr 1fr 26px; gap: 6px; align-items: center; }
 .bd-radius { grid-template-columns: 1fr 26px; }
+.bd-smooth { display: block; }
 .bd-pads.four { grid-template-columns: 1fr 1fr 1fr 1fr 26px; }
 .bd-radius.four { grid-template-columns: 1fr 1fr 1fr 1fr 26px; }
 .bd-pads.four .num .scrub, .bd-radius.four .num .scrub { width: 18px; }
@@ -1371,10 +1372,27 @@ body.scrubbing, body.scrubbing * { cursor: ew-resize !important; }
 .bd-pin i.new { background: var(--lime); }
 .bd-pin i.warn { background: var(--amber); }
 .bd-carea { position: absolute; outline: 1.5px dashed #f4f4f5; box-shadow: 0 0 0 1.5px rgb(0 0 0 / calc(0.45 * var(--shade))); background: rgba(244, 244, 245, 0.05); border-radius: 2px; }
-.bd-thread { position: absolute; z-index: 4; left: -9999px; top: 0; width: 300px; max-height: calc(100% - 20px); display: flex; flex-direction: column; background: var(--pop); border-radius: 12px; box-shadow: var(--shadow-pop); pointer-events: auto; cursor: default; animation: pop-in 0.16s var(--ease); -webkit-user-select: none; user-select: none; }
+.bd-thread { position: absolute; z-index: 4; left: -9999px; top: 0; width: 300px; max-height: min(480px, calc(100% - 76px)); display: flex; flex-direction: column; background: var(--pop); border-radius: 12px; box-shadow: var(--shadow-pop); pointer-events: auto; cursor: default; animation: pop-in 0.16s var(--ease); -webkit-user-select: none; user-select: none; }
 .bd-thread header { display: flex; align-items: center; gap: 2px; padding: 8px 6px 6px 12px; border-bottom: 1px solid var(--line); flex: none; }
 .bd-thread header .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; color: var(--text-2); }
-.bd-msgs { overflow-y: auto; padding: 4px 0; flex: 0 1 auto; min-height: 0; overscroll-behavior: contain; }
+.bd-msgs { overflow-y: auto; padding: 4px 0; flex: 1 1 auto; min-height: 0; overscroll-behavior: contain; container-type: scroll-state; }
+.bd-msgs::before,
+.bd-msgs::after { content: ""; display: block; position: sticky; block-size: 12px; z-index: 1; pointer-events: none; opacity: 0; transition: opacity 0.18s; }
+.bd-msgs::before { inset-block-start: -4px; margin-block-end: -12px; background: radial-gradient(farthest-side at 50% 0, rgb(0 0 0 / calc(0.18 * var(--shade))), transparent); }
+.bd-msgs::after { inset-block-end: -4px; margin-block-start: -12px; background: radial-gradient(farthest-side at 50% 100%, rgb(0 0 0 / calc(0.18 * var(--shade))), transparent); }
+@container scroll-state(scrollable: block-start) {
+  .bd-msgs::before { opacity: 1; }
+}
+@container scroll-state(scrollable: block-end) {
+  .bd-msgs::after { opacity: 1; }
+}
+@supports not (container-type: scroll-state) {
+  @keyframes bd-msgs-shadow { to { opacity: 1; } }
+  .bd-msgs::before,
+  .bd-msgs::after { animation: bd-msgs-shadow linear both; animation-timeline: scroll(); }
+  .bd-msgs::before { animation-range: 0 24px; }
+  .bd-msgs::after { animation-direction: reverse; animation-range: calc(100% - 24px) 100%; }
+}
 .bd-msg { padding: 8px 12px; }
 .bd-msg .who { display: flex; align-items: center; gap: 7px; font-size: 12px; }
 .bd-msg .who b { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2801,6 +2819,9 @@ input:focus-visible, textarea:focus-visible { outline: none; }
 .bd-app .bd-right .bd-radius > .icon-btn { grid-column: 3; }
 .bd-app .bd-right .bd-pads.four, .bd-app .bd-right .bd-radius.four { grid-template-columns: repeat(4, 1fr) 24px; gap: 4px; }
 .bd-app .bd-right .bd-radius.four > .num, .bd-app .bd-right .bd-radius.four > .icon-btn { grid-column: auto; }
+.bd-app .bd-right .bd-smooth { padding-right: 32px; }
+.bd-app .bd-right .bd-smooth .seg { width: 100%; }
+.bd-app .bd-right .bd-smooth-slider { padding-right: 32px; }
 .bd-app .bd-flex { grid-template-columns: 1fr 1fr; gap: 8px; padding-right: 32px; }
 .bd-app .bd-flex > .bd-pad { height: 56px; aspect-ratio: auto; padding: 6px; gap: 0; border-radius: var(--r); background: var(--fill); box-shadow: none; }
 .bd-app .bd-flex > .bd-pad button { border-radius: 3px; }
@@ -5702,3 +5723,190 @@ button[data-clicked]:focus-visible, [role="tab"][data-clicked]:focus-visible { o
   font: 450 12px/1.45 var(--sans);
 }
 .bd-lib-empty svg { flex: none; color: var(--comp-fg); }
+
+/* =============================================================================================
+   Continuous squircle corners across Glassine's UI chrome (never touches user canvas layers
+   inside .bd-world, and keeps circular 50% swatches, dots, avatars, and knobs round). */
+.boot-mark,
+.brand-mark,
+.gate-mark,
+.panel,
+.sheet,
+.plan-sheet,
+.set-sheet,
+.pop,
+.card,
+.toast,
+.drop-veil div,
+.bd-stage,
+.home-main,
+.bd-dock .bd-tools,
+.bd-dock .bd-tools .icon-btn,
+.bd-play-dock,
+.bd-play-btn,
+.bd-play-screen-btn,
+.bd-ai-pop,
+.bd-sendbar,
+.bd-sendbar > button,
+.bd-sendbar-pop,
+.bd-sendbar-pop .box,
+.bd-sendbar-row,
+.bd-thread,
+.bd-picker,
+.bd-picker button,
+.bd-compose-box,
+.bd-follow-frame,
+.btn,
+.btn.sm,
+.btn.lg,
+.icon-btn.sm,
+.icon-btn.xs,
+.tab,
+.bd-tab,
+.tabbar .icon-btn,
+.bd-topbar .icon-btn,
+.scene-name,
+.tip,
+.input,
+.textarea,
+.num,
+.dd-btn,
+.color-btn,
+.color-btn .chip-color,
+.seg,
+.seg button,
+.seg .thumb,
+.bd-xform,
+.bd-pad,
+.bd-pad button,
+.bd-align,
+.bd-align .icon-btn,
+.bd-prow-main,
+.bd-prow-main .bd-swatch,
+.bd-swatch,
+.bd-words,
+.bd-word,
+.bd-track,
+.bd-track-raw,
+.bd-presets button,
+.bd-preset,
+.bd-scale-from,
+.bd-comp-warn,
+.bd-comp-prop,
+.bd-comp-name,
+.bd-check input,
+.bd-lib-default input,
+.menu-item,
+.bd-page,
+.bd-row,
+.bd-row .tw,
+.bd-row .acts,
+.bd-row-drop.inside,
+.bd-name-input,
+.bd-left-tabs,
+.bd-left-tabs button,
+.bd-asset,
+.bd-fx-pad,
+.bd-fx-pad-card,
+.bd-fx-item,
+.bd-ix-ico,
+.bd-shpick-tile .art,
+.bd-shfill-tune,
+.bd-sh-status,
+.bd-code-box,
+.bd-code-err,
+.bd-codeview-text,
+.bd-label.pill,
+.bd-token-draws,
+.bd-token-shadow i,
+.bd-grad-bar,
+.cp-sv,
+.cp-sv::before,
+.cp-sv::after,
+.cp-hue,
+.cp-presets button,
+.cf-tools,
+.cp-token,
+.cp-token i,
+.cb-token,
+.kbd,
+.home-search,
+.home-account,
+.home-nav button,
+.home-tabs button,
+.home-view,
+.home-view button,
+.home-lib-filter,
+.home-lib-filter button,
+.home-filters .dd-btn,
+.home-scroll.as-list .sp-card,
+.home-scroll.as-list .sp-thumb,
+.sp-thumb,
+.sp-more,
+.sp-empty .art,
+.sp-mark,
+.team-mark,
+.start,
+.start .ico,
+.start-art,
+.bd-starts button,
+.bd-starts i,
+.connect-cmd,
+.source,
+.shot,
+.look,
+.layer,
+.layer .thumb,
+.preset,
+.motion,
+.history,
+.remembered,
+.ease,
+.accent-btn,
+.ag-hrow,
+.ag-you,
+.ag-card,
+.ag-undo,
+.ag-idea,
+.ag-composer,
+.fg-drop,
+.wi-url,
+.set-nav button,
+.set-more,
+.cloud-code,
+.cloud-team-opt,
+.gate-google,
+.gate-input,
+.gate-btn,
+.gate-back,
+.gate-code span,
+.gate-device,
+.gate-next,
+.gate-list,
+.gate-item.as-btn,
+.gate-team,
+.gate-show img,
+.gate-preview,
+.gate-preview-note,
+.plan-art,
+.plan-note,
+.plan-opt,
+.plan-step,
+.plan-step button,
+.plan-go,
+.share-copy,
+.share-row,
+.share-globe,
+.share-link-state,
+.share-cap.locked,
+.share-solo i,
+.bd-lib-card,
+.bd-lib-updates,
+.bd-lib-upd-row,
+.bd-lib-row,
+.bd-lib-ico,
+.bd-lib-empty,
+.bd-lib-tok-link,
+.bd-lib-mini {
+  corner-shape: squircle;
+}

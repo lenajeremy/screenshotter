@@ -1562,6 +1562,7 @@ function pxValue(v) {
 }
 var EDGES = ["Top", "Right", "Bottom", "Left"];
 var CORNERS = ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"];
+var CORNER_SHAPES = ["cornerTopLeftShape", "cornerTopRightShape", "cornerBottomRightShape", "cornerBottomLeftShape"];
 var LINE = ["Width", "Style", "Color"];
 var SHORTHANDS = {
   background: ["backgroundColor", "backgroundImage", "backgroundSize", "backgroundPosition", "backgroundPositionX", "backgroundPositionY", "backgroundRepeat", "backgroundAttachment", "backgroundOrigin", "backgroundClip", "webkitBackgroundClip", "WebkitBackgroundClip"],
@@ -1570,6 +1571,7 @@ var SHORTHANDS = {
   ...Object.fromEntries(EDGES.map((e) => [`border${e}`, LINE.map((l) => `border${e}${l}`)])),
   ...Object.fromEntries(LINE.map((l) => [`border${l}`, EDGES.map((e) => `border${e}${l}`)])),
   borderRadius: CORNERS,
+  cornerShape: CORNER_SHAPES,
   outline: ["outlineWidth", "outlineStyle", "outlineColor"],
   padding: EDGES.map((e) => `padding${e}`),
   margin: EDGES.map((e) => `margin${e}`),

@@ -1990,6 +1990,7 @@ class VirtualRoot extends Component {
       height: `${box.height}px`,
       background: n.style.backgroundColor || n.style.background || "var(--panel)",
       ...(n.style.borderRadius ? { borderRadius: n.style.borderRadius } : {}),
+      ...(n.style.cornerShape ? { cornerShape: n.style.cornerShape } : {}),
       ...(n.style.borderTopLeftRadius ? { borderTopLeftRadius: n.style.borderTopLeftRadius } : {}),
       ...(n.style.borderTopRightRadius ? { borderTopRightRadius: n.style.borderTopRightRadius } : {}),
       ...(n.style.borderBottomRightRadius ? { borderBottomRightRadius: n.style.borderBottomRightRadius } : {}),
@@ -2052,6 +2053,7 @@ class LodRoot extends Component {
             : {}
         : { background: bg || "var(--panel)" }),
       ...(n.style.borderRadius ? { borderRadius: n.style.borderRadius } : {}),
+      ...(n.style.cornerShape ? { cornerShape: n.style.cornerShape } : {}),
       ...(n.style.borderTopLeftRadius ? { borderTopLeftRadius: n.style.borderTopLeftRadius } : {}),
       ...(n.style.borderTopRightRadius ? { borderTopRightRadius: n.style.borderTopRightRadius } : {}),
       ...(n.style.borderBottomRightRadius ? { borderBottomRightRadius: n.style.borderBottomRightRadius } : {}),
@@ -3553,7 +3555,7 @@ function Overlay() {
       const r = screenBox(wid);
       return r && html`<div key=${"ww" + wid} class="bd-will-wrap" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}></div>`;
     })}
-    ${b.drop?.ghosts?.map((g, i) => html`<div key=${"gh" + i} class="bd-ghost ${b.drop.dup ? "dup" : ""}" style=${{ left: g.x + "px", top: g.y + "px", width: g.width + "px", height: g.height + "px", borderRadius: g.radius || undefined }}></div>`)}
+    ${b.drop?.ghosts?.map((g, i) => html`<div key=${"gh" + i} class="bd-ghost ${b.drop.dup ? "dup" : ""}" style=${{ left: g.x + "px", top: g.y + "px", width: g.width + "px", height: g.height + "px", borderRadius: g.radius || undefined, cornerShape: g.cornerShape || undefined }}></div>`)}
     ${b.drop?.line && html`<div class="bd-drop-line ${b.drop.line.width > b.drop.line.height ? "h" : "v"}" style=${{ left: b.drop.line.x + "px", top: b.drop.line.y + "px", width: b.drop.line.width + "px", height: b.drop.line.height + "px" }}></div>`}
     ${b.drop?.rect && html`<div class=${`${b.drop.kind === "marquee" ? "bd-marquee" : b.drop.kind === "comment" ? "bd-carea" : "bd-draw"} ${b.drop.shape ? `shape-${b.drop.shape}` : ""}`} style=${{ left: b.drop.rect.x + "px", top: b.drop.rect.y + "px", width: b.drop.rect.width + "px", height: b.drop.rect.height + "px" }}>
       ${b.drop.label && html`<span class="bd-draw-size">${b.drop.label}</span>`}
@@ -3641,8 +3643,10 @@ function MaskLines() {
   return [...masks].map((m) => {
     const r = screenBox(m);
     // Its corners as drawn, at the zoom.
-    const radius = elOf(m) && node(m).type !== "text" ? getComputedStyle(elOf(m)).borderRadius.replace(/(-?[\d.]+)px/g, (_, v) => `${Number(v) * B.view.z}px`) : "";
-    return r && html`<div key=${"ml" + m} class="bd-mask-line" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px", borderRadius: radius }}></div>`;
+    const csM = elOf(m) && node(m).type !== "text" ? getComputedStyle(elOf(m)) : null;
+    const radius = csM ? csM.borderRadius.replace(/(-?[\d.]+)px/g, (_, v) => `${Number(v) * B.view.z}px`) : "";
+    const cShape = csM?.cornerShape || node(m)?.style?.cornerShape || "";
+    return r && html`<div key=${"ml" + m} class="bd-mask-line" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px", borderRadius: radius, ...(cShape ? { cornerShape: cShape } : {}) }}></div>`;
   });
 }
 
@@ -5081,6 +5085,7 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
   const boxes = Object.fromEntries(ids.map((id) => [id, worldBox(id)]));
   const lSizes = Object.fromEntries(ids.map((id) => [id, localSize(id)]));
   const radii = Object.fromEntries(ids.map((id) => [id, elOf(id) ? getComputedStyle(elOf(id)).borderRadius : ""]));
+  const cornerShapes = Object.fromEntries(ids.map((id) => [id, (elOf(id) ? getComputedStyle(elOf(id)).cornerShape : "") || base.nodes[id]?.style?.cornerShape || ""]));
   const starts = Object.fromEntries(free.map((id) => [id, placeOf(id)]));
   const grab = toWorld(e.clientX, e.clientY);
   const dragBox = unionOf(ids.map((id) => boxes[id]).filter(Boolean));
@@ -5107,6 +5112,7 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
           width: Math.max(2, b.width * z),
           height: Math.max(2, b.height * z),
           radius: radii[id]?.replace(/(-?[\d.]+)px/g, (_, v) => `${Number(v) * z}px`),
+          cornerShape: cornerShapes[id] || undefined,
         };
       })
       .filter(Boolean);

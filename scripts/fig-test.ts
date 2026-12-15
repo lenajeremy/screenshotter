@@ -236,8 +236,78 @@ check(svgs.every((x) => !x.includes("<mask")), "joined shapes are one path each 
     { guid: G(80), type: "RECTANGLE", name: "GridCell", size: { x: 80, y: 40 }, transform: T(0, 0), gridColumnAnchorIndex: 1, gridColumnSpan: 2, gridChildHorizontalAlign: "CENTER", fillPaints: solid(C(80, 140, 255)), parentIndex: at(79, "a") },
     { guid: G(81), type: "SLICE", name: "SkippedSlice", size: { x: 50, y: 50 }, transform: T(0, 0), parentIndex: at(70, "g") },
     { guid: G(82), type: "FRAME", name: "EmptyHugAvatar", size: { x: 30, y: 30 }, transform: T(240, 260), stackMode: "HORIZONTAL", stackPrimarySizing: "RESIZE_TO_FIT", stackCounterSizing: "RESIZE_TO_FIT", fillPaints: solid(C(200, 200, 200)), parentIndex: at(70, "h") },
+    // Hug-width vertical pill button with a single STRETCH row child + bordersTakeSpace: true (must NOT collapse to padding)
+    {
+      guid: G(83), type: "FRAME", name: "PillBtn", size: { x: 172, y: 49 }, transform: T(0, 310),
+      stackMode: "VERTICAL", stackSpacing: 10, stackHorizontalPadding: 20, stackVerticalPadding: 12, stackPaddingRight: 20, stackPaddingBottom: 12,
+      stackPrimaryAlignItems: "CENTER", stackCounterSizing: "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE",
+      strokeWeight: 1, strokeAlign: "INSIDE", bordersTakeSpace: true, strokePaints: solid(C(124, 124, 124)), cornerRadius: 32,
+      parentIndex: at(70, "i"),
+    },
+    {
+      guid: G(84), type: "FRAME", name: "PillRow", size: { x: 130, y: 23 }, transform: T(21, 13),
+      stackMode: "HORIZONTAL", stackSpacing: 8, stackPrimarySizing: "FIXED", stackCounterAlignItems: "CENTER",
+      stackChildAlignSelf: "STRETCH", stackCounterSizing: "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE",
+      parentIndex: at(83, "a"),
+    },
+    {
+      guid: G(85), type: "TEXT", name: "PillText", size: { x: 130, y: 23 }, transform: T(0, 0),
+      fontSize: 18, fontName: { family: "Helvetica", style: "Regular" }, fillPaints: solid(C(255, 255, 255)),
+      textAutoResize: "WIDTH_AND_HEIGHT", textData: { characters: "Featured Works" },
+      parentIndex: at(84, "a"),
+    },
+    // Hug-width column with a 200px non-stretch header + a STRETCH wrapping body (SHOULD keep contain:inline-size)
+    {
+      guid: G(86), type: "FRAME", name: "MixedCard", size: { x: 200, y: 80 }, transform: T(0, 370),
+      stackMode: "VERTICAL", stackSpacing: 8, stackCounterSizing: "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE",
+      parentIndex: at(70, "j"),
+    },
+    { guid: G(87), type: "RECTANGLE", name: "CardBanner", size: { x: 200, y: 20 }, transform: T(0, 0), fillPaints: solid(GREEN), parentIndex: at(86, "a") },
+    {
+      guid: G(88), type: "TEXT", name: "CardCopy", size: { x: 200, y: 40 }, transform: T(0, 28),
+      fontSize: 14, fontName: { family: "Helvetica", style: "Regular" }, fillPaints: solid(C(255, 255, 255)),
+      stackChildAlignSelf: "STRETCH", textAutoResize: "HEIGHT", textData: { characters: "A long wrapping paragraph that should not widen the 200px card" },
+      parentIndex: at(86, "b"),
+    },
+    // Hug-width column with narrow icon (20px) + wider STRETCH child (140px): must NOT collapse to 20px
+    {
+      guid: G(89), type: "FRAME", name: "LockCard", size: { x: 140, y: 60 }, transform: T(220, 370),
+      stackMode: "VERTICAL", stackSpacing: 8, stackCounterAlignItems: "CENTER", stackCounterSizing: "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE",
+      parentIndex: at(70, "k"),
+    },
+    { guid: G(90), type: "RECTANGLE", name: "LockIcon", size: { x: 20, y: 20 }, transform: T(60, 0), fillPaints: solid(GREEN), parentIndex: at(89, "a") },
+    {
+      guid: G(91), type: "FRAME", name: "LockBody", size: { x: 140, y: 32 }, transform: T(0, 28),
+      stackMode: "VERTICAL", stackChildAlignSelf: "STRETCH",
+      parentIndex: at(89, "b"),
+    },
+    { guid: G(92), type: "TEXT", name: "LockText", size: { x: 140, y: 32 }, transform: T(0, 0), fontSize: 12, fontName: { family: "Helvetica", style: "Regular" }, fillPaints: solid(C(255, 255, 255)), textAutoResize: "HEIGHT", textData: { characters: "Get Premium to View" }, parentIndex: at(91, "a") },
+    // Shared text style + SYMBOL scaled by uniformScaleFactor: 0.5
+    { guid: G(93), type: "TEXT", name: "BodyStyle", styleType: "TEXT", key: "body-text-style", fontSize: 20, lineHeight: { value: 24, units: "PIXELS" }, fontName: { family: "Helvetica", style: "Regular" }, size: { x: 10, y: 10 }, parentIndex: at(1, "z") },
+    {
+      guid: G(94), type: "SYMBOL", name: "StatusSym", overrideKey: G(940), size: { x: 400, y: 60 }, transform: T(0, 0),
+      stackMode: "HORIZONTAL", stackPrimarySizing: "FIXED", stackHorizontalPadding: 20, stackSpacing: 10, cornerRadius: 12,
+      parentIndex: at(1, "d"),
+    },
+    { guid: G(95), type: "FRAME", name: "SymBox", overrideKey: G(941), size: { x: 40, y: 20 }, transform: T(20, 20), cornerRadius: 8, fillPaints: solid(GREEN), parentIndex: at(94, "a") },
+    { guid: G(96), type: "TEXT", name: "SymLabel", overrideKey: G(942), size: { x: 100, y: 24 }, transform: T(70, 18), styleIdForText: { assetRef: { key: "body-text-style", version: "1:1" } }, fillPaints: solid(C(255, 255, 255)), textData: { characters: "9:41" }, parentIndex: at(94, "b") },
+    { guid: G(97), type: "VECTOR", name: "SymIcon", overrideKey: G(943), size: { x: 40, y: 40 }, transform: T(180, 10), fillPaints: solid(GREEN), fillGeometry: [{ windingRule: "NONZERO", commandsBlob: 1 }], parentIndex: at(94, "c") },
+    {
+      guid: G(98), type: "INSTANCE", name: "ScaledStatus", size: { x: 200, y: 30 }, transform: T(0, 460),
+      stackMode: "HORIZONTAL", stackPrimarySizing: "FIXED", stackHorizontalPadding: 10, stackSpacing: 5,
+      symbolData: {
+        symbolID: G(94),
+        uniformScaleFactor: 0.5,
+        symbolOverrides: [{ guidPath: { guids: [G(940)] }, size: { x: 400, y: 60 } }],
+      },
+      derivedSymbolData: [
+        { guidPath: { guids: [G(941)] }, size: { x: 20, y: 10 }, transform: T(10, 10) },
+      ],
+      parentIndex: at(70, "l"),
+    },
   ];
-  const rd = figDoc({ message: { nodeChanges: rNodes, blobs: [{ bytes: glyphBlob }] }, images: new Map([[posterHex, tinyPng]]) } as never);
+  const squareBlob = commands([[[0, 0], [40, 0], [40, 40], [0, 40]]]);
+  const rd = figDoc({ message: { nodeChanges: rNodes, blobs: [{ bytes: glyphBlob }, { bytes: squareBlob }] }, images: new Map([[posterHex, tinyPng]]) } as never);
   const rctx = newCtx(rd);
   const flippedNode = rd.byId.get("1:50")!;
   const fplace = placeOf(flippedNode);
@@ -260,6 +330,34 @@ check(svgs.every((x) => !x.includes("<mask")), "joined shapes are one path each 
   check(stageHtml.includes("text-indent:10px") && stageHtml.includes("font-feature-settings:'tnum' 1") && stageHtml.includes("vertical-align:super"), "paragraphIndent, opentypeFlags and fontVariantPosition map cleanly to CSS");
   check(!stageHtml.includes('data-name="SkippedSlice"'), "SLICE export markers are skipped");
   check(/data-name="EmptyHugAvatar"[^>]*width:30px;height:30px/.test(stageHtml), "empty HUG auto-layout frames keep their explicit size instead of collapsing");
+
+  // Pill button, mixed hug column, lock card, and scaled instance checks
+  check(/data-name="PillBtn"[^>]*border:1px solid rgb\(124, 124, 124\)/.test(stageHtml), "bordersTakeSpace on auto-layout pill emits layout-participating CSS border");
+  check(!/data-name="PillRow"[^>]*contain:inline-size/.test(stageHtml), "single STRETCH child in hug-width vertical pill does not emit contain:inline-size");
+  check(/data-name="CardCopy"[^>]*contain:inline-size/.test(stageHtml), "STRETCH wrapping text with wider fixed sibling keeps contain:inline-size");
+  check(!/data-name="LockBody"[^>]*contain:inline-size/.test(stageHtml), "STRETCH child wider than narrow sibling does not emit contain:inline-size");
+  check(/data-name="ScaledStatus"[^>]*width:200px;height:30px/.test(stageHtml) && /data-name="ScaledStatus"[^>]*border-radius:6px/.test(stageHtml), "scaled instance keeps its scaled size and scales inherited cornerRadius");
+  check(/data-name="SymBox"[^>]*width:20px;height:10px/.test(stageHtml) && /data-name="SymBox"[^>]*border-radius:4px/.test(stageHtml), "scaled instance child keeps derived size without double-scaling and scales cornerRadius");
+  check(/data-name="SymLabel"[^>]*font-size:10px/.test(stageHtml) && /data-name="SymLabel"[^>]*line-height:12px/.test(stageHtml), "scaled instance child scales shared text style fontSize and pixel lineHeight");
+  check(/data-name="SymIcon"[^>]*width="20" height="20"/.test(stageHtml) && /M0 0L20 0L20 20L0 20Z/.test(stageHtml), "scaled instance vector without derived fillGeometry scales its stored path coordinates");
+
+  // Render PillBtn and MixedCard in Chromium to verify real layout widths
+  const lp = await newPage();
+  await lp.setViewport({ width: 500, height: 600, deviceScaleFactor: 1 });
+  await lp.setContent(`<!doctype html><body style="margin:0">${stageHtml}</body>`, { waitUntil: "load" });
+  const layoutBox = await lp.evaluate(() => {
+    const rect = (name: string) => {
+      const el = document.querySelector(`[data-name="${name}"]`);
+      const r = el?.getBoundingClientRect();
+      return r ? { w: Math.round(r.width), h: Math.round(r.height) } : null;
+    };
+    return { pill: rect("PillBtn"), mixed: rect("MixedCard"), lock: rect("LockCard"), scaled: rect("ScaledStatus") };
+  });
+  await lp.close();
+  check(Boolean(layoutBox.pill && layoutBox.pill.w > 130 && layoutBox.pill.w < 210), `hug-width pill button renders at full text+padding width instead of collapsing (${JSON.stringify(layoutBox.pill)})`);
+  check(Boolean(layoutBox.mixed && layoutBox.mixed.w === 200), `hug-width column with fixed sibling stays 200px wide with wrapping STRETCH text (${JSON.stringify(layoutBox.mixed)})`);
+  check(Boolean(layoutBox.lock && layoutBox.lock.w === 140), `hug-width column with narrow icon + wider STRETCH child stays 140px wide (${JSON.stringify(layoutBox.lock)})`);
+  check(Boolean(layoutBox.scaled && layoutBox.scaled.w === 200 && layoutBox.scaled.h === 30), `scaled instance renders at exact scaled 200x30 box (${JSON.stringify(layoutBox.scaled)})`);
 
   // Synthesize .otf font from derivedTextData.glyphs and verify Chrome's OTS sanitizer loads it cleanly
   const synthFonts = synthesizeFigFonts(rd, new Set(["CustomSynth"]));

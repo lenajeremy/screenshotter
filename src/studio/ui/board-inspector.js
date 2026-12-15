@@ -46,6 +46,7 @@ import {
   RADIUS_KEYS,
   bordersSummary,
   bordersToStyle,
+  cornerSmoothingToStyle,
   cssMaskToStyle,
   firstColorIn,
   formatClipPath,
@@ -61,6 +62,7 @@ import {
   overflowToStyle,
   parseBorders,
   parseClipPath,
+  parseCornerSmoothing,
   parseCssMask,
   parseDropShadowArgs,
   parseFocalPos,
@@ -1272,9 +1274,17 @@ function LookSection() {
   const [four, toggleFour] = useEach(!rad.uniform, list.join());
   const opacity = shared((m) => opacityOf(m.style.opacity));
   const blend = shared((m) => m.style.mixBlendMode ?? "normal");
+  const smooth = shared((m) => parseCornerSmoothing(m.style).smoothing);
   const r = rad.values;
   const u = rad.unit;
+  const hasRadius = r.some((v) => v > 0);
   const setRad = (vals, unit = u, key = "radius") => setStyle(radiiToStyle(vals, unit), key);
+  const setSmooth = (pct, key = "corner-smooth") => {
+    const p = Math.max(0, Math.min(100, Math.round(pct ?? 0)));
+    const needRadius = p > 0 && !hasRadius && list.every((id) => parseRadii(seen(node(id)).style).values.every((v) => v <= 0));
+    setStyle({ ...cornerSmoothingToStyle(p), ...(needRadius ? { borderRadius: "16px" } : {}) }, key);
+  };
+  const smoothMode = smooth === "mixed" || smooth === null ? null : smooth > 0 ? "squircle" : "round";
   return html`<${Section} title="Appearance">
     <div class="grid2">
       <${Num} label=${html`<${Icon} n="eye" s=${12} />`} title="Opacity" unit="%" token=${tokenFor(n, "opacity")} value=${opacity === "mixed" ? undefined : Math.round(opacity * 100)} placeholder="—" min=${0} max=${100}
@@ -1288,7 +1298,18 @@ function LookSection() {
         : html`<${Num} label=${html`<${Icon} n="radius" s=${12} />`} title="Corner radius" token=${radToken} digits=${2} unit=${u === "%" ? "%" : ""} value=${rad.uniform ? r[0] : undefined} placeholder="—" min=${0} max=${u === "%" ? 100 : Infinity} onChange=${(v) => setRad([v ?? 0, v ?? 0, v ?? 0, v ?? 0], u, "radius")} />
           <${Seg} class="bd-rad-unit" value=${u} options=${[{ value: "px", label: "px", title: "Radius in pixels" }, { value: "%", label: "%", title: "Radius as percent (e.g. 50% circle)" }]} onChange=${(nextU) => nextU !== u && setRad(r.some((v) => v > 0) ? r.map((v) => (nextU === "%" ? Math.min(50, v) : v)) : [nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8, nextU === "%" ? 50 : 8], nextU, "rad-u")} />`}
       <button class="icon-btn sm ${four ? "on" : ""}" title="Each corner" onClick=${toggleFour}><${Icon} n="corners" s=${14} /></button>
-    </div>`}
+    </div>
+    <div class="bd-smooth" data-corner-smooth="1">
+      <${Seg} value=${smoothMode} options=${[
+        { value: "round", label: "Round", title: "Standard circular corners" },
+        { value: "squircle", label: "Squircle", title: "Smooth continuous corners (60% iOS squircle)" },
+      ]} onChange=${(v) => setSmooth(v === "squircle" ? (typeof smooth === "number" && smooth > 0 ? smooth : 60) : 0, "corner-shape")} />
+    </div>
+    ${smoothMode === "squircle" &&
+    html`<div class="row bd-smooth-slider" data-corner-smooth-slider="1">
+      <label title="Corner smoothing (60% is iOS squircle, 100% is maximum)">Smoothing</label>
+      <${Slider} value=${typeof smooth === "number" ? smooth : 60} min=${0} max=${100} step=${1} reset=${60} format=${(v) => `${Math.round(v)}%`} onChange=${(v) => v !== undefined && setSmooth(v, "corner-smooth")} />
+    </div>`}`}
   <//>`;
 }
 

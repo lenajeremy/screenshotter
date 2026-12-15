@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { freeSpot, htmlToNodes, type BoardFont, type Op } from "./core.js";
+import { cornerShapeFromSmoothing, freeSpot, htmlToNodes, type BoardFont, type Op } from "./core.js";
 import { fallbackFamilyOf, fontStretchOf, fontWeightOf } from "./fig-fonts.js";
 import { ellipseOutline, lineOutline, rectOutline, starOutline } from "./fig-geometry.js";
 import { bakeRestFilteredImages, filteredImageKey, imageDimensions, paintAdjustOf } from "./fig-images.js";
@@ -948,6 +948,10 @@ function glassAttrOf(n: FigmaNode): string {
 function radiusCss(n: FigmaNode, out: Record<string, string>) {
   if (n.rectangleCornerRadii?.some((r) => r)) out.borderRadius = n.rectangleCornerRadii.map(px).join(" ");
   else if (n.cornerRadius) out.borderRadius = px(n.cornerRadius);
+  if (out.borderRadius) {
+    const shape = cornerShapeFromSmoothing(n.cornerSmoothing);
+    if (shape) out.cornerShape = shape;
+  }
 }
 
 const ALIGN: Record<string, string> = { MIN: "flex-start", CENTER: "center", MAX: "flex-end", SPACE_BETWEEN: "space-between", BASELINE: "baseline" };
@@ -1850,7 +1854,20 @@ export function nodeHtml(
       st.minWidth = "0";
     } else if (stretchHInCol) {
       st.alignSelf = "stretch";
-      if (parentHugsAxis(parent!, "H")) st.contain = "inline-size";
+      if (parentHugsAxis(parent!, "H")) {
+        const flowSibs = visible(parent!.children).filter((k) => k.type !== "SLICE" && k.layoutPositioning !== "ABSOLUTE");
+        const nonStretch = flowSibs.filter((k) => (ownSizing(k, "H") ?? (k.layoutAlign === "STRETCH" ? "FILL" : "FIXED")) !== "FILL");
+        const maxNonStretchW = nonStretch.reduce((m, k) => Math.max(m, sizeOf(k).w), 0);
+        if (nonStretch.length > 0 && maxNonStretchW >= effW - 1) {
+          st.contain = "inline-size";
+        } else if (!isFlex(n.layoutMode) || !hasFlowKids) {
+          if (!isText || auto !== "WIDTH_AND_HEIGHT") st.width = px(effW);
+        } else if (n.layoutMode === "VERTICAL" && ownSizing(n, "H") !== "HUG") {
+          st.minWidth = px(effW);
+        } else if (n.layoutMode === "HORIZONTAL" && n.primaryAxisAlignItems === "SPACE_BETWEEN") {
+          st.minWidth = px(effW);
+        }
+      }
     } else if (!(sizeH === "HUG" && isFlex(n.layoutMode) && hasFlowKids) && auto !== "WIDTH_AND_HEIGHT") {
       st.width = px(effW);
     }

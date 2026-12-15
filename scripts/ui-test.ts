@@ -5759,6 +5759,187 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     boards.deleteBoard(b.id);
     return "ok";
   },
+  async "squircle corners on canvas layers and Glassine UI"(page) {
+    const b = await openMaskBoard(
+      page,
+      `
+      <div data-name="Squircle Showcase" style="width:760px;height:440px;left:0px;top:0px;background:#111318;padding:36px;display:flex;gap:28px;align-items:center;justify-content:center;border-radius:28px;corner-shape:squircle">
+        <div data-name="Round Card" style="width:200px;height:200px;background:linear-gradient(135deg,#3b82f6,#6366f1);border-radius:48px;display:flex;align-items:center;justify-content:center;color:#fff;font:600 18px Inter">Round</div>
+        <div data-name="Squircle Card" style="width:200px;height:200px;background:linear-gradient(135deg,#a855f7,#ec4899);border-radius:48px;corner-shape:squircle;display:flex;align-items:center;justify-content:center;color:#fff;font:600 18px Inter">Squircle</div>
+        <div data-name="Glass Card" style="width:200px;height:200px;background:rgba(255,255,255,0.14);border-radius:48px;corner-shape:squircle;border:1px solid rgba(255,255,255,0.28);display:flex;align-items:center;justify-content:center;color:#fff;font:600 18px Inter">Glass</div>
+      </div>
+      `,
+    );
+    const idRound = b.byName("Round Card");
+    const idSquircle = b.byName("Squircle Card");
+    await page.waitForTimeout(300);
+
+    // Select Round Card -> Appearance shows Round active and hides the Smoothing slider (no confusing 0% box).
+    await sel(page, [idRound]);
+    await page.waitForTimeout(200);
+    const before = await S(page, () => {
+      const row = document.querySelector('[data-corner-smooth="1"]');
+      const active = row?.querySelector(".seg button.on")?.textContent?.trim();
+      const hasSlider = Boolean(document.querySelector('[data-corner-smooth-slider="1"]'));
+      return { active, hasSlider };
+    });
+    if (before.active !== "Round" || before.hasSlider) return `expected Round with no slider before toggle, got ${JSON.stringify(before)}`;
+
+    // Click Squircle -> sets cornerShape: "squircle", reveals Smoothing slider at 60%, preserves 48px border-radius.
+    await page.locator('[data-corner-smooth="1"] .seg button', { hasText: "Squircle" }).click();
+    await page.waitForTimeout(250);
+    const afterToggle = await S(page, (id: string) => {
+      const row = document.querySelector('[data-corner-smooth="1"]');
+      const slider = document.querySelector('[data-corner-smooth-slider="1"]');
+      const el = document.querySelector(`[data-bid="${id}"]`) as HTMLElement | null;
+      return {
+        active: row?.querySelector(".seg button.on")?.textContent?.trim(),
+        val: (slider?.querySelector("input.val") as HTMLInputElement | null)?.value,
+        styleCorner: el?.style.cornerShape || "",
+        styleRadius: el?.style.borderRadius || "",
+        computed: el ? getComputedStyle(el).getPropertyValue("corner-shape").trim() : "",
+        otherText: document.querySelector('[data-other-styles="1"]')?.textContent || "",
+      };
+    }, idRound);
+    if (afterToggle.active !== "Squircle" || afterToggle.val !== "60%" || afterToggle.styleCorner !== "squircle" || afterToggle.styleRadius !== "48px") {
+      return `expected Squircle / 60% / 48px after click, got ${JSON.stringify(afterToggle)}`;
+    }
+    if (/corner-shape/i.test(afterToggle.otherText)) return `corner-shape: squircle should be claimed by Appearance, not shown in Other styles (${afterToggle.otherText})`;
+
+    // Type 100% smoothing -> writes superellipse(2.67).
+    const smoothInput = page.locator('[data-corner-smooth-slider="1"] input.val');
+    await smoothInput.fill("100");
+    await smoothInput.press("Enter");
+    await page.waitForTimeout(220);
+    const atMax = await S(page, (id: string) => {
+      const el = document.querySelector(`[data-bid="${id}"]`) as HTMLElement | null;
+      return el?.style.cornerShape || "";
+    }, idRound);
+    if (atMax !== "superellipse(2.67)") return `expected superellipse(2.67) at 100%, got ${atMax}`;
+
+    // Switch back to Round -> clears cornerShape and hides Smoothing slider.
+    await page.locator('[data-corner-smooth="1"] .seg button', { hasText: "Round" }).click();
+    await page.waitForTimeout(220);
+    const cleared = await S(page, (id: string) => {
+      const el = document.querySelector(`[data-bid="${id}"]`) as HTMLElement | null;
+      return { shape: el?.style.cornerShape || "", hasSlider: Boolean(document.querySelector('[data-corner-smooth-slider="1"]')) };
+    }, idRound);
+    if (cleared.shape || cleared.hasSlider) return `expected cornerShape cleared and slider hidden on Round, got ${JSON.stringify(cleared)}`;
+
+    // Verify Glassine's own UI chrome has squircle corners in Chromium while circular swatches stay round.
+    await sel(page, [idSquircle]);
+    await page.waitForTimeout(250);
+    await picture(page, "squircle-dark");
+    const uiCheck = await S(page, () => {
+      const supported = CSS.supports("corner-shape", "squircle");
+      const dock = document.querySelector(".bd-dock .bd-tools") as HTMLElement | null;
+      const num = document.querySelector(".bd-right .num") as HTMLElement | null;
+      return {
+        supported,
+        dock: dock ? getComputedStyle(dock).getPropertyValue("corner-shape").trim() : "",
+        num: num ? getComputedStyle(num).getPropertyValue("corner-shape").trim() : "",
+      };
+    });
+    if (uiCheck.supported && (uiCheck.dock !== "superellipse(2)" || uiCheck.num !== "superellipse(2)")) {
+      return `expected Glassine UI chrome to render squircle corners, got ${JSON.stringify(uiCheck)}`;
+    }
+
+    // Check light mode appearance & contrast audit too.
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "squircle-light");
+    const lightAudit = await themeAudit(page);
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+    if (lightAudit.length) return `light theme audit issues: ${lightAudit.slice(0, 3).join("; ")}`;
+
+    boards.deleteBoard(b.id);
+    return "ok";
+  },
+  async "comment thread caps height above dock and scrolls cleanly"(page) {
+    const b = await openMaskBoard(
+      page,
+      `<div data-name="Budget" style="width:420px;height:680px;left:0px;top:0px;background:#ffffff;border-radius:24px;padding:24px">Budget screen</div>`,
+    );
+    const budgetId = b.byName("Budget");
+    // Seed a long thread with 8 back-and-forth messages via the real Studio comment API.
+    const created = await S(
+      page,
+      async ({ boardId, layerId }: { boardId: string; layerId: string }) => {
+        const res = await fetch("/api/board/comment", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Screenshotter": "studio" },
+          body: JSON.stringify({
+            do: "new",
+            id: boardId,
+            anchor: { layer: layerId, at: { x: 0.5, y: 0.85 } },
+            text: "Message 1: let's redesign the budget card so the remaining amount stands out at a glance.",
+          }),
+        });
+        const j = await res.json();
+        const tid = j.thread.id;
+        for (let i = 2; i <= 8; i++) {
+          await fetch("/api/board/comment", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Screenshotter": "studio" },
+            body: JSON.stringify({
+              do: "reply",
+              id: boardId,
+              comment: tid,
+              text: `Message ${i}: updated layout variant ${i} with tighter spacing, clearer hierarchy, and cleaner summary metrics across every screen.`,
+            }),
+          });
+        }
+        return tid as string;
+      },
+      { boardId: b.id, layerId: budgetId },
+    );
+    await S(page, async () => (await import("/ui/board-state.js" as string)).loadComments());
+    await page.waitForTimeout(250);
+    await S(page, async (tid: string) => (await import("/ui/board-comments.js" as string)).openThread(tid), created);
+    await page.waitForSelector(".bd-thread .bd-msgs");
+    await page.waitForTimeout(250);
+
+    await picture(page, "comment-scroll-dark");
+    const metrics = await S(page, () => {
+      const card = document.querySelector(".bd-thread") as HTMLElement | null;
+      const msgs = document.querySelector(".bd-thread .bd-msgs") as HTMLElement | null;
+      const compose = document.querySelector(".bd-thread .bd-compose") as HTMLElement | null;
+      const dock = document.querySelector(".bd-dock") as HTMLElement | null;
+      if (!card || !msgs || !compose || !dock) return null;
+      const cr = card.getBoundingClientRect();
+      const mr = compose.getBoundingClientRect();
+      const dr = dock.getBoundingClientRect();
+      const atBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 8;
+      msgs.scrollTop = 0;
+      const scrolledToTop = msgs.scrollTop === 0;
+      msgs.scrollTop = msgs.scrollHeight;
+      return {
+        height: Math.round(cr.height),
+        bottom: Math.round(cr.bottom),
+        dockTop: Math.round(dr.top),
+        composeBottom: Math.round(mr.bottom),
+        scrollHeight: msgs.scrollHeight,
+        clientHeight: msgs.clientHeight,
+        atBottom,
+        scrolledToTop,
+      };
+    });
+    if (!metrics) return "comment thread elements missing";
+    if (metrics.height > 482) return `expected .bd-thread max height <= 480px, got ${JSON.stringify(metrics)}`;
+    if (metrics.bottom > metrics.dockTop) return `expected .bd-thread above bottom dock, got ${JSON.stringify(metrics)}`;
+    if (metrics.scrollHeight <= metrics.clientHeight) return `expected .bd-msgs to overflow and scroll, got ${JSON.stringify(metrics)}`;
+    if (!metrics.atBottom || !metrics.scrolledToTop) return `expected auto-scroll to latest message and working scroll, got ${JSON.stringify(metrics)}`;
+
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(220);
+    await picture(page, "comment-scroll-light");
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    await page.waitForTimeout(150);
+
+    boards.deleteBoard(b.id);
+    return "ok";
+  },
 };
 
 const engines = { chromium, webkit } as const;

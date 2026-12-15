@@ -682,7 +682,10 @@ function ToPop({ list, plan }) {
 /** A thread beside its pin: the messages, how each was sent, and a box to answer in. */
 function ThreadCard({ t, at }) {
   const ref = useRef();
-  // Beside the pin, kept inside the canvas.
+  const msgsRef = useRef();
+  const stickToBottom = useRef(true);
+  const workingCount = t ? waitingOn(t).length : 0;
+  // Beside the pin, kept inside the canvas and clear of the bottom floating toolbar dock.
   useLayoutEffect(() => {
     const el = ref.current;
     const c = canvasEl.current;
@@ -691,15 +694,29 @@ function ThreadCard({ t, at }) {
     const H = c.clientHeight;
     const w = el.offsetWidth;
     const h = el.offsetHeight;
+    const bottomClear = 68;
     let left = at.x + 30;
     if (left + w > W - 10) left = Math.max(10, at.x - w - 12);
-    const top = Math.max(10, Math.min(at.y - 24, H - h - 10));
+    const top = Math.max(12, Math.min(at.y - 24, Math.max(12, H - h - bottomClear)));
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
   });
   useLayoutEffect(() => {
     if (t) markSeen(t);
   }, [t?.messages.length]);
+  useLayoutEffect(() => {
+    stickToBottom.current = true;
+    const el = msgsRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [t?.id]);
+  useLayoutEffect(() => {
+    const el = msgsRef.current;
+    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [t?.messages.length, workingCount]);
+  const onMsgsScroll = (e) => {
+    const el = e.currentTarget;
+    stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+  };
   const askDispatch = (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     void loadLive();
@@ -730,7 +747,7 @@ function ThreadCard({ t, at }) {
         <button class="icon-btn sm" title="Delete" onClick=${(e) => askDelete(t, e)}><${Icon} n="trash" s=${14} /></button>`}
       <button class="icon-btn sm" title="Close (Esc)" onClick=${closeThread}><${Icon} n="x" s=${14} /></button>
     </header>
-    ${t && html`<div class="bd-msgs">${inOrder(t).map((m) => html`<${Message} key=${m.id} t=${t} m=${m} />`)}${waitingOn(t).map((w) => html`<${Working} key=${w.key} w=${w} />`)}</div>`}
+    ${t && html`<div class="bd-msgs" ref=${msgsRef} onScroll=${onMsgsScroll}>${inOrder(t).map((m) => html`<${Message} key=${m.id} t=${t} m=${m} />`)}${waitingOn(t).map((w) => html`<${Working} key=${w.key} w=${w} />`)}</div>`}
     ${t?.resolved && html`<p class="bd-resolved">Resolved by ${t.resolved.by === "person" ? "you" : t.resolved.byName || agentName(t.resolved.by)}, ${ago(t.resolved.at)}${ago(t.resolved.at) === "now" ? "" : " ago"}</p>`}
     <${Composer} t=${t} anchor=${anchor} />
   </div>`;

@@ -132,8 +132,9 @@ const P = {
   vector: '<path d="M5 19c2-8 5-12 14-14"/><rect x="3" y="17" width="4" height="4" rx="1"/><rect x="17" y="3" width="4" height="4" rx="1"/>',
   page: '<path d="M7 3.5h7l4.5 4.5v11a2 2 0 0 1-2 2h-9.5a2 2 0 0 1-2-2v-13.5a2 2 0 0 1 2-2z"/><path d="M13.5 3.5V8h4.5"/>',
   corners: '<rect x="4.5" y="4.5" width="15" height="15" rx="3.5" opacity=".3"/><path d="M4.5 9V8a3.5 3.5 0 0 1 3.5-3.5h1M15 4.5h1a3.5 3.5 0 0 1 3.5 3.5v1M19.5 15v1a3.5 3.5 0 0 1-3.5 3.5h-1M9 19.5H8a3.5 3.5 0 0 1-3.5-3.5v-1" stroke-width="2.1"/>',
-  // Corner radius: one rounded corner.
+  // Corner radius: one rounded corner; squircle: continuous smooth corner curve.
   radius: '<path d="M4.5 19.5V12a7.5 7.5 0 0 1 7.5-7.5h7.5"/>',
+  squircle: '<path d="M4.5 19.5C4.5 8.5 8.5 4.5 19.5 4.5"/>',
   sides: '<path d="M8 4.5h8"/><path d="M19.5 8v8"/><path d="M16 19.5H8"/><path d="M4.5 16V8"/><path d="M4.5 4.5h.01M19.5 4.5h.01M19.5 19.5h.01M4.5 19.5h.01" opacity=".45"/>',
   laptop: '<rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M2.5 18.5h19"/>',
   bolt: '<path d="M13 2.5L4.5 13.5H12l-1 8 8.5-11H12z"/>',

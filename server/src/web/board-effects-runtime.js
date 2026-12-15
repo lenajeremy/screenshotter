@@ -209,6 +209,18 @@
     };
     const svgInfo = inspectSvgHost(el);
     const shapeMode = svgInfo ? svgInfo.shapeMode : 0;
+    const rawShape = String(cs.cornerShape || el.style?.cornerShape || "").trim().toLowerCase();
+    let cornerPow = 2;
+    if (shapeMode === 0) {
+      if (rawShape === "squircle") cornerPow = 4;
+      else {
+        const se = /^superellipse\(\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*\)/.exec(rawShape);
+        if (se) {
+          const k = Number(se[1]);
+          if (Number.isFinite(k) && k > 0) cornerPow = clamp(Math.pow(2, k), 1.05, 16);
+        }
+      }
+    }
     return {
       W,
       H,
@@ -216,6 +228,7 @@
       rTR: shapeMode === 1 ? maxR : rad("borderTopRightRadius"),
       rBR: shapeMode === 1 ? maxR : rad("borderBottomRightRadius"),
       rBL: shapeMode === 1 ? maxR : rad("borderBottomLeftRadius"),
+      cornerPow,
       shapeMode,
       svgInfo,
     };
@@ -1069,6 +1082,7 @@ uniform float uPad;
 uniform vec4 uTexRect;
 uniform vec2 uTexPx;
 uniform vec4 uRadii;
+uniform float uCornerPow;
 uniform int uShape;
 uniform int uStyle;
 uniform float uRefraction;
@@ -1090,7 +1104,11 @@ float sdRoundRect(vec2 p, vec2 b, vec4 r) {
   vec2 rr = (p.x > 0.0) ? r.xy : r.zw;
   float rad = (p.y > 0.0) ? rr.y : rr.x;
   vec2 q = abs(p) - b + rad;
-  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+  vec2 qp = max(q, 0.0);
+  float corner = (uCornerPow > 2.02 && qp.x > 0.0 && qp.y > 0.0)
+    ? pow(pow(qp.x, uCornerPow) + pow(qp.y, uCornerPow), 1.0 / uCornerPow)
+    : length(qp);
+  return min(max(q.x, q.y), 0.0) + corner - rad;
 }
 
 // Fast accurate signed distance for an axis-aligned ellipse of half-axes ab.
@@ -1443,6 +1461,7 @@ void main() {
     uniform float uPad;
     uniform vec4 uTexRect;
     uniform vec4 uRadii;
+    uniform float uCornerPow;
     uniform float uRefraction;
     uniform float uDepth;
     uniform float uDispersion;
@@ -1456,7 +1475,11 @@ void main() {
       vec2 rr = (p.x > 0.0) ? r.xy : r.zw;
       float rad = (p.y > 0.0) ? rr.y : rr.x;
       vec2 q = abs(p) - halfSize + rad;
-      return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+      vec2 qp = max(q, 0.0);
+      float corner = (uCornerPow > 2.02 && qp.x > 0.0 && qp.y > 0.0)
+        ? pow(pow(qp.x, uCornerPow) + pow(qp.y, uCornerPow), 1.0 / uCornerPow)
+        : length(qp);
+      return min(max(q.x, q.y), 0.0) + corner - rad;
     }
 
     // Continuous-curvature corner SDF (G2-like smooth transition along rounded rect joins)
@@ -1750,8 +1773,8 @@ void main() {
 
       const uLocs = (prog, names) => Object.fromEntries(names.map((n) => [n, gl.getUniformLocation(prog, n)]));
       const glassU = isGL2
-        ? uLocs(glassProg, ["uTex", "uRes", "uSize", "uPad", "uTexRect", "uTexPx", "uRadii", "uShape", "uStyle", "uRefraction", "uDepth", "uDispersion", "uFrost", "uSplay", "uLightDir", "uLightIntensity", "uCursorDir", "uCursorMix", "uTint"])
-        : uLocs(glassProg, ["uTex", "uTexSharp", "uRes", "uSize", "uPad", "uTexRect", "uRadii", "uRefraction", "uDepth", "uDispersion", "uFrost", "uSplay", "uLightDir", "uLightIntensity", "uTint"]);
+        ? uLocs(glassProg, ["uTex", "uRes", "uSize", "uPad", "uTexRect", "uTexPx", "uRadii", "uCornerPow", "uShape", "uStyle", "uRefraction", "uDepth", "uDispersion", "uFrost", "uSplay", "uLightDir", "uLightIntensity", "uCursorDir", "uCursorMix", "uTint"])
+        : uLocs(glassProg, ["uTex", "uTexSharp", "uRes", "uSize", "uPad", "uTexRect", "uRadii", "uCornerPow", "uRefraction", "uDepth", "uDispersion", "uFrost", "uSplay", "uLightDir", "uLightIntensity", "uTint"]);
       const blurU = blurProg ? uLocs(blurProg, ["uTex", "uRes", "uDir"]) : null;
 
       const fboAtlas = isGL2 ? null : gl.createFramebuffer();
@@ -1907,6 +1930,7 @@ void main() {
     gl.uniform1f(glassU.uPad, pad);
     gl.uniform4f(glassU.uTexRect, texOriginX, texOriginY, texSpanX, texSpanY);
     gl.uniform4f(glassU.uRadii, rTR, rBR, rTL, rBL);
+    gl.uniform1f(glassU.uCornerPow, geom.cornerPow || 2.0);
     if (isGL2) {
       gl.uniform2f(glassU.uTexPx, texPxW || outW, texPxH || outH);
       gl.uniform1i(glassU.uShape, geom.shapeMode === 1 ? 1 : 0);
@@ -3478,7 +3502,7 @@ void main() {
         if (!glCanvas) {
           glCanvas = document.createElement("canvas");
           glCanvas.dataset.glassGl = "1";
-          glCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none;z-index:-1;display:block";
+          glCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;corner-shape:inherit;pointer-events:none;z-index:-1;display:block";
           const pos = getComputedStyle(el).position;
           if (pos === "static") el.style.position = "relative";
           el.prepend(glCanvas);
@@ -3494,6 +3518,7 @@ void main() {
         }
         if (hiddenSvg.style.visibility !== "hidden") hiddenSvg.style.visibility = "hidden";
         glCanvas.style.borderRadius = geom.shapeMode === 1 ? "50%" : "0";
+        glCanvas.style.cornerShape = "round";
         lastMaskImg = geom.svgInfo.maskSvg
           ? loadSvgMask(geom.svgInfo.maskKey, geom.svgInfo.maskSvg, () => renderGlass(false))
           : null;
@@ -3504,6 +3529,7 @@ void main() {
         restoreHiddenSvg();
         lastMaskImg = null;
         if (glCanvas.style.borderRadius !== "inherit") glCanvas.style.borderRadius = "inherit";
+        if (glCanvas.style.cornerShape !== "inherit") glCanvas.style.cornerShape = "inherit";
       }
 
       if (!backdropCanvas) backdropCanvas = document.createElement("canvas");
@@ -3544,7 +3570,7 @@ void main() {
       }
       const geom = !fromResize && !force && lastGeom && curOpts.styleHint && curOpts.styleHint === lastStyleHint ? lastGeom : readGeom(el);
       lastGeom = geom;
-      const geomKey = `${Math.round(geom.W)}x${Math.round(geom.H)}:${Math.round(geom.rTL)},${Math.round(geom.rTR)},${Math.round(geom.rBR)},${Math.round(geom.rBL)}`;
+      const geomKey = `${Math.round(geom.W)}x${Math.round(geom.H)}:${Math.round(geom.rTL)},${Math.round(geom.rTR)},${Math.round(geom.rBR)},${Math.round(geom.rBL)}:${Math.round((geom.cornerPow || 2) * 100)}`;
       const behind = active.filter((e) => e.target === "behind" || (e.type === "glass" && e.target !== "layer"));
       const layer = active.filter((e) => !behind.includes(e));
 
@@ -3595,7 +3621,7 @@ void main() {
             if (!specCanvas) {
               specCanvas = document.createElement("canvas");
               specCanvas.dataset.glassRim = "1";
-              specCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none;z-index:2;mix-blend-mode:screen";
+              specCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;corner-shape:inherit;pointer-events:none;z-index:2;mix-blend-mode:screen";
               const pos = getComputedStyle(el).position;
               if (pos === "static") el.style.position = "relative";
               el.appendChild(specCanvas);

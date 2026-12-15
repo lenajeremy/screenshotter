@@ -185,10 +185,17 @@ export const PARTS_SHOWN = new Set(Object.keys(WRITTEN_OUT));
 // The panel's own code takes these apart, tokens and all.
 const AS_WRITTEN = new Set(["background", "backgroundImage", "boxShadow", "textShadow"]);
 
+const CORNER_SHAPE_PROPS = new Set(["cornerShape", "cornerTopLeftShape", "cornerTopRightShape", "cornerBottomRightShape", "cornerBottomLeftShape"]);
+const CORNER_SHAPE_TOKEN = /^(?:round|squircle|bevel|scoop|notch|square|superellipse\(\s*[+-]?(?:\d+\.?\d*|\.\d+|infinity)\s*\))$/i;
+
 const taken = new Map();
 /** Whether the browser takes a value: one it doesn't is left out, as it is on the canvas. */
 function accepts(key, value) {
   if (key.startsWith("--") || value.includes("var(")) return true;
+  if (CORNER_SHAPE_PROPS.has(key)) {
+    const parts = splitSpace(value);
+    if (parts.length >= 1 && parts.length <= 4 && parts.every((w) => CORNER_SHAPE_TOKEN.test(w))) return true;
+  }
   const ask = `${key}:${value}`;
   let ok = taken.get(ask);
   if (ok === undefined) {

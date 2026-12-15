@@ -266,6 +266,54 @@ fakePng.writeUInt32BE(320, 16);
 fakePng.writeUInt32BE(180, 20);
 assert.deepEqual(imageDimensions(fakePng), { w: 320, h: 180 });
 
+// Hug-width vertical columns with STRETCH/FILL children:
+// - Single STRETCH row inside a pill button must NOT emit contain:inline-size (prevents collapse to padding)
+// - STRETCH child wider than narrow icon sibling must NOT emit contain:inline-size
+// - STRETCH wrapping text with a matching-width fixed sibling MUST keep contain:inline-size
+{
+  const stretchFrame: FigmaNode = {
+    id: "90:0", name: "StretchSuite", type: "FRAME", size: { x: 600, y: 400 }, absoluteBoundingBox: box(0, 0, 600, 400),
+    children: [
+      {
+        id: "90:1", name: "RestPill", type: "FRAME", size: { x: 172, y: 49 }, relativeTransform: T(0, 0), absoluteBoundingBox: box(0, 0, 172, 49),
+        layoutMode: "VERTICAL", layoutSizingHorizontal: "HUG", layoutSizingVertical: "HUG",
+        paddingTop: 12, paddingRight: 20, paddingBottom: 12, paddingLeft: 20,
+        children: [
+          {
+            id: "90:2", name: "RestPillRow", type: "FRAME", size: { x: 130, y: 23 }, relativeTransform: T(20, 12), absoluteBoundingBox: box(20, 12, 130, 23),
+            layoutMode: "HORIZONTAL", layoutSizingHorizontal: "FILL", layoutSizingVertical: "HUG", layoutAlign: "STRETCH",
+            children: [
+              { id: "90:3", name: "RestPillText", type: "TEXT", size: { x: 130, y: 23 }, relativeTransform: T(0, 0), absoluteBoundingBox: box(20, 12, 130, 23), characters: "Featured Works", style: { fontFamily: "Inter", fontSize: 18, textAutoResize: "WIDTH_AND_HEIGHT" } },
+            ],
+          },
+        ],
+      },
+      {
+        id: "90:4", name: "RestLockCard", type: "FRAME", size: { x: 140, y: 60 }, relativeTransform: T(0, 80), absoluteBoundingBox: box(0, 80, 140, 60),
+        layoutMode: "VERTICAL", layoutSizingHorizontal: "HUG", layoutSizingVertical: "HUG",
+        children: [
+          { id: "90:5", name: "RestIcon", type: "RECTANGLE", size: { x: 20, y: 20 }, relativeTransform: T(60, 0), absoluteBoundingBox: box(60, 80, 20, 20) },
+          { id: "90:6", name: "RestLockBody", type: "FRAME", size: { x: 140, y: 32 }, relativeTransform: T(0, 28), absoluteBoundingBox: box(0, 108, 140, 32), layoutMode: "VERTICAL", layoutSizingHorizontal: "FILL", layoutAlign: "STRETCH", children: [{ id: "90:7", name: "RestLockTxt", type: "TEXT", size: { x: 140, y: 32 }, relativeTransform: T(0, 0), absoluteBoundingBox: box(0, 108, 140, 32), characters: "Get Premium", style: { fontFamily: "Inter", fontSize: 12, textAutoResize: "HEIGHT" } }] },
+        ],
+      },
+      {
+        id: "90:8", name: "RestMixedCard", type: "FRAME", size: { x: 200, y: 80 }, relativeTransform: T(0, 180), absoluteBoundingBox: box(0, 180, 200, 80),
+        layoutMode: "VERTICAL", layoutSizingHorizontal: "HUG", layoutSizingVertical: "HUG",
+        children: [
+          { id: "90:9", name: "RestBanner", type: "RECTANGLE", size: { x: 200, y: 20 }, relativeTransform: T(0, 0), absoluteBoundingBox: box(0, 180, 200, 20) },
+          { id: "90:10", name: "RestCopy", type: "TEXT", size: { x: 200, y: 40 }, relativeTransform: T(0, 28), absoluteBoundingBox: box(0, 208, 200, 40), layoutSizingHorizontal: "FILL", layoutAlign: "STRETCH", characters: "Wrapping body text", style: { fontFamily: "Inter", fontSize: 14, textAutoResize: "HEIGHT" } },
+        ],
+      },
+    ],
+  };
+  const sHtml = nodeHtml(stretchFrame, null, { svgs: {}, images: {}, filteredImages: {}, warnings: new Set(), fonts: new Map(), uid: 0 });
+  const sGot = htmlToNodes(sHtml);
+  const sn = (name: string) => Object.values(sGot.nodes).find((x) => x.name === name);
+  assert.equal(sn("RestPillRow")!.style.contain, undefined);
+  assert.equal(sn("RestLockBody")!.style.contain, undefined);
+  assert.equal(sn("RestCopy")!.style.contain, "inline-size");
+}
+
 console.log("PASS Figma REST importer parity");
 
 const dir = process.env.UI_SHOTS;
