@@ -10,6 +10,7 @@ import {
   componentSetOf,
   defaultInteraction,
   instanceRootOf,
+  interactionsIndexOf,
   isSafeInteractionUrl,
   rootOf,
   subtree,
@@ -18,10 +19,11 @@ import {
   variantsOf,
 } from "./board-core.js";
 import { B, CANVAS_ONLY, currentPage, node, select, useBoard } from "./board-state.js";
+import { elOf } from "./board-canvas.js";
 import { Dropdown, Num, Popover, Section, Seg, Slider, Switch, html } from "./controls.js";
 import { Icon } from "./icons.js";
 
-const frameEl = (id) => document.querySelector(`.bd-canvas [data-bid="${id}"]`);
+const frameEl = (id) => elOf(id);
 
 const TRIGGER_SHORT = Object.fromEntries(INTERACTION_TRIGGERS.map((t) => [t.value, t.short]));
 const TRIGGER_ICON = { click: "pointer", hover: "bolt", press: "hand", enter: "history" };
@@ -83,6 +85,29 @@ function layerOptions(board, rootId, selfId) {
   };
   walk(rootId, 0);
   return out;
+}
+
+/** Fast short-circuit check for whether any multi-variant component target exists in `rootId`. */
+function hasVariantTarget(board, rootId, id) {
+  const gov = governingComponentOf(board, id);
+  if (gov) {
+    const setId = componentSetOf(board, gov.compId);
+    if (setId && variantsOf(board, setId).length > 1) return true;
+  }
+  if (!board?.nodes?.[rootId]) return false;
+  const stack = [rootId];
+  while (stack.length) {
+    const nid = stack.pop();
+    const n = board.nodes[nid];
+    if (!n) continue;
+    if (n.instanceOf && !(gov?.kind === "instance" && gov.ownerId === nid)) {
+      const setId = componentSetOf(board, n.instanceOf);
+      if (setId && variantsOf(board, setId).length >= 2) return true;
+    }
+    const ch = n.children;
+    if (ch) for (let i = ch.length - 1; i >= 0; i--) stack.push(ch[i]);
+  }
+  return false;
 }
 
 /** Collect component instances with multiple variants inside `rootId`. */
@@ -282,12 +307,24 @@ function InteractionPopover({ id, index, ix, anchor, commit, onRemove, onClose }
   const curTransition = ix.transition ?? (ix.action === "overlay" ? "dissolve" : "instant");
 
   const screens = needsScreen ? screenOptions(board, pageId, curRoot) : [];
-  const layers = needsLayer ? layerOptions(board, curRoot, id) : [];
-  const varTargets = ix.action === "variant" ? variantTargetOptions(board, curRoot, id) : [];
+  const anyVarTarget = ix.action === "variant" ? hasVariantTarget(board, curRoot, id) : false;
   const varSet = ix.action === "variant" ? resolvedVariantSet(board, id, ix.target) : null;
   const varProps = varSet ? variantPropertiesOf(board, varSet.setId) : [];
 
   const targetMissing = Boolean(ix.target && !board?.nodes?.[ix.target] && (needsScreen || needsLayer || ix.action === "variant"));
+  const selectedLayerNode = needsLayer && ix.target ? board?.nodes?.[ix.target] : null;
+  const selectedVarLabel = (() => {
+    if (ix.action !== "variant") return "";
+    if (ix.target && board?.nodes?.[ix.target]) return board.nodes[ix.target].name || "Copy";
+    const gov = governingComponentOf(board, id);
+    if (gov) {
+      const sid = componentSetOf(board, gov.compId);
+      if (sid && variantsOf(board, sid).length > 1) {
+        return gov.kind === "component" ? "This component" : board.nodes[gov.ownerId]?.name || "This copy";
+      }
+    }
+    return "";
+  })();
 
   const commitUrl = (raw) => {
     const trimmed = raw.trim();
@@ -347,9 +384,10 @@ function InteractionPopover({ id, index, ix, anchor, commit, onRemove, onClose }
         <div class="bd-ix-trow">
           <${Dropdown}
             value=${ix.target ?? ""}
-            search=${layers.length > 6}
+            search=${true}
             placeholder=${targetMissing ? "Missing layer…" : "Choose layer…"}
-            options=${layers}
+            trigger=${html`<span class="label">${selectedLayerNode ? html`${selectedLayerNode.name || selectedLayerNode.type}${ix.target === id ? html`<span class="muted">This layer</span>` : selectedLayerNode.hidden ? html`<span class="muted">Hidden</span>` : null}` : html`<span class="muted">${targetMissing ? "Missing layer…" : "Choose layer…"}</span>`}</span><${Icon} n="down" s=${13} />`}
+            options=${() => layerOptions(board, curRoot, id)}
             onChange=${(v) => patch({ target: v || undefined }, null, "Set target layer")}
           />
           ${ix.target && board.nodes[ix.target] && html`<button class="icon-btn sm" title="Select target layer" aria-label="Select target layer" onClick=${() => select(ix.target)}><${Icon} n="right" s=${12} /></button>`}
@@ -362,13 +400,14 @@ function InteractionPopover({ id, index, ix, anchor, commit, onRemove, onClose }
       </div>`}
 
       ${ix.action === "variant" && html`
-        ${varTargets.length > 0
+        ${anyVarTarget
           ? html`<div class="row" data-ix-field="target">
               <label>Component</label>
               <${Dropdown}
                 value=${ix.target ?? ""}
                 placeholder="Choose component…"
-                options=${varTargets}
+                trigger=${html`<span class="label">${selectedVarLabel ? selectedVarLabel : html`<span class="muted">Choose component…</span>`}</span><${Icon} n="down" s=${13} />`}
+                options=${() => variantTargetOptions(board, curRoot, id)}
                 onChange=${(v) => patch({ target: v || undefined, variant: undefined, variantId: undefined }, null, "Set target component")}
               />
             </div>`
@@ -625,16 +664,20 @@ export function InteractionLines({ one, screenBox }) {
 
     // When a root artboard is selected, softly display outgoing cross-screen connectors inside it.
     if (!n.parent) {
-      for (const cid of subtree(B.board, one)) {
-        if (cid === one) continue;
-        if (edges.length >= 16) break;
-        const cn = B.board.nodes[cid];
-        if (!cn?.interactions?.length) continue;
-        for (const ix of cn.interactions) {
-          if (ix.action !== "navigate" && ix.action !== "overlay") continue;
-          if (ix.target === one) continue;
-          pushEdge(cid, ix, true);
+      const ixIds = interactionsIndexOf(B.board.nodes).get(one);
+      if (ixIds) {
+        for (let i = 0; i < ixIds.length; i++) {
+          const cid = ixIds[i];
+          if (cid === one) continue;
           if (edges.length >= 16) break;
+          const cn = B.board.nodes[cid];
+          if (!cn?.interactions?.length) continue;
+          for (const ix of cn.interactions) {
+            if (ix.action !== "navigate" && ix.action !== "overlay") continue;
+            if (ix.target === one) continue;
+            pushEdge(cid, ix, true);
+            if (edges.length >= 16) break;
+          }
         }
       }
     }

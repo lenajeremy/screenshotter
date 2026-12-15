@@ -5,7 +5,7 @@
  *   - Syncs with Glassine Cloud (/api/libraries) when signed in so teams share company-wide Design Systems
  *     (and default-on-new-boards) across every member and AI agent.
  */
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { ensureDir, libraryFolder } from "../util/files.js";
 import {
@@ -69,26 +69,51 @@ export function setPersonalDefaultLibrary(id: string, isDefault: boolean): void 
   writeJsonAtomic(defaultsFile(), { personal: [...cur] });
 }
 
-export function getLocalLibrary(id: string): LibraryPackage | null {
+const localLibCache = new Map<string, { mtimeMs: number; size: number; pkg: LibraryPackage; summary: LibrarySummary }>();
+
+function readLocalLibraryEntry(id: string): { pkg: LibraryPackage; summary: LibrarySummary } | null {
   if (!validBoardId(id)) return null;
   const f = libFile(id);
-  if (!existsSync(f)) return null;
+  if (!existsSync(f)) {
+    localLibCache.delete(id);
+    return null;
+  }
   try {
+    const st = statSync(f);
+    const cached = localLibCache.get(id);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached;
+    }
     const pkg = JSON.parse(readFileSync(f, "utf8")) as LibraryPackage;
     if (!pkg || typeof pkg.id !== "string" || !Array.isArray(pkg.tokens)) return null;
-    return pkg;
+    const entry = { mtimeMs: st.mtimeMs, size: st.size, pkg, summary: summarizeLibraryPackage(pkg) };
+    localLibCache.set(id, entry);
+    return entry;
   } catch {
+    localLibCache.delete(id);
     return null;
   }
 }
 
+export function getLocalLibrary(id: string): LibraryPackage | null {
+  return readLocalLibraryEntry(id)?.pkg ?? null;
+}
+
 export function saveLocalLibrary(pkg: LibraryPackage): void {
   if (!validBoardId(pkg.id)) return;
-  writeJsonAtomic(libFile(pkg.id), pkg);
+  const f = libFile(pkg.id);
+  writeJsonAtomic(f, pkg);
+  try {
+    const st = statSync(f);
+    localLibCache.set(pkg.id, { mtimeMs: st.mtimeMs, size: st.size, pkg, summary: summarizeLibraryPackage(pkg) });
+  } catch {
+    localLibCache.delete(pkg.id);
+  }
 }
 
 export function deleteLocalLibrary(id: string): void {
   if (!validBoardId(id)) return;
+  localLibCache.delete(id);
   rmSync(libFile(id), { force: true });
   setPersonalDefaultLibrary(id, false);
 }
@@ -101,8 +126,9 @@ export function listLocalLibraries(): LibrarySummary[] {
     if (!name.endsWith(".json") || name === "defaults.json") continue;
     const id = name.slice(0, -5);
     if (!validBoardId(id)) continue;
-    const pkg = getLocalLibrary(id);
-    if (!pkg) continue;
+    const entry = readLocalLibraryEntry(id);
+    if (!entry) continue;
+    const pkg = entry.pkg;
     // Skip deleted or unpublished local personal boards so stale library files never linger.
     if (pkg.scope === "personal") {
       if (!boardExists(id) && !cloudEnabled()) continue;
@@ -114,8 +140,7 @@ export function listLocalLibraries(): LibrarySummary[] {
         }
       }
     }
-    const sum = summarizeLibraryPackage(pkg);
-    if (pkg.scope === "personal" && defaults.has(pkg.id)) sum.isDefault = true;
+    const sum = pkg.scope === "personal" && defaults.has(pkg.id) && !entry.summary.isDefault ? { ...entry.summary, isDefault: true } : entry.summary;
     out.push(sum);
   }
   return out.sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt)));

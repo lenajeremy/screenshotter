@@ -4,12 +4,13 @@
 import "./board-effects-runtime.js";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EFFECT_CATEGORIES, EFFECT_DEFS, GLASS_PRESETS, cleanEffects, defaultEffect, effectDefOf, round } from "./board-core.js";
-import { B, CANVAS_ONLY, node, onBoard, useBoard } from "./board-state.js";
-import { Dropdown, Num, Popover, Section, Seg, Slider, html } from "./controls.js";
+import { B, CANVAS_ONLY, currentPage, node, onBoard, useBoard } from "./board-state.js";
+import { elOf } from "./board-canvas.js";
+import { Dropdown, Num, Popover, Section, Seg, Slider, html, perFrame } from "./controls.js";
 import { Icon } from "./icons.js";
 
 const BE = globalThis.BoardEffects;
-const frameEl = (id) => document.querySelector(`.bd-canvas [data-bid="${id}"]`);
+const frameEl = (id) => elOf(id);
 
 BE?.configure?.({
   zoom: () => B.view?.z ?? 1,
@@ -39,30 +40,57 @@ function styleOnlyMoved(a, b) {
 let lastNodesRef = null;
 let lastTokensRef = null;
 let lastShadersRef = null;
+let rootGlassCacheKey = "";
+let rootGlassCacheVal = false;
 
-function affectedGlassRoots(prev, cur) {
-  if (!prev) return null; // null => refresh all
-  const curKeys = Object.keys(cur);
-  if (curKeys.length !== Object.keys(prev).length) return null;
-  const hasRootGlass = Object.values(cur).some((n) => !n.parent && n.effects?.some((e) => !e.disabled && e.type === "glass"));
-  const rootIds = new Set();
-  for (let i = 0; i < curKeys.length; i++) {
-    const k = curKeys[i];
-    const a = prev[k], b = cur[k];
-    if (a === b) continue;
-    if (!a || !b) return null;
-    const sameStruct = a.text === b.text && a.children === b.children && a.hidden === b.hidden && a.shader === b.shader && a.src === b.src && a.svg === b.svg && a.shape === b.shape && a.vector === b.vector;
-    if (sameStruct) {
-      const onlyGlassFx = b.effects?.some((e) => e.type === "glass") && a.style === b.style;
-      const onlyRootShift = !hasRootGlass && !a.parent && !b.parent && a.effects === b.effects && styleOnlyMoved(a.style, b.style);
-      if (onlyGlassFx || onlyRootShift) continue;
+function pageHasRootGlass(board) {
+  const page = currentPage();
+  const key = `${board?.id ?? ""}|${page?.id ?? ""}|${B.treeVer}`;
+  if (key === rootGlassCacheKey) return rootGlassCacheVal;
+  rootGlassCacheKey = key;
+  let found = false;
+  const roots = page?.children;
+  if (board && roots) {
+    for (let i = 0; i < roots.length; i++) {
+      const n = board.nodes[roots[i]];
+      if (n?.effects?.some((e) => !e.disabled && e.type === "glass")) {
+        found = true;
+        break;
+      }
     }
-    if (hasRootGlass) return null;
-    let r = k;
-    while (cur[r]?.parent) r = cur[r].parent;
-    rootIds.add(r);
   }
-  return rootIds;
+  rootGlassCacheVal = found;
+  return found;
+}
+
+function rootOnlyMovedOrGlassFx(prev, cur, rid) {
+  if (!prev) return false;
+  const a = prev[rid];
+  const b = cur[rid];
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.text !== b.text || a.children !== b.children || a.hidden !== b.hidden || a.shader !== b.shader || a.src !== b.src || a.svg !== b.svg || a.shape !== b.shape || a.vector !== b.vector) {
+    return false;
+  }
+  // If direct children changed references, something inside the root changed.
+  const kids = b.children;
+  if (kids) {
+    for (let i = 0; i < kids.length; i++) {
+      const cid = kids[i];
+      const pa = prev[cid];
+      const pb = cur[cid];
+      if (pa !== pb) {
+        // Only a glass node's own effects params changed?
+        if (pa && pb && pb.effects?.some((e) => e.type === "glass") && pa.style === pb.style && pa.children === pb.children && pa.text === pb.text && pa.hidden === pb.hidden) {
+          continue;
+        }
+        return false;
+      }
+    }
+  }
+  if (b.effects?.some((e) => e.type === "glass") && a.style === b.style) return true;
+  if (a.effects === b.effects && styleOnlyMoved(a.style, b.style)) return true;
+  return false;
 }
 
 onBoard(() => {
@@ -81,28 +109,40 @@ onBoard(() => {
     BE.refreshGlass();
     return;
   }
-  const roots = affectedGlassRoots(prev, cur);
-  if (roots === null) {
+  if (pageHasRootGlass(B.board)) {
     BE.refreshGlass();
     return;
   }
-  if (!roots.size) return;
-  if (BE.refreshGlassForRoots) {
-    const els = [];
-    for (const rid of roots) {
-      const el = document.querySelector(`.bd-world > [data-bid="${rid}"]`);
-      if (el) els.push(el);
-    }
-    if (els.length) BE.refreshGlassForRoots(els);
-  } else {
+  const dirtyRoots = B.lastEditRoots;
+  if (!dirtyRoots || !dirtyRoots.size) {
     BE.refreshGlass();
+    return;
   }
-}, CANVAS_ONLY);
+  const els = [];
+  for (const rid of dirtyRoots) {
+    if (rootOnlyMovedOrGlassFx(prev, cur, rid)) continue;
+    const el = elOf(rid);
+    if (el) els.push(el);
+  }
+  if (!els.length) return;
+  if (BE.refreshGlassForRoots) BE.refreshGlassForRoots(els);
+  else BE.refreshGlass();
+}, CANVAS_ONLY.filter((k) => k !== "preview"));
 
 // ---------------------------------------------------------------------------------------------
 // Canvas element hook: attaches/updates/detaches BoardEffects on any mounted layer with effects.
 
 const activeHandles = new WeakMap();
+const tokenKeyCache = new WeakMap();
+function tokenKeyOf(tokens) {
+  if (!tokens?.length) return "";
+  let k = tokenKeyCache.get(tokens);
+  if (k === undefined) {
+    k = tokens.map((t) => `${t.name}=${t.value}`).join("|");
+    tokenKeyCache.set(tokens, k);
+  }
+  return k;
+}
 
 export function syncElementEffects(el, n, board) {
   if (!el) return;
@@ -115,7 +155,7 @@ export function syncElementEffects(el, n, board) {
     }
     return;
   }
-  const tokenKey = board?.tokens?.map((t) => `${t.name}=${t.value}`).join("|") ?? "";
+  const tokenKey = tokenKeyOf(board?.tokens);
   const st = n.style || {};
   const styleHint = `${st.width || ""}|${st.height || ""}|${st.borderRadius || ""}|${st.borderTopLeftRadius || ""}|${st.borderTopRightRadius || ""}|${st.borderBottomRightRadius || ""}|${st.borderBottomLeftRadius || ""}|${st.cornerShape || ""}|${st.background || ""}|${st.backgroundColor || ""}|${st.boxShadow || ""}`;
   const posHint = `${st.left || ""}|${st.top || ""}|${st.right || ""}|${st.bottom || ""}|${st.transform || ""}`;
@@ -145,26 +185,35 @@ export function detachElementEffects(el) {
 
 function LightPad({ angle, intensity, onChange }) {
   const ref = useRef();
-  const updateFromPointer = (e, live) => {
-    const r = ref.current.getBoundingClientRect();
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    const dx = e.clientX - cx;
-    const dy = e.clientY - cy;
+  const compute = (cx, cy, r) => {
+    const dx = cx - (r.left + r.width / 2);
+    const dy = cy - (r.top + r.height / 2);
     const deg = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
     const dist = Math.hypot(dx, dy) / (Math.min(r.width, r.height) * 0.45);
     const pct = Math.round(Math.min(100, Math.max(0, dist * 100)));
-    onChange({ lightAngle: deg, lightIntensity: pct }, live ? "light" : null);
+    return { deg, pct };
   };
   const down = (e) => {
     e.preventDefault();
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    updateFromPointer(e, true);
-    const move = (ev) => updateFromPointer(ev, true);
+    const rect = ref.current.getBoundingClientRect();
+    let lastDeg = NaN;
+    let lastPct = NaN;
+    const apply = (cx, cy, live) => {
+      const { deg, pct } = compute(cx, cy, rect);
+      if (live && deg === lastDeg && pct === lastPct) return;
+      lastDeg = deg;
+      lastPct = pct;
+      onChange({ lightAngle: deg, lightIntensity: pct }, live ? "light" : null);
+    };
+    apply(e.clientX, e.clientY, true);
+    const emit = perFrame((cx, cy) => apply(cx, cy, true));
+    const move = (ev) => emit(ev.clientX, ev.clientY);
     const up = (ev) => {
       removeEventListener("pointermove", move);
       removeEventListener("pointerup", up);
-      updateFromPointer(ev, false);
+      emit.cancel();
+      apply(ev.clientX, ev.clientY, false);
     };
     addEventListener("pointermove", move);
     addEventListener("pointerup", up);

@@ -599,12 +599,23 @@ function lookCss(c: Ctx, n: FNode, out: Record<string, string>, text = false, w 
   if (filters.length) out.filter = filters.join(" ");
   if (shadows.length) out[text ? "textShadow" : "boxShadow"] = shadows.join(", ");
   if (!text) {
+    let radii: number[] = [];
     if (n.rectangleCornerRadiiIndependent) {
       const r = [n.rectangleTopLeftCornerRadius, n.rectangleTopRightCornerRadius, n.rectangleBottomRightCornerRadius, n.rectangleBottomLeftCornerRadius].map((v) => v ?? 0);
-      if (r.some((v) => v)) out.borderRadius = r.map(px).join(" ");
-    } else if (n.cornerRadius) out.borderRadius = px(n.cornerRadius);
+      if (r.some((v) => v)) {
+        out.borderRadius = r.map(px).join(" ");
+        radii = r;
+      }
+    } else if (n.cornerRadius) {
+      out.borderRadius = px(n.cornerRadius);
+      radii = [n.cornerRadius];
+    }
     if (out.borderRadius) {
-      const shape = cornerShapeFromSmoothing(n.cornerSmoothing);
+      // Omit squircle when radius is <=4px or a full circle/pill (visually identical to round, avoids software mask paths).
+      const maxR = Math.max(...radii);
+      const minR = Math.min(...radii);
+      const halfShort = w > 0 && h > 0 ? Math.min(w, h) / 2 : Infinity;
+      const shape = maxR > 4 && !(minR >= halfShort - 0.5) ? cornerShapeFromSmoothing(n.cornerSmoothing) : undefined;
       if (shape) out.cornerShape = shape;
     }
   }
@@ -791,41 +802,54 @@ function capShape(cap: string, at: { x: number; y: number }, dir: { x: number; y
   }
 }
 
-/** A mask (in defs) showing what `content` paints white, over the whole plane. */
-function maskOf(c: Ctx, defs: string[], content: string): string {
+type MaskBox = { x: number; y: number; w: number; h: number };
+function maskBoxFor(w: number, h: number, sw = 0): MaskBox {
+  const pad = Math.max(w, h, sw * 4, 256);
+  return { x: -pad, y: -pad, w: Math.max(1, w) + 2 * pad, h: Math.max(1, h) + 2 * pad };
+}
+function planeRect(b: MaskBox, fill = "white"): string {
+  return `<rect x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}" fill="${fill}"/>`;
+}
+
+/** A mask (in defs) showing what `content` paints white, tightly bounded to the padded shape area. */
+function maskOf(c: Ctx, defs: string[], content: string, b: MaskBox): string {
   const id = `k${c.uid++}`;
-  defs.push(`<mask id="${id}" maskUnits="userSpaceOnUse" x="-100000" y="-100000" width="200000" height="200000">${content}</mask>`);
+  defs.push(`<mask id="${id}" maskUnits="userSpaceOnUse" x="${num(b.x)}" y="${num(b.y)}" width="${num(b.w)}" height="${num(b.h)}">${content}</mask>`);
   return id;
 }
-const PLANE = `<rect x="-100000" y="-100000" width="200000" height="200000" fill="white"/>`;
 const placed = (k: FNode, inner: string) => {
   const t: M = k.transform ?? ID;
   return `<g transform="matrix(${num(t.m00)} ${num(t.m10)} ${num(t.m01)} ${num(t.m11)} ${num(t.m02)} ${num(t.m12)})">${inner}</g>`;
 };
 
 /** A part's area painted in one colour, placed in its boolean (for masks). */
-function partArea(c: Ctx, k: FNode, colour: string, defs: string[]): string {
+function partArea(c: Ctx, k: FNode, colour: string, defs: string[], b: MaskBox): string {
   if (k.visible === false) return "";
-  if (composed(c, k)) return placed(k, `<g mask="url(#${booleanArea(c, k, defs)})"><rect x="-100000" y="-100000" width="200000" height="200000" fill="${colour}"/></g>`);
+  if (composed(c, k)) {
+    const kb = maskBoxFor(k.size?.x ?? b.w, k.size?.y ?? b.h);
+    return placed(k, `<g mask="url(#${booleanArea(c, k, defs, kb)})">${planeRect(kb, colour)}</g>`);
+  }
   return placed(k, fillPaths(c, k).map((f) => `<path d="${f.d}"${ruleAttr(f.rule)} fill="${colour}"/>`).join(""));
 }
 
 /** A boolean shape's area, as a mask (union, subtract, intersect or exclude of its parts). */
-function booleanArea(c: Ctx, n: FNode, defs: string[]): string {
+function booleanArea(c: Ctx, n: FNode, defs: string[], b: MaskBox): string {
   const parts = n.children.filter((k) => k.visible !== false);
-  if (!parts.length) return maskOf(c, defs, "");
+  if (!parts.length) return maskOf(c, defs, "", b);
   const op = n.booleanOperation ?? "UNION";
-  if (op === "UNION") return maskOf(c, defs, parts.map((k) => partArea(c, k, "white", defs)).join(""));
-  if (op === "SUBTRACT") return maskOf(c, defs, partArea(c, parts[0], "white", defs) + parts.slice(1).map((k) => partArea(c, k, "black", defs)).join(""));
-  let acc = maskOf(c, defs, partArea(c, parts[0], "white", defs));
+  const whitePlane = planeRect(b, "white");
+  const blackPlane = planeRect(b, "black");
+  if (op === "UNION") return maskOf(c, defs, parts.map((k) => partArea(c, k, "white", defs, b)).join(""), b);
+  if (op === "SUBTRACT") return maskOf(c, defs, partArea(c, parts[0], "white", defs, b) + parts.slice(1).map((k) => partArea(c, k, "black", defs, b)).join(""), b);
+  let acc = maskOf(c, defs, partArea(c, parts[0], "white", defs, b), b);
   for (const k of parts.slice(1)) {
-    const kArea = maskOf(c, defs, partArea(c, k, "white", defs));
-    if (op === "INTERSECT") acc = maskOf(c, defs, `<g mask="url(#${kArea})"><g mask="url(#${acc})">${PLANE}</g></g>`);
+    const kArea = maskOf(c, defs, partArea(c, k, "white", defs, b), b);
+    if (op === "INTERSECT") acc = maskOf(c, defs, `<g mask="url(#${kArea})"><g mask="url(#${acc})">${whitePlane}</g></g>`, b);
     else {
       // Exclude: in one or the other, not both.
-      const notK = maskOf(c, defs, PLANE + partArea(c, k, "black", defs));
-      const notAcc = maskOf(c, defs, `${PLANE}<g mask="url(#${acc})"><rect x="-100000" y="-100000" width="200000" height="200000" fill="black"/></g>`);
-      acc = maskOf(c, defs, `<g mask="url(#${notK})"><g mask="url(#${acc})">${PLANE}</g></g><g mask="url(#${notAcc})">${partArea(c, k, "white", defs)}</g>`);
+      const notK = maskOf(c, defs, whitePlane + partArea(c, k, "black", defs, b), b);
+      const notAcc = maskOf(c, defs, `${whitePlane}<g mask="url(#${acc})">${blackPlane}</g>`, b);
+      acc = maskOf(c, defs, `<g mask="url(#${notK})"><g mask="url(#${acc})">${whitePlane}</g></g><g mask="url(#${notAcc})">${partArea(c, k, "white", defs, b)}</g>`, b);
     }
   }
   return acc;
@@ -835,20 +859,21 @@ function booleanArea(c: Ctx, n: FNode, defs: string[]): string {
  * The edge of a boolean shape, `width` wide and white (for a mask): each part's own edge, kept only
  * where it's the edge of the whole (a union's parts' edges outside the others, and so on).
  */
-function booleanEdge(c: Ctx, n: FNode, width: number, defs: string[]): string {
+function booleanEdge(c: Ctx, n: FNode, width: number, defs: string[], b: MaskBox): string {
   const parts = n.children.filter((k) => k.visible !== false);
   const op = n.booleanOperation ?? "UNION";
+  const whitePlane = planeRect(b, "white");
   return parts
     .map((k, i) => {
-      const own = composed(c, k) ? booleanEdge(c, k, width, defs) : `<path d="${outline(c, k)?.stroke ?? fillPaths(c, k).map((f) => f.d).join("")}" fill="none" stroke="white" stroke-width="${num(width)}" stroke-linejoin="${JOINS[n.strokeJoin] ?? "miter"}" stroke-miterlimit="4"/>`;
+      const own = composed(c, k) ? booleanEdge(c, k, width, defs, maskBoxFor(k.size?.x ?? b.w, k.size?.y ?? b.h, width)) : `<path d="${outline(c, k)?.stroke ?? fillPaths(c, k).map((f) => f.d).join("")}" fill="none" stroke="white" stroke-width="${num(width)}" stroke-linejoin="${JOINS[n.strokeJoin] ?? "miter"}" stroke-miterlimit="4"/>`;
       const edge = placed(k, own);
       const others = parts.filter((_, j) => j !== i);
       if (op === "XOR" || op === "EXCLUDE" || !others.length) return edge;
       let keep: string;
-      if (op === "UNION") keep = maskOf(c, defs, PLANE + others.map((o) => partArea(c, o, "black", defs)).join(""));
+      if (op === "UNION") keep = maskOf(c, defs, whitePlane + others.map((o) => partArea(c, o, "black", defs, b)).join(""), b);
       else if (op === "SUBTRACT")
-        keep = i === 0 ? maskOf(c, defs, PLANE + others.map((o) => partArea(c, o, "black", defs)).join("")) : maskOf(c, defs, partArea(c, parts[0], "white", defs) + others.slice(1).map((o) => partArea(c, o, "black", defs)).join(""));
-      else keep = others.reduce((m, o) => maskOf(c, defs, `<g mask="url(#${m})">${partArea(c, o, "white", defs)}</g>`), maskOf(c, defs, PLANE));
+        keep = i === 0 ? maskOf(c, defs, whitePlane + others.map((o) => partArea(c, o, "black", defs, b)).join(""), b) : maskOf(c, defs, partArea(c, parts[0], "white", defs, b) + others.slice(1).map((o) => partArea(c, o, "black", defs, b)).join(""), b);
+      else keep = others.reduce((m, o) => maskOf(c, defs, `<g mask="url(#${m})">${partArea(c, o, "white", defs, b)}</g>`, b), maskOf(c, defs, whitePlane, b));
       return `<g mask="url(#${keep})">${edge}</g>`;
     })
     .join("");
@@ -858,20 +883,21 @@ function booleanEdge(c: Ctx, n: FNode, width: number, defs: string[]): string {
 function booleanPaths(c: Ctx, n: FNode, defs: string[]): string {
   const w = n.size?.x ?? 0;
   const h = n.size?.y ?? 0;
-  const area = booleanArea(c, n, defs);
+  const sw = n.strokeWeight ?? 1;
+  const b = maskBoxFor(w, h, sw);
+  const area = booleanArea(c, n, defs, b);
   const box = (paint: string, opacity: number | undefined, mask: string) => `<rect x="-2" y="-2" width="${num(w + 4)}" height="${num(h + 4)}" fill="${paint}"${opacity !== undefined && opacity < 1 ? ` fill-opacity="${num(opacity)}"` : ""} mask="url(#${mask})"/>`;
   const out: string[] = [];
   for (const p of shown(paints(c, n, "fill"))) {
     const sp = svgPaint(c, p, w, h, defs);
     if (sp) out.push(box(sp.fill, sp.opacity, area));
   }
-  const sw = n.strokeWeight ?? 1;
   const strokes = shown(paints(c, n, "stroke"));
   if (strokes.length && sw > 0) {
     const align = n.strokeAlign ?? "CENTER";
-    const edge = booleanEdge(c, n, align === "CENTER" ? sw : 2 * sw, defs);
-    const along = align === "INSIDE" ? `<g mask="url(#${area})">${edge}</g>` : align === "OUTSIDE" ? `<g mask="url(#${maskOf(c, defs, `${PLANE}<g mask="url(#${area})"><rect x="-100000" y="-100000" width="200000" height="200000" fill="black"/></g>`)})">${edge}</g>` : edge;
-    const strokeArea = maskOf(c, defs, along);
+    const edge = booleanEdge(c, n, align === "CENTER" ? sw : 2 * sw, defs, b);
+    const along = align === "INSIDE" ? `<g mask="url(#${area})">${edge}</g>` : align === "OUTSIDE" ? `<g mask="url(#${maskOf(c, defs, `${planeRect(b, "white")}<g mask="url(#${area})">${planeRect(b, "black")}</g>`, b)})">${edge}</g>` : edge;
+    const strokeArea = maskOf(c, defs, along, b);
     const pad = 2 * sw + 2;
     for (const p of strokes) {
       const sp = svgPaint(c, p, w, h, defs);
@@ -911,7 +937,8 @@ function shapePaths(c: Ctx, n: FNode, defs: string[]): string {
     defs.push(`<clipPath id="${id}">${area}</clipPath>`);
     wrap = (x) => `<g clip-path="url(#${id})">${x}</g>`;
   } else if (align === "OUTSIDE" && area) {
-    const id = maskOf(c, defs, PLANE + fills.map((f) => `<path d="${f.d}"${ruleAttr(f.rule)} fill="black"/>`).join(""));
+    const mb = maskBoxFor(w, h, sw);
+    const id = maskOf(c, defs, planeRect(mb, "white") + fills.map((f) => `<path d="${f.d}"${ruleAttr(f.rule)} fill="black"/>`).join(""), mb);
     wrap = (x) => `<g mask="url(#${id})">${x}</g>`;
   }
   const o = stored(n) ? null : outline(c, n);
@@ -1268,6 +1295,8 @@ function progressiveBlurOverlays(c: Ctx, n: FNode, w: number, h: number): string
     const oy = h / 2 - (uy * L) / 2;
     const map = (t: number) => (w > 0 && h > 0 ? ((sx0 + t * dx - ox) * ux + (sy0 + t * dy - oy) * uy) / L : t);
     const deg = w > 0 && h > 0 ? Math.round(((Math.atan2(uy, ux) * 180) / Math.PI + 90) * 100) / 100 : 180;
+    const verticalDown = Math.abs(dx) < 1e-4 && dy > 0;
+    const verticalUp = Math.abs(dx) < 1e-4 && dy < 0;
     for (let i = 0; i < 4; i++) {
       const f0 = i / 4;
       const f1 = (i + 1) / 4;
@@ -1275,10 +1304,23 @@ function progressiveBlurOverlays(c: Ctx, n: FNode, w: number, h: number): string
       if (r <= 0.1) continue;
       const p0 = Math.round(map(Math.max(0, f0 - 0.12)) * 10000) / 100;
       const p1 = Math.round(map(f1) * 10000) / 100;
-      const mask = `linear-gradient(${deg}deg, rgba(0, 0, 0, 0) ${p0}%, rgba(0, 0, 0, 1) ${p1}%)`;
+      // Crop pure vertical bands to their non-transparent region to cut backdrop-filter pixel area (~40% less GPU work).
+      let pos: Record<string, string> = { inset: "0px" };
+      let mask = `linear-gradient(${deg}deg, rgba(0, 0, 0, 0) ${p0}%, rgba(0, 0, 0, 1) ${p1}%)`;
+      if (verticalDown && p0 > 0 && p0 < 99) {
+        const span = 100 - p0;
+        const rp1 = Math.round(((Math.max(p0, p1) - p0) / span) * 10000) / 100;
+        pos = { top: `${p0}%`, right: "0px", bottom: "0px", left: "0px" };
+        mask = `linear-gradient(180deg, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 1) ${rp1}%)`;
+      } else if (verticalUp && p0 > 0 && p0 < 99) {
+        const span = 100 - p0;
+        const rp1 = Math.round(((Math.max(p0, p1) - p0) / span) * 10000) / 100;
+        pos = { top: "0px", right: "0px", bottom: `${p0}%`, left: "0px" };
+        mask = `linear-gradient(0deg, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 1) ${rp1}%)`;
+      }
       const ov: Record<string, string> = {
         position: "absolute",
-        inset: "0px",
+        ...pos,
         borderRadius: "inherit",
         backdropFilter: `blur(${px(r / 2)})`,
         WebkitMaskImage: mask,
@@ -1289,6 +1331,17 @@ function progressiveBlurOverlays(c: Ctx, n: FNode, w: number, h: number): string
     }
   }
   return out.join("");
+}
+
+const noiseUriCache = new Map<string, string>();
+function cachedNoiseUri(svg: string): string {
+  let uri = noiseUriCache.get(svg);
+  if (!uri) {
+    if (noiseUriCache.size > 256) noiseUriCache.clear();
+    uri = svgDataUri(svg);
+    noiseUriCache.set(svg, uri);
+  }
+  return uri;
 }
 
 /** Inline SVG fractalNoise overlays for Figma's `NOISE` and `TEXTURE` effects. */
@@ -1313,14 +1366,14 @@ function noiseTextureOverlays(c: Ctx, n: FNode): string {
         const op = Math.max(0.05, Math.min(1, (c1.a ?? 1) * dens));
         filterBody += `<feColorMatrix in="n" type="matrix" values="0 0 0 0 ${num(c1.r)}  0 0 0 0 ${num(c1.g)}  0 0 0 0 ${num(c1.b)}  0 0 0 ${num(op)} 0"/>`;
       }
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><filter id="f">${filterBody}</filter><rect width="160" height="160" filter="url(#f)"/></svg>`;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><filter id="f">${filterBody}</filter><rect width="128" height="128" filter="url(#f)"/></svg>`;
       const ov: Record<string, string> = {
         position: "absolute",
         inset: "0px",
         borderRadius: "inherit",
-        backgroundImage: `url("${svgDataUri(svg)}")`,
+        backgroundImage: `url("${cachedNoiseUri(svg)}")`,
         backgroundRepeat: "repeat",
-        backgroundSize: "160px 160px",
+        backgroundSize: "128px 128px",
         pointerEvents: "none",
       };
       if (e.blendMode && BLEND[e.blendMode]) ov.mixBlendMode = BLEND[e.blendMode];
@@ -1329,14 +1382,14 @@ function noiseTextureOverlays(c: Ctx, n: FNode): string {
       const size = Math.max(1, e.noiseSize ?? 4);
       const freq = Math.max(0.03, Math.min(1, 0.5 / Math.sqrt(size)));
       const strength = Math.max(0.08, Math.min(0.45, ((e.radius ?? 2) / 24) * 0.35));
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><filter id="t"><feTurbulence type="fractalNoise" baseFrequency="${num(freq)}" numOctaves="4" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="160" height="160" filter="url(#t)" opacity="${num(strength)}"/></svg>`;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><filter id="t"><feTurbulence type="fractalNoise" baseFrequency="${num(freq)}" numOctaves="4" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="128" height="128" filter="url(#t)" opacity="${num(strength)}"/></svg>`;
       const ov: Record<string, string> = {
         position: "absolute",
         inset: "0px",
         borderRadius: "inherit",
-        backgroundImage: `url("${svgDataUri(svg)}")`,
+        backgroundImage: `url("${cachedNoiseUri(svg)}")`,
         backgroundRepeat: "repeat",
-        backgroundSize: "160px 160px",
+        backgroundSize: "128px 128px",
         mixBlendMode: "overlay",
         pointerEvents: "none",
       };

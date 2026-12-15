@@ -91,7 +91,7 @@ import { attachStudioLiveWs, broadcastLocalBoardEvent, closeStudioLiveWs } from 
 import { deleteThread, getThread, listThreads, send as sendChat, stop as stopChat } from "../agent/chat.js";
 import { VIDEO_EXT, readVideo } from "../board/video.js";
 import { runBooleanOp } from "../board/boolean.js";
-import { createBoardFromSnapshot, deleteVersion, duplicateVersionAsBoard, getVersionSnapshot, listVersions, maybeAutoSnapshot, restoreVersion, saveVersion, updateVersion } from "../board/versions.js";
+import { createBoardFromSnapshot, deleteVersion, duplicateVersionAsBoard, getVersionSnapshot, listVersions, maybeAutoSnapshot, restoreVersion, saveVersion, scheduleAutoSnapshot, updateVersion } from "../board/versions.js";
 import { maybeCloudAutoSnapshot, saveBoardVersion, versionsInCloud } from "../cloud/board-versions.js";
 import type { Op } from "../board/core.js";
 import { createWelcomeBoard } from "../board/welcome.js";
@@ -1059,13 +1059,25 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     }
     case "/api/board/ops": {
       const b = await json<{ id: string; ops: Op[]; base?: number; client?: string }>(req);
+      const beforeBoard = getBoard(b.id);
+      const beforeFirstId = beforeBoard.pages[0]?.children[0];
+      const beforeFirstNode = beforeFirstId ? beforeBoard.nodes[beforeFirstId] : undefined;
       // The Studio sends steps with components' copies already worked out.
       // A copy placed meanwhile (by an agent) that they didn't know of is brought in line too.
       const changed = changeBoard(b.id, b.ops, "studio", b.base, { expand: false, reconcile: true });
+      const resPayload = { rev: changed.board.rev, updatedAt: changed.board.updatedAt, stale: changed.stale || Boolean(changed.repaired) };
       if (!b.ops.every((o) => o.op === "working" || o.op === "agent")) {
-        scheduleBoardThumb(b.id);
+        const afterFirstId = changed.board.pages[0]?.children[0];
+        const afterFirstNode = afterFirstId ? changed.board.nodes[afterFirstId] : undefined;
+        const globalsTouched =
+          changed.board.tokens !== beforeBoard.tokens ||
+          changed.board.fonts !== beforeBoard.fonts ||
+          changed.board.shaders !== beforeBoard.shaders;
+        if (afterFirstId !== beforeFirstId || afterFirstNode !== beforeFirstNode || globalsTouched) {
+          scheduleBoardThumb(b.id);
+        }
         if (versionsInCloud(b.id)) void maybeCloudAutoSnapshot(b.id);
-        else maybeAutoSnapshot(b.id);
+        else scheduleAutoSnapshot(b.id, { board: changed.board });
         if (isSyncedBoard(b.id)) void pushSyncedOps(b.id, changed.applied).catch((e) => console.error("[cloud] push", e));
         // Fan out local Studio edits immediately to any sibling browser tabs viewing the same board.
         broadcastLocalBoardEvent(b.id, {
@@ -1077,7 +1089,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
           ...(b.client ? { client: b.client } : {}),
         });
       }
-      return send(200, { rev: changed.board.rev, updatedAt: changed.board.updatedAt, stale: changed.stale || Boolean(changed.repaired) });
+      return send(200, resPayload);
     }
     case "/api/board/versions/save": {
       const a = z

@@ -163,15 +163,9 @@ function ensurePlayerCss() {
   document.head.appendChild(st);
 }
 
+// Zero-copy start: core.applyOps is strictly immutable (copy-on-write) and the player never mutates `doc` in place.
 function cloneDoc(board) {
-  if (typeof structuredClone === "function") {
-    try {
-      return structuredClone(board);
-    } catch {
-      // Fallback below if board holds non-cloneable metadata.
-    }
-  }
-  return JSON.parse(JSON.stringify(board));
+  return board;
 }
 
 function pxNum(v) {
@@ -418,6 +412,7 @@ export function createProtoPlayer({
   const activeHovers = new Map();
   /** @type {Map<string, Array<() => void>>} */
   const activePresses = new Map();
+  let lastHoverTarget = null;
 
   // Build isolated stage DOM.
   host.replaceChildren();
@@ -450,24 +445,28 @@ export function createProtoPlayer({
   host.append(boardStyleEl, stageEl);
 
   const loadedFontHrefs = new Set();
+  const loadedFontRoots = new Set();
   function syncBoardStyles() {
     const tokens = core.tokenCss ? core.tokenCss(doc) : "";
     const faces = core.fontFaceCss ? core.fontFaceCss(doc, src) : "";
     const baseCss = core.BOARD_CSS ?? "";
     const textCss = core.BOARD_TEXT ?? "";
     boardStyleEl.textContent = `${faces}${baseCss}.gp-stage{${tokens}}.gp-scaler{${textCss}}`;
-    if (core.fontFamilies && core.fontLinks) {
-      const rootIds = (doc.pages ?? []).flatMap((p) => p.children ?? []).filter((id) => doc.nodes?.[id]);
-      const links = core.fontLinks(core.fontFamilies(doc, rootIds), doc.fonts ?? []);
-      for (const href of links) {
-        if (loadedFontHrefs.has(href)) continue;
-        loadedFontHrefs.add(href);
-        if (document.head.querySelector(`link[rel="stylesheet"][href="${CSS.escape(href)}"]`)) continue;
-        const l = document.createElement("link");
-        l.rel = "stylesheet";
-        l.href = href;
-        document.head.appendChild(l);
-      }
+    loadedFontRoots.clear();
+  }
+
+  function ensureScreenFonts(rootId) {
+    if (!rootId || loadedFontRoots.has(rootId) || !core.fontFamilies || !core.fontLinks) return;
+    loadedFontRoots.add(rootId);
+    const links = core.fontLinks(core.fontFamilies(doc, [rootId]), doc.fonts ?? []);
+    for (const href of links) {
+      if (loadedFontHrefs.has(href)) continue;
+      loadedFontHrefs.add(href);
+      if (document.head.querySelector(`link[rel="stylesheet"][href="${CSS.escape(href)}"]`)) continue;
+      const l = document.createElement("link");
+      l.rel = "stylesheet";
+      l.href = href;
+      document.head.appendChild(l);
     }
   }
 
@@ -542,22 +541,64 @@ export function createProtoPlayer({
     return list.filter((ix) => !ix.disabled && (!trigger || ix.trigger === trigger));
   }
 
-  function markInteractiveElements(root) {
-    const mark = (el) => {
-      const id = el.getAttribute("data-id");
-      if (!id) return;
-      const list = getActiveInteractions(id);
-      if (!list.length) {
-        el.removeAttribute("data-gp-clickable");
-        el.removeAttribute("data-gp-interactive");
+  function rootInteractionIds(surfaceId) {
+    if (!surfaceId || !core.interactionsIndexOf) return null;
+    const rid = core.rootOf ? core.rootOf(doc, surfaceId) : surfaceId;
+    return core.interactionsIndexOf(doc.nodes).get(rid) ?? [];
+  }
+
+  function surfaceHasHover(surfaceId) {
+    const ids = rootInteractionIds(surfaceId);
+    if (ids !== null) {
+      for (let i = 0; i < ids.length; i++) {
+        const list = doc.nodes?.[ids[i]]?.interactions;
+        if (!list) continue;
+        for (let j = 0; j < list.length; j++) {
+          if (!list[j].disabled && list[j].trigger === "hover") return true;
+        }
+      }
+      return false;
+    }
+    return true;
+  }
+
+  function activeSurfaceHasHover() {
+    const id = overlays.length ? overlays[overlays.length - 1].id : currentId;
+    return id ? surfaceHasHover(id) : false;
+  }
+
+  function markInteractiveElement(el, id) {
+    const list = getActiveInteractions(id);
+    if (!list.length) {
+      el.removeAttribute("data-gp-clickable");
+      el.removeAttribute("data-gp-interactive");
+      return;
+    }
+    el.setAttribute("data-gp-interactive", "1");
+    if (list.some((ix) => ix.trigger === "click" || ix.trigger === "press")) {
+      el.setAttribute("data-gp-clickable", "1");
+    } else {
+      el.removeAttribute("data-gp-clickable");
+    }
+  }
+
+  function markInteractiveElements(root, surfaceId) {
+    const ids = surfaceId ? rootInteractionIds(surfaceId) : null;
+    if (ids !== null) {
+      if (!ids.length) return;
+      if (ids.length <= 48) {
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          if (root.getAttribute?.("data-id") === id) markInteractiveElement(root, id);
+          const el = root.querySelector(`[data-id="${CSS.escape(id)}"]`);
+          if (el) markInteractiveElement(el, id);
+        }
         return;
       }
-      el.setAttribute("data-gp-interactive", "1");
-      if (list.some((ix) => ix.trigger === "click" || ix.trigger === "press")) {
-        el.setAttribute("data-gp-clickable", "1");
-      } else {
-        el.removeAttribute("data-gp-clickable");
-      }
+    }
+    const mark = (el) => {
+      const id = el.getAttribute("data-id");
+      if (id) markInteractiveElement(el, id);
     };
     if (root.hasAttribute?.("data-id")) mark(root);
     for (const el of root.querySelectorAll("[data-id]")) mark(el);
@@ -568,8 +609,29 @@ export function createProtoPlayer({
     list.length = 0;
   }
 
-  function scheduleEnterTimers(surfaceEl, timerBucket) {
+  function scheduleEnterTimers(surfaceEl, timerBucket, surfaceId) {
     clearTimers(timerBucket);
+    const ids = surfaceId ? rootInteractionIds(surfaceId) : null;
+    if (ids !== null) {
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        const list = getActiveInteractions(id, "enter");
+        if (!list.length) continue;
+        const present =
+          surfaceEl.getAttribute?.("data-id") === id ||
+          Boolean(surfaceEl.querySelector(`[data-id="${CSS.escape(id)}"]`));
+        if (!present) continue;
+        for (const ix of list) {
+          const delay = Math.max(0, Number(ix.delay) || 0);
+          const tid = setTimeout(() => {
+            if (destroyed || !surfaceEl.isConnected) return;
+            runInteraction(id, ix, surfaceEl);
+          }, delay);
+          timerBucket.push(tid);
+        }
+      }
+      return;
+    }
     const nodes = [];
     if (surfaceEl.hasAttribute?.("data-id")) nodes.push(surfaceEl);
     nodes.push(...surfaceEl.querySelectorAll("[data-id]"));
@@ -732,7 +794,9 @@ export function createProtoPlayer({
     clearTimers(screenTimers);
     revertAllInMap(activeHovers);
     revertAllInMap(activePresses);
+    lastHoverTarget = null;
     hotspotsEl.replaceChildren();
+    ensureScreenFonts(id);
 
     const screenEl = document.createElement("div");
     screenEl.className = "gp-screen";
@@ -742,7 +806,7 @@ export function createProtoPlayer({
     if (!rendered) return false;
     rendered.style.display = rendered.style.display === "none" ? "" : rendered.style.display;
     screenEl.appendChild(rendered);
-    markInteractiveElements(screenEl);
+    markInteractiveElements(screenEl, id);
 
     const prevEl = activeScreenEl;
     currentId = id;
@@ -772,7 +836,7 @@ export function createProtoPlayer({
       prevEl.remove();
     }
 
-    scheduleEnterTimers(screenEl, screenTimers);
+    scheduleEnterTimers(screenEl, screenTimers, id);
     emitState();
     return true;
   }
@@ -812,13 +876,15 @@ export function createProtoPlayer({
       });
     }
 
+    ensureScreenFonts(id);
+    lastHoverTarget = null;
     const bodyEl = document.createElement("div");
     bodyEl.className = "gp-overlay-body";
     const rendered = renderHtmlFragment(id);
     if (!rendered) return;
     if (rendered.style.display === "none") rendered.style.removeProperty("display");
     bodyEl.appendChild(rendered);
-    markInteractiveElements(bodyEl);
+    markInteractiveElements(bodyEl, id);
 
     layerEl.append(backdropEl, bodyEl);
     overlaysEl.appendChild(layerEl);
@@ -828,7 +894,7 @@ export function createProtoPlayer({
 
     playMediaAndFx(bodyEl);
     animateOverlay(bodyEl, backdropEl, backdrop, transition, duration, position, false);
-    scheduleEnterTimers(bodyEl, entry.timers);
+    scheduleEnterTimers(bodyEl, entry.timers, id);
     emitState();
   }
 
@@ -838,6 +904,7 @@ export function createProtoPlayer({
     clearTimers(ov.timers);
     revertAllInMap(activeHovers);
     revertAllInMap(activePresses);
+    lastHoverTarget = null;
     hotspotsEl.replaceChildren();
     if (immediate) {
       stopSurface(ov.bodyEl);
@@ -1033,21 +1100,35 @@ export function createProtoPlayer({
     const els = [];
     if (scope.matches?.('[data-gp-clickable="1"]')) els.push(scope);
     els.push(...scope.querySelectorAll('[data-gp-clickable="1"]'));
+    // Batch all geometry/style reads before DOM writes to prevent layout thrashing.
+    const boxes = [];
     for (const el of els) {
       const r = el.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
       if (r.bottom < baseRect.top || r.top > baseRect.bottom || r.right < baseRect.left || r.left > baseRect.right) continue;
+      const rad = getComputedStyle(el).borderRadius;
+      boxes.push({
+        left: (r.left - baseRect.left) * inv,
+        top: (r.top - baseRect.top) * inv,
+        width: r.width * inv,
+        height: r.height * inv,
+        rad,
+      });
+    }
+    if (!boxes.length) return;
+    const frag = document.createDocumentFragment();
+    for (const b of boxes) {
       const box = document.createElement("div");
       box.className = "gp-hotspot";
-      box.style.left = `${(r.left - baseRect.left) * inv}px`;
-      box.style.top = `${(r.top - baseRect.top) * inv}px`;
-      box.style.width = `${r.width * inv}px`;
-      box.style.height = `${r.height * inv}px`;
-      const rad = getComputedStyle(el).borderRadius;
-      if (rad && rad !== "0px") box.style.borderRadius = rad;
+      box.style.left = `${b.left}px`;
+      box.style.top = `${b.top}px`;
+      box.style.width = `${b.width}px`;
+      box.style.height = `${b.height}px`;
+      if (b.rad && b.rad !== "0px") box.style.borderRadius = b.rad;
       box.addEventListener("animationend", () => box.remove(), { once: true });
-      hotspotsEl.appendChild(box);
+      frag.appendChild(box);
     }
+    hotspotsEl.appendChild(frag);
   }
 
   /** Collect ancestor [data-id] node ids from target element up to scope root. */
@@ -1137,10 +1218,15 @@ export function createProtoPlayer({
   };
 
   const onPointerMove = (e) => {
+    if (!activeHovers.size && !activeSurfaceHasHover()) return;
+    if (e.target === lastHoverTarget) return;
+    lastHoverTarget = e.target;
     syncHoverTarget(e.target);
   };
 
   const onPointerLeave = () => {
+    lastHoverTarget = null;
+    if (!activeHovers.size) return;
     syncHoverTarget(null);
   };
 

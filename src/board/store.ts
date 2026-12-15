@@ -9,7 +9,7 @@ import path from "node:path";
 import { ensureDir, resolveUserPath } from "../util/files.js";
 import { LOCAL_REF, fromFileRef, portablePath as portable } from "../util/platform.js";
 import { libraryFolder } from "../util/files.js";
-import { applyOps, emptyBoard, expandOps, mapCssUrls, mapSvgImages, newId, pxValue, reconcileOps, sizeWord, svgImageAttrs, upgradeBoard, type Board, type BoardNode, type Op } from "./core.js";
+import { applyOps, emptyBoard, expandOps, followersIndexOf, mapCssUrls, mapSvgImages, newId, pxValue, reconcileOps, sizeWord, svgImageAttrs, upgradeBoard, type Board, type BoardNode, type Op } from "./core.js";
 import { attachAnchors, rebaseAndApplyOps, type HlcStamp } from "./crdt.js";
 import { deleteBoardHistory } from "./versions.js";
 
@@ -529,8 +529,12 @@ function commitChange(id: string, next: Board, entry: WalEntry) {
   else boardCache.delete(file);
 
   dirtyPaths.set(file, { file, wal, id });
-  const immediate = walEntries >= WAL_MAX_ENTRIES || (walStamp?.size ?? 0) >= WAL_MAX_BYTES;
-  scheduleCompaction(file, wal, id, immediate ? 0 : COMPACT_DEBOUNCE_MS);
+  const largeBoard = baseSize >= 2 * 1024 * 1024;
+  const maxEntries = largeBoard ? Math.max(WAL_MAX_ENTRIES, 128) : WAL_MAX_ENTRIES;
+  const maxBytes = largeBoard ? Math.max(WAL_MAX_BYTES, 2 * 1024 * 1024) : WAL_MAX_BYTES;
+  const debounceMs = largeBoard ? 10_000 : COMPACT_DEBOUNCE_MS;
+  const immediate = walEntries >= maxEntries || (walStamp?.size ?? 0) >= maxBytes;
+  scheduleCompaction(file, wal, id, immediate ? 0 : debounceMs);
 }
 
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -813,9 +817,10 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
       return { ...rest, nodes };
     });
     // Steps worked out elsewhere (the Studio's, its copies already followed) may predate a copy
-    // someone else placed meanwhile: whatever they missed is put right here, in the same save.
+    // someone else placed meanwhile: only run reconcile when the base revision is actually stale!
+    const stale = base !== undefined && base !== current.rev;
     let repaired = false;
-    if (reconcile && Object.values(board.nodes).some((n) => n.master)) {
+    if (reconcile && stale && followersIndexOf(board.nodes).size > 0) {
       const fix = reconcileOps(board);
       if (fix.length) {
         const r = applyOps(shallowForApply(board), fix);
@@ -849,7 +854,7 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
     if (boardChangeHook) {
       hookPayload = { id, board: next, applied, by, onlyWorking, ...(agentName ? { agentName } : {}) };
     }
-    return { board: next, inverse, applied, stale: base !== undefined && base !== current.rev, repaired };
+    return { board: next, inverse, applied, stale, repaired };
   });
   if (hookPayload && boardChangeHook) {
     try {

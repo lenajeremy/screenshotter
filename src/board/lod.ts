@@ -17,11 +17,11 @@ import { ensureBoardTeamAssets } from "../cloud/client.js";
 import { newPage, scriptedDrawingReady, withBrowserLock } from "../render/browser.js";
 import { scaledImage } from "../studio/assets.js";
 import { cacheDir } from "../util/files.js";
-import { BOARD_CSS, BOARD_TEXT, fontFaceCss, fontFamilies, fontLinks, mapCssUrls, nodeHtml, subtree, tokenCss, type Board } from "./core.js";
+import { BOARD_CSS, BOARD_TEXT, fontFaceCss, fontFamilies, fontLinks, mapCssUrls, nodeHtml, subtree, tokenCss, type Board, type BoardNode } from "./core.js";
 import { effectsScript, maskFontsFor, shaderScript } from "./render.js";
 import { getBoard } from "./store.js";
 
-const LOD_VERSION = "v5";
+const LOD_VERSION = "v6";
 const LOD_BUCKETS = [256, 512, 768];
 // Single active capture worker prevents concurrent tabs from occluding each other during
 // Page.captureScreenshot (which triggers Chromium tile-wrapping corruption on tall artboards).
@@ -80,18 +80,37 @@ function readDiskMeta(hash: string): DiskMeta | null {
   return null;
 }
 
-/**
- * Content hash for one root artboard at `maxEdge`. Strips root `left` and `top` so moving an
- * artboard around the canvas keeps its cached bitmap valid.
- */
-export function artboardLodHash(board: Board, rootId: string, maxEdge: number): string {
+/** Cached globals hash keyed by (tokens, fonts, shaders) references; untouched globals hit in O(1). */
+const globalsHashCache = new WeakMap<object, { fonts: unknown; shaders: unknown; hash: string }>();
+function globalsLodHash(board: Board): string {
+  const key = board.tokens;
+  if (key) {
+    const hit = globalsHashCache.get(key);
+    if (hit && hit.fonts === board.fonts && hit.shaders === board.shaders) return hit.hash;
+  }
   const h = createHash("sha1");
-  h.update(`${LOD_VERSION}|${maxEdge}|`);
   if (board.tokens?.length) h.update(JSON.stringify(board.tokens));
   h.update("|");
   if (board.fonts?.length) h.update(JSON.stringify(board.fonts));
   h.update("|");
   if (board.shaders?.length) h.update(JSON.stringify(board.shaders));
+  const hash = h.digest("hex");
+  if (key) globalsHashCache.set(key, { fonts: board.fonts, shaders: board.shaders, hash });
+  return hash;
+}
+
+/**
+ * Cached per-root subtree content hash keyed on the root `BoardNode` reference.
+ * `applyOps` replaces ancestor node objects all the way up to the root whenever any descendant
+ * changes, so untouched artboards keep the exact same root reference and hit in O(1).
+ */
+const rootHashCache = new WeakMap<BoardNode, string>();
+function rootSubtreeLodHash(board: Board, rootId: string): string {
+  const root = board.nodes[rootId];
+  if (!root) return "";
+  const hit = rootHashCache.get(root);
+  if (hit) return hit;
+  const h = createHash("sha1");
   const ids = subtree(board, rootId);
   for (const id of ids) {
     const n = board.nodes[id];
@@ -105,7 +124,19 @@ export function artboardLodHash(board: Board, rootId: string, maxEdge: number): 
       h.update(JSON.stringify({ t: n.type, s: n.style, c: n.children, tx: n.text, src: n.src, p: n.poster, svg: n.svg, d: n.defs, a: n.attrs, g: n.tag, m: n.mask, sh: n.shader, fx: n.effects }));
     }
   }
-  return h.digest("hex").slice(0, 20);
+  const digest = h.digest("hex");
+  rootHashCache.set(root, digest);
+  return digest;
+}
+
+/**
+ * Content hash for one root artboard at `maxEdge`. Strips root `left` and `top` so moving an
+ * artboard around the canvas keeps its cached bitmap valid.
+ */
+export function artboardLodHash(board: Board, rootId: string, maxEdge: number): string {
+  const gHash = globalsLodHash(board);
+  const rHash = rootSubtreeLodHash(board, rootId);
+  return createHash("sha1").update(`${LOD_VERSION}|${maxEdge}|${gHash}|${rHash}`).digest("hex").slice(0, 20);
 }
 
 /** Fast disk-only status check for a set of root artboards (zero Chrome). */

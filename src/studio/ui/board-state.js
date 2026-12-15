@@ -1,7 +1,7 @@
 // Boards in the Studio: the open board, what's selected, undo, and keeping in step with the board
 // on disk, which agents change too (their changes show up within a second, as steps you can undo).
 import { useEffect, useReducer, useRef } from "preact/hooks";
-import { OpError, PLACEMENT, applyOps, expandOps, pxValue, rootOf } from "./board-core.js";
+import { OpError, PLACEMENT, applyOps, expandOps, followersIndexOf, pxValue, rootOf } from "./board-core.js";
 import { shapeInBox } from "./shapes.js";
 import { S, api, fail, set, toast } from "./store.js";
 
@@ -101,6 +101,10 @@ export const B = {
   dropFlash: null,
   /** Contextual cue when undo/redo modifies layers currently off-screen ({ kind, label, ids, pageId, pageName, at }). */
   undoCue: null,
+  /** Monotonic counter bumped only when page/node hierarchy (or mask/hidden) changes. */
+  treeVer: 0,
+  /** Root artboard IDs touched by the most recent edit, or null when global/structural. */
+  lastEditRoots: null,
 };
 
 // Each component that draws from the board, and the keys of B it doesn't draw from (null: it
@@ -111,8 +115,14 @@ let frame = 0;
 /** What changed since the last frame: every key (a change made to B directly), or these keys. */
 let changedAll = false;
 const changed = new Set();
+let previewTouchedTree = false;
 /** Redraw at the next frame. `keys` names what changed; without it, anything may have. */
 export function notify(keys) {
+  if (!keys && previewTouchedTree && !B.dragging) {
+    previewTouchedTree = false;
+    B.treeVer++;
+    B.lastEditRoots = null;
+  }
   if (keys) for (const k of keys) changed.add(k);
   else changedAll = true;
   if (frame) return;
@@ -135,6 +145,10 @@ export function toggleShowLabels() {
 
 export function bset(patch) {
   const p = typeof patch === "function" ? patch(B) : patch;
+  if (p && "board" in p && p.board !== B.board) {
+    B.treeVer++;
+    B.lastEditRoots = null;
+  }
   Object.assign(B, p);
   // bset({}) asks for a redraw of everything (something outside B changed).
   const keys = Object.keys(p ?? {});
@@ -144,7 +158,7 @@ export function bset(patch) {
  * What (nearly) only the canvas draws from, changing many times a second as the pointer moves:
  * keys of B, and "words", the words picked in a text being typed in (for the inspector).
  */
-export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt"];
+export const CANVAS_ONLY = ["view", "hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt", "preview"];
 
 let dropFlashTimer = 0;
 /** Flash a brief ~240ms settle confirmation on a container frame that just received dropped layers. */
@@ -294,10 +308,51 @@ let run = null;
 const onlyStyle = (op) => op.op === "set" && op.style && Object.keys(op).every((k) => k === "op" || k === "id" || k === "style");
 function unfollowed(board, ops, key) {
   if (!key || !ops.every(onlyStyle)) return null;
-  if (run?.key === key && run.board === board && ops.every((op) => run.ids.has(op.id))) return run.ids;
+  if (run?.key === key && run.nodes === board.nodes && ops.every((op) => run.ids.has(op.id))) return run.ids;
   const ids = new Set(ops.map((op) => op.id));
-  for (const id in board.nodes) if (ids.has(board.nodes[id].master)) return null;
+  const fol = followersIndexOf(board.nodes);
+  for (const id of ids) if (fol.has(id)) return null;
   return ids;
+}
+
+function opsAffectTree(ops) {
+  if (!ops?.length) return false;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op) continue;
+    if (op.op === "set") {
+      if ("mask" in op || "hidden" in op) return true;
+      continue;
+    }
+    if (op.op === "rename" || op.op === "setPage" || op.op === "token" || op.op === "font" || op.op === "shader") continue;
+    return true;
+  }
+  return false;
+}
+
+function rootsAffectedByOps(board, ops) {
+  if (!board || !ops?.length || ops.length > 64) return null;
+  const roots = new Set();
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op) continue;
+    if (op.op === "set") {
+      if (board.nodes[op.id]) roots.add(rootOf(board, op.id));
+      continue;
+    }
+    if (op.op === "move") {
+      if (board.nodes[op.id]) roots.add(rootOf(board, op.id));
+      if (op.parent && board.nodes[op.parent]) roots.add(rootOf(board, op.parent));
+      continue;
+    }
+    if (op.op === "add") {
+      if (op.parent && board.nodes[op.parent]) roots.add(rootOf(board, op.parent));
+      else if (Array.isArray(op.ids)) for (const id of op.ids) if (board.nodes[id]) roots.add(rootOf(board, id));
+      continue;
+    }
+    return null;
+  }
+  return roots;
 }
 /** Whether a layer is in no copy, or its copy has already noted all this changes (where a copy itself sits isn't noted). */
 const noted = (n, { style, svg }) => n && (!n.master || ((svg === undefined || n.overrides?.includes("svg")) && Object.keys(style).every((k) => n.overrides?.includes(`style.${k}`) || (n.instanceOf && PLACEMENT.includes(k)))));
@@ -321,7 +376,7 @@ export function commit(ops, { key = null, label } = {}) {
     const plain = alone && ops.every((op) => noted(board.nodes[op.id], op));
     if (!plain) ops = expandOps(board, ops);
     res = applyOps(board, ops);
-    run = alone && { key, board: res.board, ids: alone };
+    run = alone && { key, nodes: res.board.nodes, ids: alone };
   } catch (e) {
     if (e instanceof OpError) toast({ kind: "info", title: "That can't be done here", text: e.message, timeout: 7000 });
     else fail(e, "Couldn't change the board");
@@ -338,10 +393,26 @@ export function commit(ops, { key = null, label } = {}) {
   lastKey = key;
   lastAt = now;
   B.future = [];
+  if (opsAffectTree(ops) || previewTouchedTree) {
+    previewTouchedTree = false;
+    B.treeVer++;
+  }
+  B.lastEditRoots = rootsAffectedByOps(res.board, ops);
   B.board = res.board;
   if (B.undoCue) setUndoCue(null);
+  const prevSel = B.sel;
+  const prevHover = B.hover;
+  const prevEdit = B.editing;
+  const prevVec = B.vecEdit;
+  const prevPage = B.page;
   keepSelection();
-  notify();
+  const keys = ["board", "past", "future"];
+  if (B.sel !== prevSel) keys.push("sel");
+  if (B.hover !== prevHover) keys.push("hover");
+  if (B.editing !== prevEdit) keys.push("editing");
+  if (B.vecEdit !== prevVec) keys.push("vecEdit");
+  if (B.page !== prevPage) keys.push("page");
+  notify(keys);
   // A run of changes to one thing (a number scrubbed, a colour dragged) is saved a few times a
   // second, not at every step of the pointer.
   send(ops, { gather: Boolean(key) });
@@ -366,8 +437,16 @@ function scheduleIdleAutoVersion() {
 /** Show a change without keeping it (a drag in progress): `commit` the final one from `base`. */
 export function preview(base, ops) {
   try {
-    B.board = applyOps(base, expandOps(base, withShapes(base, ops))).board;
-    notify(["board", "guides", "drop"]);
+    const shaped = withShapes(base, ops);
+    const expanded = expandOps(base, shaped);
+    const nextBoard = applyOps(base, expanded).board;
+    if (opsAffectTree(expanded)) {
+      previewTouchedTree = true;
+      B.treeVer++;
+    }
+    B.lastEditRoots = rootsAffectedByOps(nextBoard, expanded);
+    B.board = nextBoard;
+    notify(["preview", "guides", "drop"]);
   } catch {
     // A move that isn't possible yet (into itself): keep showing the last good one.
   }
@@ -437,6 +516,8 @@ function step(from, to, use, other) {
       const info = analyzeHistoryOps(opsToApply, opsOpposite, B.board);
       const beforeBoxes = historyStepHook?.before?.(info.primaryIds) ?? [];
       const res = applyOps(B.board, opsToApply);
+      if (opsAffectTree(opsToApply)) B.treeVer++;
+      B.lastEditRoots = rootsAffectedByOps(res.board, opsToApply);
       B.board = res.board;
       to.push(entry);
       lastKey = null;
@@ -650,6 +731,8 @@ async function reload({ quiet = false, agent = false, fromFlush = false } = {}) 
     B.future = [];
     lastKey = null;
   }
+  B.treeVer++;
+  B.lastEditRoots = null;
   B.board = board;
   keepSelection();
   notify();
@@ -789,6 +872,8 @@ function handleLiveMessage(boardId, m) {
     if (typeof m.rev === "number" && m.rev <= B.board.rev) return;
     try {
       const res = applyOps(B.board, m.ops);
+      if (opsAffectTree(m.ops)) B.treeVer++;
+      B.lastEditRoots = rootsAffectedByOps(res.board, m.ops);
       B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: m.updatedAt || new Date().toISOString() };
       keepSelection();
       notify();
@@ -820,6 +905,8 @@ function handleLiveMessage(boardId, m) {
       if (B.past.length > HISTORY) B.past.shift();
       B.future = [];
       lastKey = null;
+      if (opsAffectTree(designOps)) B.treeVer++;
+      B.lastEditRoots = rootsAffectedByOps(res.board, designOps);
       B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: new Date().toISOString() };
       keepSelection();
       notify();
@@ -842,6 +929,8 @@ function handleLiveMessage(boardId, m) {
     };
     B.peers = Array.isArray(m.peers) ? m.peers : [];
     if (m.board && !B.versionPreview) {
+      B.treeVer++;
+      B.lastEditRoots = null;
       B.board = m.board;
       keepSelection();
       notify();
@@ -864,6 +953,8 @@ function handleLiveMessage(boardId, m) {
     if (!B.board || B.versionPreview || !Array.isArray(m.ops)) return;
     try {
       const res = applyOps(B.board, m.ops);
+      if (opsAffectTree(m.ops)) B.treeVer++;
+      B.lastEditRoots = rootsAffectedByOps(res.board, m.ops);
       B.board = { ...res.board, rev: Math.max(B.board.rev + 1, m.rev ?? B.board.rev + 1), updatedAt: m.updatedAt || new Date().toISOString() };
       keepSelection();
       notify();
@@ -884,6 +975,8 @@ function handleLiveMessage(boardId, m) {
   } else if (m.t === "reject" || m.t === "sync") {
     if (B.live && typeof m.pendingCount === "number") B.live = { ...B.live, pendingCount: m.pendingCount };
     if (m.board && !B.versionPreview) {
+      B.treeVer++;
+      B.lastEditRoots = null;
       B.board = m.board;
       B.future = [];
       keepSelection();
@@ -1023,6 +1116,8 @@ function hydrateBoard(board, teamInfo) {
     nudging: false,
     aiPrompt: null,
     play: null,
+    treeVer: B.treeVer + 1,
+    lastEditRoots: null,
   });
   if (remembered?.view) B.view = remembered.view;
   else B.view = { ...B.view, fitPending: true };
@@ -1224,19 +1319,36 @@ export function select(ids, { add = false, toggle = false, record = true } = {})
   // Record meaningful selection changes in undo history so a misclick never destroys a careful selection.
   if (record) recordSelectionUndo(prev, sel, B.page);
 
-  // Show where a selected layer is in the list.
-  const open = new Set(B.open);
-  for (const id of sel) {
-    let n = node(id);
+  // Show where a selected layer is in the list (only clone `B.open` when a new ancestor actually opens).
+  let open = B.open;
+  let openChanged = false;
+  for (let i = 0; i < sel.length; i++) {
+    let n = node(sel[i]);
     while (n?.parent) {
-      open.add(n.parent);
+      if (!open.has(n.parent)) {
+        if (!openChanged) {
+          open = new Set(B.open);
+          openChanged = true;
+        }
+        open.add(n.parent);
+      }
       n = node(n.parent);
     }
   }
   const keepVec = B.vecEdit && (sel.includes(B.vecEdit.id) || sel.includes(B.vecEdit.svgId));
   const keepAi = B.aiPrompt && sel.length > 0 && B.aiPrompt.ids.join() === sel.join();
-  bset({ sel, editing: B.editing && sel.includes(B.editing) ? B.editing : null, vecEdit: keepVec ? B.vecEdit : null, aiPrompt: keepAi ? B.aiPrompt : null, open });
-  if (B.live) sendLivePresence({ selection: sel, page: B.page }, { immediate: true });
+  const nextEditing = B.editing && sel.includes(B.editing) ? B.editing : null;
+  const nextVec = keepVec ? B.vecEdit : null;
+  const nextAi = keepAi ? B.aiPrompt : null;
+  const sameSel = prev.length === sel.length && prev.every((x, i) => x === sel[i]);
+  const patch = {};
+  if (!sameSel) patch.sel = sel;
+  if (nextEditing !== B.editing) patch.editing = nextEditing;
+  if (nextVec !== B.vecEdit) patch.vecEdit = nextVec;
+  if (nextAi !== B.aiPrompt) patch.aiPrompt = nextAi;
+  if (openChanged) patch.open = open;
+  if (Object.keys(patch).length) bset(patch);
+  if (B.live && !sameSel) sendLivePresence({ selection: sel, page: B.page }, { immediate: true });
 }
 
 /** The artboards the selection is on (or all of the page's when nothing is selected). */

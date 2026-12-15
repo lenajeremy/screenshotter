@@ -6,8 +6,8 @@
 import { useEffect, useState } from "preact/hooks";
 import { GRID_CHILD_KEYS, GRID_FRAME_KEYS, ancestors, areaRects, autoPlace, flexToGrid, gapCss, gridAlign, gridOf, gridPatch, inFlow, isFlex, isGrid, newId, parsePlacement, placementCss, placementSpan, planGrid, pxValue, round, siblingsOf, sizeWord, trackKind, trackLabel, tracksCss } from "./board-core.js";
 import { B, bset, commit, currentPage, node, notify, preview, select } from "./board-state.js";
-import { canvasEl, elOf, worldBox } from "./board-canvas.js";
-import { html } from "./controls.js";
+import { canvasEl, elOf, getCanvasRect, worldBox } from "./board-canvas.js";
+import { html, perFrame } from "./controls.js";
 import { Icon } from "./icons.js";
 import { openMenu } from "./menu.js";
 import { toast } from "./store.js";
@@ -356,19 +356,38 @@ export function changeGrids(ids, make, opts) {
 // ---------------------------------------------------------------------------------------------
 // Where a grid is drawn: its tracks as the browser worked them out, in screen px over the canvas.
 
+let gridGeoCache = null;
+
 /** A grid frame's tracks as drawn: content box, columns and rows ({a, b} edges and px size), gaps. */
 export function gridGeometry(id) {
   const n = node(id);
   const el = elOf(id);
   const cv = canvasEl.current;
   if (!n || !isGrid(n) || !el || !cv) return null;
+  const v = B.view;
+  const c = getCanvasRect();
+  if (
+    !B.dragging &&
+    gridGeoCache &&
+    gridGeoCache.id === id &&
+    gridGeoCache.nodeRef === n &&
+    gridGeoCache.el === el &&
+    gridGeoCache.vx === v.x &&
+    gridGeoCache.vy === v.y &&
+    gridGeoCache.vz === v.z &&
+    gridGeoCache.cl === c.left &&
+    gridGeoCache.ct === c.top &&
+    gridGeoCache.cw === c.width &&
+    gridGeoCache.ch === c.height
+  ) {
+    return gridGeoCache.geo;
+  }
   const cs = getComputedStyle(el);
   if (!/grid/.test(cs.display)) return null;
   const r = el.getBoundingClientRect();
-  const c = cv.getBoundingClientRect();
-  const z = B.view.z;
-  const f = (v) => parseFloat(v) || 0;
-  const sizes = (v) => (v && v !== "none" ? v.replace(/\[[^\]]*\]/g, " ").trim().split(/\s+/).filter(Boolean).map(f) : []);
+  const z = v.z;
+  const f = (val) => parseFloat(val) || 0;
+  const sizes = (val) => (val && val !== "none" ? val.replace(/\[[^\]]*\]/g, " ").trim().split(/\s+/).filter(Boolean).map(f) : []);
   const innerW = el.clientWidth - f(cs.paddingLeft) - f(cs.paddingRight);
   const innerH = el.clientHeight - f(cs.paddingTop) - f(cs.paddingBottom);
   const colGap = f(cs.columnGap);
@@ -398,7 +417,7 @@ export function gridGeometry(id) {
   const cols = lay(sizes(cs.gridTemplateColumns), colGap, innerW, cs.justifyContent).map((t) => ({ a: x0 + t.start * z, b: x0 + (t.start + t.size) * z, size: t.size }));
   const rows = lay(sizes(cs.gridTemplateRows), rowGap, innerH, cs.alignContent).map((t) => ({ a: y0 + t.start * z, b: y0 + (t.start + t.size) * z, size: t.size }));
   const explicit = (l, drawn) => (l.raw || l.tracks.some((t) => t.auto) ? drawn : l.tracks.length);
-  return {
+  const geo = {
     id,
     z,
     model,
@@ -411,6 +430,8 @@ export function gridGeometry(id) {
     explicitCols: explicit(model.columns, cols.length),
     explicitRows: explicit(model.rows, rows.length),
   };
+  gridGeoCache = { id, nodeRef: n, el, vx: v.x, vy: v.y, vz: v.z, cl: c.left, ct: c.top, cw: c.width, ch: c.height, geo };
+  return geo;
 }
 
 /** The track (0-based) a point falls in: gaps go to the nearer side. */
@@ -490,20 +511,56 @@ export function gridDrop(gridId, clientX, clientY, moving = null, spans = null) 
     return Boolean(s.gridArea) || typeof parsePlacement(s.gridColumn).start === "number" || typeof parsePlacement(s.gridRow).start === "number";
   };
   const free = { ...UNPLACED, gridArea: null };
-  // A grid that places its layers itself: the place in the order that puts this one in that cell.
+  // A grid that places its layers itself: find the insertion index in O(K) instead of O(K^2).
   if (!kids.some(pinned) && kids.length <= 300) {
     const spansOf = (c) => ({ columnSpan: Math.min(columns, placementSpan(parsePlacement(node(c).style.gridColumn))), rowSpan: placementSpan(parsePlacement(node(c).style.gridRow)) });
     const transpose = g.flow === "column";
     const count = transpose ? Math.max(1, geo.explicitRows || geo.rows.length) : columns;
-    for (let k = 0; k <= kids.length; k++) {
-      const seq = [...kids.slice(0, k).map(spansOf), { columnSpan, rowSpan: span.rowSpan }, ...kids.slice(k).map(spansOf)];
-      const placed = autoPlace(transpose ? seq.map((s) => ({ columnSpan: s.rowSpan, rowSpan: s.columnSpan })) : seq, count, g.dense);
-      const at = transpose ? { column: placed[k].row, row: placed[k].column } : placed[k];
-      if (at.column === column && at.row === row) {
-        const index = k < kids.length ? list.indexOf(kids[k]) : list.length;
-        const style = { ...free, gridColumn: placementCss({ span: columnSpan }), gridRow: placementCss({ span: span.rowSpan }) };
-        return { grid: gridId, cell, rect, index, style, reorder: true };
+    const baseSeq = kids.map((c) => {
+      const s = spansOf(c);
+      return transpose ? { columnSpan: s.rowSpan, rowSpan: s.columnSpan } : s;
+    });
+    const inserted = transpose ? { columnSpan: span.rowSpan, rowSpan: columnSpan } : { columnSpan, rowSpan: span.rowSpan };
+    const basePlaced = autoPlace(baseSeq, count, g.dense);
+    const targetMaj = transpose ? column : row;
+    const targetMin = transpose ? row : column;
+    let guess = kids.length;
+    for (let i = 0; i < basePlaced.length; i++) {
+      const p = basePlaced[i];
+      if (p.row > targetMaj || (p.row === targetMaj && p.column >= targetMin)) {
+        guess = i;
+        break;
       }
+    }
+    const candidates = [guess];
+    if (guess > 0) candidates.push(guess - 1);
+    if (guess < kids.length) candidates.push(guess + 1);
+    const tryK = (k) => {
+      const seq = [...baseSeq.slice(0, k), inserted, ...baseSeq.slice(k)];
+      const placed = autoPlace(seq, count, g.dense);
+      const at = transpose ? { column: placed[k].row, row: placed[k].column } : placed[k];
+      return at.column === column && at.row === row;
+    };
+    let hitK = -1;
+    for (const k of candidates) {
+      if (tryK(k)) {
+        hitK = k;
+        break;
+      }
+    }
+    if (hitK < 0 && (g.dense || baseSeq.some((s) => s.columnSpan > 1 || s.rowSpan > 1))) {
+      for (let k = 0; k <= kids.length; k++) {
+        if (candidates.includes(k)) continue;
+        if (tryK(k)) {
+          hitK = k;
+          break;
+        }
+      }
+    }
+    if (hitK >= 0) {
+      const index = hitK < kids.length ? list.indexOf(kids[hitK]) : list.length;
+      const style = { ...free, gridColumn: placementCss({ span: columnSpan }), gridRow: placementCss({ span: span.rowSpan }) };
+      return { grid: gridId, cell, rect, index, style, reorder: true };
     }
   }
   // Pinned to the cell; whatever sits in that cell swaps into the moving layer's old cell.
@@ -557,14 +614,45 @@ export function gridManyDrop(gridId, clientX, clientY, ids, fromClient = null) {
   const spansOf = (c) => ({ columnSpan: Math.min(columns, placementSpan(parsePlacement(node(c).style.gridColumn))), rowSpan: placementSpan(parsePlacement(node(c).style.gridRow)) });
   const transpose = geo.model.flow === "column";
   const count = transpose ? Math.max(1, geo.rows.length, geo.explicitRows) : columns;
+  const baseSeq = others.map((c) => {
+    const s = spansOf(c);
+    return transpose ? { columnSpan: s.rowSpan, rowSpan: s.columnSpan } : s;
+  });
+  const basePlaced = autoPlace(baseSeq, count, geo.model.dense);
+  const targetMaj = transpose ? targetCol : targetRow;
+  const targetMin = transpose ? targetRow : targetCol;
+  let guess = others.length;
+  for (let i = 0; i < basePlaced.length; i++) {
+    const p = basePlaced[i];
+    if (p.row > targetMaj || (p.row === targetMaj && p.column >= targetMin)) {
+      guess = i;
+      break;
+    }
+  }
+  const candidates = [guess];
+  if (guess > 0) candidates.push(guess - 1);
+  if (guess < others.length) candidates.push(guess + 1);
   let index = list.length;
-  for (let k = 0; k <= others.length; k++) {
-    const seq = [...others.slice(0, k).map(spansOf), { columnSpan: 1, rowSpan: 1 }, ...others.slice(k).map(spansOf)];
-    const placed = autoPlace(transpose ? seq.map((s) => ({ columnSpan: s.rowSpan, rowSpan: s.columnSpan })) : seq, count, geo.model.dense);
+  const tryK = (k) => {
+    const seq = [...baseSeq.slice(0, k), { columnSpan: 1, rowSpan: 1 }, ...baseSeq.slice(k)];
+    const placed = autoPlace(seq, count, geo.model.dense);
     const at = transpose ? { column: placed[k].row, row: placed[k].column } : placed[k];
     if (at.column === targetCol && at.row === targetRow) {
       index = k < others.length ? list.indexOf(others[k]) : list.length;
+      return true;
+    }
+    return false;
+  };
+  let found = false;
+  for (const k of candidates) {
+    if (tryK(k)) {
+      found = true;
       break;
+    }
+  }
+  if (!found && (geo.model.dense || baseSeq.some((s) => s.columnSpan > 1 || s.rowSpan > 1))) {
+    for (let k = 0; k <= others.length; k++) {
+      if (!candidates.includes(k) && tryK(k)) break;
     }
   }
   return { grid: gridId, rect, mode: "order", index };
@@ -879,19 +967,23 @@ export function GridOverlay() {
   // Which track the pointer is over (inside the grid or on a header): its size shows.
   useEffect(() => {
     if (!id) return;
-    const onMove = (e) => {
+    const handleMove = perFrame((clientX, clientY, targetEl) => {
       const g = gridGeometry(id);
-      const c = canvasEl.current?.getBoundingClientRect();
-      if (!g || !c) return;
-      const x = e.clientX - c.left;
-      const y = e.clientY - c.top;
+      const c = getCanvasRect();
+      if (!g || !c.width) return;
+      const x = clientX - c.left;
+      const y = clientY - c.top;
       const inside = x >= g.content.x && x <= g.content.x + g.content.width && y >= g.content.y && y <= g.content.y + g.content.height;
-      const head = e.target?.closest?.("[data-track]");
+      const head = targetEl?.closest?.("[data-track]");
       const next = head ? `${head.dataset.axis}:${head.dataset.track}` : inside && !B.dragging ? `cell:${trackAt(g.cols, x)}:${trackAt(g.rows, y)}` : null;
       setHot((h) => (h === next ? h : next));
+    });
+    const onMove = (e) => handleMove(e.clientX, e.clientY, e.target);
+    addEventListener("pointermove", onMove, { passive: true });
+    return () => {
+      handleMove.cancel();
+      removeEventListener("pointermove", onMove);
     };
-    addEventListener("pointermove", onMove);
-    return () => removeEventListener("pointermove", onMove);
   }, [id]);
   if (!geo || geo.box.width < 6 || geo.box.height < 6) return null;
   const { cols, rows, content } = geo;

@@ -768,6 +768,8 @@ function progressiveBlurOverlays(n: FigmaNode, w: number, h: number): string {
     const a = e.startOffset ?? { x: 0.5, y: 0 };
     const b = e.endOffset ?? { x: 0.5, y: 1 };
     const { deg, map } = w > 0 && h > 0 ? projectLinear(a, b, w, h) : { deg: 180, map: (t: number) => t };
+    const verticalDown = Math.abs(b.x - a.x) < 1e-4 && b.y > a.y;
+    const verticalUp = Math.abs(b.x - a.x) < 1e-4 && b.y < a.y;
     const steps = 4;
     for (let i = 0; i < steps; i++) {
       const f0 = i / steps;
@@ -776,10 +778,22 @@ function progressiveBlurOverlays(n: FigmaNode, w: number, h: number): string {
       if (r <= 0.1) continue;
       const p0 = Math.round(map(Math.max(0, f0 - 0.12)) * 10000) / 100;
       const p1 = Math.round(map(f1) * 10000) / 100;
-      const mask = `linear-gradient(${deg}deg, rgba(0, 0, 0, 0) ${p0}%, rgba(0, 0, 0, 1) ${p1}%)`;
+      let pos: Record<string, string> = { inset: "0px" };
+      let mask = `linear-gradient(${deg}deg, rgba(0, 0, 0, 0) ${p0}%, rgba(0, 0, 0, 1) ${p1}%)`;
+      if (verticalDown && p0 > 0 && p0 < 99) {
+        const span = 100 - p0;
+        const rp1 = Math.round(((Math.max(p0, p1) - p0) / span) * 10000) / 100;
+        pos = { top: `${p0}%`, right: "0px", bottom: "0px", left: "0px" };
+        mask = `linear-gradient(180deg, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 1) ${rp1}%)`;
+      } else if (verticalUp && p0 > 0 && p0 < 99) {
+        const span = 100 - p0;
+        const rp1 = Math.round(((Math.max(p0, p1) - p0) / span) * 10000) / 100;
+        pos = { top: "0px", right: "0px", bottom: `${p0}%`, left: "0px" };
+        mask = `linear-gradient(0deg, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 1) ${rp1}%)`;
+      }
       const ov: Record<string, string> = {
         position: "absolute",
-        inset: "0px",
+        ...pos,
         borderRadius: "inherit",
         backdropFilter: `blur(${px(r / 2)})`,
         WebkitMaskImage: mask,
@@ -790,6 +804,17 @@ function progressiveBlurOverlays(n: FigmaNode, w: number, h: number): string {
     }
   }
   return out.join("");
+}
+
+const figmaNoiseUriCache = new Map<string, string>();
+function cachedFigmaNoiseUri(svg: string): string {
+  let uri = figmaNoiseUriCache.get(svg);
+  if (!uri) {
+    if (figmaNoiseUriCache.size > 256) figmaNoiseUriCache.clear();
+    uri = svgDataUri(svg);
+    figmaNoiseUriCache.set(svg, uri);
+  }
+  return uri;
 }
 
 /** Subtle inline SVG fractalNoise overlays for Figma's `NOISE` and `TEXTURE` effects. */
@@ -817,14 +842,14 @@ function noiseTextureOverlays(n: FigmaNode): string {
         const op = Math.max(0.05, Math.min(1, (c1.a ?? 1) * dens));
         filterBody += `<feColorMatrix in="n" type="matrix" values="0 0 0 0 ${num(c1.r)}  0 0 0 0 ${num(c1.g)}  0 0 0 0 ${num(c1.b)}  0 0 0 ${num(op)} 0"/>`;
       }
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><filter id="f">${filterBody}</filter><rect width="160" height="160" filter="url(#f)"/></svg>`;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><filter id="f">${filterBody}</filter><rect width="128" height="128" filter="url(#f)"/></svg>`;
       const ov: Record<string, string> = {
         position: "absolute",
         inset: "0px",
         borderRadius: "inherit",
-        backgroundImage: `url("${svgDataUri(svg)}")`,
+        backgroundImage: `url("${cachedFigmaNoiseUri(svg)}")`,
         backgroundRepeat: "repeat",
-        backgroundSize: "160px 160px",
+        backgroundSize: "128px 128px",
         pointerEvents: "none",
       };
       if (e.blendMode && BLEND[e.blendMode]) ov.mixBlendMode = BLEND[e.blendMode];
@@ -833,14 +858,14 @@ function noiseTextureOverlays(n: FigmaNode): string {
       const size = Math.max(1, e.noiseSize ?? 4);
       const freq = Math.max(0.03, Math.min(1, 0.5 / Math.sqrt(size)));
       const strength = Math.max(0.08, Math.min(0.45, ((e.radius ?? 2) / 24) * 0.35));
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><filter id="t"><feTurbulence type="fractalNoise" baseFrequency="${num(freq)}" numOctaves="4" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="160" height="160" filter="url(#t)" opacity="${num(strength)}"/></svg>`;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><filter id="t"><feTurbulence type="fractalNoise" baseFrequency="${num(freq)}" numOctaves="4" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="128" height="128" filter="url(#t)" opacity="${num(strength)}"/></svg>`;
       const ov: Record<string, string> = {
         position: "absolute",
         inset: "0px",
         borderRadius: "inherit",
-        backgroundImage: `url("${svgDataUri(svg)}")`,
+        backgroundImage: `url("${cachedFigmaNoiseUri(svg)}")`,
         backgroundRepeat: "repeat",
-        backgroundSize: "160px 160px",
+        backgroundSize: "128px 128px",
         mixBlendMode: "overlay",
         pointerEvents: "none",
       };
@@ -946,10 +971,20 @@ function glassAttrOf(n: FigmaNode): string {
 }
 
 function radiusCss(n: FigmaNode, out: Record<string, string>) {
-  if (n.rectangleCornerRadii?.some((r) => r)) out.borderRadius = n.rectangleCornerRadii.map(px).join(" ");
-  else if (n.cornerRadius) out.borderRadius = px(n.cornerRadius);
+  let radii: number[] = [];
+  if (n.rectangleCornerRadii?.some((r) => r)) {
+    out.borderRadius = n.rectangleCornerRadii.map(px).join(" ");
+    radii = n.rectangleCornerRadii;
+  } else if (n.cornerRadius) {
+    out.borderRadius = px(n.cornerRadius);
+    radii = [n.cornerRadius];
+  }
   if (out.borderRadius) {
-    const shape = cornerShapeFromSmoothing(n.cornerSmoothing);
+    const { w, h } = sizeOf(n);
+    const maxR = Math.max(...radii);
+    const minR = Math.min(...radii);
+    const halfShort = w > 0 && h > 0 ? Math.min(w, h) / 2 : Infinity;
+    const shape = maxR > 4 && !(minR >= halfShort - 0.5) ? cornerShapeFromSmoothing(n.cornerSmoothing) : undefined;
     if (shape) out.cornerShape = shape;
   }
 }
@@ -1135,7 +1170,6 @@ const isFlex = (m?: string) => m === "HORIZONTAL" || m === "VERTICAL";
 const isGrid = (m?: string) => m === "GRID";
 const isLayout = (m?: string) => isFlex(m) || isGrid(m);
 const ruleAttr = (rule?: string) => (rule === "EVENODD" || rule === "ODD" ? ' fill-rule="evenodd"' : "");
-const PLANE = `<rect x="-100000" y="-100000" width="200000" height="200000" fill="white"/>`;
 const CAPS: Record<string, string> = { NONE: "butt", ROUND: "round", SQUARE: "square" };
 const JOINS: Record<string, string> = { MITER: "miter", ROUND: "round", BEVEL: "bevel" };
 
@@ -1255,9 +1289,12 @@ function svgPaint(ctx: Ctx, p: Paint, w: number, h: number, defs: string[]): { f
   return null;
 }
 
-function svgMaskOf(ctx: Ctx, defs: string[], content: string): string {
+function svgMaskOf(ctx: Ctx, defs: string[], content: string, w: number, h: number, sw = 0): string {
   const id = `fm${nextUid(ctx)}`;
-  defs.push(`<mask id="${id}" maskUnits="userSpaceOnUse" x="-100000" y="-100000" width="200000" height="200000">${content}</mask>`);
+  const pad = Math.max(w, h, sw * 4, 256);
+  const mw = Math.max(1, w) + 2 * pad;
+  const mh = Math.max(1, h) + 2 * pad;
+  defs.push(`<mask id="${id}" maskUnits="userSpaceOnUse" x="${num(-pad)}" y="${num(-pad)}" width="${num(mw)}" height="${num(mh)}"><rect x="${num(-pad)}" y="${num(-pad)}" width="${num(mw)}" height="${num(mh)}" fill="white"/>${content}</mask>`);
   return id;
 }
 
@@ -1372,7 +1409,7 @@ function shapePaths(
     defs.push(`<clipPath id="${id}">${area}</clipPath>`);
     wrap = (x) => `<g clip-path="url(#${id})">${x}</g>`;
   } else if (align === "OUTSIDE" && area) {
-    const id = svgMaskOf(ctx, defs, PLANE + fillGeos.map((g) => `<path d="${g.path}"${ruleAttr(g.windingRule)} fill="black"/>`).join(""));
+    const id = svgMaskOf(ctx, defs, fillGeos.map((g) => `<path d="${g.path}"${ruleAttr(g.windingRule)} fill="black"/>`).join(""), w, h, sw);
     wrap = (x) => `<g mask="url(#${id})">${x}</g>`;
   }
 

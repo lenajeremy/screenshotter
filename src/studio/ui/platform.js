@@ -61,9 +61,16 @@ function translateTree(root) {
   if (root.nodeType === Node.TEXT_NODE) return translateText(root);
   if (root.nodeType !== Node.ELEMENT_NODE || root.closest(KEEP)) return;
   translateAttrs(root);
-  for (const el of root.querySelectorAll(ATTRS.map((a) => `[${a}]`).join(","))) if (!el.closest(KEEP)) translateAttrs(el);
-  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: (t) => (HAS_GLYPH.test(t.data) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP) });
-  for (let t = walk.nextNode(); t; t = walk.nextNode()) translateText(t);
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => {
+      if (n.nodeType === Node.ELEMENT_NODE) return n.matches?.(KEEP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+      return HAS_GLYPH.test(n.data) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    },
+  });
+  for (let cur = walk.nextNode(); cur; cur = walk.nextNode()) {
+    if (cur.nodeType === Node.ELEMENT_NODE) translateAttrs(cur);
+    else translateText(cur);
+  }
 }
 
 /** Off a Mac, keep every shortcut the page shows written that computer's way, as the page changes. */
@@ -72,6 +79,7 @@ export function watchShortcutNames() {
   translateTree(document.body);
   new MutationObserver((records) => {
     for (const r of records) {
+      if (r.target?.closest?.(".bd-world")) continue;
       if (r.type === "attributes") !r.target.closest(KEEP) && translateAttrs(r.target);
       else if (r.type === "characterData") translateText(r.target);
       else for (const n of r.addedNodes) translateTree(n);

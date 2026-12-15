@@ -46,15 +46,39 @@ function loadSample(name) {
   return samples.get(name);
 }
 
+const fontObsNames = new WeakMap();
+let sharedFontObserver = null;
+function observeFontSample(el, name) {
+  if (!sharedFontObserver) {
+    sharedFontObserver = new IntersectionObserver(
+      (rows) => {
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i];
+          if (!r.isIntersecting) continue;
+          const fam = fontObsNames.get(r.target);
+          sharedFontObserver.unobserve(r.target);
+          fontObsNames.delete(r.target);
+          if (fam) loadSample(fam);
+        }
+      },
+      { rootMargin: "120px" },
+    );
+  }
+  fontObsNames.set(el, name);
+  sharedFontObserver.observe(el);
+  return () => {
+    sharedFontObserver?.unobserve(el);
+    fontObsNames.delete(el);
+  };
+}
+
 /** A font's name in its own typeface, loaded when its row comes into sight. */
 function FontName({ name, own }) {
   const ref = useRef();
   useEffect(() => {
     // The Mac's fonts and the board's own typefaces are here already.
-    if (own || GENERIC_FONTS.has(name.toLowerCase())) return;
-    const seen = new IntersectionObserver((rows) => rows.some((r) => r.isIntersecting) && (seen.disconnect(), loadSample(name)), { rootMargin: "120px" });
-    seen.observe(ref.current);
-    return () => seen.disconnect();
+    if (own || GENERIC_FONTS.has(name.toLowerCase()) || !ref.current) return;
+    return observeFontSample(ref.current, name);
   }, [name]);
   const css = name === "SF Pro" ? "-apple-system, system-ui" : `'${sample(name)}', '${name}', var(--sans)`;
   return html`<span class="bd-font-name" ref=${ref} style=${{ fontFamily: css }}>${name}</span>`;
@@ -89,11 +113,29 @@ function fontTokens(scope, used) {
   });
 }
 
+const usedFontTokenCache = new WeakMap();
+function usedFontTokensOf(nodes) {
+  let used = usedFontTokenCache.get(nodes);
+  if (used) return used;
+  used = new Set();
+  for (const id in nodes) {
+    const ff = nodes[id].style?.fontFamily;
+    if (!ff || !ff.includes("var(")) continue;
+    for (const m of ff.matchAll(/var\((--[\w-]+)/g)) used.add(m[1]);
+  }
+  usedFontTokenCache.set(nodes, used);
+  return used;
+}
+
 function fontOptions(board, scope, value, inherited) {
-  const used = new Set();
-  for (const n of Object.values(board.nodes)) for (const m of (n.style?.fontFamily ?? "").matchAll(/var\((--[\w-]+)/g)) used.add(m[1]);
+  const used = usedFontTokensOf(board.nodes);
   const own = new Set((board.fonts ?? []).map((f) => f.family));
-  const names = new Set([...fontFamilies(board, board.pages.flatMap((p) => p.children)).keys(), ...own]);
+  const rootIds = [];
+  for (let i = 0; i < board.pages.length; i++) {
+    const ch = board.pages[i].children;
+    for (let j = 0; j < ch.length; j++) rootIds.push(ch[j]);
+  }
+  const names = new Set([...fontFamilies(board, rootIds).keys(), ...own]);
   if (value && value !== "mixed" && !value.startsWith("var(")) names.add(value);
   const here = [...names].filter((x) => !x.startsWith("var(")).sort((a, b) => a.localeCompare(b));
   const font = (group) => (name) => ({ value: name, label: name, group, font: name, own: own.has(name) });

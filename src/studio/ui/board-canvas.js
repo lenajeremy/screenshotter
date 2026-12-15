@@ -157,6 +157,11 @@ function upgradeVisibleImages() {
   const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 2;
   for (const [id, entry] of mipNodes) {
     if (entry.mip === 0 || !entry.el.isConnected) continue;
+    // Skip images belonging to artboards currently in LOD or virtual placeholder mode.
+    if (entry.rootId) {
+      const rm = rootModes.get(entry.rootId);
+      if (rm === "virtual" || rm === "lod") continue;
+    }
     const wb = worldRects.get(id);
     let sx, sy, sw, sh;
     if (wb) {
@@ -170,6 +175,10 @@ function upgradeVisibleImages() {
       sy = r.top - cr.top;
       sw = r.width;
       sh = r.height;
+      // Cache measured world rect so subsequent settle checks avoid re-forcing layout.
+      if (sw > 0 && sh > 0 && v.z > 0) {
+        worldRects.set(id, { x: (sx - v.x) / v.z, y: (sy - v.y) / v.z, width: sw / v.z, height: sh / v.z });
+      }
     }
     if (sw <= 0 || sh <= 0) continue;
     if (sx + sw < -100 || sx > cr.width + 100 || sy + sh < -100 || sy > cr.height + 100) continue;
@@ -207,11 +216,10 @@ function bindEl(id, el) {
   else nodeEls.delete(id);
 }
 
-/** The element drawing a layer (O(1) map lookup, querySelector fallback). */
+/** The element drawing a layer (O(1) map lookup). */
 export const elOf = (id) => {
   const hit = nodeEls.get(id);
-  if (hit?.isConnected) return hit;
-  return canvasEl.current?.querySelector(`[data-bid="${id}"]`) ?? null;
+  return hit?.isConnected ? hit : null;
 };
 
 let canvasRect = null;
@@ -219,7 +227,7 @@ function refreshCanvasRect() {
   canvasRect = canvasEl.current?.isConnected ? canvasEl.current.getBoundingClientRect() : null;
   return canvasRect;
 }
-function getCanvasRect() {
+export function getCanvasRect() {
   return canvasRect ?? refreshCanvasRect() ?? { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
 }
 
@@ -239,6 +247,19 @@ function invalidateWorldCache(onlyIds) {
   worldRects.clear();
   localSizeCache.clear();
   rootsDirty = true;
+}
+
+function invalidateWorldCacheForRoots(board, rootSet) {
+  if (!board || !rootSet?.size) {
+    invalidateWorldCache();
+    return;
+  }
+  for (const id of [...worldRects.keys()]) {
+    if (!board.nodes[id] || rootSet.has(rootOf(board, id))) worldRects.delete(id);
+  }
+  for (const id of [...localSizeCache.keys()]) {
+    if (!board.nodes[id] || rootSet.has(rootOf(board, id))) localSizeCache.delete(id);
+  }
 }
 
 function measureRoots() {
@@ -413,6 +434,7 @@ if (typeof window !== "undefined")
   });
 
 let pageVirtCache = null;
+const rootDescCountCache = new WeakMap();
 function countSubtree(nodes, id) {
   let n = 0;
   const stack = [id];
@@ -425,24 +447,40 @@ function countSubtree(nodes, id) {
   return n;
 }
 function getPageVirtInfo(board, page) {
-  if (pageVirtCache && pageVirtCache.board === board && pageVirtCache.page === page) return pageVirtCache;
+  const pageId = page?.id ?? "";
+  const rootLen = page?.children.length ?? 0;
+  const treeVer = B.treeVer;
+  if (
+    pageVirtCache &&
+    pageVirtCache.pageId === pageId &&
+    pageVirtCache.treeVer === treeVer &&
+    pageVirtCache.rootLen === rootLen
+  ) {
+    return pageVirtCache;
+  }
   // Mid-drag previews only tweak layout/style of existing nodes — reuse the cached subtree count
-  // instead of re-walking 5,000+ nodes every drag frame.
-  if (B.dragging && pageVirtCache && pageVirtCache.page?.id === page?.id && pageVirtCache.page?.children.length === page?.children.length) {
+  // instead of re-walking 16,000+ nodes every drag frame.
+  if (B.dragging && pageVirtCache && pageVirtCache.pageId === pageId && pageVirtCache.rootLen === rootLen) {
     return pageVirtCache;
   }
   const descCount = new Map();
   let totalNodes = 0;
   if (board && page) {
     for (const id of page.children) {
-      const c = countSubtree(board.nodes, id);
+      const rn = board.nodes[id];
+      let c = rn ? rootDescCountCache.get(rn) : undefined;
+      if (c === undefined) {
+        c = countSubtree(board.nodes, id);
+        if (rn) rootDescCountCache.set(rn, c);
+      }
       descCount.set(id, c);
       totalNodes += c;
     }
   }
-  const rootCount = page?.children.length ?? 0;
-  const active = rootCount >= 12 || (rootCount >= 4 && totalNodes >= 1200);
-  pageVirtCache = { board, page, active, totalNodes, descCount };
+  // Activate virtualization whenever there are many roots OR enough total layers on the page
+  // (e.g. 2 tall Figma pages with 5,000+ layers each).
+  const active = rootLen >= 12 || totalNodes >= 1200;
+  pageVirtCache = { pageId, treeVer, rootLen, active, totalNodes, descCount };
   return pageVirtCache;
 }
 
@@ -637,7 +675,10 @@ function syncLodMeta(board, page, edge, force = false) {
   }
   const roots = page.children.filter((id) => {
     const n = board.nodes[id];
-    return n && !n.hidden && n.type === "frame" && (info.descCount.get(id) ?? 0) >= LOD_MIN_DESCENDANTS;
+    if (!n || n.hidden || n.type !== "frame" || (info.descCount.get(id) ?? 0) < LOD_MIN_DESCENDANTS) return false;
+    // After a local edit, only re-sync roots whose content or globals actually changed.
+    if (force && lodSyncedTiers.has(edge) && isFreshLod(board, id, lodEntry(id, edge))) return false;
+    return true;
   });
   if (!roots.length) return;
   lodSyncedTiers.add(edge);
@@ -774,8 +815,41 @@ function computeRootModes(board, page, view, { lodOnly = false } = {}) {
   // On massive boards (> 1.5x live node budget), zoomed-out LOD artboards go straight to LOD
   // silhouettes while their server batches render — never mounting thousands of cold DOM nodes.
   const massive = info.totalNodes > COLD_LIVE_NODE_BUDGET * 1.5;
+  const LIVE_NODE_BUDGET = 6000;
+  const enforceLiveBudget = info.totalNodes > LIVE_NODE_BUDGET;
+  const cx = W / 2;
+  const cy = H / 2;
 
-  for (const id of page.children) {
+  // Pre-sort roots when enforcing a mid-zoom live-node budget so pinned & viewport-centered artboards
+  // hydrate to live DOM first, while peripheral buffer artboards stay crisp Tier-2 LOD.
+  let orderedRoots = page.children;
+  const rootBoxes = new Map();
+  if (enforceLiveBudget) {
+    const scored = [];
+    for (let i = 0; i < page.children.length; i++) {
+      const id = page.children[i];
+      const n = board.nodes[id];
+      if (!n || n.hidden) continue;
+      const box = rootBoxOf(board, id);
+      rootBoxes.set(id, box);
+      if (pinned.has(id) || n.type !== "frame") {
+        scored.push({ id, prio: 0, dist: 0 });
+      } else {
+        const sx = box.x * view.z + view.x;
+        const sy = box.y * view.z + view.y;
+        const sw = box.width * view.z;
+        const sh = box.height * view.z;
+        const inView = sx + sw >= 0 && sx <= W && sy + sh >= 0 && sy <= H;
+        const dx = sx + sw / 2 - cx;
+        const dy = sy + sh / 2 - cy;
+        scored.push({ id, prio: inView ? 1 : 2, dist: dx * dx + dy * dy });
+      }
+    }
+    scored.sort((a, b) => a.prio - b.prio || a.dist - b.dist);
+    orderedRoots = scored.map((s) => s.id);
+  }
+
+  for (const id of orderedRoots) {
     const n = board.nodes[id];
     if (!n || n.hidden) continue;
     activeIds.add(id);
@@ -791,11 +865,12 @@ function computeRootModes(board, page, view, { lodOnly = false } = {}) {
       // Never churn DOM mounts/unmounts mid-drag.
       next = prev;
     } else {
-      const box = rootBoxOf(board, id);
+      const box = rootBoxes.get(id) ?? rootBoxOf(board, id);
       const sx = box.x * view.z + view.x;
       const sy = box.y * view.z + view.y;
       const sw = box.width * view.z;
       const sh = box.height * view.z;
+      const inView = sx + sw >= 0 && sx <= W && sy + sh >= 0 && sy <= H;
       const wasMounted = prev === "live" || prev === "lod";
       const padL = wasMounted ? leaveL : enterL;
       const padR = wasMounted ? leaveR : enterR;
@@ -863,6 +938,27 @@ function computeRootModes(board, page, view, { lodOnly = false } = {}) {
           if (eHi?.ready && !eHi.decoded) queueLodDecode(eHi);
           else if (eLo?.ready && !eLo.decoded) queueLodDecode(eLo);
           next = "lod";
+        } else if (
+          enforceLiveBudget &&
+          !B.versionPreview &&
+          !unclippedOrTransformed &&
+          desc >= LOD_MIN_DESCENDANTS &&
+          ((!inView && liveNodes + desc > LIVE_NODE_BUDGET / 2) || (liveCount > 0 && liveNodes + desc > LIVE_NODE_BUDGET))
+        ) {
+          // Keep peripheral/overflow roots in crisp Tier-2 LOD while viewport-centered artboards stay live.
+          nextEdge = LOD_HIGH_EDGE;
+          if (!view.fitPending) neededTiers.add(LOD_HIGH_EDGE);
+          const eHi = lodEntry(id, LOD_HIGH_EDGE);
+          if (eHi && isFreshLod(board, id, eHi)) {
+            if (eHi.ready) {
+              if (!eHi.decoded) queueLodDecode(eHi);
+            } else {
+              queueLodWarm(id, LOD_HIGH_EDGE, eHi);
+            }
+          }
+          const eLo = lodEntry(id, LOD_LOW_EDGE);
+          if (eLo?.ready && !eLo.decoded) queueLodDecode(eLo);
+          next = "lod";
         } else {
           next = "live";
         }
@@ -917,13 +1013,17 @@ function computeRootModes(board, page, view, { lodOnly = false } = {}) {
   return changed;
 }
 
+let virtModeAlreadyComputed = false;
 function reconcileArtboardModes(force = false, opts = {}) {
   if (!force && (B.dragging || performance.now() < gestureUntil)) return;
   const page = currentPage();
   if (!B.board || !page) return;
   const changed = computeRootModes(B.board, page, B.view, opts);
   if (!opts.lodOnly) pumpLodWarm();
-  if (changed) virtListener?.();
+  if (changed) {
+    virtModeAlreadyComputed = true;
+    virtListener?.();
+  }
 }
 
 /** Force the root artboards of `ids` into live DOM (e.g. double-click on LOD or zoom-to-selection). */
@@ -1433,7 +1533,7 @@ export function applyView() {
   const tx0 = drawn ? v.x - s * drawn.x : 0;
   const ty0 = drawn ? v.y - s * drawn.y : 0;
   const extreme = v.z > 64 || Math.abs(v.x) > 500_000 || Math.abs(v.y) > 500_000;
-  const drifted = drawn?.huge && (Math.abs(tx0) > 16000 || Math.abs(ty0) > 16000 || Math.abs(tx0 / (v.z || 1)) > 14000 || Math.abs(ty0 / (v.z || 1)) > 14000);
+  const drifted = drawn?.huge && (Math.abs(tx0) > 16000 || Math.abs(ty0) > 16000 || (s !== 1 && (Math.abs(tx0 / (v.z || 1)) > 14000 || Math.abs(ty0 / (v.z || 1)) > 14000)));
   // A glide zooming out to where it's drawn already only grows sharper on the way.
   if (!drawn || (s > SOFTEST && drawn.z !== gliding) || s < SMALLEST || (extreme && !drawn.huge) || drifted) {
     drawAtZoom(v);
@@ -1487,6 +1587,7 @@ function panViewFast(nx, ny) {
   B.view = { x: nx, y: ny, z: B.view.z };
   applyView();
   const ov = cam.overlay;
+  const presEl = B.peers?.length ? canvasEl.current?.querySelector(".bd-presence") : null;
   const canShiftOverlay =
     ov?.isConnected &&
     overlayDrawnView &&
@@ -1494,7 +1595,6 @@ function panViewFast(nx, ny) {
     !B.vecEdit &&
     !B.pencilDraft &&
     !B.following &&
-    !B.peers?.length &&
     !B.aiPrompt &&
     Math.abs(nx - overlayDrawnView.x) < 560 &&
     Math.abs(ny - overlayDrawnView.y) < 560;
@@ -1502,11 +1602,14 @@ function panViewFast(nx, ny) {
     const tf = `translate3d(${nx - overlayDrawnView.x}px, ${ny - overlayDrawnView.y}px, 0)`;
     ov.style.transform = tf;
     if (cam.hoverEl?.isConnected) cam.hoverEl.style.transform = tf;
+    if (presEl?.isConnected) presEl.style.transform = tf;
     clearTimeout(overlayPanTimer);
     overlayPanTimer = setTimeout(() => {
       overlayPanTimer = 0;
       if (cam.overlay?.isConnected) cam.overlay.style.transform = "";
       if (cam.hoverEl?.isConnected) cam.hoverEl.style.transform = "";
+      const pe = canvasEl.current?.querySelector(".bd-presence");
+      if (pe) pe.style.transform = "";
       overlayListener?.();
     }, 150);
     return;
@@ -1515,6 +1618,7 @@ function panViewFast(nx, ny) {
   overlayPanTimer = 0;
   if (ov?.isConnected && ov.style.transform) ov.style.transform = "";
   if (cam.hoverEl?.isConnected && cam.hoverEl.style.transform) cam.hoverEl.style.transform = "";
+  if (presEl?.isConnected && presEl.style.transform) presEl.style.transform = "";
   notify(["view"]);
 }
 
@@ -1523,10 +1627,114 @@ function formatZoomText(z) {
   return pct < 1 ? `${Math.round(pct * 10) / 10}%` : `${Math.round(pct)}%`;
 }
 
+let zoomTextEl = null;
+
+/** Build the pinch-zoom overlay snapshot lazily on the first pinch frame (zero cost on clicks/edits). */
+function captureOverlayZoomSnap() {
+  const ov = cam.overlay;
+  const dv = overlayDrawnView;
+  if (!ov?.isConnected || !dv) return null;
+  const z = dv.z || 1;
+  const vx = dv.x;
+  const vy = dv.y;
+  const labels = [];
+  for (const el of ov.querySelectorAll(".bd-label[data-label]")) {
+    const lid = el.dataset.label;
+    const wb = worldBox(lid);
+    if (wb) {
+      labels.push({
+        el,
+        id: lid,
+        x: wb.x,
+        y: wb.y,
+        w: wb.width,
+        h: wb.height,
+        estW: Number(el.dataset.estW) || 120,
+        quiet: el.dataset.quiet === "1",
+        working: el.classList.contains("working"),
+      });
+    }
+  }
+  const rootBoxes = [];
+  const curP = currentPage();
+  if (curP) {
+    for (const rid of curP.children) {
+      const rn = B.board?.nodes[rid];
+      if (!rn || rn.hidden) continue;
+      const wb = worldBox(rid);
+      if (wb && wb.width > 0 && wb.height > 0) rootBoxes.push({ id: rid, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
+    }
+  }
+  const boxes = [];
+  let axisAligned = true;
+  let hBox = null;
+  for (const el of ov.querySelectorAll(".bd-sel[data-sel-id]")) {
+    const id = el.dataset.selId;
+    if (!isIdentityLinear(worldMatrixOf(id))) { axisAligned = false; break; }
+    const wb = worldBox(id);
+    if (wb) {
+      boxes.push({ el, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
+      if (B.sel.length === 1 && B.sel[0] === id) hBox = { x: wb.x, y: wb.y, w: wb.width, h: wb.height };
+    }
+  }
+  for (const el of ov.querySelectorAll(".bd-parent-scope[data-scope-id]")) {
+    const wb = worldBox(el.dataset.scopeId);
+    if (wb) boxes.push({ el, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
+  }
+  const grpEl = ov.querySelector(".bd-group");
+  if (grpEl && B.sel.length > 1) {
+    const gw = parseFloat(grpEl.style.width) / z;
+    const gh = parseFloat(grpEl.style.height) / z;
+    const gx = (parseFloat(grpEl.style.left) - vx) / z;
+    const gy = (parseFloat(grpEl.style.top) - vy) / z;
+    if (Number.isFinite(gx) && Number.isFinite(gw)) {
+      hBox = { x: gx, y: gy, w: gw, h: gh };
+      boxes.push({ el: grpEl, x: gx, y: gy, w: gw, h: gh });
+    }
+  }
+  // Constraint lines & spacing overlays keep their exact boxes by converting screen px -> world coords once.
+  for (const el of ov.querySelectorAll(".bd-cpin")) {
+    const sx = parseFloat(el.style.left);
+    const sy = parseFloat(el.style.top);
+    const sw = parseFloat(el.style.width);
+    const sh = parseFloat(el.style.height);
+    if (Number.isFinite(sx) && Number.isFinite(sy)) {
+      boxes.push({
+        el,
+        x: (sx - vx) / z,
+        y: (sy - vy) / z,
+        w: Number.isFinite(sw) ? sw / z : null,
+        h: Number.isFinite(sh) ? sh / z : null,
+        fixedW: el.classList.contains("v") ? sw : null,
+        fixedH: el.classList.contains("h") ? sh : null,
+      });
+    }
+  }
+  // Point-anchored handles (corner-radius dots, spacing pills, comment pins, variant badges) track smoothly in world coords.
+  const points = [];
+  for (const el of ov.querySelectorAll(".bd-rad-h, .bd-space-h, .bd-pin, .bd-var-tag, .bd-var-add")) {
+    const sx = parseFloat(el.style.left);
+    const sy = parseFloat(el.style.top);
+    if (Number.isFinite(sx) && Number.isFinite(sy)) {
+      points.push({ el, x: (sx - vx) / z, y: (sy - vy) / z });
+    }
+  }
+  const aiChip = ov.querySelector(".bd-ai-chip");
+  const handles = [];
+  for (const el of ov.querySelectorAll(".bd-handle[data-handle]")) {
+    handles.push({ el, h: el.dataset.handle });
+  }
+  const size = ov.querySelector(".bd-size");
+  const ixSvg = ov.querySelector(".bd-ix-svg");
+  const hasBlockingDecor = Boolean(ov.querySelector(".bd-mask-svg, .bd-grid"));
+  const sizeOwnerId = B.sel.length === 1 ? B.sel[0] : null;
+  return { labels, rootBoxes, boxes, points, aiChip, handles, hBox, size, sizeBox: hBox, sizeOwnerId, ixSvg, hasBlockingDecor, axisAligned, ox: vx, oy: vy, oz: z };
+}
+
 /**
- * Pinch-zoom fast path: moves labels, selection boxes, handles, size pills, and the zoom % label
- * directly via cached world boxes with zero Preact Overlay reconciliation or localSize reflows.
- * Full Overlay reconciles once cleanly on sharpen().
+ * Pinch-zoom fast path: moves labels, selection boxes, handles, corner/spacing controls, comment
+ * pins, interaction noodles, size pills, and the zoom % label directly via cached world coordinates
+ * with zero Preact Overlay reconciliation or forced DOM layouts. Full Overlay reconciles once on sharpen().
  */
 function pinchViewFast(k, at) {
   const c = getCanvasRect();
@@ -1539,8 +1747,8 @@ function pinchViewFast(k, at) {
   const ny = p.y - ((p.y - y) / oz) * nz;
   B.view = { x: nx, y: ny, z: nz };
   applyView();
-  const snap = overlayZoomSnap;
   const ov = cam.overlay;
+  const snap = (overlayZoomSnap ??= captureOverlayZoomSnap());
   const hEl = cam.hoverEl;
   const hoverItems = [];
   let hoverAxisAligned = true;
@@ -1566,8 +1774,7 @@ function pinchViewFast(k, at) {
     !B.aiPrompt &&
     snap.axisAligned &&
     hoverAxisAligned &&
-    snap.decor.length === 0 &&
-    !snap.ixSvg &&
+    !snap.hasBlockingDecor &&
     Math.abs(Math.log(nz / overlayDrawnView.z)) < 1.8;
   if (!canFast) {
     if (ov?.isConnected && ov.style.transform) ov.style.transform = "";
@@ -1584,9 +1791,18 @@ function pinchViewFast(k, at) {
     it.el.style.transform = `translate3d(${it.x * nz + nx}px, ${it.y * nz + ny}px, 0)`;
   }
   const placedLabels = [];
-  const rootScreenBoxes = snap.rootBoxes
-    ? snap.rootBoxes.map((rb) => ({ id: rb.id, x: rb.x * nz + nx, y: rb.y * nz + ny, width: rb.w * nz, height: rb.h * nz }))
-    : [];
+  const visRoots = [];
+  if (snap.rootBoxes) {
+    for (let i = 0; i < snap.rootBoxes.length; i++) {
+      const rb = snap.rootBoxes[i];
+      const sx = rb.x * nz + nx;
+      const sy = rb.y * nz + ny;
+      const sw = rb.w * nz;
+      const sh = rb.h * nz;
+      if (sx + sw < -120 || sx > c.width + 120 || sy + sh < -120 || sy > c.height + 120) continue;
+      visRoots.push({ id: rb.id, x: sx, y: sy, width: sw, height: sh });
+    }
+  }
   const sizeScreenBox =
     snap.size && snap.sizeBox
       ? {
@@ -1604,14 +1820,15 @@ function pinchViewFast(k, at) {
     const sw = it.w * nz;
     const sh = it.h * nz;
     it.el.style.transform = `translate3d(${sx}px, ${sy - 22}px, 0)`;
+    if (sx + sw < -80 || sx > c.width + 80 || sy + sh < -80 || sy - 26 > c.height + 80) continue;
     it.el.style.maxWidth = `${Math.max(40, sw)}px`;
     if (!it.working) {
       const lw = Math.min(Math.max(40, sw), it.estW);
       const lBox = { x: sx - 2, y: sy - 23, width: lw + 4, height: 22 };
       const tooSmall = sw < 44 || sh < 18;
       let collides = false;
-      for (let j = 0; j < rootScreenBoxes.length; j++) {
-        const ob = rootScreenBoxes[j];
+      for (let j = 0; j < visRoots.length; j++) {
+        const ob = visRoots[j];
         if (ob.id === it.id) continue;
         if (rectContains(ob, { x: sx, y: sy, width: sw, height: sh })) continue;
         if (rectsOverlap(lBox, ob)) { collides = true; break; }
@@ -1634,8 +1851,15 @@ function pinchViewFast(k, at) {
     const sy = it.y * nz + ny;
     it.el.style.left = `${sx}px`;
     it.el.style.top = `${sy}px`;
-    it.el.style.width = `${it.w * nz}px`;
-    it.el.style.height = `${it.h * nz}px`;
+    if (it.fixedW != null) it.el.style.width = `${it.fixedW}px`;
+    else if (it.w != null) it.el.style.width = `${it.w * nz}px`;
+    if (it.fixedH != null) it.el.style.height = `${it.fixedH}px`;
+    else if (it.h != null) it.el.style.height = `${it.h * nz}px`;
+  }
+  for (let i = 0; i < snap.points.length; i++) {
+    const it = snap.points[i];
+    it.el.style.left = `${it.x * nz + nx}px`;
+    it.el.style.top = `${it.y * nz + ny}px`;
   }
   if (snap.handles.length && snap.hBox) {
     const bx = snap.hBox.x * nz + nx;
@@ -1657,13 +1881,22 @@ function pinchViewFast(k, at) {
         el.style.height = `${Math.max(0, bh - 10)}px`;
       }
     }
+    if (snap.aiChip) {
+      snap.aiChip.style.left = `${Math.max(12, Math.min(c.width - 40, bx + bw + 8))}px`;
+      snap.aiChip.style.top = `${Math.max(12, Math.min(c.height - 40, by))}px`;
+    }
+  }
+  if (snap.ixSvg) {
+    const sc = nz / (snap.oz || 1);
+    snap.ixSvg.style.transformOrigin = "0 0";
+    snap.ixSvg.style.transform = `translate3d(${nx - snap.ox * sc}px, ${ny - snap.oy * sc}px, 0) scale(${sc})`;
   }
   if (snap.size && snap.sizeBox) {
     snap.size.style.left = `${(snap.sizeBox.x + snap.sizeBox.w / 2) * nz + nx}px`;
     snap.size.style.top = `${(snap.sizeBox.y + snap.sizeBox.h) * nz + ny + 8}px`;
   }
-  const zEl = document.querySelector("[data-zoom-text]");
-  if (zEl) zEl.textContent = formatZoomText(nz);
+  if (!zoomTextEl?.isConnected) zoomTextEl = document.querySelector("[data-zoom-text]");
+  if (zoomTextEl) zoomTextEl.textContent = formatZoomText(nz);
 }
 
 const camRef = (el) => {
@@ -1831,6 +2064,15 @@ function useFonts(board, page) {
   }, `${board?.id} ${page?.id}`, [board?.nodes, board?.tokens, board?.fonts, page]);
 }
 
+const wholeSvgHtmlCache = new WeakMap();
+function cachedWholeSvgHtml(n, overflow) {
+  const hit = wholeSvgHtmlCache.get(n);
+  if (hit && hit.overflow === overflow) return hit.html;
+  const out = svgMarkup(mapSvgImages(n.svg, srcUrl), overflow);
+  wholeSvgHtmlCache.set(n, { overflow, html: out });
+  return out;
+}
+
 function svgMarkup(svg, overflow) {
   return (svg ?? "").replace(/^<svg\b/i, `<svg style="display:block;width:100%;height:100%${overflow ? `;overflow:${overflow}` : ""}"`);
 }
@@ -1875,7 +2117,8 @@ class Layer extends Component {
       cur.size = this.mipInfo.size;
       return;
     }
-    mipNodes.set(id, { el: this.el, kind: this.mipInfo.kind, orig: this.mipInfo.orig, mip: this.mipInfo.mip, fit: this.mipInfo.fit, size: this.mipInfo.size, upgrading: null });
+    const rootId = B.board ? rootOf(B.board, id) : null;
+    mipNodes.set(id, { el: this.el, rootId, kind: this.mipInfo.kind, orig: this.mipInfo.orig, mip: this.mipInfo.mip, fit: this.mipInfo.fit, size: this.mipInfo.size, upgrading: null });
   }
   /** Preact sets only the properties that changed, so a shorthand that changes or goes takes the parts set after it along. */
   resetParts() {
@@ -1907,7 +2150,7 @@ class Layer extends Component {
   shouldComponentUpdate(next) {
     return next.n !== this.props.n || next.editing !== this.props.editing || next.root !== this.props.root || next.vecSvg !== this.props.vecSvg;
   }
-  render({ n, root, editing, vecSvg }) {
+  render({ n, root, editing, editingPath, vecSvg, vecPath }) {
     this.mipInfo = null;
     if (!n || n.hidden) return null;
     const id = n.id;
@@ -1959,26 +2202,26 @@ class Layer extends Component {
       const editingHere = vecSvg === id;
       if (editingHere) style.overflow = "visible";
       // Its pictures (<image href>) load from the library as an image layer's do.
-      if (n.svg) return html`<div ...${attrs} dangerouslySetInnerHTML=${{ __html: svgMarkup(mapSvgImages(n.svg, srcUrl), editingHere ? "visible" : n.style.overflow) }}></div>`;
+      if (n.svg) return html`<div ...${attrs} dangerouslySetInnerHTML=${{ __html: cachedWholeSvgHtml(n, editingHere ? "visible" : n.style.overflow) }}></div>`;
       // A vector in parts: each part is drawn (and picked) as its own element.
       const inner = { display: "block", width: "100%", height: "100%", ...(editingHere ? { overflow: "visible" } : n.style.overflow ? { overflow: n.style.overflow } : {}) };
       return html`<div ...${attrs}><svg ...${svgProps(n.attrs)} style=${inner}>
         ${n.defs && html`<defs dangerouslySetInnerHTML=${{ __html: mapSvgImages(n.defs, srcUrl) }}></defs>`}
-        ${(n.children ?? []).map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} vecSvg=${vecSvg} />`)}
+        ${(n.children ?? []).map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editingPath?.has(c) ? editing : null} editingPath=${editingPath?.has(c) ? editingPath : null} vecSvg=${vecPath?.has(c) ? vecSvg : null} vecPath=${vecPath?.has(c) ? vecPath : null} />`)}
       </svg></div>`;
     }
     if (n.type === "vector") {
       const Tag = vectorTag(n.tag);
       const props = { ...svgProps(svgImageAttrs(Tag, n.attrs, srcUrl)), "data-bid": id, style, ref: this.setRef };
       if (Tag !== "g") return html`<${Tag} ...${props} dangerouslySetInnerHTML=${{ __html: mapSvgImages(n.text ?? "", srcUrl) }}></${Tag}>`;
-      return html`<g ...${props}>${(n.children ?? []).map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} vecSvg=${vecSvg} />`)}</g>`;
+      return html`<g ...${props}>${(n.children ?? []).map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editingPath?.has(c) ? editing : null} editingPath=${editingPath?.has(c) ? editingPath : null} vecSvg=${vecPath?.has(c) ? vecSvg : null} vecPath=${vecPath?.has(c) ? vecPath : null} />`)}</g>`;
     }
     // A shader fill: drawn by the shader runtime on a canvas behind the frame's layers (board-shaders.js).
     if (n.shader) {
       Object.assign(style, shaderBoxStyle(style));
-      return html`<div ...${attrs}><${ShaderCanvas} key=${"shader:" + id} n=${n} />${layersOf(n, nodes, editing, vecSvg)}</div>`;
+      return html`<div ...${attrs}><${ShaderCanvas} key=${"shader:" + id} n=${n} />${layersOf(n, nodes, editing, editingPath, vecSvg, vecPath)}</div>`;
     }
-    return html`<div ...${attrs}>${layersOf(n, nodes, editing, vecSvg)}</div>`;
+    return html`<div ...${attrs}>${layersOf(n, nodes, editing, editingPath, vecSvg, vecPath)}</div>`;
   }
 }
 
@@ -2079,42 +2322,125 @@ class LodRoot extends Component {
       ...(n.style.boxShadow ? { boxShadow: n.style.boxShadow } : {}),
     };
     return html`<div class="bd-lod" data-bid=${n.id} data-lod="1" data-comp-set=${n.isComponentSet ? "1" : undefined} style=${style} ref=${this.setRef}>
-      ${imgUrl && html`<img class="bd-lod-img" src=${imgUrl} decoding="sync" onLoad=${this.clearBackdrop} alt="" draggable=${false} />`}
+      ${imgUrl && html`<img class="bd-lod-img" src=${imgUrl} decoding="async" onLoad=${this.clearBackdrop} alt="" draggable=${false} />`}
     </div>`;
   }
 }
 
 /** A frame's layers: those a mask masks are drawn inside the elements that mask them, as exports draw them. */
-function layersOf(n, nodes, editing, vecSvg) {
+function layersOf(n, nodes, editing, editingPath, vecSvg, vecPath) {
   const kids = n.children ?? [];
-  const one = (c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} vecSvg=${vecSvg} />`;
+  const one = (c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editingPath?.has(c) ? editing : null} editingPath=${editingPath?.has(c) ? editingPath : null} vecSvg=${vecPath?.has(c) ? vecSvg : null} vecPath=${vecPath?.has(c) ? vecPath : null} />`;
   if (!kids.some((c) => nodes[c]?.mask)) return kids.map(one);
-  return maskRuns(B.board, kids).flatMap((r) => (r.mask ? [one(r.mask), html`<${MaskScope} key=${"mask:" + r.mask} mask=${r.mask} ids=${r.ids} editing=${editing} vecSvg=${vecSvg} />`] : r.ids.map(one)));
+  return maskRuns(B.board, kids).flatMap((r) => (r.mask ? [one(r.mask), html`<${MaskScope} key=${"mask:" + r.mask} mask=${r.mask} ids=${r.ids} editing=${editing} editingPath=${editingPath} vecSvg=${vecSvg} vecPath=${vecPath} />`] : r.ids.map(one)));
 }
 
 /**
  * What a mask shows: its layers in an element over the frame (so they keep their places), inside one
- * on the mask's box carrying its look as CSS (maskCss in the core). It draws again when a web font
- * for a text mask arrives.
+ * on the mask's box carrying its look as CSS (maskCss in the core). Memoized per mask node and token
+ * reference so untouched masks never rebuild SVG data URLs or subscribe to global board updates.
  */
-function MaskScope({ mask, ids, editing, vecSvg }) {
-  const [, redraw] = useState(0);
-  useEffect(() => onMaskFonts(() => redraw((k) => k + 1)), []);
-  // A token a vector or text mask uses is drawn into its picture: a change to the tokens draws it again.
-  useBoard(CANVAS_ONLY);
-  const nodes = B.board.nodes;
-  const kids = ids.map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editing} vecSvg=${vecSvg} />`);
-  const css = ids.length && maskActive(B.board, mask) ? maskCss(B.board, mask, { src: srcUrl }) : null;
-  if (!css) return kids;
-  return html`<div data-mask-scope=${mask} style=${styleText(css.scope)}><div style=${styleText(css.box)}>${kids}</div></div>`;
+const maskCssCache = new WeakMap();
+const OPAQUE_SOLID_MASK_RE = /^linear-gradient\(\s*(#[0-9a-f]{3}|#[0-9a-f]{6}|rgb\(\s*\d+[\s,]+\d+[\s,]+\d+\s*\))\s*,\s*\1\s*\)$/i;
+
+function canvasMaskCssFor(board, maskId, fontVer) {
+  const n = board?.nodes?.[maskId];
+  if (!n || !maskActive(board, maskId)) return null;
+  const cached = maskCssCache.get(n);
+  if (cached && cached.tokens === board.tokens && cached.fontVer === fontVer) return cached.out;
+  const css = maskCss(board, maskId, { src: srcUrl });
+  let out = null;
+  if (css) {
+    let box = css.box;
+    // On canvas, an opaque solid-color alpha frame mask is visually identical to clip-path: inset(0 round ...)
+    // without forcing a Chromium GPU alpha-mask compositing surface.
+    if (
+      n.type === "frame" &&
+      n.mask === "alpha" &&
+      box.maskMode === "alpha" &&
+      box.maskComposite === "add" &&
+      typeof box.maskImage === "string" &&
+      OPAQUE_SOLID_MASK_RE.test(box.maskImage)
+    ) {
+      box = { ...box };
+      delete box.maskImage;
+      delete box.maskSize;
+      delete box.maskPosition;
+      delete box.maskRepeat;
+      delete box.maskMode;
+      delete box.maskComposite;
+      delete box.webkitMaskImage;
+      delete box.webkitMaskSize;
+      delete box.webkitMaskPosition;
+      delete box.webkitMaskRepeat;
+      delete box.webkitMaskComposite;
+      if (!box.clipPath) {
+        box.clipPath = "inset(0)";
+        box.webkitClipPath = "inset(0)";
+      }
+    }
+    out = { scope: css.scope, box };
+  }
+  maskCssCache.set(n, { tokens: board.tokens, fontVer, out });
+  return out;
 }
 
-/** Web fonts a text mask uses, fetched into its picture (an SVG drawn as an image can't load them itself). */
+function MaskScope({ mask, ids, editing, editingPath, vecSvg, vecPath }) {
+  const [fontVer, redraw] = useState(0);
+  useEffect(() => onMaskFonts(() => redraw((k) => k + 1)), []);
+  // Subscribe only to token changes (for vector/text masks referencing var(--...)).
+  useEffect(() => {
+    let lastTok = B.board?.tokens;
+    return onBoard(() => {
+      if (B.board && B.board.tokens !== lastTok) {
+        lastTok = B.board.tokens;
+        redraw((k) => k + 1);
+      }
+    }, CANVAS_ONLY);
+  }, []);
+  const nodes = B.board.nodes;
+  const kids = ids.map((c) => html`<${Layer} key=${c} n=${nodes[c]} editing=${editingPath?.has(c) ? editing : null} editingPath=${editingPath?.has(c) ? editingPath : null} vecSvg=${vecPath?.has(c) ? vecSvg : null} vecPath=${vecPath?.has(c) ? vecPath : null} />`);
+  const css = ids.length ? canvasMaskCssFor(B.board, mask, fontVer) : null;
+  if (!css) return kids;
+  return html`<div data-mask-scope=${mask} style=${css.scope}><div style=${css.box}>${kids}</div></div>`;
+}
+
+/** Web fonts a text mask uses, fetched into its picture (cached per root & treeVer so style edits never scan 16k nodes). */
+const rootTextMaskCache = new WeakMap();
+function subtreeHasTextMask(nodes, rootId) {
+  const rootNode = nodes[rootId];
+  if (!rootNode) return false;
+  const cached = rootTextMaskCache.get(rootNode);
+  if (cached !== undefined) return cached;
+  let found = false;
+  const stack = [rootId];
+  while (stack.length) {
+    const cur = nodes[stack.pop()];
+    if (!cur) continue;
+    if (cur.mask && cur.type === "text") {
+      found = true;
+      break;
+    }
+    if (cur.children) for (let i = 0; i < cur.children.length; i++) stack.push(cur.children[i]);
+  }
+  rootTextMaskCache.set(rootNode, found);
+  return found;
+}
 function useMaskFonts(board) {
   useSettled(() => {
     if (!board) return;
-    if (Object.values(board.nodes).some((n) => n.mask && n.type === "text")) loadMaskFonts(board).catch(() => undefined);
-  }, board?.id, [board?.nodes]);
+    let has = false;
+    for (let p = 0; p < board.pages.length && !has; p++) {
+      const roots = board.pages[p].children;
+      for (let i = 0; i < roots.length; i++) {
+        if (subtreeHasTextMask(board.nodes, roots[i])) {
+          has = true;
+          break;
+        }
+      }
+    }
+    if (has) loadMaskFonts(board).catch(() => undefined);
+  }, board?.id, [board?.id, B.treeVer]);
 }
 
 /** A text layer being typed in: the browser edits it; the words go back on Escape or a click away. */
@@ -2201,10 +2527,38 @@ export function finishText(id, el) {
 // ---------------------------------------------------------------------------------------------
 // The canvas
 
+const CANVAS_SKIPS = [
+  ...CANVAS_ONLY.filter((k) => k !== "preview"),
+  "sel",
+  "open",
+  "past",
+  "future",
+  "comments",
+  "thread",
+  "draft",
+  "showResolved",
+  "live",
+  "working",
+  "renaming",
+  "leftOpen",
+  "rightOpen",
+  "leftW",
+  "leftTab",
+  "rightTab",
+  "designView",
+  "historyOpen",
+  "historySaving",
+  "showLabels",
+  "scaleFrom",
+  "scaling",
+  "play",
+];
+
 export function BoardCanvas() {
   const ref = useRef();
-  // The layers redraw for what they show: the view (the camera) and the pointer (the overlay) follow on their own.
-  const b = useBoard(CANVAS_ONLY);
+  // The layers redraw only when design content, page, tool, or text/vector edit mode changes;
+  // selection, history, and sidebars never diff the canvas tree.
+  const b = useBoard(CANVAS_SKIPS);
   const [, setVirtTick] = useState(0);
   const page = currentPage();
   const prevRef = useRef({ id: null, page: null, board: null });
@@ -2212,18 +2566,19 @@ export function BoardCanvas() {
   useMaskFonts(b.board);
   useLayoutEffect(() => {
     canvasEl.current = ref.current;
-    refreshCanvasRect();
     const prev = prevRef.current;
     const switched = prev.id !== b.id || prev.page !== b.page;
-    const mutated =
+    if (!canvasRect || switched) refreshCanvasRect();
+    const globalsMutated =
       prev.board !== b.board &&
       (!prev.board ||
         !b.board ||
-        prev.board.nodes !== b.board.nodes ||
-        prev.board.pages !== b.board.pages ||
         prev.board.tokens !== b.board.tokens ||
         prev.board.fonts !== b.board.fonts ||
         prev.board.shaders !== b.board.shaders);
+    const mutated =
+      globalsMutated ||
+      (prev.board !== b.board && (prev.board.nodes !== b.board.nodes || prev.board.pages !== b.board.pages));
     prevRef.current = { id: b.id, page: b.page, board: b.board };
     if (switched) {
       drawn = shown = null;
@@ -2236,6 +2591,8 @@ export function BoardCanvas() {
           touched.push(id, ...ancestors(b.board, id));
         }
         invalidateWorldCache(touched);
+      } else if (!globalsMutated && B.lastEditRoots && B.lastEditRoots.size > 0 && B.lastEditRoots.size <= 4) {
+        invalidateWorldCacheForRoots(b.board, B.lastEditRoots);
       } else {
         invalidateWorldCache();
       }
@@ -2276,6 +2633,14 @@ export function BoardCanvas() {
   }, [b.id, b.page]);
   useEffect(() => {
     virtListener = () => setVirtTick((t) => t + 1);
+    let lastPinSig = "";
+    const offPin = onBoard(() => {
+      if (!virtStats.active || !B.board || B.dragging) return;
+      const sig = `${B.sel.join()}|${B.thread ?? ""}|${B.draft ? 1 : 0}|${B.drop?.into ?? ""}|${B.presenceAt ?? ""}`;
+      if (sig === lastPinSig) return;
+      lastPinSig = sig;
+      reconcileArtboardModes(true);
+    }, ["view", "hover", "guides", "words", "peers", "following", "spacing", "radius", "smart", "inspectHover", "vecHover", "pencilDraft", "nudging", "aiPrompt", "dropFlash", "undoCue", "preview", "past", "future", "open"]);
     const el = ref.current;
     let ro = null;
     const onResize = () => {
@@ -2460,6 +2825,7 @@ export function BoardCanvas() {
       },
     });
     return () => {
+      offPin();
       cancelAnimationFrame(historyCheckRaf);
       cancelAnimationFrame(wheelPanRaf);
       cancelAnimationFrame(wheelZoomRaf);
@@ -2492,8 +2858,11 @@ export function BoardCanvas() {
     virtPageKey = pageKey;
   }
   const virtInfo = getPageVirtInfo(b.board, page);
-  if (virtInfo.active) computeRootModes(b.board, page, B.view, { lodOnly: rootModes.size > 0 && performance.now() < gestureUntil });
-  else if (rootModes.size) {
+  if (virtModeAlreadyComputed) {
+    virtModeAlreadyComputed = false;
+  } else if (virtInfo.active) {
+    computeRootModes(b.board, page, B.view, { lodOnly: rootModes.size > 0 && performance.now() < gestureUntil });
+  } else if (rootModes.size) {
     rootModes.clear();
     Object.assign(virtStats, { active: false, totalRoots: page.children.length, live: page.children.length, lod: 0, virtual: 0, totalNodes: virtInfo.totalNodes, liveNodes: virtInfo.totalNodes });
   }
@@ -2502,8 +2871,11 @@ export function BoardCanvas() {
     tokensCacheObj = Object.fromEntries(b.board.tokens.map((t) => [t.name, t.value]));
   }
   const tokens = tokensCacheObj;
+  const editingPath = b.editing && b.board.nodes[b.editing] ? new Set([b.editing, ...ancestors(b.board, b.editing)]) : null;
+  const vecSvgId = b.vecEdit?.svgId ?? null;
+  const vecPath = vecSvgId && b.board.nodes[vecSvgId] ? new Set([vecSvgId, ...ancestors(b.board, vecSvgId)]) : null;
   return html`<div class="bd-canvas tool-${b.tool} ${b.vecEdit ? `vec-edit vec-${b.vecEdit.subTool}` : ""} ${spaceDown && (!b.dragging || b.dragging === "pan") ? "panning" : ""}" ref=${ref}
-      onPointerDown=${down} onDblClick=${dblclick} onContextMenu=${contextMenu} onPointerMove=${hoverMove} onPointerLeave=${() => (B.hover && bset({ hover: null }), B.live && sendLivePresence({ cursor: null }, { immediate: true }))}
+      onPointerDown=${down} onDblClick=${dblclick} onContextMenu=${contextMenu} onPointerMove=${hoverMove} onPointerLeave=${() => (cancelAnimationFrame(hoverMoveRaf), (hoverMoveRaf = 0), (hoverMovePending = null), (lastHoverKey = ""), B.hover && bset({ hover: null }), B.live && sendLivePresence({ cursor: null }, { immediate: true }))}
       onClickCapture=${(e) => e.target.closest("a") && e.preventDefault()}
       onDragOver=${(e) => e.preventDefault()} onDrop=${dropFiles}>
     <div class="bd-camera" ref=${camRef}>
@@ -2517,7 +2889,7 @@ export function BoardCanvas() {
             const imgUrl = bestDecodedLodUrl(b.board, id, rootLodEdge.get(id) ?? LOD_HIGH_EDGE);
             return html`<${LodRoot} key=${id} n=${n} box=${rootBoxOf(b.board, id)} imgUrl=${imgUrl} />`;
           }
-          return html`<${Layer} key=${id} n=${n} root editing=${b.editing} vecSvg=${b.vecEdit?.svgId ?? null} />`;
+          return html`<${Layer} key=${id} n=${n} root editing=${editingPath?.has(id) ? b.editing : null} editingPath=${editingPath?.has(id) ? editingPath : null} vecSvg=${vecPath?.has(id) ? vecSvgId : null} vecPath=${vecPath?.has(id) ? vecPath : null} />`;
         })}
       </div>
     </div>
@@ -2720,7 +3092,7 @@ function InspectHoverOverlay({ hover }) {
 function SpacingHandles({ id, box, active }) {
   const n = node(id);
   const el = elOf(id);
-  if (!n || !el) return null;
+  if (!n || !el || el.dataset.lod === "1" || el.dataset.virtual === "1") return null;
   const z = B.view.z;
   const cs = getComputedStyle(el);
   const px = (v) => parseFloat(v) || 0;
@@ -2738,11 +3110,11 @@ function SpacingHandles({ id, box, active }) {
     if (pad[side] * z < 8 || inner.width < 32 || inner.height < 32) continue;
     spaces.push({ key: `pad-${side}`, rect: bands[side], value: pad[side], across: side === "top" || side === "bottom" });
   }
-  // Gaps between the layers in its flow (not when they're spread out, where the gap isn't what sets the space).
+  // Gaps between the layers in its flow (not when they're spread out, or when scaled gap is below handle threshold).
   const row = !(n.style.flexDirection ?? "row").startsWith("column");
   const spread = /space-/.test(n.style.justifyContent ?? "");
   const gap = px(row ? cs.columnGap : cs.rowGap);
-  if (!spread) {
+  if (!spread && gap * z >= 4) {
     const kids = (n.children ?? []).filter((k) => { const kn = node(k); return kn && !kn.hidden && kn.style.position !== "absolute" && kn.style.position !== "fixed"; }).map((k) => screenBox(k)).filter(Boolean);
     const content = { x: inner.x + pad.left * z, y: inner.y + pad.top * z, width: inner.width - (pad.left + pad.right) * z, height: inner.height - (pad.top + pad.bottom) * z };
     for (let i = 0; i + 1 < kids.length; i++) {
@@ -3346,8 +3718,8 @@ const estimateLabelWidth = (rn, comp, hasAgent) =>
   Math.max(44, Math.min(280, (rn?.name?.length ?? 8) * 6.8 + (comp ? 18 : 0) + (hasAgent ? 86 : 0) + 10));
 
 function Overlay() {
-  // Ignores pointer hover (handled in HoverOverlay); re-syncs cleanly for view, sel, drag, guides.
-  const b = useBoard(["hover"]);
+  // Ignores pointer hover & vector hover (handled in HoverOverlay / VectorOverlay); re-syncs cleanly for view, sel, drag, guides.
+  const b = useBoard(["hover", "vecHover"]);
   const [, setOverlayTick] = useState(0);
   const overlayRef = useRef(null);
   useLayoutEffect(() => {
@@ -3358,78 +3730,11 @@ function Overlay() {
     overlayPanTimer = 0;
     if (ov && ov.style.transform) ov.style.transform = "";
     if (cam.hoverEl && cam.hoverEl.style.transform) cam.hoverEl.style.transform = "";
-    // Capture lightweight world-box snapshot for zero-Preact direct DOM pinch zoom.
-    if (ov) {
-      const z = B.view.z || 1;
-      const vx = B.view.x;
-      const vy = B.view.y;
-      const labels = [];
-      for (const el of ov.querySelectorAll(".bd-label[data-label]")) {
-        const lid = el.dataset.label;
-        const wb = worldBox(lid);
-        if (wb) {
-          labels.push({
-            el,
-            id: lid,
-            x: wb.x,
-            y: wb.y,
-            w: wb.width,
-            h: wb.height,
-            estW: Number(el.dataset.estW) || 120,
-            quiet: el.dataset.quiet === "1",
-            working: el.classList.contains("working"),
-          });
-        }
-      }
-      const rootBoxes = [];
-      const curP = currentPage();
-      if (curP) {
-        for (const rid of curP.children) {
-          const rn = B.board?.nodes[rid];
-          if (!rn || rn.hidden) continue;
-          const wb = worldBox(rid);
-          if (wb && wb.width > 0 && wb.height > 0) rootBoxes.push({ id: rid, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
-        }
-      }
-      const boxes = [];
-      let axisAligned = true;
-      let hBox = null;
-      for (const el of ov.querySelectorAll(".bd-sel[data-sel-id]")) {
-        const id = el.dataset.selId;
-        if (!isIdentityLinear(worldMatrixOf(id))) { axisAligned = false; break; }
-        const wb = worldBox(id);
-        if (wb) {
-          boxes.push({ el, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
-          if (B.sel.length === 1 && B.sel[0] === id) hBox = { x: wb.x, y: wb.y, w: wb.width, h: wb.height };
-        }
-      }
-      for (const el of ov.querySelectorAll(".bd-parent-scope[data-scope-id]")) {
-        const wb = worldBox(el.dataset.scopeId);
-        if (wb) boxes.push({ el, x: wb.x, y: wb.y, w: wb.width, h: wb.height });
-      }
-      const grpEl = ov.querySelector(".bd-group");
-      if (grpEl && B.sel.length > 1) {
-        const gw = parseFloat(grpEl.style.width) / z;
-        const gh = parseFloat(grpEl.style.height) / z;
-        const gx = (parseFloat(grpEl.style.left) - vx) / z;
-        const gy = (parseFloat(grpEl.style.top) - vy) / z;
-        if (Number.isFinite(gx) && Number.isFinite(gw)) {
-          hBox = { x: gx, y: gy, w: gw, h: gh };
-          boxes.push({ el: grpEl, x: gx, y: gy, w: gw, h: gh });
-        }
-      }
-      const handles = [];
-      for (const el of ov.querySelectorAll(".bd-handle[data-handle]")) {
-        handles.push({ el, h: el.dataset.handle });
-      }
-      const size = ov.querySelector(".bd-size");
-      const ixSvg = ov.querySelector(".bd-ix-svg");
-      const decor = [...ov.querySelectorAll(".bd-cpin, .bd-rad, .bd-space, .bd-ai-chip, .bd-var-tag, .bd-var-add, .bd-mask-svg, .bd-grid-ov")];
-      const sizeOwnerId = B.sel.length === 1 ? B.sel[0] : null;
-      overlayZoomSnap = { labels, rootBoxes, boxes, handles, hBox, size, sizeBox: hBox, sizeOwnerId, ixSvg, decor, axisAligned };
-    } else {
-      overlayZoomSnap = null;
+    if (overlayZoomSnap?.ixSvg?.isConnected && overlayZoomSnap.ixSvg.style.transform) {
+      overlayZoomSnap.ixSvg.style.transform = "";
     }
+    // Invalidate pinch snapshot so the next pinch captures fresh overlay DOM lazily (zero querySelectorAll on clicks/edits).
+    overlayZoomSnap = null;
   });
   useLayoutEffect(() => {
     overlayListener = () => setOverlayTick((t) => t + 1);
@@ -3824,17 +4129,27 @@ export function layersAt(clientX, clientY) {
 /** The deepest layer a press on `id` can pick (a locked one passes it to what holds it). */
 const deepestFor = (id) => [id, ...ancestors(B.board, id)].find((x) => !node(x)?.locked) ?? null;
 
-/** Whether a frame draws anything itself: a fill, a border, a shadow, a shader, a blur of what's behind it. */
+const paintsCache = new WeakMap();
+/** Whether a frame draws anything itself (pure node.style check, cached per BoardNode — zero getComputedStyle). */
 function paintsItself(id) {
   const n = node(id);
-  if (n.type !== "frame" || n.shader || n.effects?.length || n.mask) return true;
-  const el = elOf(id);
-  if (!(el instanceof Element)) return true;
-  const cs = getComputedStyle(el);
-  const seen = (c) => c && c !== "transparent" && !/^rgba\(.*,\s*0\)$|\/\s*0\)$/.test(c);
-  if (seen(cs.backgroundColor) || cs.backgroundImage !== "none" || cs.boxShadow !== "none") return true;
-  if (cs.backdropFilter && cs.backdropFilter !== "none") return true;
-  return ["Top", "Right", "Bottom", "Left"].some((k) => parseFloat(cs[`border${k}Width`]) > 0 && cs[`border${k}Style`] !== "none" && seen(cs[`border${k}Color`]));
+  if (!n || n.type !== "frame" || n.shader || n.effects?.length || n.mask) return true;
+  const cached = paintsCache.get(n);
+  if (cached !== undefined) return cached;
+  let paints = hasFrameSurface(n);
+  if (!paints) {
+    const st = n.style ?? {};
+    for (const side of ["Top", "Right", "Bottom", "Left"]) {
+      const w = parseFloat(st[`border${side}Width`]);
+      if (w > 0 && st[`border${side}Style`] !== "none" && !isTransparentCss(st[`border${side}Color`] ?? "#000")) {
+        paints = true;
+        break;
+      }
+    }
+    if (!paints && st.WebkitBackdropFilter && st.WebkitBackdropFilter !== "none") paints = true;
+  }
+  paintsCache.set(n, paints);
+  return paints;
 }
 
 /**
@@ -3974,22 +4289,46 @@ onBoard(() => {
   if (B.id && picking() && pointer && !B.dragging) requestAnimationFrame(() => pointer && !B.dragging && hoverAt(pointer.x, pointer.y, cmdDown));
 }, CANVAS_ONLY);
 
+let hoverMoveRaf = 0;
+let hoverMovePending = null;
+let lastHoverKey = "";
+function flushHoverMove() {
+  hoverMoveRaf = 0;
+  const ev = hoverMovePending;
+  hoverMovePending = null;
+  if (!ev) return;
+  if (B.live && canvasEl.current) {
+    const w = toWorld(ev.clientX, ev.clientY);
+    sendLivePresence({ cursor: { x: Math.round(w.x), y: Math.round(w.y) }, page: B.page, tool: B.tool });
+  }
+  if (performance.now() < gestureUntil) return;
+  if (ev.buttons || (!picking() && B.tool !== "comment") || spaceDown) return;
+  const key = `${ev.hitBid ?? ""}|${ev.labelId ?? ""}|${B.tool}|${ev.metaKey ? 1 : 0}|${ev.ctrlKey ? 1 : 0}|${altDown ? 1 : 0}|${B.sel.join()}`;
+  if (key === lastHoverKey) return;
+  lastHoverKey = key;
+  // With the comment tool, the layer a click would pin a comment to (until one is being written).
+  const id = B.tool === "comment" ? (ev.hitBid && !B.draft && !B.thread ? commentTarget(ev.hitBid) : null) : ev.labelId ? ev.labelId : ev.hitBid ? clickFor(ev, ev.hitBid) : null;
+  if (id !== B.hover) bset({ hover: id });
+}
+
 function hoverMove(e) {
   clearNudge();
   pointer = { x: e.clientX, y: e.clientY };
   cmdDown = Boolean(e.metaKey || e.ctrlKey);
-  if (B.live && canvasEl.current) {
-    const w = toWorld(e.clientX, e.clientY);
-    sendLivePresence({ cursor: { x: Math.round(w.x), y: Math.round(w.y) }, page: B.page, tool: B.tool });
-  }
   if (B.vecEdit) return vecPointerMove(e);
-  if (performance.now() < gestureUntil) return;
-  if (e.buttons || (!picking() && B.tool !== "comment") || spaceDown) return;
+  if (performance.now() < gestureUntil && !B.live) return;
   const hit = e.target.closest?.("[data-bid]");
   const label = e.target.closest?.("[data-label]");
-  // With the comment tool, the layer a click would pin a comment to (until one is being written).
-  const id = B.tool === "comment" ? (hit && !B.draft && !B.thread ? commentTarget(hit.dataset.bid) : null) : label ? label.dataset.label : hit ? clickFor(e, hit.dataset.bid) : null;
-  if (id !== B.hover) bset({ hover: id });
+  hoverMovePending = {
+    clientX: e.clientX,
+    clientY: e.clientY,
+    buttons: e.buttons,
+    metaKey: e.metaKey,
+    ctrlKey: e.ctrlKey,
+    hitBid: hit?.dataset.bid ?? null,
+    labelId: label?.dataset.label ?? null,
+  };
+  if (!hoverMoveRaf) hoverMoveRaf = requestAnimationFrame(flushHoverMove);
 }
 
 /** The layer a comment is pinned to: the one right under the pointer (a vector part's whole vector). */
@@ -4108,9 +4447,8 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null, autoPan = kind 
     gliding = null;
     B.view = { ...B.view, x: B.view.x - dx, y: B.view.y - dy };
     applyView();
-    invalidateWorldCache();
     move(lastEv);
-    notify();
+    notify(["view", "guides", "drop"]);
     panRaf = requestAnimationFrame(tickPan);
   };
   const maybePan = () => {
@@ -4401,7 +4739,10 @@ function marquee(e, root, selectOnClick = false, { onClickNoDrag = null } = {}) 
         });
       }
       B.drop = { kind: "marquee", rect: r };
-      select([...new Set([...keep, ...hits])], { record: false });
+      const nextSel = [...new Set([...keep, ...hits])];
+      const sameSel = nextSel.length === B.sel.length && nextSel.every((x, i) => x === B.sel[i]);
+      if (!sameSel) select(nextSel, { record: false });
+      else notify(["drop"]);
     },
     up: (ev, moved) => {
       bset({ drop: null });
@@ -5102,8 +5443,14 @@ function moveLayers(e, ids, { onClickNoDrag = null, skipNestInto = null } = {}) 
   const parent0Inv = parent0 ? invertLinear(worldMatrixOf(parent0)) : new DOMMatrix();
   const boxes = Object.fromEntries(ids.map((id) => [id, worldBox(id)]));
   const lSizes = Object.fromEntries(ids.map((id) => [id, localSize(id)]));
-  const radii = Object.fromEntries(ids.map((id) => [id, elOf(id) ? getComputedStyle(elOf(id)).borderRadius : ""]));
-  const cornerShapes = Object.fromEntries(ids.map((id) => [id, (elOf(id) ? getComputedStyle(elOf(id)).cornerShape : "") || base.nodes[id]?.style?.cornerShape || ""]));
+  const radii = {};
+  const cornerShapes = {};
+  for (const id of ids) {
+    const el = elOf(id);
+    const cs = el ? getComputedStyle(el) : null;
+    radii[id] = cs ? cs.borderRadius : "";
+    cornerShapes[id] = (cs ? cs.cornerShape : "") || base.nodes[id]?.style?.cornerShape || "";
+  }
   const starts = Object.fromEntries(free.map((id) => [id, placeOf(id)]));
   const grab = toWorld(e.clientX, e.clientY);
   const dragBox = unionOf(ids.map((id) => boxes[id]).filter(Boolean));
@@ -5693,7 +6040,7 @@ function resize(e, id, h, keep = false) {
   const ratio = lw0 / Math.max(1, lh0);
   const parent = n.parent ? node(n.parent) : null;
   const parentRow = parent && isFlex(parent) && !(parent.style.flexDirection ?? "row").startsWith("column");
-  const refs = snapRefsFor(n.parent ?? null, [id]);
+  const refs = snapRefsFor(n.parent ?? null, [id], box0);
   const allRefs = refs.parentBox ? [refs.parentBox, ...refs.sibs] : refs.sibs;
   const grab = toWorld(e.clientX, e.clientY);
   const tol = SNAP / z;
@@ -5859,7 +6206,7 @@ function resizeMany(e, ids, h, keep = false) {
   const spaces = Object.fromEntries(list.filter(isVector).map((id) => [id, vectorSpace(id)]).filter(([, sp]) => sp));
   const z = B.view.z;
   const p0 = base.nodes[list[0]]?.parent ?? null;
-  const refs = list.every((id) => (base.nodes[id]?.parent ?? null) === p0) ? snapRefsFor(p0, list) : { parentBox: null, sibs: [] };
+  const refs = list.every((id) => (base.nodes[id]?.parent ?? null) === p0) ? snapRefsFor(p0, list, g) : { parentBox: null, sibs: [] };
   const allRefs = refs.parentBox ? [refs.parentBox, ...refs.sibs] : refs.sibs;
   const grab = toWorld(e.clientX, e.clientY);
   const tol = SNAP / z;
@@ -6547,6 +6894,7 @@ async function dropFiles(e) {
 registerCanvasBridge({
   canvasEl,
   elOf,
+  getCanvasRect,
   toWorld,
   worldBox,
   frameAt,

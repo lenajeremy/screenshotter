@@ -3,6 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import {
   applyLibraryUpdateOps,
+  componentIndexOf,
   disableLibraryOps,
   enableLibraryOps,
   freeSpot,
@@ -14,7 +15,7 @@ import {
   placeLibraryComponentOps,
   variantsOf,
 } from "./board-core.js";
-import { B, bset, commit, currentPage, node, openBoard, reloadBoard, select, useBoard } from "./board-state.js";
+import { B, CANVAS_ONLY, bset, commit, currentPage, node, openBoard, reloadBoard, select, useBoard } from "./board-state.js";
 import { canvasEl, fit, toWorld, worldBox } from "./board-canvas.js";
 import { refreshBoards } from "./board-library.js";
 import { Switch, html } from "./controls.js";
@@ -26,6 +27,8 @@ import { S, api, fail, set, toast } from "./store.js";
 
 const L = {
   boardId: null,
+  enabledKey: null,
+  fetchedAt: 0,
   libraries: [],
   updates: [],
   thisBoard: null,
@@ -33,6 +36,7 @@ const L = {
   loading: false,
   tick: 0,
 };
+const LIB_CACHE_TTL_MS = 30_000;
 const listeners = new Set();
 const bump = () => {
   L.tick++;
@@ -53,16 +57,22 @@ export async function loadLibraryPackage(libraryId, { force = false } = {}) {
   return L.packages.get(libraryId) ?? null;
 }
 
-export async function refreshLibraries(boardId = B.id) {
+export async function refreshLibraries(boardId = B.id, { force = true } = {}) {
   if (!boardId) return;
+  const enabledKey = B.board?.id === boardId ? (B.board.libraries ?? []).map((l) => `${l.id}@${l.version}`).join(",") : "";
+  if (!force && L.boardId === boardId && L.enabledKey === enabledKey && (L.loading || Date.now() - L.fetchedAt < LIB_CACHE_TTL_MS)) {
+    return;
+  }
   L.loading = true;
   L.boardId = boardId;
+  L.enabledKey = enabledKey;
   bump();
   try {
     const r = await api(`/api/libraries?board=${encodeURIComponent(boardId)}`);
     L.libraries = r?.libraries ?? [];
     L.updates = r?.updates ?? [];
     L.thisBoard = r?.thisBoard ?? null;
+    L.fetchedAt = Date.now();
     // Invalidate cached packages whose version bumped, and eagerly load active enabled libraries for Assets.
     const byId = new Map(L.libraries.map((x) => [x.id, x]));
     for (const [id, pkg] of L.packages) {
@@ -79,7 +89,7 @@ export async function refreshLibraries(boardId = B.id) {
   }
 }
 
-export function useBoardLibraries(boardId = B.id) {
+export function useBoardLibraries(boardId = B.id, { force = false } = {}) {
   const [, setTick] = useState(L.tick);
   useEffect(() => {
     const fn = () => setTick(L.tick);
@@ -88,7 +98,7 @@ export function useBoardLibraries(boardId = B.id) {
   }, []);
   const enabledKey = (B.board?.libraries ?? []).map((l) => `${l.id}@${l.version}`).join(",");
   useEffect(() => {
-    if (boardId) refreshLibraries(boardId);
+    if (boardId) refreshLibraries(boardId, { force });
   }, [boardId, enabledKey]);
   return {
     libraries: L.libraries,
@@ -279,8 +289,8 @@ function diffSummaryText(u) {
 export function LibrariesModal({ Sheet }) {
   const modal = S.modal;
   const boardId = modal?.boardId ?? B.id;
-  const b = useBoard();
-  const state = useBoardLibraries(boardId);
+  const b = useBoard(CANVAS_ONLY);
+  const state = useBoardLibraries(boardId, { force: true });
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(null);
   const [wantDefault, setWantDefault] = useState(false);
@@ -298,13 +308,12 @@ export function LibrariesModal({ Sheet }) {
 
   const ownStats = onBoard
     ? (() => {
-        const sets = Object.values(B.board.nodes).filter((n) => n.isComponentSet && variantsOf(B.board, n.id).length > 0).length;
-        const comps = Object.values(B.board.nodes).filter((n) => n.isComponent && !(n.parent && B.board.nodes[n.parent]?.isComponentSet)).length;
+        const { sets, mains } = componentIndexOf(B.board);
         return {
           tokens: B.board.tokens.filter((t) => !t.libraryId).length,
           fonts: (B.board.fonts ?? []).filter((f) => !f.libraryId).length,
           shaders: (B.board.shaders ?? []).filter((s) => !s.libraryId).length,
-          components: sets + comps,
+          components: sets.length + mains.length,
         };
       })()
     : null;

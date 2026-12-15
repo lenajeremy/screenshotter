@@ -3,7 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { openImportWebsite } from "./web-import.js";
 import { openGenerateImage } from "./image-gen.js";
-import { htmlToNodes, instanceRootOf, newId, pxValue, variantsOf } from "./board-core.js";
+import { componentIndexOf, htmlToNodes, instanceRootOf, newId, pxValue, variantsOf } from "./board-core.js";
 import { B, CANVAS_ONLY, commit, currentPage, node, useBoard } from "./board-state.js";
 import { canvasEl, placeNew, toWorld, worldBox } from "./board-canvas.js";
 import { placeCopy } from "./board.js";
@@ -192,8 +192,7 @@ export function AssetsPanel() {
       localStorage.setItem("board:tint", c);
     } catch {}
   };
-  const sets = Object.values(b.board.nodes).filter((n) => n.isComponentSet && variantsOf(b.board, n.id).length > 0);
-  const mains = Object.values(b.board.nodes).filter((n) => n.isComponent && !(n.parent && b.board.nodes[n.parent]?.isComponentSet));
+  const { sets, mains } = componentIndexOf(b.board);
   const compCount = sets.length + mains.length;
   const enabledLibs = b.board.libraries ?? [];
   const updateCount = libs.updates.length;

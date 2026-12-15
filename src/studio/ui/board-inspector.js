@@ -1,14 +1,14 @@
 // The board's right panel: a layer's CSS in plain words (layout, size, flex, fill, border, shadow,
 // type), the board's tokens when nothing is selected, and artboard sizes while drawing a frame.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { attrText, camel, cleanAttrs, componentSetOf, defNode, parseLibraryNodeId, parseVariantName, findVariant, freeSpot, inFlow, instanceRootOf, instancesOf, instancesOfSet, isFlex, newId, pageOf, parseHtml, parseStyle, pxValue, renameTokenOps, round, serializeSvg, sizeWord, styleText, subtree, variantDuplicatesOf, variantPropertiesOf, variantPropsOf, variantsOf, vectorName, videoSettings } from "./board-core.js";
+import { attrText, camel, cleanAttrs, componentIndexOf, componentSetOf, defNode, parseLibraryNodeId, parseVariantName, findVariant, freeSpot, inFlow, instanceRootOf, instancesOf, instancesOfSet, isFlex, newId, pageOf, parseHtml, parseStyle, pxValue, renameTokenOps, round, serializeSvg, sizeWord, styleText, subtree, variantDuplicatesOf, variantPropertiesOf, variantPropsOf, variantsOf, vectorName, videoSettings } from "./board-core.js";
 import { B, CANVAS_ONLY, bset, commit as commitOps, currentPage, node, select, useBoard } from "./board-state.js";
 import { elOf, fit, localSize, markExplicitAbsolute, placeOf, scalePlan, shiftSteps, srcUrl, toggleVideo, useVideo, vectorSpace, vectorStep, worldBox } from "./board-canvas.js";
 import { addVariant, addVariantProperty, alignSelection, canAlign, canCombineAsVariants, combineAsVariants, deleteVariantProperty, detachCopy, dissolveComponentSet, distributeSelection, flattenVector, flipSelection, formatTransform, goToComponent, layerIcon, placeCopy, renameVariantProperty, resetCopy, rotateBy90, selectCopies, setFlex, setVariantProps, splitVector, stopComponent, swapVariant, swapVariantsBatch, transformOf } from "./board.js";
 import { maskSelection, removeMask, setMaskType, useAsMask } from "./board.js";
 import { maskOf, maskedBy } from "./board-core.js";
 import { styleWords, wordState, words } from "./board-canvas.js";
-import { ColorButton, ColorPicker, Dropdown, Num, Popover, Section, Seg, Slider, Switch, followDrag, html, normalizeColor, percent, resolveVars, splitAlpha, tokenColor, tokenRef } from "./controls.js";
+import { ColorButton, ColorPicker, Dropdown, Num, Popover, Section, Seg, Slider, Switch, followDrag, html, normalizeColor, perFrame, percent, resolveVars, splitAlpha, tokenColor, tokenRef } from "./controls.js";
 import { FontField, shownFamily } from "./board-fonts.js";
 import { Icon } from "./icons.js";
 import { api, clamp, fail, fileUrl, toast } from "./store.js";
@@ -90,8 +90,8 @@ import { inheritedStyle, inlineSizes, lengthPx, partsPatch, readStyle, scopeOf, 
 import { colorAt, covers, detachFill, fillSwatch, fillsOf, fillsStyle, imageCss, isColorValue, placeStops, splitTop } from "./board-fills.js";
 import { getVertex, hasClosedLoop, incidentSegments, isStraightSegment } from "./board-vector-math.js";
 
-/** What the panel doesn't draw from: the view and the pointer (it does show the words picked in a text). */
-const PANEL_SKIPS = CANVAS_ONLY.filter((k) => k !== "words");
+/** What the panel doesn't draw from: the view and the pointer (it keeps words + live drag previews). */
+const PANEL_SKIPS = CANVAS_ONLY.filter((k) => k !== "words" && k !== "preview");
 
 // "Make a token" in a colour picker adds the token and puts it in the field as one step of undo:
 // the token waits here for the field's own change, which comes straight after it.
@@ -529,15 +529,15 @@ function VariantControl({ prop, value, mixed = false, onPick }) {
   return html`<div class="bd-comp-row"><span class="lbl" title=${prop.name}>${prop.name}</span>${control}</div>`;
 }
 
+const swapTargetsCache = new WeakMap();
 function swapTargetsFor(board) {
+  const hit = swapTargetsCache.get(board.nodes);
+  if (hit) return hit;
+  const { sets, mains } = componentIndexOf(board);
   const out = [];
-  for (const x of Object.values(board.nodes)) {
-    if (x.isComponentSet && variantsOf(board, x.id).length) {
-      out.push({ value: x.id, label: x.name, isSet: true });
-    } else if (x.isComponent && !(x.parent && board.nodes[x.parent]?.isComponentSet)) {
-      out.push({ value: x.id, label: x.name, isSet: false });
-    }
-  }
+  for (let i = 0; i < sets.length; i++) out.push({ value: sets[i].id, label: sets[i].name, isSet: true });
+  for (let i = 0; i < mains.length; i++) out.push({ value: mains[i].id, label: mains[i].name, isSet: false });
+  swapTargetsCache.set(board.nodes, out);
   return out;
 }
 
@@ -746,8 +746,24 @@ function SizeField({ axis, label }) {
   const id = list[0];
   const n = node(id);
   const mode = shared((_, x) => modeOf(x, axis));
-  const box = localSize(id) ?? worldBox(id);
-  const shown = mode === "relative" ? parseFloat(n.style[axis]) : box ? Math.round(box[axis]) : undefined;
+  const minK = axis === "width" ? "minWidth" : "minHeight";
+  const maxK = axis === "width" ? "maxWidth" : "maxHeight";
+  const p = n.parent ? node(n.parent) : null;
+  const flexConstrained = p && isFlex(p) && inFlow(B.board, id) && (n.style.flexShrink !== "0" || (Number(n.style.flexGrow) || 0) > 0);
+  const gridConstrained = p && isGrid(p) && inFlow(B.board, id);
+  const directPx =
+    mode === "fixed" &&
+    n.type !== "vector" &&
+    n.style.display !== "inline" &&
+    n.style.boxSizing !== "content-box" &&
+    !n.style[minK] &&
+    !n.style[maxK] &&
+    !flexConstrained &&
+    !gridConstrained
+      ? pxValue(n.style[axis])
+      : undefined;
+  const box = mode === "relative" || directPx !== undefined ? null : localSize(id) ?? worldBox(id);
+  const shown = mode === "relative" ? parseFloat(n.style[axis]) : directPx !== undefined ? Math.round(directPx) : box ? Math.round(box[axis]) : undefined;
   const modes = n.parent ? SIZE_MODES : SIZE_MODES.filter((m) => m.value === "fixed" || m.value === "fit");
   return html`<div class="bd-size-field">
     <${Num} label=${label} token=${mode === "fixed" ? tokenFor(n, axis) : undefined} value=${mode === "mixed" || (list.length > 1 && mode !== "fixed") ? undefined : shown} placeholder=${mode === "mixed" || list.length > 1 ? "—" : "auto"} unit=${mode === "relative" ? "%" : ""}
@@ -1585,16 +1601,27 @@ function Gradient({ f, set }) {
     const start = list[i].pos;
     let moved = false;
     let at = i;
+    let lastPos = start;
     const focus = () => requestAnimationFrame(() => bar.current?.querySelector(`[data-stop="${at}"]`)?.focus());
+    const emit = perFrame((cx) => {
+      const nextPos = clamp(start + Math.round(((cx - from) / (r.width || 1)) * 100), 0, 100);
+      if (nextPos === lastPos) return;
+      lastPos = nextPos;
+      at = moveStop(list, i, nextPos, "drag");
+    });
     followDrag({
       move: (ev) => {
         // A press that wobbles is still a press.
         if (!moved && Math.abs(ev.clientX - from) < 3) return;
         moved = true;
-        at = moveStop(list, i, clamp(start + Math.round(((ev.clientX - from) / r.width) * 100), 0, 100), "drag");
+        emit(ev.clientX);
       },
-      done: focus,
+      done: () => {
+        emit.flush();
+        focus();
+      },
       cancel: () => {
+        emit.cancel();
         if (moved || list !== before) put(before, "drag");
         setActive(Math.min(i, before.length - 1));
       },
@@ -1952,40 +1979,93 @@ const COLOR_RE = /color-mix\(\s*in\s+[a-z\d-]+\s*,\s*var\(\s*--[A-Za-z0-9_-]+\s*
 const HAS_COLOR = new RegExp(COLOR_RE.source, "i");
 /** A token keeps its name as written (names are case-sensitive in CSS); a colour is the same in any case. */
 const isVar = (c) => /^(var|color-mix)\(/i.test(c) && c.includes("var(");
+const COLOR_STYLE_PROP = /color|background|border|outline|shadow|fill|stroke|filter|accent|caret|columnRule/i;
+const nodeColorHitsCache = new WeakMap();
+function rawColorHitsOf(n) {
+  const cached = nodeColorHitsCache.get(n);
+  if (cached !== undefined) return cached;
+  let hits = null;
+  const push = (raw, k, styleProp, nth, checkToken) => {
+    if (!hits) hits = [];
+    hits.push({ raw, key: checkToken ? raw : raw.toLowerCase(), k, styleProp, nth, checkToken });
+  };
+  const scanStr = (v, k, styleProp) => {
+    if (typeof v !== "string" || !v) return;
+    if (!v.includes("#") && !v.includes("(")) return;
+    let nth = 0;
+    for (const m of v.matchAll(COLOR_RE)) {
+      const raw = m[0];
+      push(raw, k, styleProp, nth++, isVar(raw));
+    }
+  };
+  const st = n.style;
+  if (st) for (const k in st) scanStr(st[k], k, k);
+  // Only scan inline style="..." attributes inside rich text so plain words like "#abc123" aren't treated as colours.
+  if (n.text && n.text.includes("style=")) {
+    for (const sm of n.text.matchAll(/\bstyle\s*=\s*"([^"]*)"/gi)) scanStr(sm[1], "text", "color");
+  }
+  if (n.attrs) for (const k in n.attrs) scanStr(n.attrs[k], `attrs.${k}`, k);
+  if (n.defs) scanStr(n.defs, "defs", "fill");
+  if (n.shape) {
+    for (const k of ["fill", "stroke", "labelColor"]) {
+      const sv = n.shape[k];
+      if (typeof sv === "string" && HAS_COLOR.test(sv)) {
+        const iv = isVar(sv);
+        if (!hits) hits = [];
+        hits.push({ raw: sv, key: iv ? sv : sv.toLowerCase(), k: `shape.${k}`, styleProp: k, nth: undefined, checkToken: false });
+      }
+    }
+  }
+  nodeColorHitsCache.set(n, hits);
+  return hits;
+}
+
+let selColorCache = { listKey: "", nodes: null, tokens: null, found: null };
+
 function SelectionColors() {
   const list = ids();
   // What a run of changes to one colour started from, and what it last wrote (see `replace`).
   const run = useRef(null);
-  const found = new Map();
-  const add = (c, use) => {
-    const key = isVar(c) ? c : c.toLowerCase();
-    found.set(key, [...(found.get(key) ?? []), use]);
-  };
-  const COLOR_STYLE_PROP = /color|background|border|outline|shadow|fill|stroke|filter|accent|caret|columnRule/i;
-  // A token counts by what it comes to on the layer that uses it (a background's can be a gradient); a missing one, by where it's used.
-  const isColorToken = (varExpr, styleProp, id) => {
-    const resolved = resolveVars(varExpr, scopeOf(B.board, id)).trim();
-    return resolved ? isColorValue(resolved) : Boolean(styleProp && COLOR_STYLE_PROP.test(styleProp));
-  };
-  const scan = (v, use, styleProp) => {
-    let nth = 0;
-    for (const m of String(v ?? "").matchAll(COLOR_RE)) {
-      if (isVar(m[0]) && !isColorToken(m[0], styleProp, use.id)) continue;
-      add(m[0], { ...use, nth: nth++ });
-    }
-  };
-  for (const id of list)
-    for (const x of subtree(B.board, id)) {
-      const n = node(x);
-      for (const [k, v] of Object.entries(n.style)) scan(v, { id: x, k }, k);
-      // Only scan inline style="..." attributes inside rich text so plain words like "#abc123" aren't treated as colours.
-      if (n.text && n.text.includes("style=")) {
-        for (const sm of n.text.matchAll(/\bstyle\s*=\s*"([^"]*)"/gi)) scan(sm[1], { id: x, k: "text" }, "color");
+  const listKey = list.join("\0");
+  let found;
+  if (B.dragging && selColorCache.listKey === listKey && selColorCache.found) {
+    found = selColorCache.found;
+  } else if (selColorCache.listKey === listKey && selColorCache.nodes === B.board.nodes && selColorCache.tokens === B.board.tokens && selColorCache.found) {
+    found = selColorCache.found;
+  } else {
+    found = new Map();
+    const tokenValidCache = new Map();
+    const isColorToken = (varExpr, styleProp, id) => {
+      const scope = scopeOf(B.board, id);
+      // Key by scope array + varExpr (fallback depends on styleProp only when unresolved).
+      const ck = `${varExpr}\0${styleProp ?? ""}`;
+      let byScope = tokenValidCache.get(scope);
+      if (byScope && byScope.has(ck)) return byScope.get(ck);
+      const resolved = resolveVars(varExpr, scope).trim();
+      const ok = resolved ? isColorValue(resolved) : Boolean(styleProp && COLOR_STYLE_PROP.test(styleProp));
+      if (!byScope) tokenValidCache.set(scope, (byScope = new Map()));
+      byScope.set(ck, ok);
+      return ok;
+    };
+    for (let li = 0; li < list.length; li++) {
+      const sub = subtree(B.board, list[li]);
+      for (let si = 0; si < sub.length; si++) {
+        const x = sub[si];
+        const n = node(x);
+        if (!n) continue;
+        const hits = rawColorHitsOf(n);
+        if (!hits) continue;
+        for (let hi = 0; hi < hits.length; hi++) {
+          const h = hits[hi];
+          if (h.checkToken && !isColorToken(h.raw, h.styleProp, x)) continue;
+          let arr = found.get(h.key);
+          if (!arr) found.set(h.key, (arr = []));
+          arr.push(h.nth !== undefined ? { id: x, k: h.k, nth: h.nth } : { id: x, k: h.k });
+        }
       }
-      for (const [k, v] of Object.entries(n.attrs ?? {})) scan(v, { id: x, k: `attrs.${k}` }, k);
-      scan(n.defs, { id: x, k: "defs" }, "fill");
-      if (n.shape) for (const k of ["fill", "stroke", "labelColor"]) if (typeof n.shape[k] === "string" && HAS_COLOR.test(n.shape[k])) add(n.shape[k], { id: x, k: `shape.${k}` });
     }
+    selColorCache = { listKey, nodes: B.board.nodes, tokens: B.board.tokens, found };
+  }
   if (found.size < 2) return null;
   /** A use's whole value (a style's, the text it's in…), and the edit that sets it. */
   const valueAt = ({ id, k }) => {
@@ -2080,8 +2160,29 @@ function VectorSection() {
   const list = ids();
   const n = node(list[0]);
   const inParts = !n.svg;
-  const tintable = /currentColor/i.test(n.svg ?? "") || subtree(B.board, n.id).some((x) => /currentColor/i.test(JSON.stringify(node(x).attrs ?? {}) + (node(x).defs ?? "")));
-  const count = subtree(B.board, n.id).length - 1;
+  const sub = subtree(B.board, n.id);
+  const count = sub.length - 1;
+  let tintable = /currentColor/i.test(n.svg ?? "");
+  if (!tintable) {
+    for (let i = 0; i < sub.length; i++) {
+      const cn = node(sub[i]);
+      if (!cn) continue;
+      if (cn.defs && /currentColor/i.test(cn.defs)) {
+        tintable = true;
+        break;
+      }
+      if (cn.attrs) {
+        for (const k in cn.attrs) {
+          const av = cn.attrs[k];
+          if (typeof av === "string" && /currentColor/i.test(av)) {
+            tintable = true;
+            break;
+          }
+        }
+        if (tintable) break;
+      }
+    }
+  }
   return html`<${Section} title="Vector">
     ${tintable
       ? html`<div class="row"><label>Colour</label><${BoardColor} value=${n.style.color} auto=${inheritedColor(n).label} autoColor=${inheritedColor(n).color} onChange=${(c) => setStyle({ color: c ?? null }, "vc")} /></div>`
@@ -3114,20 +3215,55 @@ function BoardPanel() {
     </div>`;
 }
 
-let usesOf = { board: null, uses: new Map() };
+const TOKEN_VAR_RE = /var\(\s*(--[A-Za-z0-9_-]+)/g;
+const nodeTokenNamesCache = new WeakMap();
+const EMPTY_USES = new Map();
+
+function tokenNamesOfNode(n) {
+  const cached = nodeTokenNamesCache.get(n);
+  if (cached !== undefined) return cached;
+  let found = null;
+  const scan = (s) => {
+    if (typeof s !== "string" || !s.includes("var(")) return;
+    TOKEN_VAR_RE.lastIndex = 0;
+    let m;
+    while ((m = TOKEN_VAR_RE.exec(s)) !== null) {
+      if (!found) found = new Set();
+      found.add(m[1]);
+    }
+  };
+  const st = n.style;
+  if (st) for (const k in st) scan(st[k]);
+  if (n.text) scan(n.text);
+  if (n.svg) scan(n.svg);
+  if (n.defs) scan(n.defs);
+  if (n.attrs) for (const k in n.attrs) scan(n.attrs[k]);
+  if (n.shape) scan(JSON.stringify(n.shape));
+  if (n.shader?.params) scan(JSON.stringify(n.shader.params));
+  if (n.effects) scan(JSON.stringify(n.effects));
+  const list = found ? [...found] : null;
+  nodeTokenNamesCache.set(n, list);
+  return list;
+}
+
+let usesOf = { nodes: null, uses: EMPTY_USES };
 /** The layers that use each token (by name): in their CSS, words, SVG or shape settings. */
 function tokenUses(board) {
-  if (usesOf.board === board) return usesOf.uses;
+  if (!board.tokens?.length) return EMPTY_USES;
+  if (usesOf.nodes === board.nodes) return usesOf.uses;
   const uses = new Map();
-  for (const n of Object.values(board.nodes)) {
-    const text = [...Object.values(n.style), n.text, n.svg, n.defs, ...Object.values(n.attrs ?? {}), n.shape && JSON.stringify(n.shape), n.shader?.params && JSON.stringify(n.shader.params), n.effects && JSON.stringify(n.effects)].join(" ");
-    if (!text.includes("var(")) continue;
-    for (const [, name] of text.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)/g)) {
-      if (!uses.has(name)) uses.set(name, []);
-      if (!uses.get(name).includes(n.id)) uses.get(name).push(n.id);
+  const nodes = board.nodes;
+  for (const id in nodes) {
+    const names = tokenNamesOfNode(nodes[id]);
+    if (!names) continue;
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      let arr = uses.get(name);
+      if (!arr) uses.set(name, (arr = []));
+      arr.push(id);
     }
   }
-  usesOf = { board, uses };
+  usesOf = { nodes, uses };
   return uses;
 }
 

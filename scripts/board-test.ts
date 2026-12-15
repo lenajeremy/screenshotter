@@ -2682,6 +2682,25 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
     "board_edit where restyles, swaps component instances, toggles visibility across matches, and safely handles zero matches",
   );
 
+  // 4) duplicate with `where`, `into: pageId`, and clear error when both `id` and `where` are omitted
+  const dupWhereToPage = await call("board_edit", {
+    board: b2Id,
+    changes: [
+      { do: "page", name: "Archive", as: "archive" },
+      { do: "duplicate", where: { inside: plansId, name: "StarterCard" }, into: "$archive", name: "Archived Starter" },
+    ],
+  });
+  const archivePageId = dupWhereToPage.json.results[0].page;
+  const archivedCopyId = dupWhereToPage.json.results[1].copies[0];
+  const dupMissingErr = await call("board_edit", { board: b2Id, changes: [{ do: "duplicate" }] }, true);
+  const b2AfterArch = store.getBoard(b2Id);
+  check(
+    b2AfterArch.pages.find((p) => p.id === archivePageId)?.children.includes(archivedCopyId) &&
+      b2AfterArch.nodes[archivedCopyId]?.name === "Archived Starter" &&
+      /duplicate.*needs.*id/i.test(dupMissingErr.text),
+    "duplicate accepts `where`, accepts a page id in `into`, and gives a clear error when id/where are missing",
+  );
+
   // --- MCP Efficiency Batch 3: compact board_list, compact SVG in html, outlineDepth, and text-only layout check ---
   const b3Id = (await call("board_create", { name: "Batch3 Compact Audit" })).json.id;
 

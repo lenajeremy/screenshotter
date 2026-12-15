@@ -256,18 +256,21 @@ function rootSvg(b: Board, id: string): string {
   return x;
 }
 
-/** Where a new layer goes for board_edit: into a frame, before/after a layer, or on the page at x/y. */
-function placeFor(b: Board, c: { into?: string; before?: string; after?: string; index?: number; x?: number; y?: number }, need: (id: string) => BoardNode) {
+/** Where a new layer goes for board_edit: into a frame, before/after a layer, or on a page at x/y. */
+function placeFor(b: Board, c: { into?: string; page?: string; before?: string; after?: string; index?: number; x?: number; y?: number }, need: (id: string) => BoardNode) {
   const ref = c.before ?? c.after;
   if (ref) {
     const r = need(ref);
     return { parent: r.parent, index: siblingsOf(b, ref).indexOf(ref) + (c.after ? 1 : 0), page: r.parent ? undefined : pageOf(b, ref)?.id };
   }
   if (c.into && c.into !== "page") {
+    if (!b.nodes[c.into] && b.pages.some((p) => p.id === c.into)) {
+      return { parent: null, index: c.index, page: c.into };
+    }
     if (need(c.into).type !== "frame") throw new Error(`${b.nodes[c.into].name} isn't a frame.`);
     return { parent: c.into, index: c.index, page: undefined };
   }
-  return { parent: null, index: undefined, page: b.pages[0].id };
+  return { parent: null, index: c.index, page: c.page ?? b.pages[0].id };
 }
 
 function placeInfo(b: Board, id: string) {
@@ -393,11 +396,12 @@ const ChangeSchema = z.discriminatedUnion("do", [
   z.object({ do: z.literal("delete"), ids: z.array(z.string()).min(1).optional(), where: WhereSchema.optional() }),
   z.object({
     do: z.literal("duplicate"),
-    id: z.string().describe("Source layer id (or unique name) to copy."),
+    id: z.string().optional().describe("Source layer id (or unique name) to copy."),
+    where: WhereSchema.optional().describe("Filter source layer(s) to copy (alternative to `id`)."),
     fromBoard: z.string().optional().describe("Optional source board id or name, to copy-paste from another board."),
     count: z.number().int().min(1).max(50).optional().describe("How many copies (ignored when `items` is given). Default 1."),
-    into: z.string().optional().describe('Destination frame id (at end, or at `index`), or "page" for top-level. Default: beside the original.'),
-    page: z.string().optional().describe("Destination page id (when placing as top-level artboard)."),
+    into: z.string().optional().describe('Destination frame id (at end, or at `index`), the word "page" for the current page, or a page id. Default: beside the original.'),
+    page: z.string().optional().describe("Destination page id (when placing copies as top-level artboards)."),
     before: z.string().optional().describe("Place copies just before this layer."),
     after: z.string().optional().describe("Place copies just after this layer."),
     index: z.number().int().min(0).optional(),
@@ -479,7 +483,8 @@ const ChangeSchema = z.discriminatedUnion("do", [
     set: z.record(z.string(), z.unknown()).optional().describe('Per-copy overrides by layer name or master id: string sets words (or image src), boolean shows/hides, or { text, src, hidden, style }.'),
     style: StyleMap.optional().describe("Optional style overrides on the copy's root frame."),
     name: z.string().optional().describe("Optional custom name for this copy."),
-    into: z.string().optional().describe('A frame to put the copy in (at the end, or at `index`), or "page". Default: beside the component.'),
+    into: z.string().optional().describe('A frame to put the copy in (at the end, or at `index`), the word "page" for the current page, or a page id. Default: beside the component.'),
+    page: z.string().optional().describe("Destination page id (when placing the copy as top-level)."),
     before: z.string().optional(),
     after: z.string().optional(),
     index: z.number().int().min(0).optional(),
@@ -689,7 +694,7 @@ const ChangeInputSchema = z.object({
   do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "library", "shape", "mask", "shader", "effects", "interact", "path", "boolean", "transform", "checkpoint", or "restore".'),
   id: z.string().optional().describe('Target layer, page, or component id (or "$alias", "$alias[0]", "$alias/ChildName").'),
   ids: z.array(z.string()).optional().describe('Target layer ids (or "$alias" / "$alias/ChildName", expanding multi-copy aliases).'),
-  where: WhereSchema.optional().describe("Filter layers by inside/name/type/text/style/component/hidden instead of passing id/ids."),
+  where: WhereSchema.optional().describe("Filter layers by inside/name/type/text/style/component/hidden instead of id/ids. Supported on: style, text, rename, delete, duplicate, visibility, lock, scale, image, effects, interact, swap, reset, detach, transform, vector."),
   as: AliasNameSchema,
   name: z.string().optional().describe('Name for page, token ("--brand" or "brand"), artboard, rename, shape, shader, path, or boolean result.'),
   value: z.union([z.string(), z.number(), z.null()]).optional().describe("For token: CSS value string (or null to remove). For rating shape: star value 0–5."),
@@ -698,8 +703,8 @@ const ChangeInputSchema = z.object({
   text: z.string().optional().describe("Text layer inline HTML or shape/sticky-note words."),
   attrs: z.record(z.string(), z.union([z.string(), z.number(), z.null()])).optional().describe("For vector: SVG attribute map (null removes an attribute)."),
   src: z.string().optional().describe('For image: file path, URL, "unsplash:<query>", "gpt-image:<prompt>", or "nano-banana:<prompt>".'),
-  page: z.string().optional().describe("Page id (for artboard placement)."),
-  into: z.string().optional().describe('Parent frame id (or "page") to place/move into.'),
+  page: z.string().optional().describe("Destination page id (for artboard, duplicate, copy, or move placement)."),
+  into: z.string().optional().describe('Parent frame id, the literal word "page" for the current page, or a page id (to place/move as top-level on that page).'),
   before: z.string().optional().describe("Sibling layer id to insert/move before."),
   after: z.string().optional().describe("Sibling layer id to insert/move after."),
   index: z.number().int().min(0).optional().describe("Zero-based child index inside parent."),
@@ -1881,38 +1886,32 @@ export function registerBoardTools(server: McpServer) {
             }
             case "duplicate": {
               const srcBoard = c.fromBoard ? findBoard(c.fromBoard) : b;
-              const srcRef = c.fromBoard ? c.id : ref1(c.id)!;
-              const n = c.fromBoard ? findCloneSource(srcBoard, srcRef) : (b.nodes[srcRef] ?? findCloneSource(b, srcRef));
               const crossBoard = srcBoard.id !== b.id;
+              let srcNodes: BoardNode[] = [];
+              let fromWhere = false;
+              if (c.id) {
+                const srcRef = c.fromBoard ? c.id : ref1(c.id)!;
+                srcNodes = [c.fromBoard ? findCloneSource(srcBoard, srcRef) : (b.nodes[srcRef] ?? findCloneSource(b, srcRef))];
+              } else if (c.where) {
+                fromWhere = true;
+                if (!hasWhereCondition(c.where)) {
+                  throw new Error("`duplicate` with `where` needs at least one filter (inside, name, type, text, style, component, or hidden).");
+                }
+                const resolvedWhere = crossBoard ? c.where : resolveAliasWhere(b, aliases, c.where);
+                const srcLibs = resolvedWhere.component ? (crossBoard ? await enabledLibrariesFor(srcBoard) : await getLibs()) : [];
+                srcNodes = matchNodes(srcBoard, resolvedWhere, srcLibs).nodes;
+                if (!srcNodes.length) {
+                  results.push({ duplicated: [], copies: [], matched: 0 });
+                  break;
+                }
+              } else {
+                throw new Error("`duplicate` needs `id` or `where`.");
+              }
               const dupInto = c.into === "page" ? "page" : ref1(c.into);
               const dupBefore = ref1(c.before);
               const dupAfter = ref1(c.after);
               const dupPage = ref1(c.page);
-              // Determine destination parent, page, and insertion index.
-              let dstParent: string | null;
-              let dstPage: string | undefined;
-              let at: number | undefined;
-              const ref = dupBefore ?? dupAfter;
-              if (ref) {
-                const r = need(ref);
-                dstParent = r.parent;
-                dstPage = dstParent ? undefined : pageOf(b, ref)?.id;
-                at = siblingsOf(b, ref).indexOf(ref) + (dupAfter ? 1 : 0);
-              } else if (dupInto && dupInto !== "page") {
-                if (need(dupInto).type !== "frame") throw new Error(`${b.nodes[dupInto].name} isn't a frame.`);
-                dstParent = dupInto;
-                dstPage = undefined;
-                at = c.index;
-              } else if (dupInto === "page" || dupPage || crossBoard) {
-                dstParent = null;
-                dstPage = dupPage ?? (crossBoard ? b.pages[0]?.id : pageOf(b, n.id)?.id ?? b.pages[0]?.id);
-                if (!b.pages.some((p) => p.id === dstPage)) throw new Error(`There's no page ${dstPage} on this board.`);
-                at = c.index;
-              } else {
-                dstParent = n.parent;
-                dstPage = dstParent ? undefined : pageOf(b, n.id)?.id;
-                at = siblingsOf(b, n.id).indexOf(n.id) + 1;
-              }
+              const intoIsPage = Boolean(dupInto && dupInto !== "page" && !b.nodes[dupInto] && b.pages.some((p) => p.id === dupInto));
               const specItems = c.items?.length
                 ? c.items
                 : Array.from({ length: c.count ?? 1 }, () => ({ name: c.name, style: c.style, set: c.set, x: c.x, y: c.y }));
@@ -1921,90 +1920,121 @@ export function registerBoardTools(server: McpServer) {
               const libNodesPatch: Record<string, BoardNode> = {};
               const copiedTokens: BoardToken[] = [];
               let workBoard = b;
-              const baseSpot = !dstParent ? freeSpot(workBoard, dstPage ?? workBoard.pages[0].id, 0) : { left: 0, top: 0 };
-              const shift = (pxValue(n.style.width) ?? 400) + 120;
-              for (let k = 0; k < specItems.length; k++) {
-                const item = specItems[k];
-                const clone = copyTree(srcBoard, n.id, dstParent);
-                if (crossBoard) prepareCrossBoardClone(srcBoard, n.id, workBoard, clone.nodes, libNodesPatch, copiedTokens);
-                const rootNode = clone.nodes[clone.id];
-                const ix = item.x ?? (specItems.length === 1 ? c.x : undefined);
-                const iy = item.y ?? (specItems.length === 1 ? c.y : undefined);
-                if (!dstParent) {
-                  rootNode.style.left = `${Math.round(ix ?? baseSpot.left + k * shift)}px`;
-                  rootNode.style.top = `${Math.round(iy ?? (crossBoard ? 0 : pxValue(n.style.top) ?? 0))}px`;
+              for (const n of srcNodes) {
+                // Determine destination parent, page, and insertion index.
+                let dstParent: string | null;
+                let dstPage: string | undefined;
+                let at: number | undefined;
+                const ref = dupBefore ?? dupAfter;
+                if (ref) {
+                  const r = need(ref);
+                  dstParent = r.parent;
+                  dstPage = dstParent ? undefined : pageOf(b, ref)?.id;
+                  at = siblingsOf(workBoard, ref).indexOf(ref) + (dupAfter ? 1 : 0);
+                } else if (intoIsPage) {
+                  dstParent = null;
+                  dstPage = dupInto;
+                  at = c.index;
+                } else if (dupInto && dupInto !== "page") {
+                  if (need(dupInto).type !== "frame") throw new Error(`${b.nodes[dupInto].name} isn't a frame.`);
+                  dstParent = dupInto;
+                  dstPage = undefined;
+                  at = c.index;
+                } else if (dupInto === "page" || dupPage || crossBoard) {
+                  dstParent = null;
+                  dstPage = dupPage ?? (crossBoard ? b.pages[0]?.id : pageOf(b, n.id)?.id ?? b.pages[0]?.id);
+                  if (!b.pages.some((p) => p.id === dstPage)) throw new Error(`There's no page ${dstPage} on this board.`);
+                  at = c.index;
                 } else {
-                  // Dropping an artboard into a frame clears stale canvas coordinates unless explicitly placed.
-                  if (!n.parent && ix === undefined && iy === undefined) {
-                    delete rootNode.style.left;
-                    delete rootNode.style.top;
-                  }
-                  if (ix !== undefined || iy !== undefined) {
-                    rootNode.style.position = "absolute";
-                    if (ix !== undefined) rootNode.style.left = `${Math.round(ix)}px`;
-                    if (iy !== undefined) rootNode.style.top = `${Math.round(iy)}px`;
-                  }
+                  dstParent = n.parent;
+                  dstPage = dstParent ? undefined : pageOf(b, n.id)?.id;
+                  at = siblingsOf(workBoard, n.id).indexOf(n.id) + 1;
                 }
-                const rootOverrides: Record<string, string | null> = {};
-                const itemStyle = item.style ?? (c.items ? c.style : undefined);
-                if (itemStyle) {
-                  for (const [sk, sv] of Object.entries(styleOf(itemStyle))) {
-                    if (rootNode.instanceOf) {
-                      if (PLACEMENT.includes(sk)) {
-                        if (sv === null) delete rootNode.style[sk];
-                        else rootNode.style[sk] = sv;
-                      } else if (rootNode.style[sk] !== sv) {
-                        rootOverrides[sk] = sv;
-                      }
-                    } else if (sv === null) {
-                      delete rootNode.style[sk];
-                    } else {
-                      rootNode.style[sk] = sv;
+                const baseSpot = !dstParent ? freeSpot(workBoard, dstPage ?? workBoard.pages[0].id, 0) : { left: 0, top: 0 };
+                const shift = (pxValue(n.style.width) ?? 400) + 120;
+                for (let k = 0; k < specItems.length; k++) {
+                  const item = specItems[k];
+                  const clone = copyTree(srcBoard, n.id, dstParent);
+                  if (crossBoard) prepareCrossBoardClone(srcBoard, n.id, workBoard, clone.nodes, libNodesPatch, copiedTokens);
+                  const rootNode = clone.nodes[clone.id];
+                  const ix = item.x ?? (specItems.length === 1 ? c.x : undefined);
+                  const iy = item.y ?? (specItems.length === 1 ? c.y : undefined);
+                  if (!dstParent) {
+                    rootNode.style.left = `${Math.round(ix ?? baseSpot.left + k * shift)}px`;
+                    rootNode.style.top = `${Math.round(iy ?? (crossBoard ? 0 : pxValue(n.style.top) ?? 0))}px`;
+                  } else {
+                    // Dropping an artboard into a frame clears stale canvas coordinates unless explicitly placed.
+                    if (!n.parent && ix === undefined && iy === undefined) {
+                      delete rootNode.style.left;
+                      delete rootNode.style.top;
+                    }
+                    if (ix !== undefined || iy !== undefined) {
+                      rootNode.style.position = "absolute";
+                      if (ix !== undefined) rootNode.style.left = `${Math.round(ix)}px`;
+                      if (iy !== undefined) rootNode.style.top = `${Math.round(iy)}px`;
                     }
                   }
-                }
-                if (item.name && !rootNode.instanceOf) rootNode.name = item.name;
-                // Push any newly collected cross-board libraryNodes / tokens BEFORE adding the copy.
-                if (Object.keys(libNodesPatch).length) {
-                  const lop: Op = { op: "libraryNodes", nodes: { ...libNodesPatch } };
-                  ops.push(lop);
-                  workBoard = applyOps(workBoard, [lop]).board;
-                  for (const lk of Object.keys(libNodesPatch)) delete libNodesPatch[lk];
-                }
-                if (copiedTokens.length) {
-                  for (const tk of copiedTokens.splice(0)) {
-                    const top: Op = { op: "token", name: tk.name, value: tk.value };
-                    ops.push(top);
-                    workBoard = applyOps(workBoard, [top]).board;
+                  const rootOverrides: Record<string, string | null> = {};
+                  const itemStyle = item.style ?? (c.items ? c.style : undefined);
+                  if (itemStyle) {
+                    for (const [sk, sv] of Object.entries(styleOf(itemStyle))) {
+                      if (rootNode.instanceOf) {
+                        if (PLACEMENT.includes(sk)) {
+                          if (sv === null) delete rootNode.style[sk];
+                          else rootNode.style[sk] = sv;
+                        } else if (rootNode.style[sk] !== sv) {
+                          rootOverrides[sk] = sv;
+                        }
+                      } else if (sv === null) {
+                        delete rootNode.style[sk];
+                      } else {
+                        rootNode.style[sk] = sv;
+                      }
+                    }
                   }
-                }
-                const addOp: Op = {
-                  op: "add",
-                  nodes: clone.nodes,
-                  ids: [clone.id],
-                  parent: dstParent,
-                  page: dstPage,
-                  index: at !== undefined ? at++ : undefined,
-                  place: !dstParent && ix === undefined && iy === undefined,
-                };
-                ops.push(addOp);
-                workBoard = applyOps(workBoard, expandOps(workBoard, [addOp])).board;
-                const itemSet = item.set;
-                if (itemSet || Object.keys(rootOverrides).length || (item.name && rootNode.instanceOf)) {
-                  const changes: PartChange[] = [];
-                  if (Object.keys(rootOverrides).length || (item.name && rootNode.instanceOf)) {
-                    changes.push({ id: clone.id, ...(Object.keys(rootOverrides).length ? { style: rootOverrides } : {}), ...(item.name && rootNode.instanceOf ? { name: item.name } : {}) });
+                  if (item.name && !rootNode.instanceOf) rootNode.name = item.name;
+                  // Push any newly collected cross-board libraryNodes / tokens BEFORE adding the copy.
+                  if (Object.keys(libNodesPatch).length) {
+                    const lop: Op = { op: "libraryNodes", nodes: { ...libNodesPatch } };
+                    ops.push(lop);
+                    workBoard = applyOps(workBoard, [lop]).board;
+                    for (const lk of Object.keys(libNodesPatch)) delete libNodesPatch[lk];
                   }
-                  if (itemSet) {
-                    const got = partChanges(workBoard, clone.id, Object.entries(itemSet), item.name ?? n.name, clone.map);
-                    changes.push(...got.changes);
-                    dupNotes.push(...got.notes);
+                  if (copiedTokens.length) {
+                    for (const tk of copiedTokens.splice(0)) {
+                      const top: Op = { op: "token", name: tk.name, value: tk.value };
+                      ops.push(top);
+                      workBoard = applyOps(workBoard, [top]).board;
+                    }
                   }
-                  const beforeLen = ops.length;
-                  await partChangeOps(workBoard, changes, ops, photos, photoWarnings);
-                  if (ops.length > beforeLen) workBoard = applyOps(workBoard, expandOps(workBoard, ops.slice(beforeLen))).board;
+                  const addOp: Op = {
+                    op: "add",
+                    nodes: clone.nodes,
+                    ids: [clone.id],
+                    parent: dstParent,
+                    page: dstPage,
+                    index: at !== undefined ? at++ : undefined,
+                    place: !dstParent && ix === undefined && iy === undefined,
+                  };
+                  ops.push(addOp);
+                  workBoard = applyOps(workBoard, expandOps(workBoard, [addOp])).board;
+                  const itemSet = item.set;
+                  if (itemSet || Object.keys(rootOverrides).length || (item.name && rootNode.instanceOf)) {
+                    const changes: PartChange[] = [];
+                    if (Object.keys(rootOverrides).length || (item.name && rootNode.instanceOf)) {
+                      changes.push({ id: clone.id, ...(Object.keys(rootOverrides).length ? { style: rootOverrides } : {}), ...(item.name && rootNode.instanceOf ? { name: item.name } : {}) });
+                    }
+                    if (itemSet) {
+                      const got = partChanges(workBoard, clone.id, Object.entries(itemSet), item.name ?? n.name, clone.map);
+                      changes.push(...got.changes);
+                      dupNotes.push(...got.notes);
+                    }
+                    const beforeLen = ops.length;
+                    await partChangeOps(workBoard, changes, ops, photos, photoWarnings);
+                    if (ops.length > beforeLen) workBoard = applyOps(workBoard, expandOps(workBoard, ops.slice(beforeLen))).board;
+                  }
+                  copies.push(clone.id);
                 }
-                copies.push(clone.id);
               }
               if (crossBoard && srcBoard.fonts?.length) {
                 const haveFonts = new Set((workBoard.fonts ?? []).map((f) => [f.family.toLowerCase(), f.weight ?? "", f.style ?? ""].join("|")));
@@ -2018,7 +2048,14 @@ export function registerBoardTools(server: McpServer) {
               }
               setAlias(c.as, copies.length === 1 ? copies[0] : copies);
               touched.push(...copies);
-              results.push({ duplicated: n.id, ...(crossBoard ? { fromBoard: srcBoard.id } : {}), copies, ...(c.as ? { as: cleanAliasName(c.as) } : {}), ...(dupNotes.length ? { notes: dupNotes } : {}) });
+              results.push({
+                duplicated: srcNodes.length === 1 && !fromWhere ? srcNodes[0].id : srcNodes.map((x) => x.id),
+                ...(fromWhere ? { matched: srcNodes.length } : {}),
+                ...(crossBoard ? { fromBoard: srcBoard.id } : {}),
+                copies,
+                ...(c.as ? { as: cleanAliasName(c.as) } : {}),
+                ...(dupNotes.length ? { notes: dupNotes } : {}),
+              });
               break;
             }
             case "move": {
@@ -2027,14 +2064,16 @@ export function registerBoardTools(server: McpServer) {
               const moveBefore = ref1(c.before);
               const moveAfter = ref1(c.after);
               const moveInto = c.into === "page" ? "page" : ref1(c.into);
+              const moveIntoIsPage = Boolean(moveInto && moveInto !== "page" && !b.nodes[moveInto] && b.pages.some((p) => p.id === moveInto));
               const ref = moveBefore ?? moveAfter;
               if (ref) {
                 const r = need(ref);
                 const sibs = siblingsOf(b, ref).filter((x) => x !== id);
                 const i = sibs.indexOf(ref) + (moveAfter ? 1 : 0);
                 ops.push({ op: "move", id, parent: r.parent, page: r.parent ? undefined : pageOf(b, ref)?.id, index: i });
-              } else if (moveInto === "page") ops.push({ op: "move", id, parent: null, page: pageOf(b, id)?.id, index: c.index });
-              else if (moveInto) {
+              } else if (moveInto === "page" || moveIntoIsPage) {
+                ops.push({ op: "move", id, parent: null, page: moveIntoIsPage ? moveInto : pageOf(b, id)?.id, index: c.index });
+              } else if (moveInto) {
                 const t = need(moveInto);
                 if (!canHold(t, need(id))) throw new Error(`${t.name} can't hold ${b.nodes[id].name}: frames hold layers, and a vector (or a group in one) holds a vector's parts.`);
                 ops.push({ op: "move", id, parent: moveInto, index: c.index });
@@ -2281,6 +2320,8 @@ export function registerBoardTools(server: McpServer) {
               const copyInto = c.into === "page" ? "page" : ref1(c.into);
               const copyBefore = ref1(c.before);
               const copyAfter = ref1(c.after);
+              const copyPage = ref1(c.page);
+              const copyIntoIsPage = Boolean(copyInto && copyInto !== "page" && !b.nodes[copyInto] && b.pages.some((p) => p.id === copyInto));
               let parent: string | null;
               let index: number | undefined;
               let page: string | undefined;
@@ -2290,13 +2331,18 @@ export function registerBoardTools(server: McpServer) {
                 parent = r.parent;
                 index = siblingsOf(b, ref).indexOf(ref) + (copyAfter ? 1 : 0);
                 page = parent ? undefined : pageOf(b, ref)?.id;
+              } else if (copyIntoIsPage) {
+                parent = null;
+                page = copyInto;
+                index = c.index;
               } else if (copyInto && copyInto !== "page") {
                 if (need(copyInto).type !== "frame") throw new Error(`${b.nodes[copyInto].name} isn't a frame.`);
                 parent = copyInto;
                 index = c.index;
-              } else if (copyInto === "page" || isLibraryNodeId(m.id) || !m.parent || m.isComponentSet || componentSetOf(b, m.id)) {
+              } else if (copyInto === "page" || copyPage || isLibraryNodeId(m.id) || !m.parent || m.isComponentSet || componentSetOf(b, m.id)) {
                 parent = null;
-                page = isLibraryNodeId(m.id) ? b.pages[0]?.id : pageOf(b, m.id)?.id;
+                page = copyPage ?? (isLibraryNodeId(m.id) ? b.pages[0]?.id : pageOf(b, m.id)?.id);
+                if (copyPage && !b.pages.some((p) => p.id === copyPage)) throw new Error(`There's no page ${copyPage} on this board.`);
               } else {
                 parent = m.parent;
                 index = siblingsOf(b, m.id).indexOf(m.id) + 1;

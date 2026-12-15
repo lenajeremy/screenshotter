@@ -2058,30 +2058,68 @@ function wordFonts(text) {
   if (/<(b|strong)\b/i.test(text)) for (const family of /* @__PURE__ */ new Set([void 0, ...out.map((x) => x.family)])) out.push({ family, weight: "700" });
   return out;
 }
+var EMPTY_TOKENS = [];
+var fontRootCache = /* @__PURE__ */ new WeakMap();
 function fontFamilies(board, ids) {
   const out = /* @__PURE__ */ new Map();
-  const note = (family, weight) => {
-    if (!family) return;
-    const first = family.split(",")[0].trim().replace(/^["']|["']$/g, "");
-    if (!first || GENERIC_FONTS.has(first.toLowerCase())) return;
-    const set = out.get(first) ?? /* @__PURE__ */ new Set();
-    if (weight && /^\d{3}$/.test(weight) && weight !== "400") set.add(weight);
-    out.set(first, set);
+  if (!ids.length) return out;
+  const tokens = board.tokens ?? EMPTY_TOKENS;
+  let byTokens = fontRootCache.get(board.nodes);
+  if (!byTokens) {
+    byTokens = /* @__PURE__ */ new WeakMap();
+    fontRootCache.set(board.nodes, byTokens);
+  }
+  let perRoot = byTokens.get(tokens);
+  if (!perRoot) {
+    perRoot = /* @__PURE__ */ new Map();
+    byTokens.set(tokens, perRoot);
+  }
+  const resolve = (v) => v && v.includes("var(") ? resolveTokens(v, tokens).trim() || v : v;
+  const computeOne = (rootId) => {
+    const res = /* @__PURE__ */ new Map();
+    const note = (family, weight) => {
+      if (!family) return;
+      const first = family.split(",")[0].trim().replace(/^["']|["']$/g, "");
+      if (!first || GENERIC_FONTS.has(first.toLowerCase())) return;
+      let set = res.get(first);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        res.set(first, set);
+      }
+      if (weight && /^\d{3}$/.test(weight) && weight !== "400") set.add(weight);
+    };
+    const walk = (id, family, around) => {
+      const n = board.nodes[id];
+      if (!n) return;
+      const f = resolve(familyOf(n.style)) ?? family;
+      const weight = resolve(weightOf(n.style)) ?? around;
+      if (n.type === "text") {
+        note(f, weight);
+        for (const w of wordFonts(n.text)) note(resolve(w.family) ?? f, resolve(w.weight) ?? weight);
+      }
+      if (n.type === "svg" && n.shape && n.svg) for (const m of n.svg.matchAll(/font-family="([^"]+)"/g)) note(m[1], void 0);
+      const kids = n.children;
+      if (kids) for (let i = 0; i < kids.length; i++) walk(kids[i], f, weight);
+    };
+    walk(rootId, "Inter");
+    return res;
   };
-  const resolve = (v) => v && v.includes("var(") ? resolveTokens(v, board.tokens).trim() || v : v;
-  const walk = (id, family, around) => {
-    const n = board.nodes[id];
-    if (!n) return;
-    const f = resolve(familyOf(n.style)) ?? family;
-    const weight = resolve(weightOf(n.style)) ?? around;
-    if (n.type === "text") {
-      note(f, weight);
-      for (const w of wordFonts(n.text)) note(resolve(w.family) ?? f, resolve(w.weight) ?? weight);
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    let sub = perRoot.get(id);
+    if (!sub) {
+      sub = computeOne(id);
+      perRoot.set(id, sub);
     }
-    if (n.type === "svg" && n.shape && n.svg) for (const m of n.svg.matchAll(/font-family="([^"]+)"/g)) note(m[1], void 0);
-    for (const c of n.children ?? []) walk(c, f, weight);
-  };
-  for (const id of ids) walk(id, "Inter");
+    for (const [fam, weights] of sub) {
+      let dest = out.get(fam);
+      if (!dest) {
+        dest = /* @__PURE__ */ new Set();
+        out.set(fam, dest);
+      }
+      for (const w of weights) dest.add(w);
+    }
+  }
   return out;
 }
 var GENERIC_FONTS = /* @__PURE__ */ new Set([
@@ -2183,14 +2221,41 @@ var misplaced = (n) => n.type === "vector" ? `${n.name} is part of a vector: it 
 function applyOps(input, ops) {
   const board = {
     ...input,
-    nodes: { ...input.nodes },
-    pages: input.pages.slice(),
-    tokens: input.tokens.slice(),
-    ...input.fonts ? { fonts: input.fonts.slice() } : {},
-    ...input.shaders ? { shaders: input.shaders.slice() } : {},
-    ...input.library ? { library: { ...input.library } } : {},
-    ...input.libraries ? { libraries: input.libraries.map((l) => ({ ...l })) } : {},
-    ...input.libraryNodes ? { libraryNodes: { ...input.libraryNodes } } : {}
+    nodes: { ...input.nodes }
+  };
+  return applyOpsOnBoard(board, ops, true);
+}
+function applyOpsOnBoard(board, ops, copyAncestors) {
+  let pagesCloned = false;
+  let tokensCloned = false;
+  let fontsCloned = false;
+  let shadersCloned = false;
+  const ensurePages = () => {
+    if (!pagesCloned) {
+      board.pages = board.pages.slice();
+      pagesCloned = true;
+    }
+    return board.pages;
+  };
+  const ensureTokens = () => {
+    if (!tokensCloned) {
+      board.tokens = board.tokens.slice();
+      tokensCloned = true;
+    }
+    return board.tokens;
+  };
+  const ensureFonts = () => {
+    if (!fontsCloned) {
+      board.fonts = (board.fonts ?? []).slice();
+      fontsCloned = true;
+    }
+    return board.fonts;
+  };
+  const ensureShaders = () => {
+    if (!shadersCloned && board.shaders) {
+      board.shaders = board.shaders.slice();
+      shadersCloned = true;
+    }
   };
   const copied = /* @__PURE__ */ new Set();
   const mut = (id) => {
@@ -2204,13 +2269,14 @@ function applyOps(input, ops) {
   };
   const pageCopied = /* @__PURE__ */ new Set();
   const mutPage = (id) => {
-    const i = board.pages.findIndex((p) => p.id === id);
+    const pages = ensurePages();
+    const i = pages.findIndex((p) => p.id === id);
     if (i < 0) throw new OpError(`There's no page ${id}.`);
     if (!pageCopied.has(id)) {
-      board.pages[i] = { ...board.pages[i], children: board.pages[i].children.slice() };
+      pages[i] = { ...pages[i], children: pages[i].children.slice() };
       pageCopied.add(id);
     }
-    return board.pages[i];
+    return pages[i];
   };
   const pageFor = (id) => {
     const root = rootOf(board, id);
@@ -2374,9 +2440,10 @@ function applyOps(input, ops) {
         break;
       }
       case "addPage": {
-        if (board.pages.some((p) => p.id === op.page.id)) throw new OpError("That page is already there.");
-        const at = op.index === void 0 ? board.pages.length : Math.max(0, Math.min(board.pages.length, op.index));
-        board.pages.splice(at, 0, { ...op.page, children: [] });
+        const pages = ensurePages();
+        if (pages.some((p) => p.id === op.page.id)) throw new OpError("That page is already there.");
+        const at = op.index === void 0 ? pages.length : Math.max(0, Math.min(pages.length, op.index));
+        pages.splice(at, 0, { ...op.page, children: [] });
         pageCopied.add(op.page.id);
         undo.push({ op: "deletePage", id: op.page.id });
         break;
@@ -2388,50 +2455,53 @@ function applyOps(input, ops) {
         break;
       }
       case "deletePage": {
-        if (board.pages.length <= 1) throw new OpError("A board keeps at least one page.");
-        const i = board.pages.findIndex((p) => p.id === op.id);
+        const pages = ensurePages();
+        if (pages.length <= 1) throw new OpError("A board keeps at least one page.");
+        const i = pages.findIndex((p) => p.id === op.id);
         if (i < 0) throw new OpError(`There's no page ${op.id}.`);
-        const page = board.pages[i];
+        const page = pages[i];
         const nodes = {};
         for (const r of page.children) for (const x of subtree(board, r)) nodes[x] = board.nodes[x];
         for (const x of Object.keys(nodes)) delete board.nodes[x];
-        board.pages.splice(i, 1);
+        pages.splice(i, 1);
         undo.push({ op: "addPage", page: { id: page.id, name: page.name, children: [] }, index: i });
         if (page.children.length) undo.push({ op: "add", nodes, ids: page.children.slice(), parent: null, page: page.id, index: 0 });
         break;
       }
       case "movePage": {
-        const i = board.pages.findIndex((p2) => p2.id === op.id);
+        const pages = ensurePages();
+        const i = pages.findIndex((p2) => p2.id === op.id);
         if (i < 0) throw new OpError(`There's no page ${op.id}.`);
-        const [p] = board.pages.splice(i, 1);
-        board.pages.splice(Math.max(0, Math.min(board.pages.length, op.index)), 0, p);
+        const [p] = pages.splice(i, 1);
+        pages.splice(Math.max(0, Math.min(pages.length, op.index)), 0, p);
         undo.push({ op: "movePage", id: op.id, index: i });
         break;
       }
       case "token": {
         const name = op.name.startsWith("--") ? op.name : `--${op.name}`;
         if (!/^--[A-Za-z0-9_-]+$/.test(name)) throw new OpError(`"${op.name}" can't be a token name: use letters, digits, - and _.`);
-        const i = board.tokens.findIndex((t) => t.name === name);
+        const tokens = ensureTokens();
+        const i = tokens.findIndex((t) => t.name === name);
         if (i >= 0) {
-          const prev = board.tokens[i];
+          const prev = tokens[i];
           undo.push({ op: "token", name, value: prev.value, index: i, libraryId: prev.libraryId ?? null });
         } else {
           undo.push({ op: "token", name, value: null });
         }
         if (op.value === null) {
-          if (i >= 0) board.tokens.splice(i, 1);
+          if (i >= 0) tokens.splice(i, 1);
         } else {
           const nextLib = op.libraryId === void 0 ? void 0 : op.libraryId || void 0;
           const nextTok = nextLib ? { name, value: op.value, libraryId: nextLib } : { name, value: op.value };
-          if (i >= 0) board.tokens[i] = nextTok;
-          else board.tokens.splice(op.index ?? board.tokens.length, 0, nextTok);
+          if (i >= 0) tokens[i] = nextTok;
+          else tokens.splice(op.index ?? tokens.length, 0, nextTok);
         }
         break;
       }
       case "font": {
         const f = op.font;
         if (!f?.family || !f.src) throw new OpError("A font needs a family and a file (src).");
-        const fonts = board.fonts ??= [];
+        const fonts = ensureFonts();
         const same = (x) => fontKey(x) === fontKey(f);
         const i = fonts.findIndex(same);
         if (op.remove) {
@@ -2447,6 +2517,7 @@ function applyOps(input, ops) {
         break;
       }
       case "shaderPreset":
+        ensureShaders();
         undo.push(...shaderPresetStep(board, op));
         break;
       case "libraryMeta": {
@@ -2545,6 +2616,10 @@ function applyOps(input, ops) {
         }
         copied.clear();
         pageCopied.clear();
+        pagesCloned = true;
+        tokensCloned = true;
+        fontsCloned = true;
+        shadersCloned = true;
         for (const p of board.pages) pageCopied.add(p.id);
         break;
       default:
@@ -2552,13 +2627,15 @@ function applyOps(input, ops) {
     }
     inverse.push(undo);
   }
-  for (const id of [...copied]) {
-    let p = board.nodes[id]?.parent;
-    let guard = 0;
-    while (p && board.nodes[p] && !copied.has(p) && guard++ < 1e3) {
-      board.nodes[p] = { ...board.nodes[p] };
-      copied.add(p);
-      p = board.nodes[p].parent;
+  if (copyAncestors) {
+    for (const id of [...copied]) {
+      let p = board.nodes[id]?.parent;
+      let guard = 0;
+      while (p && board.nodes[p] && !copied.has(p) && guard++ < 1e3) {
+        board.nodes[p] = { ...board.nodes[p] };
+        copied.add(p);
+        p = board.nodes[p].parent;
+      }
     }
   }
   return { board, inverse: inverse.reverse().flat() };
@@ -2583,7 +2660,7 @@ function followingCopy(board, id, parent, rootAsInstance) {
   for (const nd of Object.values(nodes)) {
     if (nd.interactions?.length) nd.interactions = remapInteractions(nd.interactions, map);
   }
-  return { id: root, nodes };
+  return { id: root, nodes, map };
 }
 var PLACEMENT = ["left", "top", "right", "bottom", "position", "inset", "margin", "marginTop", "marginRight", "marginBottom", "marginLeft", "alignSelf", "flexGrow", "flexShrink", "flexBasis", "flex", "order", "zIndex", "transform", "rotate", "translate", "gridColumn", "gridRow", "gridArea", "justifySelf"];
 var FIELDS = ["text", "src", "poster", "video", "svg", "defs", "tag", "shape", "hidden", "name", "mask", "shader", "effects", "interactions"];
@@ -2606,6 +2683,7 @@ function componentDependsOn(board, compId, targetCompId) {
   return false;
 }
 var selfCopyMessage = (board, main) => `A copy of the component “${board.nodes[main]?.name ?? "?"}” can't go inside that component: it would hold a copy of itself.`;
+var PLACEMENT_SET = new Set(PLACEMENT);
 function cleanVariantProps(raw) {
   if (!raw || typeof raw !== "object") return void 0;
   const out = {};
@@ -2978,9 +3056,19 @@ function cornersOf(s) {
   const say = (list) => list.every((x) => x === list[0]) ? list[0] : list.join(" ");
   return say(h) === say(v) ? say(h) : `${say(h)} / ${say(v)}`;
 }
+var tokenMapCache = /* @__PURE__ */ new WeakMap();
+function tokenMapFor(tokens) {
+  let m = tokenMapCache.get(tokens);
+  if (!m) {
+    m = /* @__PURE__ */ new Map();
+    for (let i = 0; i < tokens.length; i++) m.set(tokens[i].name, tokens[i].value);
+    tokenMapCache.set(tokens, m);
+  }
+  return m;
+}
 function resolveTokens(value, tokens) {
   if (!value.includes("var(")) return value;
-  const map = new Map(tokens.map((t) => [t.name, t.value]));
+  const map = tokenMapFor(tokens);
   const once = (s) => {
     let out2 = "";
     let i = 0;

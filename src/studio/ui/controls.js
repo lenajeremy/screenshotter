@@ -13,23 +13,59 @@ export const html = htm.bind(h);
 /** An option's value as a name people read: "warm-film" → "Warm film". */
 export const optionName = (v) => String(v).charAt(0).toUpperCase() + String(v).slice(1).replace(/-/g, " ");
 
+// Batch Seg thumb layout reads before DOM writes so mounting many controls triggers ONE layout instead of N thrashing reflows.
+const pendingSegSync = new Set();
+let segFlushQueued = false;
+function queueSegSync(entry) {
+  pendingSegSync.add(entry);
+  if (segFlushQueued) return;
+  segFlushQueued = true;
+  Promise.resolve().then(() => {
+    segFlushQueued = false;
+    const batch = [...pendingSegSync];
+    pendingSegSync.clear();
+    const measured = [];
+    for (let i = 0; i < batch.length; i++) {
+      const e = batch[i];
+      const root = e.root.current;
+      const thumb = e.thumb.current;
+      if (!root || !thumb) continue;
+      const on = root.querySelector("button.on");
+      measured.push([thumb, on ? on.offsetLeft : -1, on ? on.offsetWidth : 0]);
+    }
+    for (let i = 0; i < measured.length; i++) {
+      const [thumb, left, width] = measured[i];
+      if (left < 0) {
+        if (thumb.style.display !== "none") thumb.style.display = "none";
+      } else {
+        const l = `${left}px`;
+        const w = `${width}px`;
+        if (thumb.style.left !== l) thumb.style.left = l;
+        if (thumb.style.width !== w) thumb.style.width = w;
+        if (thumb.style.display === "none") thumb.style.display = "";
+      }
+    }
+  });
+}
+
 export function Seg({ value, options, onChange, class: cls = "" }) {
   const ref = useRef();
-  const [thumb, setThumb] = useState(null);
+  const thumbRef = useRef();
+  const entryRef = useRef({ root: ref, thumb: thumbRef });
   useLayoutEffect(() => {
-    const on = ref.current?.querySelector("button.on");
-    setThumb(on ? { left: on.offsetLeft, width: on.offsetWidth } : null);
+    queueSegSync(entryRef.current);
   }, [value, options.length]);
   useEffect(() => {
-    const ro = new ResizeObserver(() => {
-      const on = ref.current?.querySelector("button.on");
-      if (on) setThumb({ left: on.offsetLeft, width: on.offsetWidth });
-    });
-    ro.observe(ref.current);
-    return () => ro.disconnect();
+    const entry = entryRef.current;
+    const ro = new ResizeObserver(() => queueSegSync(entry));
+    if (ref.current) ro.observe(ref.current);
+    return () => {
+      pendingSegSync.delete(entry);
+      ro.disconnect();
+    };
   }, []);
   return html`<div class="seg ${cls}" ref=${ref}>
-    ${thumb && html`<div class="thumb" style=${{ left: thumb.left + "px", width: thumb.width + "px" }}></div>`}
+    <div class="thumb" ref=${thumbRef} style=${{ display: "none" }}></div>
     ${options.map((o) => {
       const v = typeof o === "object" ? o.value : o;
       // A plain value reads as a name ("light" → "Light").
@@ -158,21 +194,33 @@ export function Slider({ value, min, max, step = 0.01, onChange, fallback, forma
     const s = Math.round(v / step) * step;
     return Number(s.toFixed(6));
   };
-  const at = (ev) => {
-    const r = ref.current.getBoundingClientRect();
-    return snap(min + clamp((ev.clientX - r.left) / r.width, 0, 1) * (max - min));
+  const at = (ev, r = ref.current.getBoundingClientRect()) => {
+    return snap(min + clamp((ev.clientX - r.left) / (r.width || 1), 0, 1) * (max - min));
   };
   const down = (ev) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
     const was = value;
+    const rect = ref.current.getBoundingClientRect();
     setActive(true);
-    onChange(at(ev), true);
+    let lastVal = at(ev, rect);
+    onChange(lastVal, true);
+    const emit = perFrame((e) => {
+      const next = at(e, rect);
+      if (next !== lastVal) {
+        lastVal = next;
+        onChange(next, true);
+      }
+    });
     followDrag({
-      move: (e) => onChange(at(e), true),
-      done: () => setActive(false),
+      move: emit,
+      done: () => {
+        emit.flush();
+        setActive(false);
+      },
       // Escape puts it back as it was before the drag.
       cancel: () => {
+        emit.cancel();
         setActive(false);
         onChange(was, true);
       },
@@ -269,18 +317,28 @@ export function Num({ label, value, onChange, step = 1, min = -Infinity, max = I
     const was = Number.isFinite(numVal) ? numVal : undefined;
     const v0 = was ?? from ?? 0;
     let moved = false;
+    let lastVal = was;
     document.body.classList.add("scrubbing");
     const end = () => document.body.classList.remove("scrubbing");
-    followDrag({
-      move: (e) => {
-        const dx = e.clientX - start;
-        const s = e.shiftKey ? step * 10 : e.altKey ? step / 10 : step;
+    const emit = perFrame((e) => {
+      const dx = e.clientX - start;
+      const s = e.shiftKey ? step * 10 : e.altKey ? step / 10 : step;
+      const next = clamp(v0 + (Math.round(dx / 2) * s) / scale, min, max);
+      if (next !== lastVal) {
+        lastVal = next;
         moved = true;
-        onChange(clamp(v0 + (Math.round(dx / 2) * s) / scale, min, max), true);
+        onChange(next, true);
+      }
+    });
+    followDrag({
+      move: emit,
+      done: () => {
+        emit.flush();
+        end();
       },
-      done: end,
       // Escape puts the value back as it was before the scrub.
       cancel: () => {
+        emit.cancel();
         end();
         if (moved) onChange(was, true);
       },
@@ -421,23 +479,28 @@ export function Popover({ anchor, onClose, children, class: cls = "", align = "s
     ro.observe(ref.current);
     const openedAt = performance.now();
     // Something round the anchor scrolled (a panel, the page): follow it, or close once it's out of sight.
-    const scrolled = (e) => {
-      if (!anchor || ref.current?.contains(e.target)) return;
-      const box = e.target instanceof Element ? e.target.getBoundingClientRect() : null;
-      if (box && !e.target.contains(anchor)) return;
+    const scrolled = perFrame((target) => {
+      if (!anchor || !ref.current || ref.current.contains(target)) return;
+      const box = target instanceof Element ? target.getBoundingClientRect() : null;
+      if (box && !target.contains(anchor)) return;
       const a = anchor.getBoundingClientRect();
       const view = box ?? { top: 0, left: 0, bottom: window.innerHeight, right: window.innerWidth };
       const gone = !anchor.isConnected || a.bottom <= view.top || a.top >= view.bottom || a.right <= view.left || a.left >= view.right;
       // Ignore residual trackpad inertia / scrollIntoView right after opening so popovers near the panel edge stay open.
       if (gone && performance.now() - openedAt > 250) close.current();
       else place();
+    });
+    const onScroll = (e) => {
+      if (!anchor || ref.current?.contains(e.target)) return;
+      scrolled(e.target);
     };
     window.addEventListener("resize", place);
-    window.addEventListener("scroll", scrolled, true);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
+      scrolled.cancel();
       ro.disconnect();
       window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", scrolled, true);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [anchor]);
   const mine = useRef({});
@@ -493,6 +556,7 @@ export function Dropdown({ value, options: given, onChange, placeholder = "Choos
   const options = typeof given !== "function" ? given : open ? (made.current ??= given()) : [];
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
+  const [shownCount, setShownCount] = useState(150);
   const field = useRef();
   const list = useRef();
   // Snapshot initial ordering once on open so selected-first pickers never jump under the pointer.
@@ -526,6 +590,7 @@ export function Dropdown({ value, options: given, onChange, placeholder = "Choos
   const matches = q ? ordered.filter((o) => `${o.label} ${o.hint ?? ""} ${o.group ?? ""}`.toLowerCase().includes(q.trim().toLowerCase())) : ordered;
   const extra = q && other?.(q, options);
   const filtered = extra ? [...matches, extra] : matches;
+  const visible = filtered.length > shownCount ? filtered.slice(0, shownCount) : filtered;
   /** Scroll the highlighted row into sight, in the menu's own scroll. */
   const showActive = () => {
     const item = list.current?.querySelector(".menu-item.active");
@@ -539,8 +604,14 @@ export function Dropdown({ value, options: given, onChange, placeholder = "Choos
   // The button was given the keyboard only for the menu: it goes back when the menu closes.
   const lent = useRef(false);
   useEffect(() => {
-    if (open) setActive(Math.max(0, filtered.findIndex((o) => o.value === value)));
-    else setQ("");
+    if (open) {
+      const idx = Math.max(0, filtered.findIndex((o) => o.value === value));
+      setActive(idx);
+      setShownCount(Math.max(150, idx + 40));
+    } else {
+      setQ("");
+      setShownCount(150);
+    }
     if (!open && lent.current && document.activeElement === btn.current) btn.current.blur();
     lent.current = open && !search && document.activeElement !== btn.current;
     // autofocus only works for what's on the page when it loads: focus the search box by hand.
@@ -552,9 +623,25 @@ export function Dropdown({ value, options: given, onChange, placeholder = "Choos
         showActive();
       });
   }, [open]);
+  // Expand progressive window automatically as the user scrolls near the end of very large menus.
+  useEffect(() => {
+    if (!open || filtered.length <= shownCount) return;
+    const box = list.current?.closest(".pop");
+    if (!box) return;
+    const onScroll = () => {
+      if (box.scrollTop + box.clientHeight >= box.scrollHeight - 160) {
+        setShownCount((c) => Math.min(filtered.length, c + 150));
+      }
+    };
+    box.addEventListener("scroll", onScroll, { passive: true });
+    return () => box.removeEventListener("scroll", onScroll);
+  }, [open, shownCount, filtered.length]);
   // The arrow keys move the highlight: it stays in sight (hovering doesn't scroll).
   const follow = useRef(false);
   useEffect(() => {
+    if (active >= shownCount - 5 && shownCount < filtered.length) {
+      setShownCount((c) => Math.min(filtered.length, Math.max(c + 150, active + 40)));
+    }
     if (follow.current) showActive();
     follow.current = false;
   }, [active]);
@@ -596,12 +683,13 @@ export function Dropdown({ value, options: given, onChange, placeholder = "Choos
         html`<div class="menu-search"><div class="input-wrap"><${Icon} n="search" s=${13} /><input class="input sm" ref=${field} placeholder=${search === true ? "Search" : search} value=${q}
           onInput=${(e) => {
             setQ(e.target.value);
+            setShownCount(150);
             onSearch?.(e.target.value);
             // What's found starts at the top, wherever the list was scrolled to.
             e.target.closest(".pop").scrollTop = 0;
             setActive(0);
           }} /></div></div>`}
-        ${filtered.map((o, i) => {
+        ${visible.map((o, i) => {
           const g = o.group && o.group !== lastGroup ? html`<div class="menu-group">${o.group}</div>` : null;
           lastGroup = o.group;
           return html`${g}<button class="menu-item ${i === active ? "active" : ""}" onMouseEnter=${() => setActive(i)} onClick=${() => pick(o)}>
@@ -611,6 +699,7 @@ export function Dropdown({ value, options: given, onChange, placeholder = "Choos
             ${o.hint && html`<span class="muted">${o.hint}</span>`}
           </button>`;
         })}
+        ${filtered.length > visible.length && html`<button class="menu-item" onClick=${() => setShownCount((c) => Math.min(filtered.length, c + 300))}><span class="check"></span><span class="muted">Show more (${filtered.length - visible.length} remaining)</span></button>`}
         ${!filtered.length && html`<div class="menu-group">No matches</div>`}
       </div>
     <//>`}
@@ -674,6 +763,9 @@ const PRESETS = ["#ffffff", "#f4f4f5", "#a1a1aa", "#3f3f46", "#0b0b0d", "#ff5d5d
 
 let probe;
 const canvas = () => (probe ??= document.createElement("canvas").getContext("2d"));
+const COLOR_CACHE_MAX = 4096;
+const normColorCache = new Map();
+const rgbaColorCache = new Map();
 /**
  * Read any CSS colour someone might paste: "ff5fa2", "#F5A", "rgb(255 95 162)", "hotpink",
  * a quoted value from code… Opaque colours come back as #rrggbb; translucent ones as rgba().
@@ -681,30 +773,41 @@ const canvas = () => (probe ??= document.createElement("canvas").getContext("2d"
 export function normalizeColor(text) {
   let s = String(text ?? "").trim().replace(/^['"`]+|['"`;,]+$/g, "").trim();
   if (!s || s.length > 64) return null;
-  if (/^[0-9a-f]{3}([0-9a-f]{3})?([0-9a-f]{2})?$/i.test(s)) s = `#${s}`;
+  const hit = normColorCache.get(s);
+  if (hit !== undefined) return hit;
+  let q = s;
+  if (/^[0-9a-f]{3}([0-9a-f]{3})?([0-9a-f]{2})?$/i.test(q)) q = `#${q}`;
   canvas();
   // Two different sentinels tell "invalid" (fillStyle unchanged) from a genuine match.
   probe.fillStyle = "#010203";
-  probe.fillStyle = s;
+  probe.fillStyle = q;
   const a = probe.fillStyle;
   probe.fillStyle = "#040506";
-  probe.fillStyle = s;
+  probe.fillStyle = q;
   const b = probe.fillStyle;
-  if (a !== b) return null;
-  return a.startsWith("#") ? a.toLowerCase() : a.replace(/\s+/g, " ");
+  const out = a !== b ? null : a.startsWith("#") ? a.toLowerCase() : a.replace(/\s+/g, " ");
+  if (normColorCache.size >= COLOR_CACHE_MAX) normColorCache.clear();
+  normColorCache.set(s, out);
+  return out;
 }
 
 /** Any CSS colour's red, green, blue and alpha (oklch(), color-mix() and names too), or null. Its tokens must be worked out first. */
 export function rgbaOf(c) {
   const s = String(c ?? "").trim();
   if (!s) return null;
-  const plain = readRgba(s) ?? readRgba(normalizeColor(s));
-  if (plain) return plain;
-  // Mixed with itself in sRGB, a colour comes back as its sRGB numbers.
-  canvas().fillStyle = "#010203";
-  probe.fillStyle = `color-mix(in srgb, ${s}, ${s})`;
-  const m = /^color\(srgb ([-\d.e]+) ([-\d.e]+) ([-\d.e]+)(?: \/ ([-\d.e]+))?\)$/i.exec(probe.fillStyle);
-  return m ? [...m.slice(1, 4).map((v) => clamp(Number(v) * 255, 0, 255)), clamp(Number(m[4] ?? 1), 0, 1)] : null;
+  const hit = rgbaColorCache.get(s);
+  if (hit !== undefined) return hit ? [hit[0], hit[1], hit[2], hit[3]] : null;
+  let out = readRgba(s) ?? readRgba(normalizeColor(s));
+  if (!out) {
+    // Mixed with itself in sRGB, a colour comes back as its sRGB numbers.
+    canvas().fillStyle = "#010203";
+    probe.fillStyle = `color-mix(in srgb, ${s}, ${s})`;
+    const m = /^color\(srgb ([-\d.e]+) ([-\d.e]+) ([-\d.e]+)(?: \/ ([-\d.e]+))?\)$/i.exec(probe.fillStyle);
+    out = m ? [...m.slice(1, 4).map((v) => clamp(Number(v) * 255, 0, 255)), clamp(Number(m[4] ?? 1), 0, 1)] : null;
+  }
+  if (rgbaColorCache.size >= COLOR_CACHE_MAX) rgbaColorCache.clear();
+  rgbaColorCache.set(s, out);
+  return out ? [out[0], out[1], out[2], out[3]] : null;
 }
 
 export const canPickColor = Boolean(native || window.EyeDropper);
@@ -749,7 +852,20 @@ export function tokenRef(v) {
   return null;
 }
 
-const tokenMap = (tokens) => (tokens instanceof Map ? tokens : new Map((tokens ?? []).map((t) => [t.name, t.value])));
+const EMPTY_TOKEN_MAP = new Map();
+const tokenMapCache = new WeakMap();
+const colorTokensCache = new WeakMap();
+const tokenMap = (tokens) => {
+  if (!tokens) return EMPTY_TOKEN_MAP;
+  if (tokens instanceof Map) return tokens;
+  let m = tokenMapCache.get(tokens);
+  if (!m) {
+    m = new Map();
+    for (let i = 0; i < tokens.length; i++) m.set(tokens[i].name, tokens[i].value);
+    tokenMapCache.set(tokens, m);
+  }
+  return m;
+};
 
 /** Where a list's first comma outside brackets is, or -1. */
 function topComma(s) {
@@ -823,8 +939,13 @@ export const percent = (a) => `${Math.round(a * 100)}%`;
 
 /** The tokens whose value is a colour (or a var() that comes to one), each with that colour. */
 export function colorTokens(tokens) {
+  if (!tokens?.length) return [];
+  let cached = colorTokensCache.get(tokens);
+  if (cached) return cached;
   const map = tokenMap(tokens);
-  return (tokens ?? []).map((t) => ({ ...t, color: tokenColor(t.value, map) })).filter((t) => t.color);
+  cached = tokens.map((t) => ({ ...t, color: tokenColor(t.value, map) })).filter((t) => t.color);
+  colorTokensCache.set(tokens, cached);
+  return cached;
 }
 
 /** A colour from text: any CSS colour, or with `tokens` one of them (`var(--name)` or `--name`). */
@@ -903,14 +1024,28 @@ export function ColorPicker({ value: given, onChange, tokens, onMakeToken, opaqu
     if (ev.button !== 0) return;
     ev.preventDefault();
     const r = el.current.getBoundingClientRect();
-    const go = (e) => fn(clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1));
+    let lastX = -1;
+    let lastY = -1;
+    const go = (cx, cy) => {
+      const x = clamp((cx - r.left) / (r.width || 1), 0, 1);
+      const y = clamp((cy - r.top) / (r.height || 1), 0, 1);
+      if (x === lastX && y === lastY) return;
+      lastX = x;
+      lastY = y;
+      fn(x, y);
+    };
     // Escape puts back the colour it had before the drag.
     const [hsv0, given0] = [hsv, given];
-    go(ev);
+    go(ev.clientX, ev.clientY);
+    const emit = perFrame(go);
     followDrag({
-      move: go,
-      done,
+      move: (e) => emit(e.clientX, e.clientY),
+      done: () => {
+        emit.flush();
+        done?.();
+      },
       cancel: () => {
+        emit.cancel();
         done?.();
         setHsv(hsv0);
         setText(shown ?? "");

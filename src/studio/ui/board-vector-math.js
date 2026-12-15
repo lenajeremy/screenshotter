@@ -37,8 +37,41 @@ export function addSegment(net, a, b, ta = { x: 0, y: 0 }, tb = { x: 0, y: 0 }) 
   return s;
 }
 
-export const getVertex = (net, id) => net.vertices.find((v) => v.id === id) ?? null;
-export const getSegment = (net, id) => net.segments.find((s) => s.id === id) ?? null;
+const vertexIdxCache = new WeakMap();
+const segmentIdxCache = new WeakMap();
+
+function vertexMapOf(net) {
+  const arr = net.vertices;
+  let rec = vertexIdxCache.get(arr);
+  if (rec && rec.len === arr.length && rec.last === arr[arr.length - 1]) return rec.map;
+  const map = new Map();
+  for (let i = 0; i < arr.length; i++) map.set(arr[i].id, arr[i]);
+  rec = { len: arr.length, last: arr[arr.length - 1], map };
+  vertexIdxCache.set(arr, rec);
+  return map;
+}
+
+function segmentMapOf(net) {
+  const arr = net.segments;
+  let rec = segmentIdxCache.get(arr);
+  if (rec && rec.len === arr.length && rec.last === arr[arr.length - 1]) return rec.map;
+  const map = new Map();
+  for (let i = 0; i < arr.length; i++) map.set(arr[i].id, arr[i]);
+  rec = { len: arr.length, last: arr[arr.length - 1], map };
+  segmentIdxCache.set(arr, rec);
+  return map;
+}
+
+export const getVertex = (net, id) => {
+  const hit = vertexMapOf(net).get(id);
+  if (hit && hit.id === id) return hit;
+  return net.vertices.find((v) => v.id === id) ?? null;
+};
+export const getSegment = (net, id) => {
+  const hit = segmentMapOf(net).get(id);
+  if (hit && hit.id === id) return hit;
+  return net.segments.find((s) => s.id === id) ?? null;
+};
 
 /** Segments attached to vertex `vid`, each with `{ seg, end: "a"|"b", other: number, tangent: {x,y} }`. */
 export function incidentSegments(net, vid) {

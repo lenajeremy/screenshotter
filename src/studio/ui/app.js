@@ -699,7 +699,15 @@ function reportDragRegions() {
 }
 let dragTimer = 0;
 if (native && !window.glassine)
-  new MutationObserver(() => {
+  new MutationObserver((records) => {
+    let relevant = false;
+    for (let i = 0; i < records.length; i++) {
+      const t = records[i].target;
+      if (t instanceof Element && t.closest?.(".bd-world, .bd-overlay")) continue;
+      relevant = true;
+      break;
+    }
+    if (!relevant) return;
     clearTimeout(dragTimer);
     dragTimer = setTimeout(reportDragRegions, 120);
   }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });

@@ -26,11 +26,20 @@ export function splitTop(v) {
   return out;
 }
 
+const colorValCache = new Map();
 const supports = (prop, v) => typeof CSS === "undefined" || CSS.supports(prop, v);
 /** Whether a value is a colour once its tokens are worked out (one that's missing counts: it draws nothing). */
 export function isColorValue(v, scope) {
   const t = String(v ?? "").trim();
   if (!t) return false;
+  if (!t.includes("var(")) {
+    const hit = colorValCache.get(t);
+    if (hit !== undefined) return hit;
+    const ok = Boolean(normalizeColor(t)) || supports("color", t);
+    if (colorValCache.size > 4096) colorValCache.clear();
+    colorValCache.set(t, ok);
+    return ok;
+  }
   const got = resolveVars(t, scope).trim();
   if (!got) return /^var\(/.test(t);
   return Boolean(normalizeColor(got)) || supports("color", got);
@@ -257,11 +266,19 @@ function tokenFill(ref, scope) {
 }
 const place = (l) => Object.fromEntries(PLACE.map((k) => [k, l[k]]));
 
+const fillsCache = new WeakMap();
+const EMPTY_SCOPE_KEY = {};
+
 /**
  * A layer's fills, top first, read in the order its CSS counts: `background` sets everything, and a
  * longhand after it only its own part (background-color: #fff leaves a token's gradients above the white).
  */
 export function fillsOf(style, scope) {
+  if (!style) return [];
+  const sk = scope && typeof scope === "object" ? scope : EMPTY_SCOPE_KEY;
+  let byScope = fillsCache.get(style);
+  const cached = byScope?.get(sk);
+  if (cached) return cached;
   let images = [];
   let color = null;
   let lists = {};
@@ -304,6 +321,8 @@ export function fillsOf(style, scope) {
   const fills = images.map((f) => (f.kind === "token" ? { ...f, layers: f.layers.map(deal) } : deal(f))).filter((f) => f.kind !== "none");
   for (const f of fills) if (f.kind === "token" && f.color) f.colorOn = color?.of?.ref === f.ref;
   if (color?.css && !/^(transparent|rgba\(0, 0, 0, 0\)|none)$/i.test(color.css)) fills.push({ kind: "solid", color: color.css, base: true });
+  if (!byScope) fillsCache.set(style, (byScope = new WeakMap()));
+  byScope.set(sk, fills);
   return fills;
 }
 

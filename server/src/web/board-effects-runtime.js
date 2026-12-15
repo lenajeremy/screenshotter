@@ -2514,6 +2514,10 @@ void main() {
       return overCtx;
     };
 
+    // Precompute ancestor chain of targetEl once so contains-checks stay O(1) during backdrop walk.
+    const ancestorsOfTarget = new Set();
+    for (let p = targetEl.parentElement; p; p = p.parentElement) ancestorsOfTarget.add(p);
+
     const walk = (node) => {
       if (node === targetEl) return true;
       if (node.nodeType !== 1) return false;
@@ -2525,10 +2529,10 @@ void main() {
       if (op <= 0.001) return false;
 
       const nr = node.getBoundingClientRect();
-      const containsTarget = node.contains(targetEl);
+      const containsTarget = ancestorsOfTarget.has(node);
       const overlaps = nr.width > 0 && nr.height > 0 && nr.right >= cull.left && nr.left <= cull.right && nr.bottom >= cull.top && nr.top <= cull.bottom;
       const isWorldChild = node.parentElement?.classList?.contains("bd-world");
-      if (!containsTarget && !overlaps && (isWorldChild || cs.overflow === "hidden" || cs.overflow === "clip" || tag === "IMG" || tag === "CANVAS" || tag === "SVG" || tag === "VIDEO")) {
+      if (!containsTarget && !overlaps && (isWorldChild || cs.overflow === "hidden" || cs.overflow === "clip" || tag === "IMG" || tag === "CANVAS" || tag === "svg" || tag === "SVG" || tag === "VIDEO")) {
         return false;
       }
 
@@ -2649,7 +2653,7 @@ void main() {
         if (activeCtx === ctx) clipStack.push({ l: nr.left, t: nr.top, w: nr.width, h: nr.height, cs });
       }
 
-      // Walk children in CSS stacking order (reuse cached getComputedStyle — never query twice!)
+      // Walk children in CSS stacking order (read inline zIndex directly instead of eager getComputedStyle on every sibling).
       const kids = [];
       let anyNonZeroZ = false;
       for (let i = 0; i < node.childNodes.length; i++) {
@@ -2658,13 +2662,7 @@ void main() {
           kids.push({ ch, z: 0, order: i });
         } else if (ch.nodeType === 1) {
           const inlineZ = ch.style?.zIndex;
-          let z = 0;
-          if (inlineZ && inlineZ !== "auto") {
-            z = parseInt(inlineZ, 10) || 0;
-          } else {
-            const zRaw = getCs(ch).zIndex;
-            z = zRaw && zRaw !== "auto" ? parseInt(zRaw, 10) || 0 : 0;
-          }
+          const z = inlineZ && inlineZ !== "auto" ? parseInt(inlineZ, 10) || 0 : 0;
           if (z !== 0) anyNonZeroZ = true;
           kids.push({ ch, z, order: i });
         }
@@ -3164,14 +3162,11 @@ void main() {
           }
           continue;
         }
-        if (!h.shaderFrameChanged()) {
-          anyVisible = true;
-          continue;
-        }
         const r = h.el.getBoundingClientRect();
         const vis = r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh;
         if (!vis) continue;
         anyVisible = true;
+        if (!h.shaderFrameChanged()) continue;
         h.renderGlassLive();
       }
 
@@ -3199,17 +3194,30 @@ void main() {
     ro = new ResizeObserver((entries) => {
       for (const e of entries) {
         const h = handles.get(e.target);
-        if (h) h.refresh();
+        if (!h) continue;
+        const w = Math.round(e.contentRect?.width ?? 0);
+        const hh = Math.round(e.contentRect?.height ?? 0);
+        const key = `${w}x${hh}`;
+        if (h.lastRoSize === key) continue;
+        h.lastRoSize = key;
+        h.refresh(false, true);
       }
     });
     return ro;
   }
 
+  const filterByXml = new Map();
+  const filterXmlById = new Map();
   function removeFilterNode(id) {
     if (!id) return;
     const n = (filterCounts.get(id) || 1) - 1;
     if (n <= 0) {
       filterCounts.delete(id);
+      const xml = filterXmlById.get(id);
+      if (xml) {
+        filterByXml.delete(xml);
+        filterXmlById.delete(id);
+      }
       document.getElementById(id)?.remove();
     } else {
       filterCounts.set(id, n);
@@ -3217,6 +3225,13 @@ void main() {
   }
 
   function mountFilter(xml, prevId) {
+    const existingId = filterByXml.get(xml);
+    if (existingId) {
+      if (existingId === prevId) return existingId;
+      if (prevId) removeFilterNode(prevId);
+      filterCounts.set(existingId, (filterCounts.get(existingId) || 0) + 1);
+      return existingId;
+    }
     const defs = ensureDefs();
     if (prevId) removeFilterNode(prevId);
     const id = `bd-fx-${++serial}`;
@@ -3227,9 +3242,20 @@ void main() {
     if (f) {
       defs.appendChild(f);
       filterCounts.set(id, 1);
+      filterByXml.set(xml, id);
+      filterXmlById.set(id, xml);
       return id;
     }
     return null;
+  }
+
+  let interactiveGlassCount = 0;
+  function recountInteractiveGlass() {
+    let n = 0;
+    for (const h of glassHandles) {
+      if (h.el.isConnected && !h.el.closest?.(".bd-canvas")) n++;
+    }
+    interactiveGlassCount = n;
   }
 
   // Subtle cursor-leaning specular light in Preview, Play Mode, shared links & HTML exports
@@ -3243,7 +3269,7 @@ void main() {
     hooked: false,
     raf: 0,
     dirFor(el) {
-      if (!this.active || this.mix <= 0.002 || el.closest?.(".bd-canvas")) return null;
+      if (!interactiveGlassCount || !this.active || this.mix <= 0.002 || el.closest?.(".bd-canvas")) return null;
       const r = el.getBoundingClientRect();
       const dx = this.x - (r.left + r.width * 0.5);
       const dy = this.y - (r.top + r.height * 0.5);
@@ -3256,9 +3282,10 @@ void main() {
     if (cursorState.hooked || typeof G.addEventListener !== "function") return;
     cursorState.hooked = true;
     const schedule = () => {
-      if (cursorState.raf || !glassHandles.size) return;
+      if (cursorState.raf || !interactiveGlassCount) return;
       cursorState.raf = requestAnimationFrame(() => {
         cursorState.raf = 0;
+        if (!interactiveGlassCount) return;
         const target = cursorState.active ? 1 : 0;
         cursorState.mix += (target - cursorState.mix) * 0.28;
         if (Math.abs(target - cursorState.mix) < 0.01) cursorState.mix = target;
@@ -3277,14 +3304,14 @@ void main() {
       });
     };
     G.addEventListener("pointermove", (e) => {
-      if (!glassHandles.size) return;
+      if (!interactiveGlassCount) return;
       cursorState.x = e.clientX;
       cursorState.y = e.clientY;
       cursorState.active = true;
       schedule();
     }, { passive: true });
     document.documentElement?.addEventListener("pointerleave", () => {
-      if (!cursorState.active) return;
+      if (!interactiveGlassCount || !cursorState.active) return;
       cursorState.active = false;
       schedule();
     }, { passive: true });
@@ -3353,6 +3380,7 @@ void main() {
       if (glActive) {
         glActive = false;
         glassHandles.delete(h);
+        recountInteractiveGlass();
         invalidateGlassOrder();
         el.style.isolation = savedIso;
       }
@@ -3489,10 +3517,11 @@ void main() {
       return wantW > glCanvas.width * 1.12 || wantH > glCanvas.height * 1.12;
     }
 
-    function renderGlass(forceCapture = false) {
+    function renderGlass(forceCapture = false, geomArg = null) {
       if (!glActive || !glGlassFx || !el.isConnected) return;
-      const geom = readGeom(el);
+      const geom = geomArg || readGeom(el);
       lastGeom = geom;
+      h.lastRoSize = `${Math.round(geom.W)}x${Math.round(geom.H)}`;
       const pad = clamp(Math.round(Math.min(geom.W, geom.H) * 0.42), 28, 104);
       lastPad = pad;
       if (!glCanvas || !glCanvas.isConnected) {
@@ -3587,16 +3616,17 @@ void main() {
           el.style.isolation = "isolate";
           glActive = true;
           glassHandles.add(h);
+          recountInteractiveGlass();
           invalidateGlassOrder();
           backdropDirty = true;
-          ensureCursorLightHook();
+          if (interactiveGlassCount > 0) ensureCursorLightHook();
         }
         glGlassFx = pureGlass;
         const glKey = `${geomKey}:${JSON.stringify(pureGlass)}:${curOpts.tokenKey || ""}:${curOpts.posHint || ""}`;
         if (force || fromResize) backdropDirty = true;
         if (force || fromResize || glKey !== lastGlKey) {
           lastGlKey = glKey;
-          renderGlass(false);
+          renderGlass(false, geom);
         }
       } else {
         clearGL();

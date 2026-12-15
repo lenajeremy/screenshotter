@@ -25,10 +25,12 @@ export function scopeOf(board, id) {
   let got = outer;
   if (own.length) {
     // A variable is worked out where it's set, so one that uses another keeps what it came to there.
-    const map = new Map(outer.map((t) => [t.name, resolveVars(t.value, outer).trim()]));
+    const outerMap = new Map(outer.map((t) => [t.name, t.value]));
+    const map = new Map();
+    for (let i = 0; i < outer.length; i++) map.set(outer[i].name, resolveVars(outer[i].value, outerMap).trim());
     for (const [k, v] of own) map.set(k, String(v));
-    const list = [...map].map(([name, value]) => ({ name, value }));
-    got = list.map((t) => ({ name: t.name, value: resolveVars(t.value, list).trim() }));
+    got = [];
+    for (const [name, value] of map) got.push({ name, value: resolveVars(value, map).trim() });
   }
   of.set(id, got);
   return got;
@@ -225,23 +227,27 @@ function readWrapping(style, key, value) {
   }
 }
 
-const cache = new WeakMap();
+const styleReadCache = new WeakMap();
 
-/** A layer's own CSS as the browser reads it. The same object for as long as the board is the same. */
+/** A layer's own CSS as the browser reads it. Cached by (n.style, scope) so unrelated board edits never re-parse untouched layers. */
 export function readStyle(board, n) {
   if (!n) return {};
-  let of = cache.get(board);
-  if (!of) cache.set(board, (of = new WeakMap()));
-  const had = of.get(n);
-  if (had) return had;
   const scope = scopeOf(board, n.id);
+  const st = n.style;
+  let byScope = styleReadCache.get(st);
+  const hasRelative = st.fontSize !== undefined && pxValue(st.fontSize) === undefined;
+  const inhFontKey = hasRelative ? inheritedStyle(board, n).fontSize?.value ?? "" : "";
+  if (byScope) {
+    const hit = byScope.get(scope);
+    if (hit && hit.inhFontKey === inhFontKey) return hit.out;
+  }
   const out = {};
   const put = (k, v) => {
     delete out[k];
     for (const part of SHORTHANDS[k] ?? []) delete out[part];
     out[k] = v;
   };
-  for (const [k, value] of Object.entries(n.style)) {
+  for (const [k, value] of Object.entries(st)) {
     if (value === null || value === undefined || value === "") continue;
     const raw = String(value);
     const v = AS_WRITTEN.has(k) ? raw : inlineSizes(raw, scope);
@@ -274,7 +280,8 @@ export function readStyle(board, n) {
     const px = lengthPx(out.lineHeight, pxValue(out.fontSize) ?? pxValue(inheritedStyle(board, n).fontSize?.value) ?? 16);
     if (px !== undefined) out.lineHeight = `${px}px`;
   }
-  of.set(n, out);
+  if (!byScope) styleReadCache.set(st, (byScope = new WeakMap()));
+  byScope.set(scope, { inhFontKey, out });
   return out;
 }
 
@@ -295,17 +302,19 @@ const START = { fontFamily: "Inter", fontSize: "16px", fontWeight: "400", color:
 for (const k of Object.keys(START)) START[k] = { value: START[k], from: null };
 Object.freeze(START);
 
-const takes = new WeakMap();
+const inheritedByStyle = new WeakMap();
 
 /** What a layer inherits: for each property, its value (sizes in px, colours worked out) and the frame it comes from. */
 export function inheritedStyle(board, n) {
   const p = n?.parent ? board.nodes[n.parent] : null;
   if (!p) return START;
-  let of = takes.get(board);
-  if (!of) takes.set(board, (of = new Map()));
-  const had = of.get(p.id);
-  if (had) return had;
   const above = inheritedStyle(board, p);
+  const scope = scopeOf(board, p.id);
+  let byAbove = inheritedByStyle.get(p.style);
+  if (byAbove) {
+    const hit = byAbove.get(above);
+    if (hit && hit.scope === scope && hit.id === p.id) return hit.out;
+  }
   const own = readStyle(board, p);
   const out = { ...above };
   const fs = pxValue(own.fontSize) ?? pxValue(above.fontSize.value) ?? 16;
@@ -316,10 +325,11 @@ export function inheritedStyle(board, n) {
     if (k === "letterSpacing" && /em$/i.test(v)) v = `${lengthPx(v, fs) ?? 0}px`;
     if (k === "lineHeight" && /%$/.test(v)) v = `${round((parseFloat(v) * fs) / 100, 2)}px`;
     const token = k === "color" ? tokenRef(v) : null;
-    if (v.includes("var(")) v = resolveVars(v, scopeOf(board, p.id)).trim();
+    if (v.includes("var(")) v = resolveVars(v, scope).trim();
     if (v) out[k] = { value: v, from: p.id, ...(token ? { token } : {}) };
   }
-  of.set(p.id, out);
+  if (!byAbove) inheritedByStyle.set(p.style, (byAbove = new WeakMap()));
+  byAbove.set(above, { scope, id: p.id, out });
   return out;
 }
 

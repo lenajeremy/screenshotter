@@ -8,7 +8,7 @@ import { canvasEl, screenBox } from "./board-canvas.js";
 import { agentLabel, loadAgents, sendQuickPrompt, showChat, useAgentThreads } from "./board-agent.js";
 import { AgentLogo } from "./agent-logos.js";
 import { Icon } from "./icons.js";
-import { html } from "./controls.js";
+import { html, perFrame } from "./controls.js";
 import { api, fail, toast } from "./store.js";
 
 const CHIP_SIZE = 28;
@@ -74,22 +74,22 @@ export function QuickAiOverlay({ selBox, picking, canvasRect }) {
   // Chip coordinates anchored outside the top-right corner of the selection (clamped inside canvas).
   const chipX = selBox ? clamp(selBox.x + selBox.width + CHIP_GAP, 12, Math.max(12, canvasRect.width - CHIP_SIZE - 12)) : 0;
   const chipY = selBox ? clamp(selBox.y, 12, Math.max(12, canvasRect.height - CHIP_SIZE - 12)) : 0;
-  selRef.current = { canShowChip, selBox, chipX, chipY };
+  selRef.current = { canShowChip, selBox, chipX, chipY, canvasRect };
 
   // Safe-polygon pointer tracking + overshoot grace delay (220ms).
   useEffect(() => {
     const el = canvasEl.current;
     if (!el) return;
-    const onMove = (e) => {
+    const checkMove = perFrame((clientX, clientY) => {
       const st = selRef.current;
       if (!st?.canShowChip || !st.selBox) {
         clearTimeout(hideTimer.current);
         setChipShown(false);
         return;
       }
-      const r = el.getBoundingClientRect();
-      const px = e.clientX - r.left;
-      const py = e.clientY - r.top;
+      const r = st.canvasRect && st.canvasRect.width ? st.canvasRect : el.getBoundingClientRect();
+      const px = clientX - r.left;
+      const py = clientY - r.top;
       const sb = st.selBox;
       const inSel = inRect(px, py, sb.x, sb.y, sb.width, sb.height, 10);
       const inChip = inRect(px, py, st.chipX, st.chipY, CHIP_SIZE, CHIP_SIZE, 10);
@@ -100,24 +100,30 @@ export function QuickAiOverlay({ selBox, picking, canvasRect }) {
       if (inSel || inChip || inCorridor) {
         clearTimeout(hideTimer.current);
         hideTimer.current = 0;
-        setChipShown(true);
+        setChipShown((prev) => (prev ? prev : true));
       } else if (!hideTimer.current) {
         hideTimer.current = setTimeout(() => {
           hideTimer.current = 0;
           setChipShown(false);
         }, OVERSHOOT_MS);
       }
+    });
+    const onMove = (e) => {
+      if (!selRef.current?.canShowChip) return;
+      checkMove(e.clientX, e.clientY);
     };
     const onLeave = () => {
+      checkMove.cancel();
       clearTimeout(hideTimer.current);
       hideTimer.current = setTimeout(() => {
         hideTimer.current = 0;
         setChipShown(false);
       }, OVERSHOOT_MS);
     };
-    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointermove", onMove, { passive: true });
     el.addEventListener("pointerleave", onLeave);
     return () => {
+      checkMove.cancel();
       clearTimeout(hideTimer.current);
       el.removeEventListener("pointermove", onMove);
       el.removeEventListener("pointerleave", onLeave);

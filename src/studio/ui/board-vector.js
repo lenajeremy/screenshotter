@@ -97,24 +97,45 @@ function parseViewBox(attrs, fallbackW = 100, fallbackH = 100) {
   return { x: 0, y: 0, w: Math.max(1, fallbackW), h: Math.max(1, fallbackH) };
 }
 
+let vecTransformCache = null;
+
 /** Screen <-> SVG-local coordinate mapper for the currently edited vector part. */
 export function vecTransform(ve = B.vecEdit) {
   const canvas = bridge?.canvasEl?.current;
   if (!ve || !canvas) return null;
-  const cr = canvas.getBoundingClientRect();
   const partEl = bridge.elOf(ve.id);
   const svgWrap = bridge.elOf(ve.svgId);
+  const v = B.view;
+  const nRef = B.board?.nodes[ve.id] ?? null;
+  const sRef = B.board?.nodes[ve.svgId] ?? null;
+  if (
+    !B.dragging &&
+    vecTransformCache &&
+    vecTransformCache.id === ve.id &&
+    vecTransformCache.svgId === ve.svgId &&
+    vecTransformCache.partEl === partEl &&
+    vecTransformCache.svgWrap === svgWrap &&
+    vecTransformCache.nRef === nRef &&
+    vecTransformCache.sRef === sRef &&
+    vecTransformCache.vx === v.x &&
+    vecTransformCache.vy === v.y &&
+    vecTransformCache.vz === v.z
+  ) {
+    return vecTransformCache.tr;
+  }
+  const cr = bridge.getCanvasRect ? bridge.getCanvasRect() : canvas.getBoundingClientRect();
   const svgEl = partEl?.ownerSVGElement ?? svgWrap?.querySelector?.("svg") ?? null;
   const ctm = partEl?.getScreenCTM?.() ?? svgEl?.getScreenCTM?.();
   // Chromium paints an <svg> at its box's place rounded to whole px of the board (before the zoom),
   // while getScreenCTM is exact: zoomed in on a vector, the drawing and its outline parted by up to
   // half a px times the zoom (13 px at 30×). The outline follows where the drawing is painted.
   const snap = paintSnap(ve.svgId);
+  let tr;
   if (ctm && Number.isFinite(ctm.a) && Math.abs(ctm.a * ctm.d - ctm.b * ctm.c) > 1e-8) {
     const M = new DOMMatrix([ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f]);
     const inv = M.inverse();
     const scale = Math.max(1e-4, Math.hypot(ctm.a, ctm.b));
-    return {
+    tr = {
       scale,
       toScreen(lx, ly) {
         const p = new DOMPoint(lx, ly).matrixTransform(M);
@@ -125,25 +146,28 @@ export function vecTransform(ve = B.vecEdit) {
         return { x: p.x, y: p.y };
       },
     };
+  } else {
+    // Fallback from worldBox + viewBox before first DOM paint
+    const wb = bridge.worldBox(ve.svgId);
+    const sn = node(ve.svgId);
+    if (!wb || !sn) return null;
+    const vb = parseViewBox(sn.attrs, wb.width, wb.height);
+    const sx = (wb.width / vb.w) * B.view.z;
+    const sy = (wb.height / vb.h) * B.view.z;
+    const ox = wb.x * B.view.z + B.view.x;
+    const oy = wb.y * B.view.z + B.view.y;
+    tr = {
+      scale: Math.max(1e-4, Math.hypot(sx, 0)),
+      toScreen(lx, ly) {
+        return { x: ox + (lx - vb.x) * sx + snap.x, y: oy + (ly - vb.y) * sy + snap.y };
+      },
+      toLocal(clientX, clientY) {
+        return { x: vb.x + (clientX - cr.left - ox - snap.x) / sx, y: vb.y + (clientY - cr.top - oy - snap.y) / sy };
+      },
+    };
   }
-  // Fallback from worldBox + viewBox before first DOM paint
-  const wb = bridge.worldBox(ve.svgId);
-  const sn = node(ve.svgId);
-  if (!wb || !sn) return null;
-  const vb = parseViewBox(sn.attrs, wb.width, wb.height);
-  const sx = (wb.width / vb.w) * B.view.z;
-  const sy = (wb.height / vb.h) * B.view.z;
-  const ox = wb.x * B.view.z + B.view.x;
-  const oy = wb.y * B.view.z + B.view.y;
-  return {
-    scale: Math.max(1e-4, Math.hypot(sx, 0)),
-    toScreen(lx, ly) {
-      return { x: ox + (lx - vb.x) * sx + snap.x, y: oy + (ly - vb.y) * sy + snap.y };
-    },
-    toLocal(clientX, clientY) {
-      return { x: vb.x + (clientX - cr.left - ox - snap.x) / sx, y: vb.y + (clientY - cr.top - oy - snap.y) / sy };
-    },
-  };
+  vecTransformCache = { id: ve.id, svgId: ve.svgId, partEl, svgWrap, nRef, sRef, vx: v.x, vy: v.y, vz: v.z, tr };
+  return tr;
 }
 
 /**
@@ -684,12 +708,17 @@ function snapPointToVertices(net, x, y, excludeIds, scale) {
 // =============================================================================================
 // Pointer Handlers inside Vector Edit Mode
 
-export function vecPointerMove(e) {
+let vecMoveRaf = 0;
+let vecMovePending = null;
+function flushVecPointerMove() {
+  vecMoveRaf = 0;
+  const ev = vecMovePending;
+  vecMovePending = null;
   const ve = B.vecEdit;
-  if (!ve || B.dragging) return false;
+  if (!ev || !ve || B.dragging) return;
   const tr = vecTransform(ve);
-  if (!tr) return false;
-  const hit = hitTestVector(ve, tr, e.clientX, e.clientY);
+  if (!tr) return;
+  const hit = hitTestVector(ve, tr, ev.clientX, ev.clientY);
   ve.hover = hit.kind === "empty" ? null : hit;
 
   let pt = hit.local;
@@ -701,8 +730,8 @@ export function vecPointerMove(e) {
       pt = { x: hit.x, y: hit.y };
     } else {
       const anchor = ve.activeVert ? getVertex(ve.net, ve.activeVert) : null;
-      if (e.shiftKey && anchor) pt = snapAngle45(anchor.x, anchor.y, pt.x, pt.y);
-      if (!e.metaKey) {
+      if (ev.shiftKey && anchor) pt = snapAngle45(anchor.x, anchor.y, pt.x, pt.y);
+      if (!ev.metaKey) {
         const sn = snapPointToVertices(ve.net, pt.x, pt.y, new Set(), tr.scale);
         pt = { x: sn.x, y: sn.y };
         guides = sn.guides;
@@ -712,6 +741,13 @@ export function vecPointerMove(e) {
   ve.pointerLocal = pt;
   ve.snapGuides = guides;
   notify(["vecHover"]);
+}
+
+export function vecPointerMove(e) {
+  const ve = B.vecEdit;
+  if (!ve || B.dragging) return false;
+  vecMovePending = { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey, metaKey: e.metaKey };
+  if (!vecMoveRaf) vecMoveRaf = requestAnimationFrame(flushVecPointerMove);
   return true;
 }
 
@@ -1701,8 +1737,10 @@ export async function runBooleanSelection(op) {
 // =============================================================================================
 // Canvas Overlay: crisp screen-space SVG for Vector Edit Mode & Pencil live stroke
 
+const VEC_OV_SKIPS = ["hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "nudging", "aiPrompt", "open", "past", "future", "comments", "thread", "draft", "showResolved", "live", "working", "renaming", "leftOpen", "rightOpen", "leftW", "leftTab", "rightTab", "designView", "historyOpen", "historySaving", "showLabels", "scaleFrom", "scaling", "play"];
+
 export function VectorOverlay() {
-  const b = useBoard();
+  const b = useBoard(VEC_OV_SKIPS);
   const ve = b.vecEdit;
   const pencil = b.pencilDraft;
   const canvas = bridge?.canvasEl?.current;

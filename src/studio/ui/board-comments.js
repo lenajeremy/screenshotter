@@ -5,8 +5,8 @@
 // as the agents' changes to the design do.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { defaultRecipients, plainText, rootOf, subtree } from "./board-core.js";
-import { B, bset, commentListeners, currentPage, loadComments, node } from "./board-state.js";
-import { canvasEl, centerOn, screenBox, worldBox } from "./board-canvas.js";
+import { B, bset, commentListeners, currentPage, loadComments, node, notify } from "./board-state.js";
+import { canvasEl, centerOn, getCanvasRect, screenBox, worldBox } from "./board-canvas.js";
 import { Switch, html } from "./controls.js";
 import { Icon } from "./icons.js";
 import { openMenu } from "./menu.js";
@@ -162,6 +162,7 @@ commentListeners.add((before, after, meta = {}) => {
 // Board people (@human mentions) and YOUR OWN actively connected local agents (WS bridge ONLY)
 
 const live = { states: {}, others: [], bridge: [], people: [], at: 0, board: null };
+let activePickers = 0;
 async function loadLive() {
   if (!B.id) return;
   try {
@@ -172,7 +173,7 @@ async function loadLive() {
     const people = Array.isArray(p?.people) ? p.people : [];
     const changed = JSON.stringify([r.states, r.bridge, people]) !== JSON.stringify([live.states, live.bridge, live.people]);
     Object.assign(live, r, { people, at: Date.now(), board: B.id });
-    if (changed) bset({});
+    if (changed) notify(["comments"]);
   } catch {}
 }
 
@@ -368,32 +369,39 @@ export function startDraft(anchor) {
 
 /** The layers mostly inside a region (board units), outermost first; else the one it sits in. */
 export function layersIn(artboard, r) {
-  const inside = [];
-  for (const id of subtree(B.board, artboard)) {
-    if (id === artboard || node(id)?.hidden) continue;
-    const b = worldBox(id);
-    if (!b || b.width * b.height <= 0) continue;
-    const w = Math.max(0, Math.min(b.x + b.width, r.x + r.width) - Math.max(b.x, r.x));
-    const h = Math.max(0, Math.min(b.y + b.height, r.y + r.height) - Math.max(b.y, r.y));
-    if ((w * h) / (b.width * b.height) >= 0.8) inside.push(id);
-  }
-  const set = new Set(inside);
-  const outer = inside.filter((id) => {
-    let p = node(id)?.parent;
-    while (p && p !== artboard) {
-      if (set.has(p)) return false;
-      p = node(p)?.parent;
+  const outer = [];
+  let deepestContaining = null;
+  const rx2 = r.x + r.width;
+  const ry2 = r.y + r.height;
+  const walk = (id) => {
+    const n = node(id);
+    if (!n || n.hidden) return;
+    if (id !== artboard) {
+      const b = worldBox(id);
+      if (b && b.width > 0 && b.height > 0) {
+        const bx2 = b.x + b.width;
+        const by2 = b.y + b.height;
+        const ovX = Math.max(0, Math.min(bx2, rx2) - Math.max(b.x, r.x));
+        const ovY = Math.max(0, Math.min(by2, ry2) - Math.max(b.y, r.y));
+        const clipped = n.style?.overflow === "hidden" || n.style?.overflow === "clip";
+        if (ovX <= 0 || ovY <= 0) {
+          if (clipped) return;
+        } else {
+          if ((ovX * ovY) / (b.width * b.height) >= 0.8) {
+            outer.push(id);
+            return;
+          }
+          if (b.x <= r.x && b.y <= r.y && bx2 >= rx2 && by2 >= ry2) deepestContaining = id;
+        }
+      }
     }
-    return true;
-  });
+    const kids = n.children;
+    if (!kids?.length) return;
+    for (let i = 0; i < kids.length; i++) walk(kids[i]);
+  };
+  walk(artboard);
   if (outer.length) return outer;
-  // Drawn inside one layer: that one (the deepest that holds it).
-  let best = null;
-  for (const id of subtree(B.board, artboard)) {
-    const b = worldBox(id);
-    if (id !== artboard && b && b.x <= r.x && b.y <= r.y && b.x + b.width >= r.x + r.width && b.y + b.height >= r.y + r.height) best = id;
-  }
-  return best ? [best] : [];
+  return deepestContaining ? [deepestContaining] : [];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -482,7 +490,7 @@ export async function sendAll() {
     return false;
   }
   sending = true;
-  bset({});
+  notify(["comments"]);
   try {
     await post({ do: "send", to: plan.to });
     const names = plan.everyone.map((k) => agentName(k));
@@ -494,7 +502,7 @@ export async function sendAll() {
     return false;
   } finally {
     sending = false;
-    bset({});
+    notify(["comments"]);
   }
 }
 
@@ -525,12 +533,16 @@ const stop = (e) => e.stopPropagation();
 export function CommentLayer() {
   const b = B;
   const page = currentPage();
+  const [, setSendTick] = useState(0);
   // While a thread waits on an agent (or the person is picking one), ask which agents are connected and what they're doing.
   useEffect(() => {
     loadLive();
     const t = setInterval(() => {
-      if (B.comments.threads.some((x) => waitingOn(x).length) || document.querySelector(".bd-picker")) loadLive();
-      else if (B.comments.threads.some((x) => x.messages[x.messages.length - 1]?.by === "person")) bset({});
+      const ts = B.comments.threads;
+      if (ts.some((x) => waitingOn(x).length) || activePickers > 0 || B.thread || B.draft) loadLive();
+      if (ts.some((x) => x.messages.some((m) => Object.values(m.delivery ?? {}).some((d) => d.status === "sending" && Date.now() - Date.parse(d.at) < 55_000)))) {
+        setSendTick((n) => n + 1);
+      }
     }, 2500);
     return () => clearInterval(t);
   }, [b.id]);
@@ -542,12 +554,19 @@ export function CommentLayer() {
   const area = focus && (focus.rect ? regionBox(focus) : focus.layer ? screenBox(focus.layer) : null);
   const draftAt = b.draft && pinPoint(b.draft);
   const at = open ? pinPoint(open.anchor) : draftAt;
+  const cr = getCanvasRect();
+  const margin = 120;
   return html`
     ${area && html`<div class="bd-carea" style=${{ left: area.x + "px", top: area.y + "px", width: area.width + "px", height: area.height + "px" }}></div>`}
     ${!busy &&
     threads.map((t) => {
+      if (t.id !== b.thread && t.anchor.artboard && cr.width > 0) {
+        const ab = screenBox(t.anchor.artboard);
+        if (ab && (ab.x + ab.width < -margin || ab.x > cr.width + margin || ab.y + ab.height < -margin || ab.y > cr.height + margin)) return null;
+      }
       const p = pinPoint(t.anchor);
       if (!p) return null;
+      if (t.id !== b.thread && cr.width > 0 && (p.x < -margin || p.x > cr.width + margin || p.y < -margin || p.y > cr.height + margin)) return null;
       const waiting = allPending(t);
       return html`<button key=${t.id} class="bd-pin ${t.id === b.thread ? "on" : ""} ${t.resolved ? "done" : ""} ${waiting ? "pending" : ""} ${busyOn(t) ? "busy" : ""}" data-thread=${t.id} style=${{ left: p.x + "px", top: p.y + "px" }}
           title=${`${waiting ? "Not sent yet · " : ""}${anchorLabel(t.anchor)}: ${t.messages[0]?.text.slice(0, 80) ?? ""}`}
@@ -625,6 +644,12 @@ function PendingPop({ list, close }) {
 
 /** Who gets the comments that don't tag anyone: the board's agents, and the other connected ones. */
 function ToPop({ list, plan }) {
+  useEffect(() => {
+    activePickers++;
+    return () => {
+      activePickers = Math.max(0, activePickers - 1);
+    };
+  }, []);
   const active = ownActiveAgents();
   // Snapshot initial selection & agent order ONCE on open so toggling recipients never jumps rows
   // out from under the pointer until the menu closes and reopens.
@@ -700,7 +725,7 @@ function ThreadCard({ t, at }) {
     const top = Math.max(12, Math.min(at.y - 24, Math.max(12, H - h - bottomClear)));
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
-  });
+  }, [at?.x, at?.y, t?.id, t?.messages.length, workingCount]);
   useLayoutEffect(() => {
     if (t) markSeen(t);
   }, [t?.messages.length]);
@@ -867,12 +892,12 @@ function Composer({ t, anchor }) {
     for (const k of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "wordSpacing", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "textIndent", "tabSize"]) m.style[k] = cs[k];
   }, []);
   useLayoutEffect(() => {
-    const t = area.current;
-    if (!t) return;
-    t.style.height = "auto";
-    t.style.height = `${Math.min(t.scrollHeight, 150)}px`;
-    if (mirror.current) mirror.current.scrollTop = t.scrollTop;
-  });
+    const el = area.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
+    if (mirror.current) mirror.current.scrollTop = el.scrollTop;
+  }, [text]);
   useLayoutEffect(() => {
     area.current?.focus();
   }, [t?.id]);
@@ -880,7 +905,7 @@ function Composer({ t, anchor }) {
     if (caretAt.current === null || !area.current) return;
     area.current.setSelectionRange(caretAt.current, caretAt.current);
     caretAt.current = null;
-  });
+  }, [text]);
   // Unified @ options: humans on this board + ONLY agents with an active WS connection.
   const peopleOpts = taggablePeople().map((p) => ({ kindType: "person", key: p.id, name: p.name, email: p.email, image: p.image, role: p.role }));
   const agentOpts = ownActiveAgents().map((a) => ({ kindType: "agent", ...a }));

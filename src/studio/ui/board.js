@@ -31,10 +31,18 @@ const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
 // =============================================================================================
 // The shell
 
+function OpenCommentsBadge() {
+  const n = useBoardPick(() => openCount());
+  return n > 0 ? html`<span class="n">${n}</span>` : null;
+}
+
 export function BoardApp() {
-  // The shell redraws for what it shows; the canvas, the zoom and the layer list follow the view
-  // and the pointer on their own.
-  const b = useBoard(CANVAS_ONLY);
+  // The shell redraws only when layout/tab chrome changes; every child panel subscribes on its own.
+  useBoardPick(
+    (b) =>
+      `${b.id ?? ""}|${b.board ? 1 : 0}|${b.leftOpen ? 1 : 0}|${b.rightOpen ? 1 : 0}|${b.leftW ?? ""}|${b.leftTab ?? ""}|${b.rightTab ?? ""}|${b.historyOpen ? 1 : 0}|${b.designView ?? ""}`,
+  );
+  const b = B;
   useEffect(() => {
     addEventListener("keydown", onKey);
     addEventListener("keyup", onKeyUp);
@@ -77,7 +85,7 @@ export function BoardApp() {
       <${EdgeResizer} name="chat" min=${264} max=${560} />
       <div class="bd-chat-bar">
         <div class="bd-left-tabs bd-chat-tabs" role="tablist">
-          ${[["agent", "Agent"], ["comments", "Comments"]].map(([id, label]) => html`<button role="tab" data-tab=${id} aria-selected=${chat === id} class=${chat === id ? "on" : ""} onClick=${() => bset({ rightTab: id })}>${label}${id === "agent" ? html`<${AgentDot} />` : openCount() > 0 && html`<span class="n">${openCount()}</span>`}</button>`)}
+          ${[["agent", "Agent"], ["comments", "Comments"]].map(([id, label]) => html`<button role="tab" data-tab=${id} aria-selected=${chat === id} class=${chat === id ? "on" : ""} onClick=${() => bset({ rightTab: id })}>${label}${id === "agent" ? html`<${AgentDot} />` : html`<${OpenCommentsBadge} />`}</button>`)}
         </div>
         <button class="icon-btn sm" title="Close" onClick=${() => bset({ rightTab: "design" })}><${Icon} n="x" s=${14} /></button>
       </div>
@@ -534,6 +542,8 @@ function RightHead() {
   </div>`;
 }
 
+let codePanelCache = { nodes: null, tokens: null, shaders: null, key: "", text: "" };
+
 /** The selection as HTML with its styles inline: what a developer, or an agent, would be handed. */
 function CodePanel() {
   const b = useBoard(CANVAS_ONLY);
@@ -541,11 +551,22 @@ function CodePanel() {
   const ids = b.sel.filter((id) => node(id));
   if (!ids.length)
     return html`<div class="bd-code-empty"><${Icon} n="code" s=${20} /><b>Select a layer</b><span>Its HTML and CSS show here, ready to copy.</span></div>`;
-  let text = "";
-  try {
-    text = pageHtml(B.board, ids);
-  } catch {
-    text = "";
+  const key = ids.join("\0");
+  let text;
+  if (
+    codePanelCache.nodes === B.board.nodes &&
+    codePanelCache.tokens === B.board.tokens &&
+    codePanelCache.shaders === B.board.shaders &&
+    codePanelCache.key === key
+  ) {
+    text = codePanelCache.text;
+  } else {
+    try {
+      text = pageHtml(B.board, ids);
+    } catch {
+      text = "";
+    }
+    codePanelCache = { nodes: B.board.nodes, tokens: B.board.tokens, shaders: B.board.shaders, key, text };
   }
   const copy = () => navigator.clipboard.writeText(text).then(() => (setCopied(true), setTimeout(() => setCopied(false), 1400))).catch((e) => fail(e, "Couldn't copy"));
   return html`<div class="bd-codeview">
@@ -691,12 +712,12 @@ export function layerIcon(n, b = B.board) {
   return (n.children ?? []).length ? "freeLayout" : "square";
 }
 
-/** Cached flattened layer tree topology keyed by (board.nodes, pageId, open) so selection clicks never re-walk 5,000+ nodes. */
+/** Cached flattened layer tree topology keyed by (pageId, open, treeVer) so style edits never re-walk 16,000+ nodes. */
 let layerTreeCache = null;
-function getLayerTree(board, page, open) {
+function getLayerTree(board, page, open, treeVer) {
   const nodes = board?.nodes;
   const pageId = page?.id ?? "";
-  if (layerTreeCache && layerTreeCache.nodes === nodes && layerTreeCache.pageId === pageId && layerTreeCache.open === open) {
+  if (layerTreeCache && layerTreeCache.pageId === pageId && layerTreeCache.open === open && layerTreeCache.treeVer === treeVer) {
     return layerTreeCache;
   }
   const items = [];
@@ -709,7 +730,7 @@ function getLayerTree(board, page, open) {
     const isOpen = open.has(id);
     idToIdx.set(id, items.length);
     order.push(id);
-    items.push({ id, depth, n, open: isOpen, masked });
+    items.push({ id, depth, open: isOpen, masked });
     if (depth > deepest) deepest = depth;
     if (!n.children?.length || !isOpen) return;
     const marks = maskMarks(board, n);
@@ -717,20 +738,44 @@ function getLayerTree(board, page, open) {
   };
   const roots = page?.children ?? [];
   for (let i = 0; i < roots.length; i++) walk(roots[i], 0, undefined);
-  layerTreeCache = { nodes, pageId, open, items, order, idToIdx, deepest };
+  layerTreeCache = { pageId, open, treeVer, items, order, idToIdx, deepest };
   return layerTreeCache;
 }
+
+const LAYER_LIST_SKIPS = [
+  ...CANVAS_ONLY.filter((k) => k !== "drop" && k !== "dropFlash"),
+  "past",
+  "future",
+  "comments",
+  "thread",
+  "draft",
+  "showResolved",
+  "live",
+  "working",
+  "leftOpen",
+  "rightOpen",
+  "leftW",
+  "leftTab",
+  "rightTab",
+  "designView",
+  "historyOpen",
+  "historySaving",
+  "showLabels",
+  "scaleFrom",
+  "scaling",
+  "play",
+];
 
 function LayersList() {
   // Its rows show where a dragged layer would go, not the view; hover is toggled directly via DOM
   // so gliding the pointer over the canvas never rebuilds a 5,000-row layer list.
-  const b = useBoard(["view", "hover", "guides", "words", "presence", "peers", "following"]);
+  const b = useBoard(LAYER_LIST_SKIPS);
   const page = currentPage();
   const ref = useRef();
   const hoverRowRef = useRef(null);
   const [room, setRoom] = useState(236);
   const [scroll, setScroll] = useState({ top: 0, h: 600 });
-  const tree = getLayerTree(b.board, page, b.open);
+  const tree = getLayerTree(b.board, page, b.open, b.treeVer);
   const { items, order, idToIdx, deepest } = tree;
   lastLayerOrder = order;
   const picked = b.sel.length ? new Set(b.sel) : null;
@@ -757,13 +802,15 @@ function LayersList() {
   const visibleRows = [];
   for (let i = firstIdx; i < lastIdx; i++) {
     const it = items[i];
+    const n = b.board.nodes[it.id];
+    if (!n) continue;
     const on = Boolean(picked?.has(it.id));
     const under = !on && isUnderSel(it.id);
     const cap = on || under ? (isLitIdx(i - 1) ? "" : "t") + (isLitIdx(i + 1) ? "" : "b") : "";
     visibleRows.push({
       id: it.id,
       depth: it.depth,
-      n: it.n,
+      n,
       on,
       under,
       open: it.open,
@@ -778,8 +825,17 @@ function LayersList() {
   useEffect(() => {
     const list = ref.current?.querySelector(".bd-rows");
     if (!list) return;
-    const sync = () => setScroll((s) => (s.top === list.scrollTop && s.h === list.clientHeight ? s : { top: list.scrollTop, h: list.clientHeight || 600 }));
-    list.addEventListener("scroll", sync, { passive: true });
+    let scrollRaf = 0;
+    const sync = () => setScroll((s) => (s.top === list.scrollTop && s.left === list.scrollLeft && s.h === list.clientHeight ? s : { top: list.scrollTop, left: list.scrollLeft, h: list.clientHeight || 600 }));
+    const onScroll = () => {
+      if (!scrollRaf) {
+        scrollRaf = requestAnimationFrame(() => {
+          scrollRaf = 0;
+          sync();
+        });
+      }
+    };
+    list.addEventListener("scroll", onScroll, { passive: true });
     let ro;
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => {
@@ -789,7 +845,8 @@ function LayersList() {
       ro.observe(list);
     }
     return () => {
-      list.removeEventListener("scroll", sync);
+      if (scrollRaf) cancelAnimationFrame(scrollRaf);
+      list.removeEventListener("scroll", onScroll);
       ro?.disconnect();
     };
   }, []);
@@ -815,7 +872,7 @@ function LayersList() {
     if (prev && prev !== next && prev.isConnected) prev.classList.remove("hover");
     if (next) next.classList.add("hover");
     hoverRowRef.current = next;
-  });
+  }, [firstIdx, lastIdx, items]);
   // Keep the selected layer in sight using O(1) index lookup and zero getComputedStyle reads.
   useLayoutEffect(() => {
     if (!b.sel.length) return;
@@ -832,10 +889,10 @@ function LayersList() {
       const ch = scroll.h || list.clientHeight || 600;
       const target = Math.max(0, firstSelIdx * ROW_H - ch / 2 + ROW_H / 2);
       list.scrollTop = target;
-      setScroll({ top: target, h: ch });
+      setScroll({ top: target, left: scroll.left ?? 0, h: ch });
       return;
     }
-    reveal(list, null, { vertical: true, topPx: firstSelIdx * ROW_H, rowH: ROW_H, step, depth, listW: room + 12, contentW: width });
+    reveal(list, null, { vertical: true, topPx: firstSelIdx * ROW_H, rowH: ROW_H, step, depth, listW: room + 12, contentW: width, scrollTop: scroll.top, scrollLeft: scroll.left ?? 0, listH: scroll.h });
   }, [b.sel.join()]);
   // A group just opened brings its first layer into sight.
   useLayoutEffect(() => {
@@ -845,7 +902,7 @@ function LayersList() {
     revealNext = null;
     const idx = idToIdx.get(nid);
     if (list && idx !== undefined) {
-      reveal(list, null, { vertical: false, topPx: idx * ROW_H, rowH: ROW_H, step, depth: items[idx].depth, listW: room + 12, contentW: width });
+      reveal(list, null, { vertical: false, topPx: idx * ROW_H, rowH: ROW_H, step, depth: items[idx].depth, listW: room + 12, contentW: width, scrollTop: scroll.top, scrollLeft: scroll.left ?? 0, listH: scroll.h });
     }
   });
   return html`<section class="bd-layers" ref=${ref}>
@@ -887,27 +944,27 @@ function indentFor(deepest, room) {
 let revealNext = null;
 
 /** Scroll the layer list just enough to show a row's chevron, icon and name without forcing getComputedStyle/reflows. */
-function reveal(list, row, { vertical = true, topPx, rowH = 24, step, depth, listW, contentW } = {}) {
+function reveal(list, row, { vertical = true, topPx, rowH = 24, step, depth, listW, contentW, scrollTop, scrollLeft, listH } = {}) {
   if (vertical) {
     const top = topPx !== undefined ? topPx : row.offsetTop;
     const h = topPx !== undefined ? rowH : row.offsetHeight;
-    const st = list.scrollTop;
-    const ch = list.clientHeight;
+    const ch = listH > 0 ? listH : list.clientHeight;
+    const st = scrollTop !== undefined && listH > 0 ? scrollTop : list.scrollTop;
     if (top < st) list.scrollTop = top;
     else if (top + h > st + ch) list.scrollTop = top + h - ch;
   }
   // Skip horizontal scroll geometry entirely when rows fit comfortably inside the panel.
   const cw = listW || list.clientWidth;
-  if (contentW !== undefined && contentW <= cw && list.scrollLeft === 0) return;
+  const x0 = scrollLeft !== undefined && listH > 0 ? scrollLeft : list.scrollLeft;
+  if (contentW !== undefined && contentW <= cw && x0 === 0) return;
   const s = step || INDENT;
   const start = depth !== undefined ? 6 + depth * s : row ? row.offsetLeft + (parseFloat(getComputedStyle(row).paddingLeft) || 6) : 6;
   const from = Math.max(0, start - s - 6);
   const sw = contentW !== undefined ? Math.max(cw, contentW) : list.scrollWidth;
   // The chevron, the icon and their gaps (42), then the name.
   const to = Math.min(sw, start + 42 + NAME_ROOM);
-  const x = list.scrollLeft;
-  if (to - from > cw || from < x) list.scrollLeft = from;
-  else if (to > x + cw) list.scrollLeft = to - cw;
+  if (to - from > cw || from < x0) list.scrollLeft = from;
+  else if (to > x0 + cw) list.scrollLeft = to - cw;
 }
 
 /**
@@ -1014,20 +1071,22 @@ function layerDown(e) {
     removeEventListener("pointerup", up);
     bset({ drop: null });
     if (!live || !target) return;
-    const ids = B.sel.includes(id) ? B.sel.filter((x) => !B.sel.some((y) => y !== x && ancestors(B.board, x).includes(y))) : [id];
+    const selSet = new Set(B.sel);
+    const ids = selSet.has(id) ? B.sel.filter((x) => !ancestors(B.board, x).some((a) => selSet.has(a))) : [id];
+    const idSet = new Set(ids);
     const ops = [];
     let parent;
     let index;
     if (target.ref) {
       const r = node(target.ref);
       parent = r.parent;
-      const sibs = siblingsOf(B.board, target.ref).filter((x) => !ids.includes(x));
+      const sibs = siblingsOf(B.board, target.ref).filter((x) => !idSet.has(x));
       index = sibs.indexOf(target.ref) + (target.after ? 1 : 0);
     } else {
       parent = target.parent;
-      index = (node(parent).children ?? []).filter((x) => !ids.includes(x)).length;
+      index = (node(parent).children ?? []).filter((x) => !idSet.has(x)).length;
     }
-    if (parent && ids.some((x) => x === parent || ancestors(B.board, parent).includes(x))) return;
+    if (parent && (idSet.has(parent) || ancestors(B.board, parent).some((a) => idSet.has(a)))) return;
     const wrong = ids.find((x) => !canHold(parent ? node(parent) : null, node(x)));
     if (wrong) return toast({ kind: "info", title: node(wrong).type === "vector" ? "Parts of a vector stay in a vector" : "That goes in a frame", text: node(wrong).type === "vector" ? "Move them within their vector, or into a group in it." : "Only a vector's parts go inside a vector layer.", timeout: 3200 });
     const pageId = parent ? undefined : currentPage().id;
@@ -1053,7 +1112,8 @@ const sel = () => B.sel.filter((id) => node(id));
 /** The selected layers without any inside another selected one. */
 const outermost = () => {
   const s = sel();
-  return s.filter((id) => !ancestors(B.board, id).some((a) => s.includes(a)));
+  const set = new Set(s);
+  return s.filter((id) => !ancestors(B.board, id).some((a) => set.has(a)));
 };
 
 export function startTextEdit(id) {

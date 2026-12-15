@@ -431,7 +431,11 @@
       zoom = still || L.data?.fixedZoom ? 1 : Math.max(0.01, Number(opts.zoom()) || 1);
     } catch {}
     let ratio = still ? Math.min(dpr, 4) : Math.min(dpr, opts.maxRatio) * zoom * L.quality;
-    if (moving && !still) ratio *= 0.5;
+    const shouldHalve = Boolean(moving && !still && !L.data?.fixedZoom && L.live());
+    if (shouldHalve) {
+      ratio *= 0.5;
+      L.wasHalved = true;
+    }
     const side = still ? 4096 : 2560;
     const area = still ? 16e6 : 4.2e6;
     ratio = Math.min(ratio, side / cw, side / ch, Math.sqrt(area / (cw * ch)));
@@ -517,7 +521,8 @@
     }
     const probe = plays && L.drawn >= 2 && frameNo >= L.probeAt;
     const useAsyncTimer = Boolean(probe && timerExt && gl2 && opts.budget >= 5 && !L.pendingQuery);
-    const useSyncProbe = Boolean(probe && !useAsyncTimer && !L.pendingQuery);
+    // Avoid blocking gl.readPixels CPU-GPU pipeline stalls in normal operation; keep sync probe only when a strict test budget (<5ms) requests it.
+    const useSyncProbe = Boolean(probe && !useAsyncTimer && !L.pendingQuery && opts.budget < 5);
     const t0 = useSyncProbe ? now() : 0;
     let q = null;
     if (useAsyncTimer) {
@@ -733,8 +738,15 @@
     } catch {}
     if (moving) movingUntil = t + 160;
     const isMoving = t < movingUntil;
-    // Once the view stops, everything is drawn sharp again.
-    if (wasMoving && !isMoving) for (const L of layers) L.dirty = true;
+    // Once the view stops, only shaders whose resolution was lowered while moving need a sharp redraw.
+    if (wasMoving && !isMoving) {
+      for (const L of layers) {
+        if (L.wasHalved) {
+          L.wasHalved = false;
+          L.dirty = true;
+        }
+      }
+    }
     wasMoving = isMoving;
     // Continuous live playback (half-res while panning/zooming, full sharp when settled).
     let again = isMoving;

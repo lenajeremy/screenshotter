@@ -2467,32 +2467,71 @@ function wordFonts(text: string | undefined): { family?: string; weight?: string
   return out;
 }
 
+const EMPTY_TOKENS: BoardToken[] = [];
+const fontRootCache = new WeakMap<Record<string, BoardNode>, WeakMap<BoardToken[], Map<string, Map<string, Set<string>>>>>();
+
 /** The font families a set of layers uses (the first name of each font-family list; Inter for words that name none, see BOARD_TEXT). */
 export function fontFamilies(board: Board, ids: string[]): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
-  const note = (family: string | undefined, weight: string | undefined) => {
-    if (!family) return;
-    const first = family.split(",")[0].trim().replace(/^["']|["']$/g, "");
-    if (!first || GENERIC_FONTS.has(first.toLowerCase())) return;
-    const set = out.get(first) ?? new Set<string>();
-    if (weight && /^\d{3}$/.test(weight) && weight !== "400") set.add(weight);
-    out.set(first, set);
+  if (!ids.length) return out;
+  const tokens = board.tokens ?? EMPTY_TOKENS;
+  let byTokens = fontRootCache.get(board.nodes);
+  if (!byTokens) {
+    byTokens = new WeakMap();
+    fontRootCache.set(board.nodes, byTokens);
+  }
+  let perRoot = byTokens.get(tokens);
+  if (!perRoot) {
+    perRoot = new Map();
+    byTokens.set(tokens, perRoot);
+  }
+  const resolve = (v: string | undefined) => (v && v.includes("var(") ? resolveTokens(v, tokens).trim() || v : v);
+  const computeOne = (rootId: string): Map<string, Set<string>> => {
+    const res = new Map<string, Set<string>>();
+    const note = (family: string | undefined, weight: string | undefined) => {
+      if (!family) return;
+      const first = family.split(",")[0].trim().replace(/^["']|["']$/g, "");
+      if (!first || GENERIC_FONTS.has(first.toLowerCase())) return;
+      let set = res.get(first);
+      if (!set) {
+        set = new Set<string>();
+        res.set(first, set);
+      }
+      if (weight && /^\d{3}$/.test(weight) && weight !== "400") set.add(weight);
+    };
+    const walk = (id: string, family?: string, around?: string) => {
+      const n = board.nodes[id];
+      if (!n) return;
+      const f = resolve(familyOf(n.style)) ?? family;
+      const weight = resolve(weightOf(n.style)) ?? around;
+      if (n.type === "text") {
+        note(f, weight);
+        for (const w of wordFonts(n.text)) note(resolve(w.family) ?? f, resolve(w.weight) ?? weight);
+      }
+      // A shape that writes its own words (a sticky note's handwriting) needs its font too.
+      if (n.type === "svg" && n.shape && n.svg) for (const m of n.svg.matchAll(/font-family="([^"]+)"/g)) note(m[1], undefined);
+      const kids = n.children;
+      if (kids) for (let i = 0; i < kids.length; i++) walk(kids[i], f, weight);
+    };
+    walk(rootId, "Inter");
+    return res;
   };
-  const resolve = (v: string | undefined) => (v && v.includes("var(") ? resolveTokens(v, board.tokens).trim() || v : v);
-  const walk = (id: string, family?: string, around?: string) => {
-    const n = board.nodes[id];
-    if (!n) return;
-    const f = resolve(familyOf(n.style)) ?? family;
-    const weight = resolve(weightOf(n.style)) ?? around;
-    if (n.type === "text") {
-      note(f, weight);
-      for (const w of wordFonts(n.text)) note(resolve(w.family) ?? f, resolve(w.weight) ?? weight);
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    let sub = perRoot.get(id);
+    if (!sub) {
+      sub = computeOne(id);
+      perRoot.set(id, sub);
     }
-    // A shape that writes its own words (a sticky note's handwriting) needs its font too.
-    if (n.type === "svg" && n.shape && n.svg) for (const m of n.svg.matchAll(/font-family="([^"]+)"/g)) note(m[1], undefined);
-    for (const c of n.children ?? []) walk(c, f, weight);
-  };
-  for (const id of ids) walk(id, "Inter");
+    for (const [fam, weights] of sub) {
+      let dest = out.get(fam);
+      if (!dest) {
+        dest = new Set<string>();
+        out.set(fam, dest);
+      }
+      for (const w of weights) dest.add(w);
+    }
+  }
   return out;
 }
 
@@ -2695,13 +2734,48 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
   const board: Board = {
     ...input,
     nodes: { ...input.nodes },
-    pages: input.pages.slice(),
-    tokens: input.tokens.slice(),
-    ...(input.fonts ? { fonts: input.fonts.slice() } : {}),
-    ...(input.shaders ? { shaders: input.shaders.slice() } : {}),
-    ...(input.library ? { library: { ...input.library } } : {}),
-    ...(input.libraries ? { libraries: input.libraries.map((l) => ({ ...l })) } : {}),
-    ...(input.libraryNodes ? { libraryNodes: { ...input.libraryNodes } } : {}),
+  };
+  return applyOpsOnBoard(board, ops, true);
+}
+
+/**
+ * Internal core of `applyOps`: mutates `board.nodes` directly (always copy-on-write per touched
+ * `BoardNode`, never mutating `input`'s node objects). When `copyAncestors` is true (normal
+ * `applyOps`), every ancestor of a touched node is replaced with a fresh shallow clone so UI
+ * `shouldComponentUpdate` checks can skip untouched branches in O(1). Inside `expandOps`'s scratch
+ * board, `copyAncestors` is false and a single cloned `nodes` map is reused across all steps.
+ */
+function applyOpsOnBoard(board: Board, ops: Op[], copyAncestors: boolean): { board: Board; inverse: Op[] } {
+  let pagesCloned = false;
+  let tokensCloned = false;
+  let fontsCloned = false;
+  let shadersCloned = false;
+  const ensurePages = () => {
+    if (!pagesCloned) {
+      board.pages = board.pages.slice();
+      pagesCloned = true;
+    }
+    return board.pages;
+  };
+  const ensureTokens = () => {
+    if (!tokensCloned) {
+      board.tokens = board.tokens.slice();
+      tokensCloned = true;
+    }
+    return board.tokens;
+  };
+  const ensureFonts = () => {
+    if (!fontsCloned) {
+      board.fonts = (board.fonts ?? []).slice();
+      fontsCloned = true;
+    }
+    return board.fonts!;
+  };
+  const ensureShaders = () => {
+    if (!shadersCloned && board.shaders) {
+      board.shaders = board.shaders.slice();
+      shadersCloned = true;
+    }
   };
   const copied = new Set<string>();
   const mut = (id: string): BoardNode => {
@@ -2715,13 +2789,14 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
   };
   const pageCopied = new Set<string>();
   const mutPage = (id: string): BoardPage => {
-    const i = board.pages.findIndex((p) => p.id === id);
+    const pages = ensurePages();
+    const i = pages.findIndex((p) => p.id === id);
     if (i < 0) throw new OpError(`There's no page ${id}.`);
     if (!pageCopied.has(id)) {
-      board.pages[i] = { ...board.pages[i], children: board.pages[i].children.slice() };
+      pages[i] = { ...pages[i], children: pages[i].children.slice() };
       pageCopied.add(id);
     }
-    return board.pages[i];
+    return pages[i];
   };
   const pageFor = (id: string): BoardPage => {
     const root = rootOf(board, id);
@@ -2891,9 +2966,10 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
         break;
       }
       case "addPage": {
-        if (board.pages.some((p) => p.id === op.page.id)) throw new OpError("That page is already there.");
-        const at = op.index === undefined ? board.pages.length : Math.max(0, Math.min(board.pages.length, op.index));
-        board.pages.splice(at, 0, { ...op.page, children: [] });
+        const pages = ensurePages();
+        if (pages.some((p) => p.id === op.page.id)) throw new OpError("That page is already there.");
+        const at = op.index === undefined ? pages.length : Math.max(0, Math.min(pages.length, op.index));
+        pages.splice(at, 0, { ...op.page, children: [] });
         pageCopied.add(op.page.id);
         // Its layers, if it came with some, are put on it by add steps.
         undo.push({ op: "deletePage", id: op.page.id });
@@ -2906,50 +2982,53 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
         break;
       }
       case "deletePage": {
-        if (board.pages.length <= 1) throw new OpError("A board keeps at least one page.");
-        const i = board.pages.findIndex((p) => p.id === op.id);
+        const pages = ensurePages();
+        if (pages.length <= 1) throw new OpError("A board keeps at least one page.");
+        const i = pages.findIndex((p) => p.id === op.id);
         if (i < 0) throw new OpError(`There's no page ${op.id}.`);
-        const page = board.pages[i];
+        const page = pages[i];
         const nodes: Record<string, BoardNode> = {};
         for (const r of page.children) for (const x of subtree(board, r)) nodes[x] = board.nodes[x];
         for (const x of Object.keys(nodes)) delete board.nodes[x];
-        board.pages.splice(i, 1);
+        pages.splice(i, 1);
         undo.push({ op: "addPage", page: { id: page.id, name: page.name, children: [] }, index: i });
         if (page.children.length) undo.push({ op: "add", nodes, ids: page.children.slice(), parent: null, page: page.id, index: 0 });
         break;
       }
       case "movePage": {
-        const i = board.pages.findIndex((p) => p.id === op.id);
+        const pages = ensurePages();
+        const i = pages.findIndex((p) => p.id === op.id);
         if (i < 0) throw new OpError(`There's no page ${op.id}.`);
-        const [p] = board.pages.splice(i, 1);
-        board.pages.splice(Math.max(0, Math.min(board.pages.length, op.index)), 0, p);
+        const [p] = pages.splice(i, 1);
+        pages.splice(Math.max(0, Math.min(pages.length, op.index)), 0, p);
         undo.push({ op: "movePage", id: op.id, index: i });
         break;
       }
       case "token": {
         const name = op.name.startsWith("--") ? op.name : `--${op.name}`;
         if (!/^--[A-Za-z0-9_-]+$/.test(name)) throw new OpError(`"${op.name}" can't be a token name: use letters, digits, - and _.`);
-        const i = board.tokens.findIndex((t) => t.name === name);
+        const tokens = ensureTokens();
+        const i = tokens.findIndex((t) => t.name === name);
         if (i >= 0) {
-          const prev = board.tokens[i];
+          const prev = tokens[i];
           undo.push({ op: "token", name, value: prev.value, index: i, libraryId: prev.libraryId ?? null });
         } else {
           undo.push({ op: "token", name, value: null });
         }
         if (op.value === null) {
-          if (i >= 0) board.tokens.splice(i, 1);
+          if (i >= 0) tokens.splice(i, 1);
         } else {
           const nextLib = op.libraryId === undefined ? undefined : op.libraryId || undefined;
           const nextTok: BoardToken = nextLib ? { name, value: op.value, libraryId: nextLib } : { name, value: op.value };
-          if (i >= 0) board.tokens[i] = nextTok;
-          else board.tokens.splice(op.index ?? board.tokens.length, 0, nextTok);
+          if (i >= 0) tokens[i] = nextTok;
+          else tokens.splice(op.index ?? tokens.length, 0, nextTok);
         }
         break;
       }
       case "font": {
         const f = op.font;
         if (!f?.family || !f.src) throw new OpError("A font needs a family and a file (src).");
-        const fonts = (board.fonts ??= []);
+        const fonts = ensureFonts();
         const same = (x: BoardFont) => fontKey(x) === fontKey(f);
         const i = fonts.findIndex(same);
         if (op.remove) {
@@ -2965,6 +3044,7 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
         break;
       }
       case "shaderPreset":
+        ensureShaders();
         undo.push(...shaderPresetStep(board, op));
         break;
       case "libraryMeta": {
@@ -3065,6 +3145,10 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
         }
         copied.clear();
         pageCopied.clear();
+        pagesCloned = true;
+        tokensCloned = true;
+        fontsCloned = true;
+        shadersCloned = true;
         for (const p of board.pages) pageCopied.add(p.id);
         break;
       default:
@@ -3074,13 +3158,15 @@ export function applyOps(input: Board, ops: Op[]): { board: Board; inverse: Op[]
   }
   // Every layer around a changed one is a new object too, so a view can skip a layer (and all
   // inside it) whenever the object is the one it drew last time.
-  for (const id of [...copied]) {
-    let p = board.nodes[id]?.parent;
-    let guard = 0;
-    while (p && board.nodes[p] && !copied.has(p) && guard++ < 1000) {
-      board.nodes[p] = { ...board.nodes[p] };
-      copied.add(p);
-      p = board.nodes[p].parent;
+  if (copyAncestors) {
+    for (const id of [...copied]) {
+      let p = board.nodes[id]?.parent;
+      let guard = 0;
+      while (p && board.nodes[p] && !copied.has(p) && guard++ < 1000) {
+        board.nodes[p] = { ...board.nodes[p] };
+        copied.add(p);
+        p = board.nodes[p].parent;
+      }
     }
   }
   return { board, inverse: inverse.reverse().flat() };
@@ -3162,10 +3248,28 @@ export const instancesOf = (board: Board, main: string) => {
   return list ? list.slice() : [];
 };
 
+/** Lazy WeakMap index: board.nodes -> (masterId -> followerId[]), O(N) once instead of O(M^2) per op. */
+const followerIdxCache = new WeakMap<Record<string, BoardNode>, Map<string, string[]>>();
+export function followersIndexOf(nodes: Record<string, BoardNode>): Map<string, string[]> {
+  let map = followerIdxCache.get(nodes);
+  if (map) return map;
+  map = new Map();
+  for (const id in nodes) {
+    const m = nodes[id]?.master;
+    if (!m) continue;
+    let list = map.get(m);
+    if (!list) {
+      list = [];
+      map.set(m, list);
+    }
+    list.push(id);
+  }
+  followerIdxCache.set(nodes, map);
+  return map;
+}
+
 function followersMap(board: Board): Map<string, string[]> {
-  const m = new Map<string, string[]>();
-  for (const n of Object.values(board.nodes)) if (n.master) m.set(n.master, [...(m.get(n.master) ?? []), n.id]);
-  return m;
+  return followersIndexOf(board.nodes);
 }
 
 /** Layers following `id` in copies: in a copy's tree, its layer for `id`. */
@@ -3306,12 +3410,86 @@ function componentDependsOn(board: Board, compId: string, targetCompId: string):
  * inside it) is refused.
  */
 export function expandOps(input: Board, ops: Op[]): Op[] {
+  if (!ops.length) return [];
+  // Zero-clone fast path: plain `set` ops on ordinary layers (not components, not component copies)
+  // cannot add overrides or propagate anywhere, so skip cloning all board nodes entirely.
+  let fast = true;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (
+      op.op !== "set" ||
+      op.sync ||
+      op.variantProps !== undefined ||
+      op.isComponent !== undefined ||
+      op.isComponentSet !== undefined ||
+      op.master !== undefined ||
+      op.instanceOf !== undefined
+    ) {
+      fast = false;
+      break;
+    }
+    const target = input.nodes[op.id];
+    if (!target || target.master || mainOf(input, op.id)) {
+      fast = false;
+      break;
+    }
+    if (op.name !== undefined && target.isComponent && target.parent && input.nodes[target.parent]?.isComponentSet) {
+      fast = false;
+      break;
+    }
+  }
+  if (fast) return ops.slice();
+
   const out: Op[] = [];
-  let w = input;
+  // One mutable scratch copy of `nodes` reused across all steps in this batch (never mutates `input`).
+  const work: Board = { ...input, nodes: { ...input.nodes } };
+  let workFollowers: Map<string, string[]> | null = null;
+  const getFollowers = () => {
+    if (!workFollowers) {
+      workFollowers = new Map();
+      for (const id in work.nodes) {
+        const m = work.nodes[id]?.master;
+        if (!m) continue;
+        let list = workFollowers.get(m);
+        if (!list) {
+          list = [];
+          workFollowers.set(m, list);
+        }
+        list.push(id);
+      }
+    }
+    return workFollowers;
+  };
   const run = (op: Op, depth: number) => {
-    const pre = w;
     if (!op || depth > 8) return;
     const sync = "sync" in op && op.sync;
+    // Fast path for `set` ops (handles both user edits and all propagated copy ops without cloning `work.nodes`).
+    if (op.op === "set") {
+      const preNode = work.nodes[op.id];
+      if (!sync && preNode) {
+        // Renaming a variant in "Prop=Val, ..." format keeps its variantProps in sync.
+        if (op.name !== undefined && op.variantProps === undefined && preNode.isComponent && preNode.parent && work.nodes[preNode.parent]?.isComponentSet) {
+          const parsed = cleanVariantProps(parseVariantName(op.name));
+          if (parsed) op = { ...op, variantProps: parsed };
+        }
+        // A change made in a copy is remembered, so the component leaves it alone from now on.
+        if (preNode.master) {
+          const isRoot = Boolean(preNode.instanceOf);
+          const keys = changedKeys(preNode, op).filter((k) => !(isRoot && k.startsWith("style.") && PLACEMENT.includes(k.slice(6))));
+          if (keys.length) op = { ...op, overrides: [...new Set([...(preNode.overrides ?? []), ...keys])] };
+        }
+      }
+      const preMain = preNode ? mainOf(work, op.id) : undefined;
+      applyOpsOnBoard(work, [op], false);
+      if (op.master !== undefined) workFollowers = null;
+      out.push(op);
+      const next = propagateSet(work, preNode, preMain, op, getFollowers);
+      for (let i = 0; i < next.length; i++) run(next[i], depth + 1);
+      return;
+    }
+
+    // Structural / non-`set` ops: snapshot `pre` before applying.
+    const pre: Board = { ...work, nodes: { ...work.nodes }, pages: work.pages.slice() };
     // What can't be done inside a copy or a component set.
     if (!sync) {
       if (op.op === "add" && op.parent) {
@@ -3377,26 +3555,68 @@ export function expandOps(input: Board, ops: Op[]): Op[] {
         if (into) throw new OpError(inCopyMessage(pre, into));
       }
     }
-    // Renaming a variant in "Prop=Val, ..." format keeps its variantProps in sync.
-    if (op.op === "set" && !sync && op.name !== undefined && op.variantProps === undefined) {
-      const target = pre.nodes[op.id];
-      if (target?.isComponent && target.parent && pre.nodes[target.parent]?.isComponentSet) {
-        const parsed = cleanVariantProps(parseVariantName(op.name));
-        if (parsed) op = { ...op, variantProps: parsed };
-      }
-    }
-    // A change made in a copy is remembered, so the component leaves it alone from now on.
-    if (op.op === "set" && !sync && pre.nodes[op.id]?.master) {
-      const n = pre.nodes[op.id];
-      const isRoot = Boolean(n.instanceOf);
-      const keys = changedKeys(n, op).filter((k) => !(isRoot && k.startsWith("style.") && PLACEMENT.includes(k.slice(6))));
-      if (keys.length) op = { ...op, overrides: [...new Set([...(n.overrides ?? []), ...keys])] };
-    }
-    w = applyOps(w, [op]).board;
+    applyOpsOnBoard(work, [op], false);
+    workFollowers = null;
     out.push(op);
-    for (const p of propagate(pre, w, op)) run(p, depth + 1);
+    for (const p of propagate(pre, work, op, getFollowers)) run(p, depth + 1);
   };
   for (const op of ops) run(op, 0);
+  return out;
+}
+
+/** Fast propagation for `set` ops without cloning `pre.nodes` or building followers when `!preMain`. */
+function propagateSet(
+  post: Board,
+  before: BoardNode | undefined,
+  main: string | undefined,
+  op: Extract<Op, { op: "set" }>,
+  getFollowers: () => Map<string, string[]>,
+): Op[] {
+  const out: Op[] = [];
+  const after = post.nodes[op.id];
+  if (op.variantProps && after?.isComponent && after.parent && post.nodes[after.parent]?.isComponentSet) {
+    const setNode = post.nodes[after.parent];
+    const curOrder = setNode.variantOrder ?? [];
+    const extra = Object.keys(after.variantProps ?? {}).filter((k) => !curOrder.includes(k));
+    if (extra.length) out.push({ op: "set", id: setNode.id, variantOrder: [...curOrder, ...extra], sync: true });
+  }
+  if (!main || !before || !after) return out;
+  const isRoot = op.id === main;
+  const isVariantRoot = isRoot && Boolean(componentSetOf(post, main));
+  const keys = changedKeys(before, op).filter((k) => !(isRoot && k.startsWith("style.") && PLACEMENT.includes(k.slice(6))) && !(isVariantRoot && k === "name"));
+  if (!keys.length) return out;
+  const followers = getFollowers().get(op.id);
+  if (!followers?.length) return out;
+  for (const y of followers) {
+    const yn = post.nodes[y];
+    if (!yn) continue;
+    const skip = yn.overrides?.length ? new Set(yn.overrides) : null;
+    const p: Extract<Op, { op: "set" }> = { op: "set", id: y, sync: true };
+    for (const k of keys) {
+      if (skip?.has(k)) continue;
+      if (k.startsWith("style.")) {
+        p.style ??= {};
+        p.style[k.slice(6)] = after.style[k.slice(6)] ?? null;
+      } else if (k.startsWith("attrs.")) {
+        p.attrs ??= {};
+        p.attrs[k.slice(6)] = after.attrs?.[k.slice(6)] ?? null;
+      } else if (k === "name") p.name = after.name;
+      else if (k === "interactions") {
+        const instRoot = instanceRootOf(post, y);
+        if (instRoot && after.interactions?.length) {
+          const subMap: Record<string, string> = {};
+          for (const sid of subtree(post, instRoot)) {
+            const sm = post.nodes[sid]?.master;
+            if (sm) subMap[sm] = sid;
+          }
+          p.interactions = remapInteractions(after.interactions, subMap) ?? null;
+        } else {
+          p.interactions = cloneInteractions(after.interactions) ?? null;
+        }
+      } else (p as Record<string, unknown>)[k] = (after as unknown as Record<string, unknown>)[k] ?? null;
+    }
+    if (Object.keys(p).length > 3) out.push(p);
+  }
   return out;
 }
 
@@ -3415,57 +3635,11 @@ function detachGone(pre: Board, post: Board, ids: string[]): Op[] {
   return out;
 }
 
-/** The steps that bring a component's copies in line with a change to the component. */
-function propagate(pre: Board, post: Board, op: Op): Op[] {
+/** The steps that bring a component's copies in line with a structural change to the component. */
+function propagate(pre: Board, post: Board, op: Op, getFollowers: () => Map<string, string[]> = () => followersMap(post)): Op[] {
   const out: Op[] = [];
-  const fol = followersMap(post);
   if (op.op === "set") {
-    // If variantProps added a new property key on a variant, keep its parent set's variantOrder updated.
-    const afterSetNode = post.nodes[op.id];
-    if (op.variantProps && afterSetNode?.isComponent && afterSetNode.parent && post.nodes[afterSetNode.parent]?.isComponentSet) {
-      const setNode = post.nodes[afterSetNode.parent];
-      const curOrder = setNode.variantOrder ?? [];
-      const extra = Object.keys(afterSetNode.variantProps ?? {}).filter((k) => !curOrder.includes(k));
-      if (extra.length) out.push({ op: "set", id: setNode.id, variantOrder: [...curOrder, ...extra], sync: true });
-    }
-    const main = mainOf(pre, op.id);
-    if (!main) return out;
-    const before = pre.nodes[op.id];
-    const after = post.nodes[op.id];
-    const isRoot = op.id === main;
-    const isVariantRoot = isRoot && Boolean(componentSetOf(post, main));
-    const keys = changedKeys(before, op).filter((k) => !(isRoot && k.startsWith("style.") && PLACEMENT.includes(k.slice(6))) && !(isVariantRoot && k === "name"));
-    if (!keys.length) return out;
-    for (const y of fol.get(op.id) ?? []) {
-      const yn = post.nodes[y];
-      const skip = new Set(yn.overrides ?? []);
-      const p: Extract<Op, { op: "set" }> = { op: "set", id: y, sync: true };
-      for (const k of keys) {
-        if (skip.has(k)) continue;
-        if (k.startsWith("style.")) {
-          p.style ??= {};
-          p.style[k.slice(6)] = after.style[k.slice(6)] ?? null;
-        } else if (k.startsWith("attrs.")) {
-          p.attrs ??= {};
-          p.attrs[k.slice(6)] = after.attrs?.[k.slice(6)] ?? null;
-        } else if (k === "name") p.name = after.name;
-        else if (k === "interactions") {
-          const instRoot = instanceRootOf(post, y);
-          if (instRoot && after.interactions?.length) {
-            const subMap: Record<string, string> = {};
-            for (const sid of subtree(post, instRoot)) {
-              const sm = post.nodes[sid]?.master;
-              if (sm) subMap[sm] = sid;
-            }
-            p.interactions = remapInteractions(after.interactions, subMap) ?? null;
-          } else {
-            p.interactions = cloneInteractions(after.interactions) ?? null;
-          }
-        } else (p as Record<string, unknown>)[k] = (after as unknown as Record<string, unknown>)[k] ?? null;
-      }
-      if (Object.keys(p).length > 3) out.push(p);
-    }
-    return out;
+    return propagateSet(post, pre.nodes[op.id], mainOf(pre, op.id), op, getFollowers);
   }
   if (op.op === "add") {
     if (op.parent && post.nodes[op.parent]?.isComponentSet && !op.sync) {
@@ -3484,17 +3658,19 @@ function propagate(pre: Board, post: Board, op: Op): Op[] {
       }
     }
     if (!op.parent || !mainOf(pre, op.parent)) return out;
-    for (const q of fol.get(op.parent) ?? []) out.push(...copiesInto(post, op.ids, op.parent, q));
+    for (const q of getFollowers().get(op.parent) ?? []) out.push(...copiesInto(post, op.ids, op.parent, q));
     return out;
   }
   if (op.op === "delete") {
     // A component deleted, or the artboard or frame holding one: its copies stay, as ordinary layers.
     out.push(...detachGone(pre, post, op.ids));
+    let preFol: Map<string, string[]> | null = null;
     for (const id of op.ids) {
       if (!pre.nodes[id]) continue;
       const main = mainOf(pre, id);
       if (!main || main === id) continue;
-      const gone = (followersMap(pre).get(id) ?? []).filter((y) => post.nodes[y]);
+      preFol ??= followersMap(pre);
+      const gone = (preFol.get(id) ?? []).filter((y) => post.nodes[y]);
       if (gone.length) out.push({ op: "delete", ids: gone, sync: true });
     }
     return out;
@@ -3547,7 +3723,7 @@ function propagate(pre: Board, post: Board, op: Op): Op[] {
       const gone = (followersMap(pre).get(op.id) ?? []).filter((y) => post.nodes[y]);
       if (gone.length) out.push({ op: "delete", ids: gone, sync: true });
     }
-    if (m1 && op.id !== m1 && op.parent) for (const q of fol.get(op.parent) ?? []) out.push(...copiesInto(post, [op.id], op.parent, q));
+    if (m1 && op.id !== m1 && op.parent) for (const q of getFollowers().get(op.parent) ?? []) out.push(...copiesInto(post, [op.id], op.parent, q));
   }
   return out;
 }
@@ -3607,45 +3783,87 @@ export function resetOps(board: Board, id: string): Op[] {
  * change worked out from an older state of the board left behind (the Studio's, say, while an agent
  * placed another copy). A copy's own changes (its overrides) and where it sits are kept.
  */
+function sameField(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  const an = a ?? null;
+  const bn = b ?? null;
+  if (an === bn) return true;
+  if (typeof an !== "object" || typeof bn !== "object" || an === null || bn === null) return false;
+  if (Array.isArray(an)) {
+    if (!Array.isArray(bn) || an.length !== bn.length) return false;
+    for (let i = 0; i < an.length; i++) if (!sameField(an[i], bn[i])) return false;
+    return true;
+  }
+  if (Array.isArray(bn)) return false;
+  const ao = an as Record<string, unknown>;
+  const bo = bn as Record<string, unknown>;
+  const ak = Object.keys(ao);
+  const bk = Object.keys(bo);
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const k = ak[i];
+    if (!Object.prototype.hasOwnProperty.call(bo, k) || !sameField(ao[k], bo[k])) return false;
+  }
+  return true;
+}
+
+const PLACEMENT_SET = new Set(PLACEMENT);
+
 export function reconcileOps(board: Board): Op[] {
+  const fol = followersIndexOf(board.nodes);
+  if (!fol.size) return [];
   const ops: Op[] = [];
-  const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-  for (const n of Object.values(board.nodes)) {
-    if (!n.master) continue;
-    const m = board.nodes[n.master];
+  for (const [masterId, followerIds] of fol) {
+    const m = board.nodes[masterId];
     if (!m) continue;
-    const skip = new Set(n.overrides ?? []);
-    const root = Boolean(n.instanceOf);
-    const p: Extract<Op, { op: "set" }> = { op: "set", id: n.id, sync: true };
-    for (const k of new Set([...Object.keys(m.style), ...Object.keys(n.style)])) {
-      if (skip.has(`style.${k}`) || (root && PLACEMENT.includes(k))) continue;
-      if (m.style[k] !== n.style[k]) (p.style ??= {})[k] = m.style[k] ?? null;
-    }
-    for (const k of new Set([...Object.keys(m.attrs ?? {}), ...Object.keys(n.attrs ?? {})])) {
-      if (skip.has(`attrs.${k}`)) continue;
-      if (m.attrs?.[k] !== n.attrs?.[k]) (p.attrs ??= {})[k] = m.attrs?.[k] ?? null;
-    }
-    for (const f of FIELDS) {
-      if (skip.has(f) || (f === "name" && root)) continue;
-      if (!same(m[f], n[f])) (p as Record<string, unknown>)[f] = m[f] ?? null;
-    }
-    if (Object.keys(p).length > 3) ops.push(p);
-    if (m.children && n.children) {
-      // Layers the component has that this copy lacks, and ones following a layer it no longer has here.
-      const have = new Set(n.children.map((c) => board.nodes[c]?.master));
-      const shadowMasters = n.children.map((c) => board.nodes[c]?.master);
-      for (const mc of m.children) {
-        if (!board.nodes[mc] || have.has(mc)) continue;
-        const t = followingCopy(board, mc, n.id);
-        const index = mappedIndex(board, mc, n.id, undefined, shadowMasters);
-        shadowMasters.splice(index, 0, mc);
-        ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: n.id, index, sync: true });
+    for (const fid of followerIds) {
+      const n = board.nodes[fid];
+      if (!n) continue;
+      const skip = n.overrides?.length ? new Set(n.overrides) : null;
+      const root = Boolean(n.instanceOf);
+      const p: Extract<Op, { op: "set" }> = { op: "set", id: n.id, sync: true };
+      for (const k in m.style) {
+        if ((skip && skip.has(`style.${k}`)) || (root && PLACEMENT_SET.has(k))) continue;
+        if (m.style[k] !== n.style[k]) (p.style ??= {})[k] = m.style[k] ?? null;
       }
-      const gone = n.children.filter((c) => {
-        const mm = board.nodes[c]?.master;
-        return mm !== undefined && !m.children!.includes(mm);
-      });
-      if (gone.length) ops.push({ op: "delete", ids: gone, sync: true });
+      for (const k in n.style) {
+        if (k in m.style || (skip && skip.has(`style.${k}`)) || (root && PLACEMENT_SET.has(k))) continue;
+        (p.style ??= {})[k] = null;
+      }
+      if (m.attrs || n.attrs) {
+        const ma = m.attrs ?? {};
+        const na = n.attrs ?? {};
+        for (const k in ma) {
+          if (skip && skip.has(`attrs.${k}`)) continue;
+          if (ma[k] !== na[k]) (p.attrs ??= {})[k] = ma[k] ?? null;
+        }
+        for (const k in na) {
+          if (k in ma || (skip && skip.has(`attrs.${k}`))) continue;
+          (p.attrs ??= {})[k] = null;
+        }
+      }
+      for (const f of FIELDS) {
+        if ((skip && skip.has(f)) || (f === "name" && root)) continue;
+        if (!sameField(m[f], n[f])) (p as Record<string, unknown>)[f] = m[f] ?? null;
+      }
+      if (Object.keys(p).length > 3) ops.push(p);
+      if (m.children && n.children) {
+        const have = new Set(n.children.map((c) => board.nodes[c]?.master));
+        const shadowMasters = n.children.map((c) => board.nodes[c]?.master);
+        for (const mc of m.children) {
+          if (!board.nodes[mc] || have.has(mc)) continue;
+          const t = followingCopy(board, mc, n.id);
+          const index = mappedIndex(board, mc, n.id, undefined, shadowMasters);
+          shadowMasters.splice(index, 0, mc);
+          ops.push({ op: "add", nodes: t.nodes, ids: [t.id], parent: n.id, index, sync: true });
+        }
+        const mChildSet = new Set(m.children);
+        const gone = n.children.filter((c) => {
+          const mm = board.nodes[c]?.master;
+          return mm !== undefined && !mChildSet.has(mm);
+        });
+        if (gone.length) ops.push({ op: "delete", ids: gone, sync: true });
+      }
     }
   }
   return ops;
@@ -3743,6 +3961,62 @@ export function variantsOf(board: Board, setId: string): BoardNode[] {
 /** The default (first) variant of a component set. */
 export function defaultVariantOf(board: Board, setId: string): BoardNode | undefined {
   return variantsOf(board, setId)[0];
+}
+
+const componentIndexCache = new WeakMap<Record<string, BoardNode>, { sets: BoardNode[]; mains: BoardNode[] }>();
+
+/** Cached index of swappable component sets (with ≥1 variant) and standalone main components. */
+export function componentIndexOf(board: Board): { sets: BoardNode[]; mains: BoardNode[] } {
+  const nodes = board.nodes;
+  const hit = componentIndexCache.get(nodes);
+  if (hit) return hit;
+  const sets: BoardNode[] = [];
+  const mains: BoardNode[] = [];
+  for (const id in nodes) {
+    const n = nodes[id];
+    if (n.isComponentSet) {
+      if (n.children?.some((c) => nodes[c]?.isComponent)) sets.push(n);
+    } else if (n.isComponent && !(n.parent && nodes[n.parent]?.isComponentSet)) {
+      mains.push(n);
+    }
+  }
+  const entry = { sets, mains };
+  componentIndexCache.set(nodes, entry);
+  return entry;
+}
+
+const interactionsIndexCache = new WeakMap<Record<string, BoardNode>, Map<string, string[]>>();
+
+/** Cached index of node IDs with at least one enabled interaction, grouped by root artboard ID. */
+export function interactionsIndexOf(nodes: Record<string, BoardNode>): Map<string, string[]> {
+  const hit = interactionsIndexCache.get(nodes);
+  if (hit) return hit;
+  const byRoot = new Map<string, string[]>();
+  for (const id in nodes) {
+    const n = nodes[id];
+    const list = n.interactions;
+    if (!list?.length) continue;
+    let active = false;
+    for (let i = 0; i < list.length; i++) {
+      if (!list[i].disabled) {
+        active = true;
+        break;
+      }
+    }
+    if (!active) continue;
+    let cur = n;
+    let guard = 0;
+    while (cur.parent && nodes[cur.parent] && guard++ < 1000) cur = nodes[cur.parent];
+    const rid = cur.id;
+    let arr = byRoot.get(rid);
+    if (!arr) {
+      arr = [];
+      byRoot.set(rid, arr);
+    }
+    arr.push(id);
+  }
+  interactionsIndexCache.set(nodes, byRoot);
+  return byRoot;
 }
 
 /** All instances on the board pointing to any variant in `setId`. */
@@ -5427,10 +5701,21 @@ function cornersOf(s: Style): string | undefined {
   return say(h) === say(v) ? say(h) : `${say(h)} / ${say(v)}`;
 }
 
+const tokenMapCache = new WeakMap<BoardToken[], Map<string, string>>();
+function tokenMapFor(tokens: BoardToken[]): Map<string, string> {
+  let m = tokenMapCache.get(tokens);
+  if (!m) {
+    m = new Map();
+    for (let i = 0; i < tokens.length; i++) m.set(tokens[i].name, tokens[i].value);
+    tokenMapCache.set(tokens, m);
+  }
+  return m;
+}
+
 /** var(--x) (with fallbacks, and tokens that use tokens) replaced by the board's values: for a picture drawn outside the page. */
 export function resolveTokens(value: string, tokens: BoardToken[]): string {
   if (!value.includes("var(")) return value;
-  const map = new Map(tokens.map((t) => [t.name, t.value]));
+  const map = tokenMapFor(tokens);
   const once = (s: string): string => {
     let out = "";
     let i = 0;
@@ -6099,13 +6384,24 @@ function extractLibraryComponents(board: Board): LibraryComponent[] {
   return out;
 }
 
+const libHashCache = new WeakMap<
+  Record<string, BoardNode>,
+  { name: string; tokens: BoardToken[]; fonts: BoardFont[] | undefined; shaders: BoardShader[] | undefined; hash: string }
+>();
+
 /** Deterministic content hash of everything a board would publish as a Design System (detects unpublished edits). */
 export function libraryContentHash(board: Board): string {
+  const hit = libHashCache.get(board.nodes);
+  if (hit && hit.name === board.name && hit.tokens === board.tokens && hit.fonts === board.fonts && hit.shaders === board.shaders) {
+    return hit.hash;
+  }
   const tokens = board.tokens.map((t) => ({ name: t.name, value: t.value }));
   const fonts = (board.fonts ?? []).map((f) => ({ family: f.family, weight: f.weight ?? "", style: f.style ?? "", stretch: f.stretch ?? "", src: f.src, unicodeRange: f.unicodeRange ?? "" }));
   const shaders = (board.shaders ?? []).map((s) => ({ name: s.name, code: s.code }));
   const components = extractLibraryComponents(board);
-  return fnvHash(JSON.stringify({ name: board.name, tokens, fonts, shaders, components }));
+  const hash = fnvHash(JSON.stringify({ name: board.name, tokens, fonts, shaders, components }));
+  libHashCache.set(board.nodes, { name: board.name, tokens: board.tokens, fonts: board.fonts, shaders: board.shaders, hash });
+  return hash;
 }
 
 /** Build a complete, self-contained published LibraryPackage from a board. */

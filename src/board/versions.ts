@@ -6,11 +6,18 @@
  * tiny (~15-30 KB gzipped) and restoring is always non-destructive (backs up current state first).
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import * as fsp from "node:fs/promises";
 import path from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzipSync, gzip, gzipSync } from "node:zlib";
 import { ensureDir, libraryFolder } from "../util/files.js";
 import { newId, upgradeBoard, type Board } from "./core.js";
 import { boardFile, boardWalFile, getBoard, validBoardId, withFileLock } from "./store.js";
+
+const gzipAsync = promisify(gzip);
+/** In-memory cache of the latest saved snapshot metadata per board so hot saves skip disk reads. */
+const topSnapCache = new Map<string, { rev: number; at: number }>();
+const autoSnapInFlight = new Set<string>();
 
 export type VersionKind = "manual" | "auto" | "agent" | "restore";
 
@@ -63,10 +70,10 @@ function writeIndex(boardId: string, entries: VersionEntry[]) {
   renameSync(tmp, f);
 }
 
-/** Strip transient live-cursor/working state before snapshotting a board. */
+/** Strip transient live-cursor/working state before snapshotting a board (no deep clone needed for JSON.stringify). */
 function cleanSnapshot(board: Board): Board {
   return {
-    ...structuredClone(board),
+    ...board,
     working: {},
   };
 }
@@ -183,8 +190,19 @@ export function saveVersion(boardId: string, opts: SaveVersionOptions = {}): Ver
 
     const next = pruneAutoSnapshots(boardId, [entry, ...entries]);
     writeIndex(boardId, next);
+    topSnapCache.set(boardId, { rev: entry.rev, at: Date.parse(entry.createdAt) || Date.now() });
     return entry;
   });
+}
+
+function getCachedTop(boardId: string): { rev: number; at: number } | null {
+  const hit = topSnapCache.get(boardId);
+  if (hit) return hit;
+  const top = readIndex(boardId)[0];
+  if (!top) return null;
+  const meta = { rev: top.rev, at: Date.parse(top.createdAt) || 0 };
+  topSnapCache.set(boardId, meta);
+  return meta;
 }
 
 /**
@@ -196,17 +214,75 @@ export function maybeAutoSnapshot(boardId: string, { idle = false, by = "You" } 
   try {
     const board = getBoard(boardId);
     if (board.rev === 0 && Object.keys(board.nodes).length === 0) return null;
-    const entries = readIndex(boardId);
-    const top = entries[0];
+    const top = getCachedTop(boardId);
     if (top && top.rev === board.rev) return null;
     if (!idle && top) {
-      const elapsed = Date.now() - Date.parse(top.createdAt);
+      const elapsed = Date.now() - top.at;
       const delta = Math.abs(board.rev - top.rev);
       if (elapsed < AUTO_MIN_INTERVAL_MS && delta < AUTO_MIN_REV_DELTA) return null;
     }
     return saveVersion(boardId, { kind: "auto", by });
   } catch {
     return null;
+  }
+}
+
+/**
+ * Non-blocking automatic snapshot for hot Studio saves: checks the in-memory rev cache in O(1),
+ * compresses on libuv's worker pool (`gzipAsync`), and writes off the HTTP response path so large
+ * 20 MB boards never freeze `/api/board/ops`.
+ */
+export function scheduleAutoSnapshot(boardId: string, { idle = false, by = "You", board }: { idle?: boolean; by?: string; board?: Board } = {}): void {
+  if (!validBoardId(boardId) || autoSnapInFlight.has(boardId)) return;
+  try {
+    const b = board ?? getBoard(boardId);
+    if (b.rev === 0 && Object.keys(b.nodes).length === 0) return;
+    const top = getCachedTop(boardId);
+    if (top && top.rev === b.rev) return;
+    if (!idle && top) {
+      const elapsed = Date.now() - top.at;
+      const delta = Math.abs(b.rev - top.rev);
+      if (elapsed < AUTO_MIN_INTERVAL_MS && delta < AUTO_MIN_REV_DELTA) return;
+    }
+    autoSnapInFlight.add(boardId);
+    const snapBoard = cleanSnapshot(b);
+    const rev = b.rev;
+    const pages = b.pages.length;
+    const layers = Object.keys(b.nodes).length;
+    const author = by || (b.by === "agent" ? "Agent" : "You");
+    const level = layers >= 4000 ? 3 : 6;
+    setImmediate(async () => {
+      try {
+        const dir = ensureDir(boardHistoryDir(boardId));
+        await fsp.mkdir(dir, { recursive: true });
+        const id = newId(12);
+        const buf = Buffer.from(JSON.stringify(snapBoard), "utf8");
+        const gz = await gzipAsync(buf, { level });
+        const file = snapFile(boardId, id);
+        const tmp = `${file}.${process.pid}.tmp`;
+        await fsp.writeFile(tmp, gz);
+        await fsp.rename(tmp, file);
+        withHistoryLock(boardId, () => {
+          const entries = readIndex(boardId);
+          if (entries[0]?.rev === rev) {
+            rmSync(file, { force: true });
+            topSnapCache.set(boardId, { rev: entries[0].rev, at: Date.parse(entries[0].createdAt) || Date.now() });
+            return;
+          }
+          const createdAt = new Date().toISOString();
+          const entry: VersionEntry = { id, rev, kind: "auto", by: author, createdAt, pages, layers, bytes: gz.length };
+          const next = pruneAutoSnapshots(boardId, [entry, ...entries]);
+          writeIndex(boardId, next);
+          topSnapCache.set(boardId, { rev, at: Date.parse(createdAt) || Date.now() });
+        });
+      } catch {
+        // Best-effort background auto-snapshot
+      } finally {
+        autoSnapInFlight.delete(boardId);
+      }
+    });
+  } catch {
+    // Best-effort
   }
 }
 

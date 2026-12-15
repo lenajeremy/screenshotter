@@ -11,6 +11,7 @@ import "./board-shader-runtime.js";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { SHADER_BLENDS, SHADER_PRESETS, cleanShaderSpec, collectTokensForNodes, newId, nodeHtml, parseShaderParams, presetOf, round, saveShaderPresetOps, shaderCode, shaderLabel, shaderPresetName, shaderUniforms, shaderUsers, shaderValues, subtree, tokensStyleTag } from "./board-core.js";
 import { B, CANVAS_ONLY, node, onBoard, useBoard } from "./board-state.js";
+import { elOf } from "./board-canvas.js";
 import { Dropdown, Num, Popover, Section, Seg, Slider, html, resolveVars } from "./controls.js";
 import { Icon } from "./icons.js";
 import { toast } from "./store.js";
@@ -54,7 +55,7 @@ BS.configure({
 });
 // The runtime sleeps when nothing plays; wake on board/selection/view changes without replanning on
 // transient pointer hover, guides, or drop overlays.
-const SHADER_SKIPS = ["hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt"];
+const SHADER_SKIPS = ["hover", "guides", "drop", "dropFlash", "undoCue", "spacing", "radius", "smart", "inspectHover", "words", "presence", "peers", "following", "vecHover", "pencilDraft", "nudging", "aiPrompt", "preview"];
 let lastWakeSel = null;
 let lastWakeBoard = null;
 onBoard(() => {
@@ -91,19 +92,30 @@ const FILL_CANVAS = { position: "absolute", left: "0", top: "0", zIndex: "-1", d
  * follows the board's tokens and presets, which the frame's layer object doesn't change with.
  */
 export function ShaderCanvas({ n }) {
-  useBoard(CANVAS_ONLY);
   const ref = useRef();
+  const latestN = useRef(n);
+  latestN.current = n;
   useEffect(() => {
-    const h = BS.attach(ref.current, layerData(B.board, n));
-    handles.set(n.id, h);
+    const h = BS.attach(ref.current, layerData(B.board, latestN.current));
+    handles.set(latestN.current.id, h);
+    let lastTok = B.board?.tokens;
+    let lastSh = B.board?.shaders;
+    const off = onBoard(() => {
+      const b = B.board;
+      if (!b || (b.tokens === lastTok && b.shaders === lastSh)) return;
+      lastTok = b.tokens;
+      lastSh = b.shaders;
+      h.update(layerData(b, latestN.current));
+    }, CANVAS_ONLY);
     return () => {
+      off();
       h.detach();
-      if (handles.get(n.id) === h) handles.delete(n.id);
+      if (handles.get(latestN.current.id) === h) handles.delete(latestN.current.id);
     };
   }, []);
   useEffect(() => {
     handles.get(n.id)?.update(layerData(B.board, n));
-  }, [n.shader, B.board.tokens, B.board.shaders]);
+  }, [n.shader]);
   const blend = n.shader?.blend;
   return html`<canvas ref=${ref} data-layer=${n.id} data-shader-canvas style=${blend ? { ...FILL_CANVAS, mixBlendMode: blend } : FILL_CANVAS}></canvas>`;
 }
@@ -187,7 +199,7 @@ export function ShaderAssets() {
 const fmt = (p) => (v) => (p.glsl === "int" || p.step >= 1 ? String(Math.round(v)) : String(round(v, p.step < 0.01 ? 3 : 2))) + (p.px ? " px" : "");
 
 /** Where a frame is on the canvas: what a popover that changes it shouldn't cover. */
-const frameEl = (id) => document.querySelector(`.bd-canvas [data-bid="${id}"]`);
+const frameEl = (id) => elOf(id);
 
 /** Code to start from for a shader of one's own: two colours drifting. */
 const STARTER = `// Your own shader (GLSL). It's given uTime (seconds), uRes (its size in pixels) and uPx.
