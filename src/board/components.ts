@@ -5,7 +5,9 @@
  */
 import {
   cloneTree,
+  collectTokensForNodes,
   componentSetOf,
+  copyTree,
   defNode,
   defaultVariantOf,
   findVariant,
@@ -36,6 +38,7 @@ import {
   variantsOf,
   type Board,
   type BoardNode,
+  type BoardToken,
   type HEl,
   type HNode,
   type Imported,
@@ -211,13 +214,13 @@ const list = (names: string[], n: number) => `${names.slice(0, n).join(", ")}${n
  * `set` for a copy: a layer's name → its words (or a picture's file), false to hide it, true to
  * show it, or { text, src, hidden, style }. Names that aren't there come back as notes.
  */
-export function partChanges(board: Board, root: string, set: Array<[string, unknown]>, what: string): { changes: PartChange[]; notes: string[] } {
+export function partChanges(board: Board, root: string, set: Array<[string, unknown]>, what: string, origIds?: Record<string, string>): { changes: PartChange[]; notes: string[] } {
   const parts = partsOf(board, root);
   const changes: PartChange[] = [];
   const notes: string[] = [];
   const uses = new Map<string, number>();
   const find = (key: string, kinds: Array<Part["kind"]>): Part | undefined => {
-    const byId = parts.find((p) => p.id === key || board.nodes[p.id].master === key);
+    const byId = parts.find((p) => p.id === key || board.nodes[p.id].master === key || origIds?.[key] === p.id);
     if (byId) return byId;
     for (const kind of kinds) {
       const of = parts.filter((p) => p.kind === kind);
@@ -261,16 +264,80 @@ const wordsFor = (n: BoardNode, kids: HNode[]) => (n.type === "vector" ? kids.ma
 // ---------------------------------------------------------------------------------------------
 // Copies placed from HTML
 
+/** Resolve a layer on `board` to clone by exact id or unique name (preferring top-level frames). */
+export function findCloneSource(board: Board, ref: string): BoardNode {
+  if (board.nodes[ref]) return board.nodes[ref];
+  const want = plain(ref);
+  const hits = Object.values(board.nodes).filter((n) => plain(n.name) === want);
+  if (hits.length === 1) return hits[0];
+  const tops = hits.filter((n) => !n.parent);
+  if (tops.length === 1) return tops[0];
+  if (hits.length > 1) {
+    throw new Error(`Multiple layers are named "${ref}" (${hits.slice(0, 5).map((n) => `#${n.id}`).join(", ")}): pass the layer's id instead.`);
+  }
+  throw new Error(`There's no layer "${ref}" on board "${board.name}".`);
+}
+
 /**
- * Copies for addHtmlOps to place where the HTML has <component name="…">, or an element board_read
- * gave with data-copy-of (written back, it stays a copy, with what was changed in it). `changes` are
- * each copy's own words, pictures and styles, to make once the copies are on the board.
+ * Make a subtree copied from `srcBoard` self-contained for `dstBoard`: keep `lib:` Design System
+ * copies (carrying their shadow nodes), detach foreign local component links, and collect any
+ * referenced CSS custom-property tokens missing from `dstBoard`.
  */
-export function componentPlacer(board: Board, libraries: LibraryPackage[] = []) {
+export function prepareCrossBoardClone(
+  srcBoard: Board,
+  srcNodeId: string,
+  dstBoard: Board,
+  clonedNodes: Record<string, BoardNode>,
+  libraryNodesOut: Record<string, BoardNode>,
+  tokensOut: BoardToken[],
+) {
+  if (srcBoard.id === dstBoard.id) return;
+  for (const nd of Object.values(clonedNodes)) {
+    if (nd.instanceOf && isLibraryNodeId(nd.instanceOf)) {
+      const ref = nd.instanceOf;
+      const rootDef = srcBoard.libraryNodes?.[ref];
+      if (rootDef) {
+        const visit = (id: string) => {
+          const d = srcBoard.libraryNodes?.[id];
+          if (!d) return;
+          if (!dstBoard.libraryNodes?.[id]) libraryNodesOut[id] = structuredClone(d);
+          for (const cid of d.children ?? []) visit(cid);
+        };
+        visit(ref);
+      }
+    } else if (nd.instanceOf) {
+      delete nd.instanceOf;
+      delete nd.master;
+      delete nd.overrides;
+    } else if (nd.master && !isLibraryNodeId(nd.master)) {
+      delete nd.master;
+      delete nd.overrides;
+    }
+  }
+  const have = new Set(dstBoard.tokens.map((t) => t.name.toLowerCase()));
+  const seen = new Set(tokensOut.map((t) => t.name.toLowerCase()));
+  const used = collectTokensForNodes(srcBoard, [srcNodeId]);
+  for (const t of used) {
+    if (t.scoped) continue;
+    const k = t.name.toLowerCase();
+    if (!have.has(k) && !seen.has(k)) {
+      seen.add(k);
+      tokensOut.push({ name: t.name, value: t.value });
+    }
+  }
+}
+
+/**
+ * Copies for addHtmlOps to place where the HTML has <component name="…">, <clone from="…">, or an
+ * element board_read gave with data-copy-of (written back, it stays a copy, with what was changed
+ * in it). `changes` are each copy's own words, pictures and styles, to make once placed.
+ */
+export function componentPlacer(board: Board, libraries: LibraryPackage[] = [], resolveBoard?: (ref: string) => Board) {
   const changes: PartChange[] = [];
   const placed = new Set<string>();
   const used = new Set<string>();
   const libraryNodes: Record<string, BoardNode> = {};
+  const tokens: BoardToken[] = [];
   // The board with what this HTML makes + enabled Design System definitions.
   const world: Board = { ...boardWithLibraries(board, libraries), nodes: { ...board.nodes } };
 
@@ -302,6 +369,48 @@ export function componentPlacer(board: Board, libraries: LibraryPackage[] = []) 
 
   const component = (el: HEl, parent: string | null, style: Style, nodes: Record<string, BoardNode>, warnings: string[]): string | undefined => {
     Object.assign(world.nodes, nodes);
+    if (el.tag === "clone") {
+      const ref = el.attrs.from || el.attrs.id || el.attrs.of;
+      if (!ref) throw new Error('<clone> needs `from` (the source layer id or unique name): <clone from="layerId"><set name="Title">…</set></clone>.');
+      const srcBoard = el.attrs.board ? (resolveBoard ? resolveBoard(el.attrs.board) : (() => { throw new Error(`Cannot look up board "${el.attrs.board}" here.`); })()) : world;
+      const srcNode = findCloneSource(srcBoard, ref);
+      const tree = copyTree(srcBoard, srcNode.id, parent);
+      prepareCrossBoardClone(srcBoard, srcNode.id, board, tree.nodes, libraryNodes, tokens);
+      // When placing a top-level artboard inside a flex/grid container (or another spot), drop stale canvas coordinates unless given.
+      if (parent) {
+        delete tree.nodes[tree.id].style.left;
+        delete tree.nodes[tree.id].style.top;
+      }
+      Object.assign(nodes, tree.nodes);
+      Object.assign(world.nodes, tree.nodes);
+      for (const id of Object.keys(tree.nodes)) placed.add(id);
+      const rootNode = tree.nodes[tree.id];
+      const customName = el.attrs.name || el.attrs["data-name"];
+      if (customName) rootNode.name = customName;
+      const own: Record<string, string | null> = {};
+      for (const [k, v] of Object.entries(style)) {
+        if (rootNode.instanceOf) {
+          if (PLACEMENT.includes(k)) rootNode.style[k] = v;
+          else if (rootNode.style[k] !== v) own[k] = v;
+        } else {
+          rootNode.style[k] = v;
+        }
+      }
+      if (Object.keys(own).length) changes.push({ id: tree.id, style: own });
+      const label = customName || srcNode.name;
+      const { set, words } = insideOf(el, warnings, label);
+      if (words) {
+        const texts = partsOf(world, tree.id).filter((p) => p.kind === "words");
+        if (texts.length === 1) set.unshift([texts[0].id, { text: words }]);
+        else warnings.push(texts.length ? `${label} has ${texts.length} texts, so "${clip(plainText(words), 40)}" wasn't used: say which it is, <set name="${texts[0].key}">…</set> (it has ${list(texts.map((t) => t.key), 12)}).` : `${label} has no words, so "${clip(plainText(words), 40)}" wasn't used.`);
+      }
+      if (set.length) {
+        const got = partChanges(world, tree.id, set, label, tree.map);
+        warnings.push(...got.notes);
+        changes.push(...got.changes);
+      }
+      return tree.id;
+    }
     if (el.tag !== "component") return writtenBack(el, parent, style, nodes, warnings);
     const ref = el.attrs.name || el.attrs.of;
     if (!ref) throw new Error('<component> needs the component\'s name: <component name="Button"></component>. board_components lists the board\'s.');
@@ -388,7 +497,7 @@ export function componentPlacer(board: Board, libraries: LibraryPackage[] = []) 
     return tree.id;
   };
 
-  return { component, changes, placed, used, libraryNodes };
+  return { component, changes, placed, used, libraryNodes, tokens };
 }
 
 /**

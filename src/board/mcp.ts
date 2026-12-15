@@ -50,6 +50,7 @@ import {
   newId,
   nodeHtml,
   pageOf,
+  plainText,
   pxValue,
   rootOf,
   scaleOps,
@@ -62,6 +63,7 @@ import {
   parseLibraryNodeId,
   treeText,
   type Board,
+  type BoardToken,
   type LibraryPackage,
   type Op,
   type AgentTouch,
@@ -85,13 +87,16 @@ import {
   componentPlacer,
   componentWords,
   componentsOf,
+  findCloneSource,
   findComponent,
   partChanges,
+  partsOf,
   pickVariant,
+  prepareCrossBoardClone,
   repointCopies,
   type PartChange,
 } from "./components.js";
-import { drawLayers } from "./render.js";
+import { auditLayers, drawLayers } from "./render.js";
 import { builtinSvg, stickerNames, artNames } from "../render/images.js";
 import { NOTE_ATTACH, SHAPE_TYPES, shapeInBox } from "../render/shapes.js";
 import { cacheDir } from "../util/files.js";
@@ -208,15 +213,23 @@ async function saveAgentVersion(boardId: string, v: { kind: "manual" | "agent"; 
 }
 
 export const BOARD_INSTRUCTIONS = `Boards (live HTML/CSS UI design canvas watched in Glassine Studio):
-- Check what exists FIRST: on an existing board, call board_read, board_components, and board_tokens BEFORE writing UI. Always reuse existing components and tokens instead of rebuilding UI from scratch — it saves tokens and keeps designs consistent.
-- Components: board_components { board } lists all components (sizes, variants, editable text/image slots, copy counts); board_components { board, component } shows one in full with layer ids and placement syntax. Place copies inside board_write_html with <component name="Button" variant="Kind=Primary">Save</component> or <component name="Card"><set name="Title">Revenue</set><set name="Body">Up 14%</set><set name="Badge" hidden="true"></set></component>, or via board_edit { do: "copy", of: "Button", variant, into, set }. For repeated UI (buttons, rows, cards, badges, nav items), build one as a component (data-component / data-component-set in HTML, or board_edit component / componentSet / variant) and place copies. Edit a component directly via board_edit (using layer ids from board_components) or board_write_html { target, position: "replace" } — all copies update while keeping their own overrides; board_edit swap switches a copy's variant/component, detach detaches it, reset clears overrides.
+- Check what exists FIRST: on an existing board, call board_read, board_components, and board_tokens BEFORE writing UI. Always reuse existing components, layers, and tokens instead of regenerating UI from scratch — it saves tokens and keeps designs consistent.
+- Components & cloning: board_components { board } lists all components (sizes, variants, slots, copy counts); board_components { board, component } shows one in full. Place copies in board_write_html with <component name="Button" variant="Kind=Primary">Save</component> or <component name="Card"><set name="Title">Revenue</set><set name="Badge" hidden="true"></set></component>, or board_edit { do: "copy", of, variant, into, set }. For one-off reuse of ANY existing layer (same or another board), use board_edit { do: "duplicate", id, fromBoard?, into?, items: [{ name, style, set }] } or <clone from="Card" board?="Other"><set name="Title">Q4</set></clone> in HTML. Build repeated UI as components (data-component / data-component-set, or board_edit component / componentSet / variant). Editing a component updates all copies while keeping overrides; swap/detach/reset manage copies.
 - Tokens (board_tokens or board_edit token; rename updates all var() refs): shared CSS custom properties (var(--name)) for colours, type, radii, spacing.
-- Build incrementally: board_create (scratchpad: true adds a page to the person's scratchpad), then board_write_html for an artboard (explicit width/height like 390×844 or 1440×900, or height:fit-content) and target frames one visual group per call.
+- Build incrementally: board_create (scratchpad: true adds a scratchpad page), then board_write_html (explicit artboard width/height or height:fit-content; outlineDepth defaults to 2, 0 omits outline) one visual group per call.
 - Design quality: before designing a site, page, screen, component or illustration, read board_design_guide; make creative decisions yourself and explain them in comments.
-- HTML & CSS: inline styles only (style="…") — no classes, no <style>, no scripts. Flexbox for 1D, CSS Grid for 2D (grid-template-columns, gap, grid-column/row, grid-template-areas). Block elements become flex columns; text in p/h1–h6/span; <img> for images; inline <svg> for icons.
-- Edit, verify & finish: board_edit edits layers in place (style, text, rename, move, duplicate, delete, scale, tokens, components/variants/swap/copy/library, vector/path/boolean/transform, mask, shader, effects, interact, shape, checkpoint/restore). board_read returns overview, tree (measure: true for real boxes), html, tokens, components, shaders, effects or versions. Always board_screenshot after meaningful changes to fix overflow/alignment, then call board_done (saves a version in history named by \`summary\`; checkpoint before big edits).
-- Comments: call board_listen once when starting so comments reach you while idle (background task in Claude Code / Antigravity; handle, reply via board_comment / \`replies\`, then call board_listen again). Never resolve threads — only the user does.
-- Imports, vectors, masks, effects, media & shaders: board_import_website (live page → layers), board_import_figma (.fig or URL). Inline <svg> imports as editable vector parts (board_edit vector/split/flatten); path/boolean/transform for Bezier shapes & PathKit booleans. data-mask ("alpha"|"vector"|"luminance") or board_edit mask for Figma masks. 16 optical/layer effects via data-glass / data-effects / board_edit effects (board_read what: "effects"). <video src="…" autoplay loop muted>. <img src="unsplash:query"> (or "#2") for free photos; AI images (gpt-image:/nano-banana:/board_generate_image) last choice unless asked. Built-in assets: sticker:<name>, art:<name>, board_edit shape (type "note" = signed sticky note; remove when obsolete). GPU WebGL shaders: data-shader="preset" or board_edit shader (board_read what: "shaders" lists all ${SHADER_PRESETS.length} presets + params; custom GLSL with uTime/uRes/uPx and // @param/@color/@choice comments). Prototypes: data-link / data-interactions or board_edit interact (click/hover/press/enter → navigate/back/overlay/variant/toggle/scroll/url).`;
+- HTML & CSS: inline styles (style="…") or a <style> block with CSS classes and :root tokens (compiled into inline styles & board tokens automatically; no scripts). Flexbox for 1D, CSS Grid for 2D. Block elements become flex columns; text in p/h1–h6/span; <img> for images; inline <svg> for icons.
+- Edit, query, alias & verify: board_edit edits layers in one atomic batch (style, text, rename, move, duplicate, delete, scale, tokens, components/variants/swap/copy/library, vector/path/boolean/transform, mask, shader, effects, interact, shape, checkpoint/restore). Use \`where\` ({ inside, name, type, text, style, component, hidden }) on board_read { what: "find" } or board_edit ops instead of listing every id; use \`as: "card"\` on creating/cloning ops and reference "$card", "$card[0]", or "$card/ChildName" later in the same batch. board_read returns overview, tree (measure: true for real boxes), html (compact SVG placeholders unless fullSvg: true), find, check (fast text-only layout audit for clipped text, overflow, overlap, zero-size), tokens, components, shaders, effects or versions. Run board_read { what: "check" } and board_screenshot after meaningful changes, then call board_done (saves a version named by \`summary\`; checkpoint before big edits).
+- Comments: call board_listen once when starting so comments reach you while idle (handle, reply via board_comment / \`replies\`, then call board_listen again). Never resolve threads — only the user does.
+- Imports, vectors, masks, effects, media & shaders: board_import_website, board_import_figma (.fig or URL). Inline <svg> imports as editable vector parts (vector/split/flatten); path/boolean/transform for Bezier shapes & PathKit booleans. data-mask ("alpha"|"vector"|"luminance") or board_edit mask. 16 optical/layer effects via data-glass / data-effects / board_edit effects. <video src="…" autoplay loop muted>. <img src="unsplash:query"> (or "#2") for free photos; AI images (gpt-image:/nano-banana:/board_generate_image) last choice. Built-in assets: sticker:<name>, art:<name>, board_edit shape (type "note" = signed sticky note). WebGL shaders: data-shader="preset" or board_edit shader (${SHADER_PRESETS.length} presets; custom GLSL with uTime/uRes/uPx and // @param/@color/@choice). Prototypes: data-link / data-interactions or board_edit interact.`;
+
+/** Collapse bulky nested inline <svg> markup (>300 chars) into compact placeholders when reading a frame's HTML. */
+function compactInlineSvgs(html: string): string {
+  return html.replace(/<svg\b([^>]*)>((?:(?!<\/svg>)[\s\S])*?)<\/svg>/gi, (full, attrs: string, inner: string) => {
+    if (inner.length <= 300) return full;
+    return `<svg${attrs}><!-- svg omitted (${inner.length} chars); pass fullSvg: true --></svg>`;
+  });
+}
 
 const BoardRef = z.string().describe("The board's id (from board_list or board_create) or its name; \"scratchpad\" is the person's scratchpad.");
 
@@ -303,6 +316,42 @@ function writtenLayers(b: Board, roots: string[], max = 40): string[] {
 
 const StyleValue = z.union([z.string(), z.number(), z.null()]);
 const StyleMap = z.record(z.string(), StyleValue).describe('CSS properties in camelCase or kebab-case (backgroundColor or "background-color"), values as CSS ("12px", "#0a0a0b", "var(--brand)"). A bare number is px (except opacity, fontWeight, lineHeight, flexGrow, zIndex). null removes the property.');
+const SetValueInputSchema = z.union([
+  z.string(),
+  z.boolean(),
+  z.object({
+    text: z.string().optional(),
+    src: z.string().optional(),
+    hidden: z.boolean().optional(),
+    style: StyleMap.optional(),
+  }),
+]);
+const SetMapSchema = z.record(z.string(), SetValueInputSchema).describe('Per-copy overrides by child layer name or id: string sets words (or image src), boolean shows/hides, or { text, src, hidden, style }.');
+const DuplicateItemSchema = z.object({
+  name: z.string().optional().describe("Custom name for this copy."),
+  style: StyleMap.optional().describe("Optional style overrides on this copy's root."),
+  set: SetMapSchema.optional(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+});
+
+const WhereSchema = z.object({
+  inside: z.string().optional().describe("Limit search to layers inside this artboard, frame, or page (id, $alias, or unique name). Omit for the whole board."),
+  name: z.string().optional().describe('Match layer name: exact (case-insensitive), wildcard glob (e.g. "*Button*"), or /regex/i.'),
+  type: z.enum(["frame", "text", "image", "video", "svg", "vector"]).optional().describe("Match layer type."),
+  text: z.string().optional().describe("Match text content (case-insensitive substring, or /regex/i)."),
+  style: z.record(z.string(), z.union([z.string(), z.number()])).optional().describe('Match layers whose inline CSS has all listed property values (e.g. { backgroundColor: "#007aff" } or { "font-size": 14 }).'),
+  component: z.string().optional().describe("Match instances (copies) of this component or component set (name or id)."),
+  hidden: z.boolean().optional().describe("Match hidden (true) or visible (false) layers."),
+  limit: z.number().int().min(1).max(500).optional().describe("Max layers to match (default 200)."),
+});
+type WhereFilter = z.infer<typeof WhereSchema>;
+
+const AliasNameSchema = z
+  .string()
+  .regex(/^\$?[a-zA-Z_][\w-]*$/, 'Alias name must start with a letter or "_" and contain only letters, digits, "_" or "-".')
+  .optional()
+  .describe('Assign a short alias (e.g. "card") so later changes in the same board_edit batch can reference "$card", "$card[0]", or "$card/ChildName".');
 
 const InteractionInputSchema = z.object({
   id: z.string().optional().describe("Optional interaction id (auto-generated if omitted)."),
@@ -324,26 +373,41 @@ const InteractionInputSchema = z.object({
 });
 
 const ChangeSchema = z.discriminatedUnion("do", [
-  z.object({ do: z.literal("style"), ids: z.array(z.string()).min(1).describe("Layers to restyle."), style: StyleMap }),
-  z.object({ do: z.literal("text"), id: z.string(), text: z.string().describe("The words, as inline HTML: <b>, <i>, <span style=\"…\">, <br>. For an SVG <text> part: its words (and <tspan>s).") }),
+  z.object({ do: z.literal("style"), ids: z.array(z.string()).min(1).optional().describe("Layers to restyle."), where: WhereSchema.optional(), style: StyleMap }),
+  z.object({ do: z.literal("text"), id: z.string().optional(), where: WhereSchema.optional(), text: z.string().describe("The words, as inline HTML: <b>, <i>, <span style=\"…\">, <br>. For an SVG <text> part: its words (and <tspan>s).") }),
   z.object({
     do: z.literal("vector"),
-    ids: z.array(z.string()).min(1).describe("Parts of a vector (or a vector layer, for its <svg>'s own attributes)."),
+    ids: z.array(z.string()).min(1).optional().describe("Parts of a vector (or a vector layer, for its <svg>'s own attributes)."),
+    where: WhereSchema.optional(),
     attrs: z.record(z.string(), z.union([z.string(), z.number(), z.null()])).describe('SVG attributes as written in SVG: { "fill": "#ff3b30", "stroke-width": 2, "d": "M0 0L10 10", "cx": 40 }. null removes one.'),
   }),
   z.object({ do: z.literal("split"), id: z.string().describe("A vector drawn as one piece (a sticker, a shape, an older vector): a layer for each of its parts.") }),
   z.object({ do: z.literal("flatten"), id: z.string().describe("A vector in parts: one layer again, its parts as SVG markup.") }),
   z.object({
     do: z.literal("scale"),
-    ids: z.array(z.string()).min(1).describe("Layers to scale, each with everything in it."),
+    ids: z.array(z.string()).min(1).optional().describe("Layers to scale, each with everything in it."),
+    where: WhereSchema.optional(),
     by: z.number().positive().max(20).describe("How much: 1.5 is half as big again, 0.5 half the size."),
   }),
-  z.object({ do: z.literal("rename"), id: z.string(), name: z.string() }),
-  z.object({ do: z.literal("delete"), ids: z.array(z.string()).min(1) }),
+  z.object({ do: z.literal("rename"), id: z.string().optional(), where: WhereSchema.optional(), name: z.string() }),
+  z.object({ do: z.literal("delete"), ids: z.array(z.string()).min(1).optional(), where: WhereSchema.optional() }),
   z.object({
     do: z.literal("duplicate"),
-    id: z.string(),
-    count: z.number().int().min(1).max(50).optional().describe("How many copies. Default 1."),
+    id: z.string().describe("Source layer id (or unique name) to copy."),
+    fromBoard: z.string().optional().describe("Optional source board id or name, to copy-paste from another board."),
+    count: z.number().int().min(1).max(50).optional().describe("How many copies (ignored when `items` is given). Default 1."),
+    into: z.string().optional().describe('Destination frame id (at end, or at `index`), or "page" for top-level. Default: beside the original.'),
+    page: z.string().optional().describe("Destination page id (when placing as top-level artboard)."),
+    before: z.string().optional().describe("Place copies just before this layer."),
+    after: z.string().optional().describe("Place copies just after this layer."),
+    index: z.number().int().min(0).optional(),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    name: z.string().optional().describe("Custom name for the copy (single copy)."),
+    style: StyleMap.optional().describe("Optional style overrides on the copy's root."),
+    set: SetMapSchema.optional(),
+    items: z.array(DuplicateItemSchema).min(1).max(50).optional().describe("Create one copy per entry, each with its own name, style, x/y, and child `set` overrides in one step."),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("move"),
@@ -353,9 +417,9 @@ const ChangeSchema = z.discriminatedUnion("do", [
     after: z.string().optional().describe("Put it just after this layer."),
     index: z.number().int().min(0).optional(),
   }),
-  z.object({ do: z.literal("visibility"), ids: z.array(z.string()).min(1), hidden: z.boolean() }),
-  z.object({ do: z.literal("lock"), ids: z.array(z.string()).min(1), locked: z.boolean() }),
-  z.object({ do: z.literal("image"), id: z.string(), src: z.string().describe('A file path or URL for the image layer, "unsplash:<words>" for a free Unsplash photo ("#2" for the second), or "gpt-image:<prompt>" / "nano-banana:<prompt>" to generate an AI image through the Glassine API. On a video layer: a video file (MP4, MOV or WebM).') }),
+  z.object({ do: z.literal("visibility"), ids: z.array(z.string()).min(1).optional(), where: WhereSchema.optional(), hidden: z.boolean() }),
+  z.object({ do: z.literal("lock"), ids: z.array(z.string()).min(1).optional(), where: WhereSchema.optional(), locked: z.boolean() }),
+  z.object({ do: z.literal("image"), id: z.string().optional(), where: WhereSchema.optional(), src: z.string().describe('A file path or URL for the image layer, "unsplash:<words>" for a free Unsplash photo ("#2" for the second), or "gpt-image:<prompt>" / "nano-banana:<prompt>" to generate an AI image through the Glassine API. On a video layer: a video file (MP4, MOV or WebM).') }),
   z.object({
     do: z.literal("artboard"),
     name: z.string(),
@@ -365,8 +429,9 @@ const ChangeSchema = z.discriminatedUnion("do", [
     y: z.number().optional(),
     style: StyleMap.optional(),
     page: z.string().optional().describe("The page's id. Default: the first page."),
+    as: AliasNameSchema,
   }),
-  z.object({ do: z.literal("page"), name: z.string().optional().describe("A new page's name, or the new name for `id`."), id: z.string().optional(), delete: z.boolean().optional() }),
+  z.object({ do: z.literal("page"), name: z.string().optional().describe("A new page's name, or the new name for `id`."), id: z.string().optional(), delete: z.boolean().optional(), as: AliasNameSchema }),
   z.object({
     do: z.literal("token"),
     name: z.string().describe('A CSS custom property name ("--brand" or "brand").'),
@@ -374,16 +439,18 @@ const ChangeSchema = z.discriminatedUnion("do", [
     remove: z.boolean().optional().describe("Remove this token (alternative to value: null)."),
     rename: z.string().optional().describe("A new name for it: every var() that uses it, on every layer and token, is changed to the new name."),
   }),
-  z.object({ do: z.literal("component"), id: z.string().describe("A frame to make a component (or, with remove, to make ordinary again)."), remove: z.boolean().optional() }),
+  z.object({ do: z.literal("component"), id: z.string().describe("A frame to make a component (or, with remove, to make ordinary again)."), remove: z.boolean().optional(), as: AliasNameSchema }),
   z.object({
     do: z.literal("componentSet"),
     ids: z.array(z.string()).min(2).describe("Two or more frames or components to combine into a single component set with variants."),
     name: z.string().optional().describe("Name for the component set."),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("variant"),
     of: z.string().describe("A component, variant, or component set (name or id) to add a new variant to."),
     props: z.record(z.string(), z.string()).optional().describe('Variant properties for the new variant, e.g. { State: "Hover", Size: "lg" }.'),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("variantProps"),
@@ -400,7 +467,8 @@ const ChangeSchema = z.discriminatedUnion("do", [
   }),
   z.object({
     do: z.literal("swap"),
-    id: z.string().describe("An instance (copy of a component) to switch to another variant or component while preserving overrides."),
+    id: z.string().optional().describe("An instance (copy of a component) to switch to another variant or component while preserving overrides."),
+    where: WhereSchema.optional(),
     to: z.string().optional().describe("Target variant, component, or component set (name or id)."),
     variant: z.record(z.string(), z.string()).optional().describe('Variant property values to switch to within the same component set (or target set), e.g. { State: "Hover" }.'),
   }),
@@ -417,6 +485,7 @@ const ChangeSchema = z.discriminatedUnion("do", [
     index: z.number().int().min(0).optional(),
     x: z.number().optional().describe("On the page: where its left edge goes."),
     y: z.number().optional(),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("shape"),
@@ -448,12 +517,14 @@ const ChangeSchema = z.discriminatedUnion("do", [
     bend: z.number().min(-1).max(1).optional(),
     sketch: z.boolean().optional().describe("Hand-drawn."),
     name: z.string().optional(),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("mask"),
     ids: z.array(z.string()).min(1).describe("One layer: it becomes a mask of the layers above it (after it) in its frame. Several side by side in one frame: they go into a new mask group, the one at the back masking the rest."),
     type: z.enum(["alpha", "vector", "luminance"]).optional().describe("alpha (default): by its opacity, so a gradient to transparent fades what it masks; vector: by its outline; luminance: by its brightness (white shows, black hides)."),
     remove: z.boolean().optional().describe("Make the masks ordinary layers again (what they hid shows)."),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("shader"),
@@ -477,17 +548,20 @@ const ChangeSchema = z.discriminatedUnion("do", [
     x: z.number().optional().describe("Left edge: on the page, or inside a frame laid out by hand."),
     y: z.number().optional(),
     name: z.string().optional(),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("effects"),
-    id: z.string().describe("Layer to add, replace or clear optical/layer effects on (glass, pattern-refraction, lens-distortion, warp, moving-blobs, slice-shift, pixel-stretch, gooey-merge, bloom, bokeh-blur, gradient-map, color-adjust, pixelate, crt-screen, outlines, chromatic-metal)."),
+    id: z.string().optional().describe("Layer to add, replace or clear optical/layer effects on (glass, pattern-refraction, lens-distortion, warp, moving-blobs, slice-shift, pixel-stretch, gooey-merge, bloom, bokeh-blur, gradient-map, color-adjust, pixelate, crt-screen, outlines, chromatic-metal)."),
+    where: WhereSchema.optional(),
     effects: z.array(z.record(z.string(), z.unknown())).optional().describe("Full stack of effects to set on the layer (empty array clears them)."),
     add: z.record(z.string(), z.unknown()).optional().describe('Append one effect (e.g. { type: "glass", refraction: 100, depth: 100, dispersion: 100, frost: 0 }).'),
     remove: z.boolean().optional().describe("Remove all effects from this layer."),
   }),
   z.object({
     do: z.literal("interact"),
-    id: z.string().describe("Layer to add, replace, or clear prototype interactions on."),
+    id: z.string().optional().describe("Layer to add, replace, or clear prototype interactions on."),
+    where: WhereSchema.optional(),
     interactions: z.array(InteractionInputSchema).optional().describe("Full list of interactions to set on the layer (empty array clears them)."),
     interaction: InteractionInputSchema.optional().describe("Append one interaction (alternative to `interactions`)."),
     add: z.record(z.string(), z.unknown()).optional().describe("Alias for `interaction`: append one interaction object."),
@@ -529,6 +603,7 @@ const ChangeSchema = z.discriminatedUnion("do", [
     x: z.number().optional().describe("Left edge: on the page, or inside a positioned frame."),
     y: z.number().optional(),
     name: z.string().optional(),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("boolean"),
@@ -536,10 +611,12 @@ const ChangeSchema = z.discriminatedUnion("do", [
     ids: z.array(z.string()).min(2).max(64).describe("2 or more frames, shapes, SVGs, or vector parts to combine."),
     keep: z.boolean().optional().describe("Keep the original input layers instead of replacing them. Default false."),
     name: z.string().optional(),
+    as: AliasNameSchema,
   }),
   z.object({
     do: z.literal("transform"),
-    ids: z.array(z.string()).min(1).describe("Layers to rotate or flip."),
+    ids: z.array(z.string()).min(1).optional().describe("Layers to rotate or flip."),
+    where: WhereSchema.optional(),
     rotate: z.number().optional().describe("Set absolute rotation angle in degrees."),
     rotateBy: z.number().optional().describe("Add relative rotation in degrees (e.g. 90, -90)."),
     flip: z.enum(["x", "y"]).optional().describe("Flip horizontally (x) or vertically (y)."),
@@ -553,8 +630,8 @@ const ChangeSchema = z.discriminatedUnion("do", [
     do: z.literal("restore"),
     version: z.string().describe("Version id (from board_read what: \"versions\") to non-destructively restore. Current state is backed up automatically first."),
   }),
-  z.object({ do: z.literal("detach"), id: z.string().describe("A copy of a component, to make ordinary layers.") }),
-  z.object({ do: z.literal("reset"), id: z.string().describe("A copy (or a layer in one) to make match its component again.") }),
+  z.object({ do: z.literal("detach"), id: z.string().optional().describe("A copy of a component, to make ordinary layers."), where: WhereSchema.optional() }),
+  z.object({ do: z.literal("reset"), id: z.string().optional().describe("A copy (or a layer in one) to make match its component again."), where: WhereSchema.optional() }),
   z.object({
     do: z.literal("library"),
     action: z.enum(["list", "enable", "disable", "update", "publish", "unpublish", "default"]).describe('Manage shared Design Systems: "list", "enable", "disable", "update", "publish", "unpublish", or "default".'),
@@ -610,8 +687,10 @@ const CHANGE_DO_VALUES = [
 
 const ChangeInputSchema = z.object({
   do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "library", "shape", "mask", "shader", "effects", "interact", "path", "boolean", "transform", "checkpoint", or "restore".'),
-  id: z.string().optional().describe("Target layer, page, or component id."),
-  ids: z.array(z.string()).optional().describe("Target layer ids (for style, vector, scale, delete, visibility, lock, mask, boolean, transform)."),
+  id: z.string().optional().describe('Target layer, page, or component id (or "$alias", "$alias[0]", "$alias/ChildName").'),
+  ids: z.array(z.string()).optional().describe('Target layer ids (or "$alias" / "$alias/ChildName", expanding multi-copy aliases).'),
+  where: WhereSchema.optional().describe("Filter layers by inside/name/type/text/style/component/hidden instead of passing id/ids."),
+  as: AliasNameSchema,
   name: z.string().optional().describe('Name for page, token ("--brand" or "brand"), artboard, rename, shape, shader, path, or boolean result.'),
   value: z.union([z.string(), z.number(), z.null()]).optional().describe("For token: CSS value string (or null to remove). For rating shape: star value 0–5."),
   rename: z.string().optional().describe("For token: new token name (updates all var() references)."),
@@ -630,6 +709,21 @@ const ChangeInputSchema = z.object({
   height: z.union([z.number(), z.string()]).optional().describe('Height in px (or "fit-content" for artboard).'),
   by: z.number().positive().optional().describe("For scale: scale multiplier (e.g. 1.5 or 0.5)."),
   count: z.number().int().min(1).max(50).optional().describe("For duplicate: number of copies."),
+  fromBoard: z.string().optional().describe("For duplicate: source board id or name to copy-paste from another board."),
+  items: z
+    .array(
+      z.object({
+        name: z.string().optional(),
+        style: StyleMap.optional(),
+        set: SetMapSchema.optional(),
+        x: z.number().optional(),
+        y: z.number().optional(),
+      }),
+    )
+    .min(1)
+    .max(50)
+    .optional()
+    .describe("For duplicate: create one copy per item with its own name, style, x/y, and child `set` overrides."),
   hidden: z.boolean().optional().describe("For visibility: true hides, false shows."),
   locked: z.boolean().optional().describe("For lock: true locks, false unlocks."),
   delete: z.boolean().optional().describe("For page: true deletes page `id`."),
@@ -638,7 +732,7 @@ const ChangeInputSchema = z.object({
   to: z.string().optional().describe("For swap: target variant, component, or component set (name or id)."),
   props: z.record(z.string(), z.string()).optional().describe("For variant / variantProps: variant property key-value map."),
   variant: z.record(z.string(), z.string()).optional().describe("For swap / copy: variant property key-value map to pick a variant in a component set."),
-  set: z.record(z.string(), z.union([z.string(), z.boolean(), z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))])).optional().describe("For copy: per-copy overrides by slot name or layer id (string sets text/src, boolean shows/hides, or { text, src, hidden, style })."),
+  set: SetMapSchema.optional().describe("For copy / duplicate: per-copy overrides by slot name or layer id (string sets text/src, boolean shows/hides, or { text, src, hidden, style })."),
   type: z.string().optional().describe('For shape: shape type (arrow, line, ellipse, box, star, badge, note, etc.). For mask: "alpha", "vector", or "luminance".'),
   op: z.string().optional().describe('For boolean: "union", "subtract", "intersect", or "exclude".'),
   keep: z.boolean().optional().describe("For boolean: keep original input layers."),
@@ -705,6 +799,217 @@ function styleOf(map: Record<string, string | number | null>): Record<string, st
     out[k] = v === null ? null : cssValue(k, v);
   }
   return out;
+}
+
+const normCssVal = (v: string) => v.trim().replace(/\s+/g, " ").toLowerCase();
+
+function matchPattern(actual: string, pattern: string, mode: "exact" | "contains"): boolean {
+  const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(pattern);
+  if (regexMatch) {
+    try {
+      return new RegExp(regexMatch[1], regexMatch[2].replace(/g/g, "")).test(actual);
+    } catch {
+      // Invalid regex: fall through to literal comparison
+    }
+  }
+  if (mode === "exact" && /[*?]/.test(pattern)) {
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+    return new RegExp(`^${escaped}$`, "i").test(actual.trim());
+  }
+  const a = actual.trim().toLowerCase();
+  const p = pattern.trim().toLowerCase();
+  return mode === "exact" ? a === p : a.includes(p);
+}
+
+function styleMatches(nodeStyle: Record<string, string>, filter: Record<string, string | number>): boolean {
+  const wanted = styleOf(filter);
+  for (const [k, rawWant] of Object.entries(wanted)) {
+    if (rawWant === null) continue;
+    const want = normCssVal(rawWant);
+    let actual = nodeStyle[k];
+    if (actual === undefined && k === "background") actual = nodeStyle.backgroundColor;
+    else if (actual === undefined && k === "backgroundColor") actual = nodeStyle.background;
+    if (actual === undefined || normCssVal(actual) !== want) return false;
+  }
+  return true;
+}
+
+function collectCandidates(b: Board, inside?: string): BoardNode[] {
+  const out: BoardNode[] = [];
+  const seen = new Set<string>();
+  const addSubtree = (rootId: string, includeRoot: boolean) => {
+    const ids = subtree(b, rootId);
+    for (let i = includeRoot ? 0 : 1; i < ids.length; i++) {
+      const id = ids[i];
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const n = b.nodes[id];
+      if (n) out.push(n);
+    }
+  };
+  if (!inside) {
+    for (const p of b.pages) for (const cid of p.children) addSubtree(cid, true);
+    return out;
+  }
+  if (b.nodes[inside]) {
+    addSubtree(inside, false);
+    return out;
+  }
+  const pageById = b.pages.find((p) => p.id === inside);
+  if (pageById) {
+    for (const cid of pageById.children) addSubtree(cid, true);
+    return out;
+  }
+  const low = inside.trim().toLowerCase();
+  const pagesByName = b.pages.filter((p) => p.name.trim().toLowerCase() === low);
+  if (pagesByName.length === 1) {
+    for (const cid of pagesByName[0].children) addSubtree(cid, true);
+    return out;
+  }
+  const node = findCloneSource(b, inside);
+  addSubtree(node.id, false);
+  return out;
+}
+
+/** Find layers matching `where` in tree order (capped at `where.limit`, default 200). */
+function matchNodes(b: Board, where: WhereFilter, libs: LibraryPackage[] = []): { nodes: BoardNode[]; total: number } {
+  const view: Board = libs.length
+    ? {
+        ...b,
+        libraryNodes: Object.assign(
+          { ...(b.libraryNodes ?? {}) },
+          ...libs.filter((p) => p.id !== b.id).flatMap((p) => p.components.map((c) => c.nodes)),
+        ),
+      }
+    : b;
+  let wantedCompIds: Set<string> | undefined;
+  let wantedCompName: string | undefined;
+  if (where.component) {
+    wantedCompIds = new Set<string>();
+    try {
+      const comp = findComponent(b, where.component, [], libs);
+      wantedCompIds.add(comp.id);
+      if (comp.isComponentSet) {
+        for (const cid of comp.children ?? []) wantedCompIds.add(cid);
+      }
+    } catch {
+      wantedCompIds.add(where.component);
+      wantedCompName = where.component.trim().toLowerCase();
+    }
+  }
+  const candidates = collectCandidates(b, where.inside);
+  const matched: BoardNode[] = [];
+  for (const n of candidates) {
+    if (where.type && n.type !== where.type) continue;
+    if (where.hidden !== undefined && Boolean(n.hidden) !== where.hidden) continue;
+    if (where.name && !matchPattern(n.name, where.name, "exact")) continue;
+    if (where.text !== undefined) {
+      const raw = n.type === "text" || (n.type === "vector" && n.tag === "text") ? plainText(n.text) : "";
+      if (!raw || !matchPattern(raw, where.text, "contains")) continue;
+    }
+    if (where.style && Object.keys(where.style).length && !styleMatches(n.style, where.style)) continue;
+    if (wantedCompIds) {
+      if (!n.instanceOf) continue;
+      const def = defNode(view, n.instanceOf);
+      const setId = componentSetOf(view, n.instanceOf);
+      const setDef = setId ? defNode(view, setId) : undefined;
+      const hit =
+        wantedCompIds.has(n.instanceOf) ||
+        (setId ? wantedCompIds.has(setId) : false) ||
+        (wantedCompName !== undefined &&
+          (def?.name.trim().toLowerCase() === wantedCompName || setDef?.name.trim().toLowerCase() === wantedCompName));
+      if (!hit) continue;
+    }
+    matched.push(n);
+  }
+  const limit = where.limit ?? 200;
+  return { nodes: matched.slice(0, limit), total: matched.length };
+}
+
+function hasWhereCondition(where: WhereFilter): boolean {
+  return Boolean(
+    where.inside ||
+      where.name ||
+      where.type ||
+      where.text !== undefined ||
+      (where.style && Object.keys(where.style).length > 0) ||
+      where.component ||
+      where.hidden !== undefined,
+  );
+}
+
+const ALIAS_REF_RE = /^\$([a-zA-Z_][\w-]*)(?:\[(\d+)\])?(?:\/(.+))?$/;
+const cleanAliasName = (raw: string) => raw.replace(/^\$/, "");
+
+function findDescendantBySegment(b: Board, containerId: string, segment: string): string {
+  const container = b.nodes[containerId];
+  if (!container) throw new Error(`There's no layer ${containerId} on this board.`);
+  const want = segment.trim().toLowerCase();
+  const direct = (container.children ?? []).filter((cid) => b.nodes[cid]?.name.trim().toLowerCase() === want);
+  if (direct.length === 1) return direct[0];
+  const parts = partsOf(b, containerId);
+  const byKey = parts.find((p) => p.key.trim().toLowerCase() === want);
+  if (byKey) return byKey.id;
+  if (direct.length > 1) return direct[0];
+  const byName = parts.find((p) => b.nodes[p.id]?.name.trim().toLowerCase() === want);
+  if (byName) return byName.id;
+  const avail = parts.slice(0, 12).map((p) => p.key);
+  throw new Error(
+    `No layer named "${segment}" inside ${container.name} (#${containerId}).${avail.length ? ` Available: ${avail.join(", ")}${parts.length > 12 ? `, and ${parts.length - 12} more` : ""}.` : ""}`,
+  );
+}
+
+function resolveAliasIds(b: Board, aliases: Map<string, string | string[]>, raw: string): string[] {
+  if (!raw.startsWith("$")) return [raw];
+  const m = ALIAS_REF_RE.exec(raw);
+  if (!m) throw new Error(`Invalid alias reference "${raw}". Use "$alias", "$alias[0]", or "$alias/ChildName".`);
+  const [, name, idxStr, pathStr] = m;
+  const entry = aliases.get(name);
+  if (!entry) {
+    const known = [...aliases.keys()];
+    throw new Error(`Unknown alias "$${name}". Define it on an earlier change in this batch with \`as: "${name}"\`.${known.length ? ` Defined so far: ${known.map((k) => `$${k}`).join(", ")}.` : ""}`);
+  }
+  const list = Array.isArray(entry) ? entry : [entry];
+  let baseIds: string[];
+  if (idxStr !== undefined) {
+    const idx = Number(idxStr);
+    if (idx < 0 || idx >= list.length) {
+      throw new Error(`Alias "$${name}" has ${list.length} layer${list.length === 1 ? "" : "s"}; index [${idx}] is out of range.`);
+    }
+    baseIds = [list[idx]];
+  } else {
+    baseIds = list;
+  }
+  if (!pathStr) return baseIds;
+  const segments = pathStr.split("/").map((s) => s.trim()).filter(Boolean);
+  return baseIds.map((baseId) => {
+    let cur = baseId;
+    for (const seg of segments) cur = findDescendantBySegment(b, cur, seg);
+    return cur;
+  });
+}
+
+function resolveAliasSingle(b: Board, aliases: Map<string, string | string[]>, raw: string): string {
+  const resolved = resolveAliasIds(b, aliases, raw);
+  if (resolved.length !== 1) {
+    const slash = raw.indexOf("/");
+    const hint = slash >= 0 ? `${raw.slice(0, slash)}[0]${raw.slice(slash)}` : `${raw}[0]`;
+    throw new Error(`Alias "${raw}" refers to ${resolved.length} layers; pick one with "${hint}".`);
+  }
+  return resolved[0];
+}
+
+function resolveAliasList(b: Board, aliases: Map<string, string | string[]>, list: string[]): string[] {
+  const out: string[] = [];
+  for (const item of list) out.push(...resolveAliasIds(b, aliases, item));
+  return out;
+}
+
+function resolveAliasWhere(b: Board, aliases: Map<string, string | string[]>, where: WhereFilter): WhereFilter {
+  let next = where;
+  if (where.inside?.startsWith("$")) next = { ...next, inside: resolveAliasSingle(b, aliases, where.inside) };
+  if (where.component?.startsWith("$")) next = { ...next, component: resolveAliasSingle(b, aliases, where.component) };
+  return next;
 }
 
 /** Turn component copy slot overrides (PartChange[]) into `set` ops, resolving photos/images/videos. */
@@ -923,10 +1228,44 @@ export function registerBoardTools(server: McpServer) {
     "board_list",
     {
       title: "List boards",
-      description: "The boards in the person's Studio (designs made of HTML and CSS): their scratchpad first, then newest first, each with its pages and artboards (ids, names, sizes, positions).",
-      inputSchema: z.object({}),
+      description:
+        "List boards in the person's Studio (scratchpad first, then newest first). Returns compact summaries by default (id, name, page/artboard/layer counts, working); pass `details: true` for full pages & artboards lists, or `search` to filter by board/page/artboard name.",
+      inputSchema: z.object({
+        details: z.boolean().optional().describe("Include full pages and artboards arrays for each board. Default false (compact counts)."),
+        search: z.string().optional().describe("Filter boards by substring match on board name, id, or page/artboard names."),
+      }),
     },
-    () => guard(async () => [text(listBoards().map(({ thumb: _t, ...b }) => b))]),
+    (a) =>
+      guard(async () => {
+        const q = a.search?.trim().toLowerCase();
+        let boards = listBoards().map(({ thumb: _t, ...b }) => b);
+        if (q) {
+          boards = boards.filter(
+            (b) =>
+              b.name.toLowerCase().includes(q) ||
+              b.id.toLowerCase().includes(q) ||
+              b.pages.some((p) => p.name.toLowerCase().includes(q) || p.artboards.some((ab) => ab.name.toLowerCase().includes(q))),
+          );
+        }
+        if (a.details) return [text(boards)];
+        return [
+          text(
+            boards.map((b) => ({
+              id: b.id,
+              name: b.name,
+              rev: b.rev,
+              pages: b.pages.length,
+              artboards: b.pages.reduce((sum, p) => sum + p.artboards.length, 0),
+              layers: b.layers,
+              updatedAt: b.updatedAt,
+              working: b.working,
+              ...(b.synced ? { synced: true, scope: b.scope, ...(b.teamName ? { teamName: b.teamName } : {}) } : {}),
+              ...(b.isLibrary ? { isLibrary: true, libraryVersion: b.libraryVersion, ...(b.libraryDefault ? { libraryDefault: true } : {}) } : {}),
+              ...(b.damaged ? { damaged: true } : {}),
+            })),
+          ),
+        ];
+      }),
   );
 
   server.registerTool(
@@ -1082,12 +1421,14 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Read a board",
       description:
-        "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens, components summary), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id on every element), \"tokens\", \"components\" (list of reusable components — prefer board_components for full details), \"shaders\" (the shader presets, built in and the board's own, with their params), \"effects\" (all 16 optical & layer effects with their parameters), or \"versions\" (saved version checkpoints, auto-saves, and agent milestones).",
+        "Look inside a board. `what`: \"overview\" (default: pages, artboards with sizes, tokens, components summary), \"tree\" (an outline of a layer or every artboard on a page, with ids, sizes as written (320, fit, fill) and layout; `measure` adds the sizes they really came out at), \"html\" (a layer and what's in it as HTML with inline styles and data-id; bulky nested SVGs are collapsed unless `fullSvg: true`), \"find\" (search layers by `where`: inside, name, type, text, style, component, hidden), \"check\" (fast text-only layout audit for clipped text, overflowing children, overlapping siblings, and zero-size layers — zero image tokens), \"tokens\", \"components\" (list of reusable components — prefer board_components for full details), \"shaders\" (the shader presets, built in and the board's own, with their params), \"effects\" (all 16 optical & layer effects with their parameters), or \"versions\" (saved version checkpoints, auto-saves, and agent milestones).",
       inputSchema: z.object({
         board: BoardRef,
-        what: z.enum(["overview", "tree", "html", "tokens", "components", "shaders", "effects", "versions"]).optional(),
-        node: z.string().optional().describe("A layer's id, for tree and html. Default: every artboard on the page."),
+        what: z.enum(["overview", "tree", "html", "find", "check", "tokens", "components", "shaders", "effects", "versions"]).optional(),
+        node: z.string().optional().describe("A layer's id, for tree, html, and check (or default `where.inside` for find). Default: every artboard on the page."),
         page: z.string().optional().describe("A page's id. Default: the first page."),
+        where: WhereSchema.optional().describe('With what: "find" (or omit what): filter layers by inside, name, type, text, style, component, or hidden.'),
+        fullSvg: z.boolean().optional().describe('With what: "html": include full inner markup of large nested <svg> elements instead of compact placeholders. Default false.'),
         depth: z.number().int().min(1).max(20).optional().describe("How many levels the tree goes down. Default 4."),
         measure: z.boolean().optional().describe("With tree: draw the board and add each layer's real box (x,y relative to its artboard, width×height). Slower."),
       }),
@@ -1095,7 +1436,35 @@ export function registerBoardTools(server: McpServer) {
     (a) =>
       guard(async () => {
         const b = findBoard(a.board);
-        const what = a.what ?? (a.node ? "tree" : "overview");
+        const what = a.what ?? (a.where ? "find" : a.node ? "tree" : "overview");
+        if (what === "find") {
+          const filter: WhereFilter = {
+            ...(a.where ?? {}),
+            ...(a.where?.inside ? {} : a.node ? { inside: a.node } : a.page ? { inside: a.page } : {}),
+          };
+          const libs = filter.component ? await enabledLibrariesFor(b) : [];
+          const { nodes, total } = matchNodes(b, filter, libs);
+          return [
+            text({
+              count: nodes.length,
+              ...(total > nodes.length ? { totalMatched: total } : {}),
+              matches: nodes.map((n) => {
+                const root = rootOf(b, n.id);
+                const txt = n.type === "text" || (n.type === "vector" && n.tag === "text") ? plainText(n.text).trim() : "";
+                return {
+                  id: n.id,
+                  name: n.name,
+                  type: n.type,
+                  parent: n.parent,
+                  ...(root && root !== n.id ? { artboard: root, artboardName: b.nodes[root]?.name } : {}),
+                  ...(txt ? { text: txt.length > 80 ? `${txt.slice(0, 79)}…` : txt } : {}),
+                  ...(n.hidden ? { hidden: true } : {}),
+                  ...(n.instanceOf ? { instanceOf: n.instanceOf } : {}),
+                };
+              }),
+            }),
+          ];
+        }
         const page = a.page ? b.pages.find((p) => p.id === a.page) : a.node ? pageOf(b, a.node) : b.pages[0];
         if (!page) throw new Error(`There's no page ${a.page} on this board.`);
         if (a.node && !b.nodes[a.node]) throw new Error(`There's no layer ${a.node} on this board.`);
@@ -1142,7 +1511,26 @@ export function registerBoardTools(server: McpServer) {
         }
         if (what === "effects") return [text(`Optical & layer effects (board_edit { do: "effects", id, add: { type: "glass", ... } }, or <div data-glass> / <div data-effects='[...]'>):\n${effectsCatalog()}`)];
         if (what === "shaders") return [text(`Shader presets (board_edit { do: "shader", preset, params }, or <div data-shader="…" data-params='{…}'>). Each param: its range and default, or "colour", or its words.\n${shaderCatalog(b.shaders ?? [])}\n\nOptical & layer effects (board_edit { do: "effects", id, add: { type: "glass", ... } }, or <div data-glass> / <div data-effects='[...]'>):\n${effectsCatalog()}`)];
-        if (what === "html") return [text(ids.map((id) => nodeHtml(b, id, { ids: true })).join("\n\n") || "The page is empty.")];
+        if (what === "html") {
+          const directSvg = Boolean(a.node && (b.nodes[a.node]?.type === "svg" || b.nodes[a.node]?.type === "vector"));
+          const raw = ids.map((id) => nodeHtml(b, id, { ids: true })).join("\n\n");
+          if (!raw) return [text("The page is empty.")];
+          return [text(a.fullSvg || directSvg ? raw : compactInlineSvgs(raw))];
+        }
+        if (what === "check") {
+          if (!ids.length) return [text({ ok: true, checked: 0, issueCount: 0, issues: [] })];
+          const audit = await auditLayers(b, ids);
+          const cap = 40;
+          return [
+            text({
+              ok: audit.issues.length === 0,
+              checked: audit.checked,
+              issueCount: audit.issues.length,
+              ...(audit.issues.length > cap ? { truncated: audit.issues.length - cap } : {}),
+              issues: audit.issues.slice(0, cap),
+            }),
+          ];
+        }
         let out = ids.map((id) => treeText(b, id, a.depth ?? 4)).join("\n\n") || "The page is empty.";
         if (a.measure && ids.length) {
           const { boxes } = await drawLayers(b, ids, { scale: 0.25 });
@@ -1160,7 +1548,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Write HTML onto a board",
       description:
-        'Add layers to a board from HTML with inline styles. Reuse existing components directly in HTML with <component name="Button" variant="Kind=Primary">Save</component> or <component name="Card"><set name="Title">Hello</set><set name="Avatar" src="unsplash:portrait"/></component> (call board_components first to see names, variants, and slots); mark new reusable pieces with data-component (or data-component-set). Without `target`, each top-level element becomes a new artboard on the page (give it a width and height; placed to the right of others unless x/y given). With `target` (a frame\'s id), the HTML goes inside it (or "before"/"after"/"replace"; replacing a component keeps its existing copies linked). Write one visual group per call so the person sees the design come together. Returns the new layers\' ids and outline.',
+        'Add layers to a board from HTML with inline styles or a <style> block (classes & :root tokens compile into inline styles and board tokens). Reuse existing components with <component name="Button" variant="Kind=Primary">Save</component> or <component name="Card"><set name="Title">Hello</set></component>, or clone any existing layer (same or another board) with <clone from="Card" board?="Other"><set name="Title">Q4</set></clone>. Mark new reusable pieces with data-component / data-component-set. Without `target`, each top-level element becomes a new artboard; with `target`, writes inside/before/after/replace. Returns created ids and an outline (default depth 2; pass outlineDepth: 0 to omit).',
       inputSchema: z.object({
         board: BoardRef,
         html: z.string().min(1).max(400_000),
@@ -1170,6 +1558,7 @@ export function registerBoardTools(server: McpServer) {
         page: z.string().optional().describe("For new artboards: the page's id. Default: the first page."),
         x: z.number().optional().describe("For a new artboard: where its left edge goes on the page."),
         y: z.number().optional(),
+        outlineDepth: z.number().int().min(0).max(10).optional().describe("Levels of the created layer outline to return (0 omits outline). Default 2."),
         preview: z.boolean().optional().describe("Also return a picture of the artboard after the change. Default false."),
       }),
     },
@@ -1205,7 +1594,8 @@ export function registerBoardTools(server: McpServer) {
             if (mode === "replace") ops.push({ op: "delete", ids: [t.id] });
             const after = changeBoard(b.id, ops, "agent").board;
             changeBoard(b.id, workingOps(after, writtenLayers(after, kids), await whoAmI(), "write"), "agent");
-            return [text({ created: kids.map((id) => ({ id, name: after.nodes[id]?.name })), outline: kids.map((id) => treeText(after, id, 3)).join("\n"), warnings: warnings.length ? warnings : undefined })];
+            const outDepth = a.outlineDepth ?? 2;
+            return [text({ created: kids.map((id) => ({ id, name: after.nodes[id]?.name })), outline: outDepth > 0 ? kids.map((id) => treeText(after, id, outDepth)).join("\n") : undefined, warnings: warnings.length ? warnings : undefined })];
           }
           if (mode === "inside") {
             if (t.type !== "frame") throw new Error(`${t.name} is ${t.type === "text" ? "a text layer" : t.type === "vector" ? "part of a vector" : `an ${t.type} layer`}, which can't hold layers: target its frame, or use position "after".`);
@@ -1220,7 +1610,7 @@ export function registerBoardTools(server: McpServer) {
           }
         } else if (page && !b.pages.some((p) => p.id === page)) throw new Error(`There's no page ${page} on this board.`);
         const libs = await enabledLibrariesFor(b);
-        const placer = componentPlacer(b, libs);
+        const placer = componentPlacer(b, libs, findBoard);
         const made = addHtmlOps(a.html, parent, { page, index, component: placer.component });
         if (!made.roots.length) throw new Error("The HTML had nothing to draw (no elements or words).");
         inlineBuiltins(made.nodes, made.warnings);
@@ -1249,7 +1639,16 @@ export function registerBoardTools(server: McpServer) {
           }
         }
         const libCacheOps: Op[] = Object.keys(placer.libraryNodes).length ? [{ op: "libraryNodes", nodes: placer.libraryNodes }] : [];
-        let work = applyOps(b, expandOps(b, [...libCacheOps, ...made.ops])).board;
+        const existingTokens = new Set(b.tokens.map((t) => t.name.toLowerCase()));
+        const tokenOps: Op[] = [];
+        for (const t of [...(made.tokens ?? []), ...placer.tokens]) {
+          const k = t.name.toLowerCase();
+          if (!existingTokens.has(k)) {
+            existingTokens.add(k);
+            tokenOps.push({ op: "token", name: t.name, value: t.value });
+          }
+        }
+        let work = applyOps(b, expandOps(b, [...tokenOps, ...libCacheOps, ...made.ops])).board;
         const overrideOps: Op[] = [];
         if (placer.changes.length) {
           await partChangeOps(work, placer.changes, overrideOps, photos, made.warnings);
@@ -1261,7 +1660,7 @@ export function registerBoardTools(server: McpServer) {
           repOps.push(...rep.ops);
           made.warnings.push(...rep.notes);
         }
-        const ops: Op[] = [...libCacheOps, ...made.ops, ...overrideOps, ...repOps, ...extra];
+        const ops: Op[] = [...tokenOps, ...libCacheOps, ...made.ops, ...overrideOps, ...repOps, ...extra];
         // Replacing: the new layers go where the old one was, before it's removed.
         const changed = changeBoard(b.id, ops, "agent");
         const after = changed.board;
@@ -1279,10 +1678,11 @@ export function registerBoardTools(server: McpServer) {
           const allComps = componentsOf(b, libs);
           hints.push(`This board already has ${allComps.length} reusable component${allComps.length === 1 ? "" : "s"} (${componentWords(b, 12, libs)}). Call board_components before adding more UI so you reuse them with <component name="…">.`);
         }
+        const outDepth = a.outlineDepth ?? 2;
         const out: Content = [
           text({
             created: made.roots.map((id) => ({ id, name: after.nodes[id]?.name })),
-            outline: made.roots.map((id) => treeText(after, id, 4)).join("\n\n"),
+            outline: outDepth > 0 ? made.roots.map((id) => treeText(after, id, outDepth)).join("\n\n") : undefined,
             photos: photos.length ? [...new Set(photos)] : undefined,
             shaderErrors: shaderErrors.length ? { layers: shaderErrors, fix: "These don't compile, so each shows its error on the canvas: fix the lines named and send the code again (board_edit { do: \"shader\", id, code })." } : undefined,
             hints: hints.length ? hints : undefined,
@@ -1303,7 +1703,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Edit layers, pages, and tokens on a board",
       description:
-        'Change a board in one atomic undoable batch (`changes`). Supports: page ({ do: "page", name } to add, { do: "page", id, name } to rename, { do: "page", id, delete: true } to delete), token ({ do: "token", name, value } to add/update shared CSS tokens var(--name), { do: "token", name, rename } to rename everywhere, value: null or remove: true to delete), style ({ do: "style", ids, style }), text ({ do: "text", id, text }), artboard ({ do: "artboard", name, width, height, page }), rename, delete, duplicate, move, visibility, lock, image, scale, vector, split, flatten, component, componentSet, variant, variantProps, variantProperty, swap, copy, detach, reset, shape, mask, shader, effects, path, boolean, transform, checkpoint, and restore. Returns what each change did.',
+        'Change a board in one atomic undoable batch (`changes`). Supports: page, token, style, text, artboard, rename, delete, duplicate (with `items`, `into`, `fromBoard`, `set` for multi-copy / cross-board copy-paste), move, visibility, lock, image, scale, vector, split, flatten, component, componentSet, variant, variantProps, variantProperty, swap, copy, detach, reset, library, shape, mask, shader, effects, interact, path, boolean, transform, checkpoint, and restore. Target layers by id/ids, by `where` filter ({ inside, name, type, text, style, component, hidden }), or by in-batch aliases (`as: "card"` on creating/cloning ops, referenced as "$card", "$card[0]", or "$card/ChildName" later in the same batch). Returns what each change did.',
       inputSchema: z.object({ board: BoardRef, changes: z.array(ChangeInputSchema).min(1).max(200) }),
     },
     (a) =>
@@ -1324,12 +1724,49 @@ export function registerBoardTools(server: McpServer) {
           if (!b.nodes[id]) throw new Error(`There's no layer ${id} on this board.`);
           return b.nodes[id];
         };
+        const aliases = new Map<string, string | string[]>();
+        const setAlias = (raw: string | undefined, value: string | string[]) => {
+          if (raw) aliases.set(cleanAliasName(raw), value);
+        };
+        const ref1 = (v: string | undefined): string | undefined => (v && v.startsWith("$") ? resolveAliasSingle(b, aliases, v) : v);
+        const refList = (list: string[]): string[] => resolveAliasList(b, aliases, list);
+        let cachedLibs: LibraryPackage[] | undefined;
+        const getLibs = async () => (cachedLibs ??= await enabledLibrariesFor(b));
+        const resolveMany = async (ids: string[] | undefined, where: WhereFilter | undefined, opName: string): Promise<{ ids: string[]; fromWhere: boolean }> => {
+          if (ids?.length) return { ids: refList(ids), fromWhere: false };
+          if (where) {
+            if (!hasWhereCondition(where)) {
+              throw new Error(`\`${opName}\` with \`where\` needs at least one filter (inside, name, type, text, style, component, or hidden).`);
+            }
+            const resolvedWhere = resolveAliasWhere(b, aliases, where);
+            const libs = resolvedWhere.component ? await getLibs() : [];
+            return { ids: matchNodes(b, resolvedWhere, libs).nodes.map((n) => n.id), fromWhere: true };
+          }
+          throw new Error(`\`${opName}\` needs \`ids\` or \`where\`.`);
+        };
+        const resolveOneOrMany = async (id: string | undefined, where: WhereFilter | undefined, opName: string): Promise<{ ids: string[]; fromWhere: boolean }> => {
+          if (id) return { ids: resolveAliasIds(b, aliases, id), fromWhere: false };
+          if (where) {
+            if (!hasWhereCondition(where)) {
+              throw new Error(`\`${opName}\` with \`where\` needs at least one filter (inside, name, type, text, style, component, or hidden).`);
+            }
+            const resolvedWhere = resolveAliasWhere(b, aliases, where);
+            const libs = resolvedWhere.component ? await getLibs() : [];
+            return { ids: matchNodes(b, resolvedWhere, libs).nodes.map((n) => n.id), fromWhere: true };
+          }
+          throw new Error(`\`${opName}\` needs \`id\` or \`where\`.`);
+        };
         let applied = 0;
         for (const c of parsedChanges.data) {
           switch (c.do) {
-            case "style":
-              for (const id of c.ids) need(id);
-              for (const id of c.ids) {
+            case "style": {
+              const target = await resolveMany(c.ids, c.where, "style");
+              if (!target.ids.length) {
+                results.push({ styled: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) need(id);
+              for (const id of target.ids) {
                 // Grid shorthands as longhands (one side of a line keeps the other side the layer has).
                 const style = normalizeGridStyle(styleOf(c.style), b.nodes[id].style);
                 // url(unsplash:…) becomes a photo the layer's shape (each layer its own size).
@@ -1345,162 +1782,352 @@ export function registerBoardTools(server: McpServer) {
                 adoptCssPictures(style, photoWarnings);
                 ops.push({ op: "set", id, style });
               }
-              touched.push(...c.ids);
-              results.push({ styled: c.ids.length });
+              touched.push(...target.ids);
+              results.push({ styled: target.ids.length, ...(target.fromWhere ? { matched: target.ids.length, ids: target.ids } : {}) });
               break;
+            }
             case "text": {
-              const n = need(c.id);
-              const svgText = n.type === "vector" && n.tag === "text";
-              if (n.type !== "text" && !svgText) throw new Error(`${n.name} isn't a text layer.`);
-              // Only words and inline tags (or, in SVG, tspans) are kept: nothing that runs.
-              const words = svgText ? parseHtml(c.text).children.map(serializeSvg).join("") : inlineHtml(parseHtml(c.text).children);
-              ops.push({ op: "set", id: c.id, text: words });
-              touched.push(c.id);
-              results.push({ text: c.id });
+              const target = await resolveOneOrMany(c.id, c.where, "text");
+              if (!target.ids.length) {
+                results.push({ text: [], matched: 0 });
+                break;
+              }
+              for (const id of target.ids) {
+                const n = need(id);
+                const svgText = n.type === "vector" && n.tag === "text";
+                if (n.type !== "text" && !svgText) throw new Error(`${n.name} isn't a text layer.`);
+                // Only words and inline tags (or, in SVG, tspans) are kept: nothing that runs.
+                const words = svgText ? parseHtml(c.text).children.map(serializeSvg).join("") : inlineHtml(parseHtml(c.text).children);
+                ops.push({ op: "set", id, text: words });
+              }
+              touched.push(...target.ids);
+              results.push(target.ids.length === 1 && !target.fromWhere ? { text: target.ids[0] } : { text: target.ids.length, ids: target.ids, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
               break;
             }
             case "vector": {
-              for (const id of c.ids) {
+              const target = await resolveMany(c.ids, c.where, "vector");
+              if (!target.ids.length) {
+                results.push({ vector: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) {
                 const n = need(id);
                 if (n.type !== "vector" && !(n.type === "svg" && !n.svg)) throw new Error(`${n.name} isn't part of a vector${n.type === "svg" ? " (it's drawn as one piece: split it first)" : ""}.`);
               }
               const attrs = Object.fromEntries(Object.entries(c.attrs).map(([k, v]) => [k, v === null ? null : String(v)]));
-              for (const id of c.ids) ops.push({ op: "set", id, attrs });
-              touched.push(...c.ids);
-              results.push({ vector: c.ids.length });
+              for (const id of target.ids) ops.push({ op: "set", id, attrs });
+              touched.push(...target.ids);
+              results.push({ vector: target.ids.length, ...(target.fromWhere ? { matched: target.ids.length, ids: target.ids } : {}) });
               break;
             }
-            case "split":
-              ops.push(...splitSvgOps(b, need(c.id).id));
-              touched.push(c.id);
-              results.push({ split: c.id });
+            case "split": {
+              const id = ref1(c.id)!;
+              ops.push(...splitSvgOps(b, need(id).id));
+              touched.push(id);
+              results.push({ split: id });
               break;
-            case "flatten":
-              ops.push(...flattenSvgOps(b, need(c.id).id));
-              touched.push(c.id);
-              results.push({ flattened: c.id });
+            }
+            case "flatten": {
+              const id = ref1(c.id)!;
+              ops.push(...flattenSvgOps(b, need(id).id));
+              touched.push(id);
+              results.push({ flattened: id });
               break;
+            }
             case "scale": {
-              for (const id of c.ids) need(id);
+              const target = await resolveMany(c.ids, c.where, "scale");
+              if (!target.ids.length) {
+                results.push({ scaled: 0, matched: 0, by: c.by });
+                break;
+              }
+              for (const id of target.ids) need(id);
               // `b` already has this call's earlier changes (they're applied as each one is read).
-              for (const id of c.ids) ops.push(...scaleOps(b, id, c.by));
-              results.push({ scaled: c.ids.length, by: c.by });
+              for (const id of target.ids) ops.push(...scaleOps(b, id, c.by));
+              results.push({ scaled: target.ids.length, by: c.by, ...(target.fromWhere ? { matched: target.ids.length, ids: target.ids } : {}) });
               break;
             }
-            case "rename":
-              need(c.id);
-              ops.push({ op: "set", id: c.id, name: c.name });
-              results.push({ renamed: c.id });
+            case "rename": {
+              const target = await resolveOneOrMany(c.id, c.where, "rename");
+              if (!target.ids.length) {
+                results.push({ renamed: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) {
+                need(id);
+                ops.push({ op: "set", id, name: c.name });
+              }
+              results.push(target.ids.length === 1 && !target.fromWhere ? { renamed: target.ids[0] } : { renamed: target.ids.length, ids: target.ids, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
               break;
-            case "delete":
-              for (const id of c.ids) need(id);
-              ops.push({ op: "delete", ids: c.ids });
-              results.push({ deleted: c.ids.length });
-              break;
-            case "duplicate": {
-              const n = need(c.id);
-              const copies: string[] = [];
-              const sibs = siblingsOf(b, c.id);
-              let at = sibs.indexOf(c.id) + 1;
-              for (let k = 0; k < (c.count ?? 1); k++) {
-                const clone = copyTree(b, c.id, n.parent);
-                // A copied artboard goes beside the rest instead of on top of the original.
-                if (!n.parent) {
-                  const spot = freeSpot(b, pageOf(b, c.id)!.id, 0);
-                  const shift = (pxValue(n.style.width) ?? 400) + 120;
-                  clone.nodes[clone.id].style.left = `${spot.left + k * shift}px`;
-                  clone.nodes[clone.id].style.top = n.style.top ?? "0px";
+            }
+            case "delete": {
+              const target = await resolveMany(c.ids, c.where, "delete");
+              if (!target.ids.length) {
+                results.push({ deleted: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) need(id);
+              const set = new Set(target.ids);
+              const rootsOnly = target.ids.filter((id) => {
+                let p = b.nodes[id]?.parent;
+                while (p) {
+                  if (set.has(p)) return false;
+                  p = b.nodes[p]?.parent;
                 }
-                ops.push({ op: "add", nodes: clone.nodes, ids: [clone.id], parent: n.parent, page: n.parent ? undefined : pageOf(b, c.id)?.id, index: at++, place: !n.parent });
+                return true;
+              });
+              ops.push({ op: "delete", ids: rootsOnly });
+              results.push({ deleted: rootsOnly.length, ...(target.fromWhere ? { matched: rootsOnly.length, ids: rootsOnly } : {}) });
+              break;
+            }
+            case "duplicate": {
+              const srcBoard = c.fromBoard ? findBoard(c.fromBoard) : b;
+              const srcRef = c.fromBoard ? c.id : ref1(c.id)!;
+              const n = c.fromBoard ? findCloneSource(srcBoard, srcRef) : (b.nodes[srcRef] ?? findCloneSource(b, srcRef));
+              const crossBoard = srcBoard.id !== b.id;
+              const dupInto = c.into === "page" ? "page" : ref1(c.into);
+              const dupBefore = ref1(c.before);
+              const dupAfter = ref1(c.after);
+              const dupPage = ref1(c.page);
+              // Determine destination parent, page, and insertion index.
+              let dstParent: string | null;
+              let dstPage: string | undefined;
+              let at: number | undefined;
+              const ref = dupBefore ?? dupAfter;
+              if (ref) {
+                const r = need(ref);
+                dstParent = r.parent;
+                dstPage = dstParent ? undefined : pageOf(b, ref)?.id;
+                at = siblingsOf(b, ref).indexOf(ref) + (dupAfter ? 1 : 0);
+              } else if (dupInto && dupInto !== "page") {
+                if (need(dupInto).type !== "frame") throw new Error(`${b.nodes[dupInto].name} isn't a frame.`);
+                dstParent = dupInto;
+                dstPage = undefined;
+                at = c.index;
+              } else if (dupInto === "page" || dupPage || crossBoard) {
+                dstParent = null;
+                dstPage = dupPage ?? (crossBoard ? b.pages[0]?.id : pageOf(b, n.id)?.id ?? b.pages[0]?.id);
+                if (!b.pages.some((p) => p.id === dstPage)) throw new Error(`There's no page ${dstPage} on this board.`);
+                at = c.index;
+              } else {
+                dstParent = n.parent;
+                dstPage = dstParent ? undefined : pageOf(b, n.id)?.id;
+                at = siblingsOf(b, n.id).indexOf(n.id) + 1;
+              }
+              const specItems = c.items?.length
+                ? c.items
+                : Array.from({ length: c.count ?? 1 }, () => ({ name: c.name, style: c.style, set: c.set, x: c.x, y: c.y }));
+              const copies: string[] = [];
+              const dupNotes: string[] = [];
+              const libNodesPatch: Record<string, BoardNode> = {};
+              const copiedTokens: BoardToken[] = [];
+              let workBoard = b;
+              const baseSpot = !dstParent ? freeSpot(workBoard, dstPage ?? workBoard.pages[0].id, 0) : { left: 0, top: 0 };
+              const shift = (pxValue(n.style.width) ?? 400) + 120;
+              for (let k = 0; k < specItems.length; k++) {
+                const item = specItems[k];
+                const clone = copyTree(srcBoard, n.id, dstParent);
+                if (crossBoard) prepareCrossBoardClone(srcBoard, n.id, workBoard, clone.nodes, libNodesPatch, copiedTokens);
+                const rootNode = clone.nodes[clone.id];
+                const ix = item.x ?? (specItems.length === 1 ? c.x : undefined);
+                const iy = item.y ?? (specItems.length === 1 ? c.y : undefined);
+                if (!dstParent) {
+                  rootNode.style.left = `${Math.round(ix ?? baseSpot.left + k * shift)}px`;
+                  rootNode.style.top = `${Math.round(iy ?? (crossBoard ? 0 : pxValue(n.style.top) ?? 0))}px`;
+                } else {
+                  // Dropping an artboard into a frame clears stale canvas coordinates unless explicitly placed.
+                  if (!n.parent && ix === undefined && iy === undefined) {
+                    delete rootNode.style.left;
+                    delete rootNode.style.top;
+                  }
+                  if (ix !== undefined || iy !== undefined) {
+                    rootNode.style.position = "absolute";
+                    if (ix !== undefined) rootNode.style.left = `${Math.round(ix)}px`;
+                    if (iy !== undefined) rootNode.style.top = `${Math.round(iy)}px`;
+                  }
+                }
+                const rootOverrides: Record<string, string | null> = {};
+                const itemStyle = item.style ?? (c.items ? c.style : undefined);
+                if (itemStyle) {
+                  for (const [sk, sv] of Object.entries(styleOf(itemStyle))) {
+                    if (rootNode.instanceOf) {
+                      if (PLACEMENT.includes(sk)) {
+                        if (sv === null) delete rootNode.style[sk];
+                        else rootNode.style[sk] = sv;
+                      } else if (rootNode.style[sk] !== sv) {
+                        rootOverrides[sk] = sv;
+                      }
+                    } else if (sv === null) {
+                      delete rootNode.style[sk];
+                    } else {
+                      rootNode.style[sk] = sv;
+                    }
+                  }
+                }
+                if (item.name && !rootNode.instanceOf) rootNode.name = item.name;
+                // Push any newly collected cross-board libraryNodes / tokens BEFORE adding the copy.
+                if (Object.keys(libNodesPatch).length) {
+                  const lop: Op = { op: "libraryNodes", nodes: { ...libNodesPatch } };
+                  ops.push(lop);
+                  workBoard = applyOps(workBoard, [lop]).board;
+                  for (const lk of Object.keys(libNodesPatch)) delete libNodesPatch[lk];
+                }
+                if (copiedTokens.length) {
+                  for (const tk of copiedTokens.splice(0)) {
+                    const top: Op = { op: "token", name: tk.name, value: tk.value };
+                    ops.push(top);
+                    workBoard = applyOps(workBoard, [top]).board;
+                  }
+                }
+                const addOp: Op = {
+                  op: "add",
+                  nodes: clone.nodes,
+                  ids: [clone.id],
+                  parent: dstParent,
+                  page: dstPage,
+                  index: at !== undefined ? at++ : undefined,
+                  place: !dstParent && ix === undefined && iy === undefined,
+                };
+                ops.push(addOp);
+                workBoard = applyOps(workBoard, expandOps(workBoard, [addOp])).board;
+                const itemSet = item.set;
+                if (itemSet || Object.keys(rootOverrides).length || (item.name && rootNode.instanceOf)) {
+                  const changes: PartChange[] = [];
+                  if (Object.keys(rootOverrides).length || (item.name && rootNode.instanceOf)) {
+                    changes.push({ id: clone.id, ...(Object.keys(rootOverrides).length ? { style: rootOverrides } : {}), ...(item.name && rootNode.instanceOf ? { name: item.name } : {}) });
+                  }
+                  if (itemSet) {
+                    const got = partChanges(workBoard, clone.id, Object.entries(itemSet), item.name ?? n.name, clone.map);
+                    changes.push(...got.changes);
+                    dupNotes.push(...got.notes);
+                  }
+                  const beforeLen = ops.length;
+                  await partChangeOps(workBoard, changes, ops, photos, photoWarnings);
+                  if (ops.length > beforeLen) workBoard = applyOps(workBoard, expandOps(workBoard, ops.slice(beforeLen))).board;
+                }
                 copies.push(clone.id);
               }
+              if (crossBoard && srcBoard.fonts?.length) {
+                const haveFonts = new Set((workBoard.fonts ?? []).map((f) => [f.family.toLowerCase(), f.weight ?? "", f.style ?? ""].join("|")));
+                for (const f of srcBoard.fonts) {
+                  const key = [f.family.toLowerCase(), f.weight ?? "", f.style ?? ""].join("|");
+                  if (!haveFonts.has(key)) {
+                    haveFonts.add(key);
+                    ops.push({ op: "font", font: f });
+                  }
+                }
+              }
+              setAlias(c.as, copies.length === 1 ? copies[0] : copies);
               touched.push(...copies);
-              results.push({ duplicated: c.id, copies });
+              results.push({ duplicated: n.id, ...(crossBoard ? { fromBoard: srcBoard.id } : {}), copies, ...(c.as ? { as: cleanAliasName(c.as) } : {}), ...(dupNotes.length ? { notes: dupNotes } : {}) });
               break;
             }
             case "move": {
-              need(c.id);
-              const ref = c.before ?? c.after;
+              const id = ref1(c.id)!;
+              need(id);
+              const moveBefore = ref1(c.before);
+              const moveAfter = ref1(c.after);
+              const moveInto = c.into === "page" ? "page" : ref1(c.into);
+              const ref = moveBefore ?? moveAfter;
               if (ref) {
                 const r = need(ref);
-                const sibs = siblingsOf(b, ref).filter((x) => x !== c.id);
-                const i = sibs.indexOf(ref) + (c.after ? 1 : 0);
-                ops.push({ op: "move", id: c.id, parent: r.parent, page: r.parent ? undefined : pageOf(b, ref)?.id, index: i });
-              } else if (c.into === "page") ops.push({ op: "move", id: c.id, parent: null, page: pageOf(b, c.id)?.id, index: c.index });
-              else if (c.into) {
-                const t = need(c.into);
-                if (!canHold(t, need(c.id))) throw new Error(`${t.name} can't hold ${b.nodes[c.id].name}: frames hold layers, and a vector (or a group in one) holds a vector's parts.`);
-                ops.push({ op: "move", id: c.id, parent: c.into, index: c.index });
+                const sibs = siblingsOf(b, ref).filter((x) => x !== id);
+                const i = sibs.indexOf(ref) + (moveAfter ? 1 : 0);
+                ops.push({ op: "move", id, parent: r.parent, page: r.parent ? undefined : pageOf(b, ref)?.id, index: i });
+              } else if (moveInto === "page") ops.push({ op: "move", id, parent: null, page: pageOf(b, id)?.id, index: c.index });
+              else if (moveInto) {
+                const t = need(moveInto);
+                if (!canHold(t, need(id))) throw new Error(`${t.name} can't hold ${b.nodes[id].name}: frames hold layers, and a vector (or a group in one) holds a vector's parts.`);
+                ops.push({ op: "move", id, parent: moveInto, index: c.index });
               } else throw new Error("A move needs `into`, `before` or `after`.");
-              touched.push(c.id);
-              results.push({ moved: c.id });
+              touched.push(id);
+              results.push({ moved: id });
               break;
             }
-            case "visibility":
-              for (const id of c.ids) need(id);
-              for (const id of c.ids) ops.push({ op: "set", id, hidden: c.hidden ? true : null });
-              results.push({ [c.hidden ? "hidden" : "shown"]: c.ids.length });
+            case "visibility": {
+              const target = await resolveMany(c.ids, c.where, "visibility");
+              if (!target.ids.length) {
+                results.push({ [c.hidden ? "hidden" : "shown"]: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) need(id);
+              for (const id of target.ids) ops.push({ op: "set", id, hidden: c.hidden ? true : null });
+              results.push({ [c.hidden ? "hidden" : "shown"]: target.ids.length, ...(target.fromWhere ? { matched: target.ids.length, ids: target.ids } : {}) });
               break;
-            case "lock":
-              for (const id of c.ids) need(id);
-              for (const id of c.ids) ops.push({ op: "set", id, locked: c.locked ? true : null });
-              results.push({ [c.locked ? "locked" : "unlocked"]: c.ids.length });
+            }
+            case "lock": {
+              const target = await resolveMany(c.ids, c.where, "lock");
+              if (!target.ids.length) {
+                results.push({ [c.locked ? "locked" : "unlocked"]: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) need(id);
+              for (const id of target.ids) ops.push({ op: "set", id, locked: c.locked ? true : null });
+              results.push({ [c.locked ? "locked" : "unlocked"]: target.ids.length, ...(target.fromWhere ? { matched: target.ids.length, ids: target.ids } : {}) });
               break;
+            }
             case "image": {
-              const n = need(c.id);
-              if (n.type === "video") {
-                // A new video: in the library, with its own first frame as its still.
-                const got = adoptImage(c.src);
-                if (got.warning) throw new Error(got.warning);
-                const one: Record<string, BoardNode> = { [n.id]: { ...n, src: got.src, poster: undefined, style: { ...n.style } } };
-                await addVideoStills(one);
-                ops.push({ op: "set", id: c.id, src: got.src, poster: one[n.id].poster ?? null });
-                touched.push(c.id);
-                results.push({ video: c.id });
+              const target = await resolveOneOrMany(c.id, c.where, "image");
+              if (!target.ids.length) {
+                results.push({ image: [], matched: 0 });
                 break;
               }
-              if (n.type !== "image") throw new Error(`${n.name} isn't an image or video layer.`);
-              if (isDynamicPicture(c.src)) {
-                const p = await dynamicPicture(c.src, { width: pxValue(n.style.width) ?? 1200, height: pxValue(n.style.height) ?? 800 });
-                if (p.credit) photos.push(p.credit);
-                ops.push({ op: "set", id: c.id, src: p.src });
-                touched.push(c.id);
-                results.push({ image: c.id });
-                break;
+              let kind: "image" | "video" = "image";
+              for (const id of target.ids) {
+                const n = need(id);
+                if (n.type === "video") {
+                  kind = "video";
+                  const got = adoptImage(c.src);
+                  if (got.warning) throw new Error(got.warning);
+                  const one: Record<string, BoardNode> = { [n.id]: { ...n, src: got.src, poster: undefined, style: { ...n.style } } };
+                  await addVideoStills(one);
+                  ops.push({ op: "set", id, src: got.src, poster: one[n.id].poster ?? null });
+                  continue;
+                }
+                if (n.type !== "image") throw new Error(`${n.name} isn't an image or video layer.`);
+                if (isDynamicPicture(c.src)) {
+                  const p = await dynamicPicture(c.src, { width: pxValue(n.style.width) ?? 1200, height: pxValue(n.style.height) ?? 800 });
+                  if (p.credit) photos.push(p.credit);
+                  ops.push({ op: "set", id, src: p.src });
+                } else {
+                  const got = adoptImage(c.src);
+                  if (got.warning) throw new Error(got.warning);
+                  ops.push({ op: "set", id, src: got.src });
+                }
               }
-              const got = adoptImage(c.src);
-              if (got.warning) throw new Error(got.warning);
-              ops.push({ op: "set", id: c.id, src: got.src });
-              touched.push(c.id);
-              results.push({ image: c.id });
+              touched.push(...target.ids);
+              results.push(target.ids.length === 1 && !target.fromWhere ? { [kind]: target.ids[0] } : { [kind]: target.ids.length, ids: target.ids, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
               break;
             }
             case "artboard": {
-              const pid = c.page ?? b.pages[0].id;
+              const pid = ref1(c.page) ?? b.pages[0].id;
               if (!b.pages.some((p) => p.id === pid)) throw new Error(`There's no page ${pid} on this board.`);
               const spot = c.x !== undefined || c.y !== undefined ? { left: c.x ?? 0, top: c.y ?? 0 } : freeSpot(b, pid, c.width);
               const id = newId();
               const style = settleStyle({ display: "flex", flexDirection: "column", backgroundColor: "#ffffff", overflow: "hidden", ...Object.fromEntries(Object.entries(normalizeGridStyle(styleOf(c.style ?? {}))).filter(([, v]) => v !== null)), width: `${c.width}px`, height: c.height === "fit-content" ? "fit-content" : `${c.height}px`, left: `${Math.round(spot.left)}px`, top: `${Math.round(spot.top)}px` } as Style) as Record<string, string>;
               ops.push({ op: "add", nodes: { [id]: { id, type: "frame", name: c.name, parent: null, style, children: [] } }, ids: [id], parent: null, page: pid, place: c.x === undefined && c.y === undefined });
+              setAlias(c.as, id);
               touched.push(id);
-              results.push({ artboard: id, name: c.name, at: [spot.left, spot.top] });
+              results.push({ artboard: id, name: c.name, at: [spot.left, spot.top], ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               break;
             }
-            case "page":
-              if (c.id && c.delete) {
-                ops.push({ op: "deletePage", id: c.id });
-                results.push({ deletedPage: c.id });
-              } else if (c.id) {
+            case "page": {
+              const pid = ref1(c.id);
+              if (pid && c.delete) {
+                ops.push({ op: "deletePage", id: pid });
+                results.push({ deletedPage: pid });
+              } else if (pid) {
                 if (!c.name) throw new Error("Give a new `name` to rename this page.");
-                ops.push({ op: "setPage", id: c.id, name: c.name });
-                results.push({ renamedPage: c.id });
+                ops.push({ op: "setPage", id: pid, name: c.name });
+                results.push({ renamedPage: pid });
               } else {
                 if (!c.name) throw new Error("Give a `name` for the new page.");
                 const id = newId();
                 ops.push({ op: "addPage", page: { id, name: c.name, children: [] } });
-                results.push({ page: id, name: c.name });
+                setAlias(c.as, id);
+                results.push({ page: id, name: c.name, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               }
               break;
+            }
             case "token":
               if (c.rename !== undefined) {
                 ops.push(...renameTokenOps(b, c.name, c.rename));
@@ -1517,95 +2144,121 @@ export function registerBoardTools(server: McpServer) {
               ops.push({ op: "token", name: c.name, value: c.value });
               results.push({ token: tokenName(c.name), value: c.value });
               break;
-            case "component":
-              need(c.id);
-              ops.push(...(c.remove ? uncomponentOps(b, c.id) : componentOps(b, c.id)));
-              results.push({ [c.remove ? "noLongerComponent" : "component"]: c.id });
+            case "component": {
+              const id = ref1(c.id)!;
+              need(id);
+              ops.push(...(c.remove ? uncomponentOps(b, id) : componentOps(b, id)));
+              setAlias(c.as, id);
+              results.push({ [c.remove ? "noLongerComponent" : "component"]: id, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               break;
+            }
             case "componentSet": {
-              for (const id of c.ids) need(id);
-              const made = combineAsVariantsOps(b, c.ids, c.name);
+              const ids = refList(c.ids);
+              for (const id of ids) need(id);
+              const made = combineAsVariantsOps(b, ids, c.name);
               ops.push(...made.ops);
+              setAlias(c.as, made.setId);
               touched.push(made.setId);
-              results.push({ componentSet: made.setId, variants: made.variantIds });
+              results.push({ componentSet: made.setId, variants: made.variantIds, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               break;
             }
             case "variant": {
-              const target = findComponent(b, c.of);
+              const target = findComponent(b, ref1(c.of)!);
               const made = addVariantOps(b, target.id, c.props);
               ops.push(...made.ops);
+              setAlias(c.as, made.variantId);
               touched.push(made.variantId);
-              results.push({ variant: made.variantId, set: made.setId });
+              results.push({ variant: made.variantId, set: made.setId, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               break;
             }
             case "variantProps": {
-              need(c.id);
-              ops.push(...setVariantPropsOps(b, c.id, c.props));
-              touched.push(c.id);
-              results.push({ variant: c.id, props: c.props });
+              const id = ref1(c.id)!;
+              need(id);
+              ops.push(...setVariantPropsOps(b, id, c.props));
+              touched.push(id);
+              results.push({ variant: id, props: c.props });
               break;
             }
             case "variantProperty": {
-              need(c.id);
+              const id = ref1(c.id)!;
+              need(id);
               if (c.remove) {
-                ops.push(...deleteVariantPropertyOps(b, c.id, c.name));
-                results.push({ set: c.id, removedProperty: c.name });
+                ops.push(...deleteVariantPropertyOps(b, id, c.name));
+                results.push({ set: id, removedProperty: c.name });
               } else if (c.rename) {
-                ops.push(...renameVariantPropertyOps(b, c.id, c.name, c.rename));
-                results.push({ set: c.id, renamedProperty: c.name, to: c.rename });
+                ops.push(...renameVariantPropertyOps(b, id, c.name, c.rename));
+                results.push({ set: id, renamedProperty: c.name, to: c.rename });
               } else {
-                ops.push(...addVariantPropertyOps(b, c.id, c.name, c.value ?? "Default"));
-                results.push({ set: c.id, property: c.name, value: c.value ?? "Default" });
+                ops.push(...addVariantPropertyOps(b, id, c.name, c.value ?? "Default"));
+                results.push({ set: id, property: c.name, value: c.value ?? "Default" });
               }
-              touched.push(c.id);
+              touched.push(id);
               break;
             }
             case "swap": {
-              const inst = need(c.id);
-              if (!inst.instanceOf) throw new Error(`${inst.name} isn't a copy of a component.`);
-              const libs = await enabledLibrariesFor(b);
-              let targetId = c.to;
-              let swapNote: string | undefined;
-              if (targetId) {
-                const target = defNode(b, targetId) ?? findComponent(b, targetId, [], libs);
-                const parsedLib = parseLibraryNodeId(target.id);
-                if (parsedLib) {
-                  const pkg = libs.find((l) => l.id === parsedLib.libraryId);
-                  const lc = pkg?.components.find((x) => x.refId === target.id || Boolean(x.nodes[target.id]));
-                  if (lc) {
-                    const patch: Record<string, BoardNode> = {};
-                    for (const [k, v] of Object.entries(lc.nodes)) if (!b.libraryNodes?.[k]) patch[k] = structuredClone(v);
-                    if (Object.keys(patch).length) {
-                      const lop: Op = { op: "libraryNodes", nodes: patch };
-                      ops.push(lop);
-                      b = applyOps(b, [lop]).board;
+              const target = await resolveOneOrMany(c.id, c.where, "swap");
+              if (!target.ids.length) {
+                results.push({ swapped: 0, matched: 0 });
+                break;
+              }
+              const libs = await getLibs();
+              const resolvedTo = ref1(c.to);
+              const swappedIds: string[] = [];
+              let lastTargetId = "";
+              const swapNotes: string[] = [];
+              for (const instId of target.ids) {
+                const inst = need(instId);
+                if (!inst.instanceOf) throw new Error(`${inst.name} isn't a copy of a component.`);
+                let targetId = resolvedTo;
+                let swapNote: string | undefined;
+                if (targetId) {
+                  const def = defNode(b, targetId) ?? findComponent(b, targetId, [], libs);
+                  const parsedLib = parseLibraryNodeId(def.id);
+                  if (parsedLib) {
+                    const pkg = libs.find((l) => l.id === parsedLib.libraryId);
+                    const lc = pkg?.components.find((x) => x.refId === def.id || Boolean(x.nodes[def.id]));
+                    if (lc) {
+                      const patch: Record<string, BoardNode> = {};
+                      for (const [k, v] of Object.entries(lc.nodes)) if (!b.libraryNodes?.[k]) patch[k] = structuredClone(v);
+                      if (Object.keys(patch).length) {
+                        const lop: Op = { op: "libraryNodes", nodes: patch };
+                        ops.push(lop);
+                        b = applyOps(b, [lop]).board;
+                      }
                     }
                   }
-                }
-                if (target.isComponentSet || (c.variant && componentSetOf(b, target.id))) {
-                  const pick = pickVariant(b, target, c.variant, undefined, libs);
+                  if (def.isComponentSet || (c.variant && componentSetOf(b, def.id))) {
+                    const pick = pickVariant(b, def, c.variant, undefined, libs);
+                    targetId = pick.id;
+                    swapNote = pick.note;
+                  } else {
+                    targetId = def.id;
+                  }
+                } else if (c.variant) {
+                  const main = defNode(b, inst.instanceOf);
+                  if (!main || !componentSetOf(b, inst.instanceOf)) throw new Error(`${inst.name}'s component isn't part of a component set.`);
+                  const pick = pickVariant(b, main, c.variant, inst.instanceOf, libs);
                   targetId = pick.id;
                   swapNote = pick.note;
-                } else {
-                  targetId = target.id;
                 }
-              } else if (c.variant) {
-                const main = defNode(b, inst.instanceOf);
-                if (!main || !componentSetOf(b, inst.instanceOf)) throw new Error(`${inst.name}'s component isn't part of a component set.`);
-                const pick = pickVariant(b, main, c.variant, inst.instanceOf, libs);
-                targetId = pick.id;
-                swapNote = pick.note;
+                if (!targetId) throw new Error("Give `to` (target variant/component name or id) or `variant` (property values) to swap to.");
+                if (!defNode(b, targetId)) throw new Error(`There's no component ${targetId} on this board.`);
+                ops.push(...swapVariantOps(b, instId, targetId));
+                swappedIds.push(instId);
+                lastTargetId = targetId;
+                if (swapNote) swapNotes.push(swapNote);
               }
-              if (!targetId) throw new Error("Give `to` (target variant/component name or id) or `variant` (property values) to swap to.");
-              if (!defNode(b, targetId)) throw new Error(`There's no component ${targetId} on this board.`);
-              ops.push(...swapVariantOps(b, c.id, targetId));
-              touched.push(c.id);
-              results.push({ swapped: c.id, to: targetId, ...(swapNote ? { note: swapNote } : {}) });
+              touched.push(...swappedIds);
+              results.push(
+                swappedIds.length === 1 && !target.fromWhere
+                  ? { swapped: swappedIds[0], to: lastTargetId, ...(swapNotes.length ? { note: swapNotes[0] } : {}) }
+                  : { swapped: swappedIds.length, ids: swappedIds, ...(target.fromWhere ? { matched: swappedIds.length } : {}), ...(swapNotes.length ? { notes: swapNotes } : {}) },
+              );
               break;
             }
             case "copy": {
-              const libs = await enabledLibrariesFor(b);
-              const m = findComponent(b, c.of, [], libs);
+              const libs = await getLibs();
+              const m = findComponent(b, ref1(c.of)!, [], libs);
               if (isLibraryNodeId(m.id)) {
                 const parsedLib = parseLibraryNodeId(m.id)!;
                 const pkg = libs.find((l) => l.id === parsedLib.libraryId);
@@ -1625,20 +2278,23 @@ export function registerBoardTools(server: McpServer) {
               const pick = pickVariant(b, m, c.variant, undefined, libs);
               const sourceId = pick.id;
               const compLabel = defNode(b, componentSetOf(b, m.id) ?? m.id)?.name ?? m.name;
+              const copyInto = c.into === "page" ? "page" : ref1(c.into);
+              const copyBefore = ref1(c.before);
+              const copyAfter = ref1(c.after);
               let parent: string | null;
               let index: number | undefined;
               let page: string | undefined;
-              const ref = c.before ?? c.after;
+              const ref = copyBefore ?? copyAfter;
               if (ref) {
                 const r = need(ref);
                 parent = r.parent;
-                index = siblingsOf(b, ref).indexOf(ref) + (c.after ? 1 : 0);
+                index = siblingsOf(b, ref).indexOf(ref) + (copyAfter ? 1 : 0);
                 page = parent ? undefined : pageOf(b, ref)?.id;
-              } else if (c.into && c.into !== "page") {
-                if (need(c.into).type !== "frame") throw new Error(`${b.nodes[c.into].name} isn't a frame.`);
-                parent = c.into;
+              } else if (copyInto && copyInto !== "page") {
+                if (need(copyInto).type !== "frame") throw new Error(`${b.nodes[copyInto].name} isn't a frame.`);
+                parent = copyInto;
                 index = c.index;
-              } else if (c.into === "page" || isLibraryNodeId(m.id) || !m.parent || m.isComponentSet || componentSetOf(b, m.id)) {
+              } else if (copyInto === "page" || isLibraryNodeId(m.id) || !m.parent || m.isComponentSet || componentSetOf(b, m.id)) {
                 parent = null;
                 page = isLibraryNodeId(m.id) ? b.pages[0]?.id : pageOf(b, m.id)?.id;
               } else {
@@ -1679,13 +2335,14 @@ export function registerBoardTools(server: McpServer) {
                 await partChangeOps(work, changes, ops, photos, photoWarnings);
               }
               componentsChecked.add(b.id);
+              setAlias(c.as, t.id);
               touched.push(t.id);
-              results.push({ copy: t.id, of: sourceId, ...(copyNotes.length ? { notes: copyNotes } : {}) });
+              results.push({ copy: t.id, of: sourceId, ...(c.as ? { as: cleanAliasName(c.as) } : {}), ...(copyNotes.length ? { notes: copyNotes } : {}) });
               break;
             }
             case "shape": {
-              const where = placeFor(b, c, need);
-              const { do: _d, width, height, into: _i, before: _b, after: _a, index: _ix, x, y, name, ...settings } = c;
+              const where = placeFor(b, { ...c, into: c.into === "page" ? "page" : ref1(c.into), before: ref1(c.before), after: ref1(c.after) }, need);
+              const { do: _d, as: _as, width, height, into: _i, before: _b, after: _a, index: _ix, x, y, name, ...settings } = c;
               const shape = { ...settings } as Record<string, unknown>;
               if (c.type === "note") {
                 if (!c.text?.trim()) throw new Error("A sticky note needs its words in `text`: what you're doing, or why.");
@@ -1701,105 +2358,144 @@ export function registerBoardTools(server: McpServer) {
               else if (!parentFlex || x !== undefined) Object.assign(style, { position: "absolute", left: `${Math.round(x ?? 0)}px`, top: `${Math.round(y ?? 0)}px` });
               const n: BoardNode = { id, type: "svg", name: name ?? (c.type === "note" ? "Sticky note" : c.type), parent: where.parent, shape, svg: shapeInBox(shape as never, width, height), style };
               ops.push({ op: "add", nodes: { [id]: n }, ids: [id], parent: where.parent, page: where.page, index: where.index, place: !where.parent && x === undefined });
+              setAlias(c.as, id);
               touched.push(id);
-              results.push({ shape: id, type: c.type });
+              results.push({ shape: id, type: c.type, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               break;
             }
             case "mask": {
-              for (const id of c.ids) need(id);
+              const ids = refList(c.ids);
+              for (const id of ids) need(id);
               if (c.remove) {
-                for (const id of c.ids) ops.push(...maskOps(b, id, null).ops);
-                results.push({ unmasked: c.ids.length });
+                for (const id of ids) ops.push(...maskOps(b, id, null).ops);
+                results.push({ unmasked: ids.length });
                 break;
               }
-              const made = c.ids.length > 1 ? maskGroupOps(b, c.ids, c.type ?? "alpha") : maskOps(b, c.ids[0], c.type ?? "alpha");
+              const made = ids.length > 1 ? maskGroupOps(b, ids, c.type ?? "alpha") : maskOps(b, ids[0], c.type ?? "alpha");
               ops.push(...made.ops);
-              touched.push(...c.ids);
+              touched.push(...ids);
               // The one at the back is the mask.
-              const order = siblingsOf(b, c.ids[0]);
-              const mask = c.ids.slice().sort((x, y) => order.indexOf(x) - order.indexOf(y))[0];
-              results.push({ mask, type: c.type ?? "alpha", ...(made.group ? { group: made.group } : {}) });
+              const order = siblingsOf(b, ids[0]);
+              const mask = ids.slice().sort((x, y) => order.indexOf(x) - order.indexOf(y))[0];
+              setAlias(c.as, made.group ?? mask);
+              results.push({ mask, type: c.type ?? "alpha", ...(made.group ? { group: made.group } : {}), ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               break;
             }
             case "shader": {
-              results.push(await shaderChange(b, c, ops, need, touched));
+              const resolvedShader = {
+                ...c,
+                id: ref1(c.id),
+                into: c.into === "page" ? "page" : ref1(c.into),
+                before: ref1(c.before),
+                after: ref1(c.after),
+              };
+              const res = await shaderChange(b, resolvedShader, ops, need, touched);
+              if (typeof res.shader === "string") setAlias(c.as, res.shader);
+              results.push({ ...res, ...(c.as && typeof res.shader === "string" ? { as: cleanAliasName(c.as) } : {}) });
               break;
             }
             case "effects": {
-              const n = need(c.id);
-              if (c.remove || (c.effects && !c.effects.length)) {
-                ops.push({ op: "set", id: n.id, effects: null });
-                touched.push(n.id);
-                results.push({ removedEffects: n.id });
+              const target = await resolveOneOrMany(c.id, c.where, "effects");
+              if (!target.ids.length) {
+                results.push({ effects: 0, matched: 0 });
                 break;
               }
-              const list = c.add ? [...(n.effects ?? []), c.add] : c.effects ?? [defaultEffect("glass")];
-              const cleaned = cleanEffects(list);
-              if (!cleaned) throw new Error(`No valid effects given. Available types: ${EFFECT_TYPES.join(", ")}.`);
-              ops.push({ op: "set", id: n.id, effects: cleaned });
-              touched.push(n.id);
-              results.push({ effects: n.id, count: cleaned.length, types: cleaned.map((e) => e.type) });
+              let lastTypes: string[] = [];
+              for (const id of target.ids) {
+                const n = need(id);
+                if (c.remove || (c.effects && !c.effects.length)) {
+                  ops.push({ op: "set", id: n.id, effects: null });
+                  continue;
+                }
+                const list = c.add ? [...(n.effects ?? []), c.add] : c.effects ?? [defaultEffect("glass")];
+                const cleaned = cleanEffects(list);
+                if (!cleaned) throw new Error(`No valid effects given. Available types: ${EFFECT_TYPES.join(", ")}.`);
+                ops.push({ op: "set", id: n.id, effects: cleaned });
+                lastTypes = cleaned.map((e) => e.type);
+              }
+              touched.push(...target.ids);
+              if (c.remove || (c.effects && !c.effects.length)) {
+                results.push(target.ids.length === 1 && !target.fromWhere ? { removedEffects: target.ids[0] } : { removedEffects: target.ids.length, ids: target.ids, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
+              } else {
+                results.push(target.ids.length === 1 && !target.fromWhere ? { effects: target.ids[0], count: lastTypes.length, types: lastTypes } : { effects: target.ids.length, ids: target.ids, types: lastTypes, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
+              }
               break;
             }
             case "interact": {
-              const n = need(c.id);
-              if (c.remove || (c.interactions && !c.interactions.length)) {
-                ops.push({ op: "set", id: n.id, interactions: null });
-                touched.push(n.id);
-                results.push({ removedInteractions: n.id });
-                break;
-              }
-              if (c.removeId) {
-                const next = (n.interactions ?? []).filter((ix) => ix.id !== c.removeId);
-                ops.push({ op: "set", id: n.id, interactions: next.length ? next : null });
-                touched.push(n.id);
-                results.push({ interactions: n.id, count: next.length, removedId: c.removeId });
+              const target = await resolveOneOrMany(c.id, c.where, "interact");
+              if (!target.ids.length) {
+                results.push({ interactions: 0, matched: 0 });
                 break;
               }
               const toAppend = c.interaction ?? c.add;
-              if (!toAppend && !c.interactions) {
+              if (!c.remove && !(c.interactions && !c.interactions.length) && !c.removeId && !toAppend && !c.interactions) {
                 throw new Error('Pass `interaction` (to append one), `interactions` (full list), `removeId`, or `remove: true`.');
               }
-              const curRoot = rootOf(b, n.id);
-              const resolveTarget = (raw: Record<string, unknown>) => {
-                const t = typeof raw.target === "string" ? raw.target.trim() : "";
-                if (!t || b.nodes[t]) return raw;
-                const act = String(raw.action ?? "");
-                const lt = t.toLowerCase();
-                const pool = act === "navigate" || act === "overlay"
-                  ? b.pages.flatMap((p) => p.children).filter((cid) => b.nodes[cid] && !b.nodes[cid].isComponentSet)
-                  : subtree(b, curRoot);
-                const exact = pool.filter((cid) => b.nodes[cid]?.name === t);
-                const ci = exact.length ? exact : pool.filter((cid) => b.nodes[cid]?.name?.toLowerCase() === lt);
-                if (ci.length === 1) return { ...raw, target: ci[0] };
-                return raw;
-              };
-              const incoming = toAppend ? [...(n.interactions ?? []), resolveTarget(toAppend as Record<string, unknown>)] : (c.interactions ?? []).map((x) => resolveTarget(x as Record<string, unknown>));
-              const ixWarnings: string[] = [];
-              const cleaned = cleanInteractions(incoming, ixWarnings);
-              if (!cleaned) {
-                throw new Error(ixWarnings[0] ?? "No valid interactions given.");
+              let lastIxIds: string[] = [];
+              const allIxWarnings: string[] = [];
+              for (const id of target.ids) {
+                const n = need(id);
+                if (c.remove || (c.interactions && !c.interactions.length)) {
+                  ops.push({ op: "set", id: n.id, interactions: null });
+                  continue;
+                }
+                if (c.removeId) {
+                  const next = (n.interactions ?? []).filter((ix) => ix.id !== c.removeId);
+                  ops.push({ op: "set", id: n.id, interactions: next.length ? next : null });
+                  lastIxIds = next.map((x) => x.id);
+                  continue;
+                }
+                const curRoot = rootOf(b, n.id);
+                const resolveTarget = (raw: Record<string, unknown>) => {
+                  const t0 = typeof raw.target === "string" ? raw.target.trim() : "";
+                  if (!t0) return raw;
+                  const t = t0.startsWith("$") ? resolveAliasSingle(b, aliases, t0) : t0;
+                  if (b.nodes[t]) return t === t0 ? raw : { ...raw, target: t };
+                  const act = String(raw.action ?? "");
+                  const lt = t.toLowerCase();
+                  const pool = act === "navigate" || act === "overlay"
+                    ? b.pages.flatMap((p) => p.children).filter((cid) => b.nodes[cid] && !b.nodes[cid].isComponentSet)
+                    : subtree(b, curRoot);
+                  const exact = pool.filter((cid) => b.nodes[cid]?.name === t);
+                  const ci = exact.length ? exact : pool.filter((cid) => b.nodes[cid]?.name?.toLowerCase() === lt);
+                  if (ci.length === 1) return { ...raw, target: ci[0] };
+                  return raw;
+                };
+                const incoming = toAppend ? [...(n.interactions ?? []), resolveTarget(toAppend as Record<string, unknown>)] : (c.interactions ?? []).map((x) => resolveTarget(x as Record<string, unknown>));
+                const ixWarnings: string[] = [];
+                const cleaned = cleanInteractions(incoming, ixWarnings);
+                if (!cleaned) {
+                  throw new Error(ixWarnings[0] ?? "No valid interactions given.");
+                }
+                ops.push({ op: "set", id: n.id, interactions: cleaned });
+                lastIxIds = cleaned.map((x) => x.id);
+                allIxWarnings.push(...ixWarnings);
               }
-              ops.push({ op: "set", id: n.id, interactions: cleaned });
-              touched.push(n.id);
-              results.push({
-                interactions: n.id,
-                count: cleaned.length,
-                ids: cleaned.map((x) => x.id),
-                ...(ixWarnings.length ? { warnings: ixWarnings } : {}),
-              });
+              touched.push(...target.ids);
+              if (c.remove || (c.interactions && !c.interactions.length)) {
+                results.push(target.ids.length === 1 && !target.fromWhere ? { removedInteractions: target.ids[0] } : { removedInteractions: target.ids.length, ids: target.ids, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
+              } else if (c.removeId) {
+                results.push(target.ids.length === 1 && !target.fromWhere ? { interactions: target.ids[0], count: lastIxIds.length, removedId: c.removeId } : { interactions: target.ids.length, ids: target.ids, removedId: c.removeId, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
+              } else {
+                results.push(
+                  target.ids.length === 1 && !target.fromWhere
+                    ? { interactions: target.ids[0], count: lastIxIds.length, ids: lastIxIds, ...(allIxWarnings.length ? { warnings: allIxWarnings } : {}) }
+                    : { interactions: target.ids.length, ids: target.ids, ...(target.fromWhere ? { matched: target.ids.length } : {}), ...(allIxWarnings.length ? { warnings: allIxWarnings } : {}) },
+                );
+              }
               break;
             }
             case "path": {
               // Convert an existing frame or parametric shape into an editable vector path layer
               if (c.convert) {
-                const src = need(c.convert);
+                const src = need(ref1(c.convert)!);
                 if (src.type === "svg" && src.svg) {
                   const split = splitSvgOps(b, src.id);
                   if (src.shape) ops.push({ op: "set", id: src.id, shape: null });
                   ops.push(...split);
+                  setAlias(c.as, src.id);
                   touched.push(src.id);
-                  results.push({ converted: src.id, type: "svg" });
+                  results.push({ converted: src.id, type: "svg", ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
                   break;
                 }
                 if (src.type !== "frame") throw new Error(`${src.name} can't be converted to a path (only frames and shapes).`);
@@ -1836,15 +2532,16 @@ export function registerBoardTools(server: McpServer) {
                   { op: "add", nodes: { [svgId]: svgNode, [pathId]: pathNode }, ids: [svgId], parent: src.parent, page: src.parent ? undefined : pageOf(b, src.id)?.id, index: idx >= 0 ? idx : undefined },
                   { op: "delete", ids: [src.id] },
                 );
+                setAlias(c.as, svgId);
                 touched.push(svgId);
-                results.push({ converted: src.id, vector: svgId, path: pathId });
+                results.push({ converted: src.id, vector: svgId, path: pathId, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
                 break;
               }
 
               const rawD = c.d ?? (c.points ? pointsToSvgPath(c.points, c.closed ?? false) : undefined);
               // Update an existing path or solo-path svg in place
               if (c.id) {
-                const target = need(c.id);
+                const target = need(ref1(c.id)!);
                 const partId = target.type === "svg" && !target.svg && target.children?.length === 1 ? target.children[0] : target.id;
                 const part = need(partId);
                 if (part.type !== "vector") throw new Error(`${target.name} isn't an editable vector path (split it first).`);
@@ -1858,8 +2555,9 @@ export function registerBoardTools(server: McpServer) {
                 if (c.strokeLinejoin !== undefined) attrs["stroke-linejoin"] = c.strokeLinejoin;
                 if (c.strokeDasharray !== undefined) attrs["stroke-dasharray"] = c.strokeDasharray || null;
                 ops.push({ op: "set", id: partId, tag: "path", attrs, ...(c.name ? { name: c.name } : {}) });
+                setAlias(c.as, partId);
                 touched.push(partId);
-                results.push({ path: partId, updated: true });
+                results.push({ path: partId, updated: true, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
                 break;
               }
 
@@ -1867,7 +2565,7 @@ export function registerBoardTools(server: McpServer) {
               const norm = normalizePath(rawD);
               const w = c.width ?? norm.width;
               const h = c.height ?? norm.height;
-              const where = placeFor(b, c, need);
+              const where = placeFor(b, { ...c, into: c.into === "page" ? "page" : ref1(c.into), before: ref1(c.before), after: ref1(c.after) }, need);
               const svgId = newId();
               const pathId = newId();
               const style: Record<string, string> = { width: `${Math.round(w * 10) / 10}px`, height: `${Math.round(h * 10) / 10}px`, overflow: "visible", flexShrink: "0" };
@@ -1895,22 +2593,24 @@ export function registerBoardTools(server: McpServer) {
               const svgNode: BoardNode = { id: svgId, type: "svg", name: c.name ?? "Vector", parent: where.parent, attrs: { viewBox: `0 0 ${norm.width} ${norm.height}` }, style, children: [pathId] };
               const pathNode: BoardNode = { id: pathId, type: "vector", tag: "path", name: "Path", parent: svgId, attrs, style: {} };
               ops.push({ op: "add", nodes: { [svgId]: svgNode, [pathId]: pathNode }, ids: [svgId], parent: where.parent, page: where.page, index: where.index, place: !where.parent && c.x === undefined });
+              setAlias(c.as, svgId);
               touched.push(svgId);
-              results.push({ vector: svgId, path: pathId, viewBox: `0 0 ${norm.width} ${norm.height}` });
+              results.push({ vector: svgId, path: pathId, viewBox: `0 0 ${norm.width} ${norm.height}`, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               break;
             }
             case "boolean": {
-              for (const id of c.ids) need(id);
-              const baseNode = b.nodes[c.ids[0]];
+              const ids = refList(c.ids);
+              for (const id of ids) need(id);
+              const baseNode = b.nodes[ids[0]];
               const targetParent = baseNode.type === "vector" ? b.nodes[rootSvg(b, baseNode.id)]?.parent ?? null : baseNode.parent ?? null;
               // Measure real layout boxes if any layer lacks explicit left/top/width/height
-              const needMeasure = c.ids.some((id) => {
+              const needMeasure = ids.some((id) => {
                 const n = b.nodes[id];
                 return n.type === "vector" || pxValue(n.style.width) === undefined || pxValue(n.style.height) === undefined || (n.parent && inFlow(b, id));
               });
               let measured: Record<string, RectBox> = {};
               if (needMeasure) {
-                const roots = [...new Set(c.ids.map((id) => rootOf(b, id)))];
+                const roots = [...new Set(ids.map((id) => rootOf(b, id)))];
                 const drawn = await drawLayers(b, roots, { scale: 0.25 });
                 measured = drawn.boxes;
               }
@@ -1920,7 +2620,7 @@ export function registerBoardTools(server: McpServer) {
                 const n = b.nodes[id];
                 return { x: pxValue(n.style.left) ?? 0, y: pxValue(n.style.top) ?? 0, width: pxValue(n.style.width) ?? 100, height: pxValue(n.style.height) ?? 100 };
               };
-              const extracted = c.ids.map((id) => ({ id, data: extractNodePathInBox(b, id, boxFor(id)) })).filter((x) => x.data?.d);
+              const extracted = ids.map((id) => ({ id, data: extractNodePathInBox(b, id, boxFor(id)) })).filter((x) => x.data?.d);
               if (extracted.length < 2) throw new Error("At least 2 layers with vector or frame geometry are needed for a boolean operation.");
               const out = await runBooleanOp(c.op as BooleanOp, extracted.map((x) => ({ d: x.data!.d, fillRule: x.data!.fillRule })));
               if (!out.d.trim()) throw new Error(`${c.op} produced an empty shape (no overlapping/remaining geometry).`);
@@ -1956,23 +2656,29 @@ export function registerBoardTools(server: McpServer) {
                 },
                 style: {},
               };
-              const sibs = targetParent ? b.nodes[targetParent]?.children ?? [] : pageOf(b, c.ids[0])?.children ?? [];
-              const indices = c.ids.map((id) => sibs.indexOf(id)).filter((i) => i >= 0);
+              const sibs = targetParent ? b.nodes[targetParent]?.children ?? [] : pageOf(b, ids[0])?.children ?? [];
+              const indices = ids.map((id) => sibs.indexOf(id)).filter((i) => i >= 0);
               const insertAt = indices.length ? Math.min(...indices) : undefined;
-              ops.push({ op: "add", nodes: { [svgId]: svgNode, [pathId]: pathNode }, ids: [svgId], parent: targetParent, page: targetParent ? undefined : pageOf(b, c.ids[0])?.id, index: insertAt });
-              if (!c.keep) ops.push({ op: "delete", ids: c.ids });
+              ops.push({ op: "add", nodes: { [svgId]: svgNode, [pathId]: pathNode }, ids: [svgId], parent: targetParent, page: targetParent ? undefined : pageOf(b, ids[0])?.id, index: insertAt });
+              if (!c.keep) ops.push({ op: "delete", ids });
+              setAlias(c.as, svgId);
               touched.push(svgId);
-              results.push({ boolean: c.op, vector: svgId, path: pathId, viewBox: `0 0 ${norm.width} ${norm.height}` });
+              results.push({ boolean: c.op, vector: svgId, path: pathId, viewBox: `0 0 ${norm.width} ${norm.height}`, ...(c.as ? { as: cleanAliasName(c.as) } : {}) });
               break;
             }
             case "transform": {
-              for (const id of c.ids) {
+              const target = await resolveMany(c.ids, c.where, "transform");
+              if (!target.ids.length) {
+                results.push({ transformed: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) {
                 const n = need(id);
                 const next = applyTransformCss(n.style.transform, { rotate: c.rotate, rotateBy: c.rotateBy, flip: c.flip });
                 ops.push({ op: "set", id, style: { transform: next } });
               }
-              touched.push(...c.ids);
-              results.push({ transformed: c.ids.length });
+              touched.push(...target.ids);
+              results.push({ transformed: target.ids.length, ...(target.fromWhere ? { matched: target.ids.length, ids: target.ids } : {}) });
               break;
             }
             case "checkpoint": {
@@ -2009,18 +2715,35 @@ export function registerBoardTools(server: McpServer) {
               results.push({ restored: c.version, rev: out.board.rev, backup: out.backup?.id ?? null });
               break;
             }
-            case "detach":
-              need(c.id);
-              if (!b.nodes[c.id].instanceOf) throw new Error(`${b.nodes[c.id].name} isn't a copy of a component.`);
-              ops.push(...detachOps(b, c.id));
-              results.push({ detached: c.id });
+            case "detach": {
+              const target = await resolveOneOrMany(c.id, c.where, "detach");
+              if (!target.ids.length) {
+                results.push({ detached: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) {
+                need(id);
+                if (!b.nodes[id].instanceOf) throw new Error(`${b.nodes[id].name} isn't a copy of a component.`);
+                ops.push(...detachOps(b, id));
+              }
+              results.push(target.ids.length === 1 && !target.fromWhere ? { detached: target.ids[0] } : { detached: target.ids.length, ids: target.ids, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
               break;
-            case "reset":
-              need(c.id);
-              ops.push(...resetOps(b, c.id));
-              results.push({ reset: c.id });
+            }
+            case "reset": {
+              const target = await resolveOneOrMany(c.id, c.where, "reset");
+              if (!target.ids.length) {
+                results.push({ reset: 0, matched: 0 });
+                break;
+              }
+              for (const id of target.ids) {
+                need(id);
+                ops.push(...resetOps(b, id));
+              }
+              results.push(target.ids.length === 1 && !target.fromWhere ? { reset: target.ids[0] } : { reset: target.ids.length, ids: target.ids, ...(target.fromWhere ? { matched: target.ids.length } : {}) });
               break;
+            }
             case "library": {
+              cachedLibs = undefined;
               const flushBeforeLib = () => {
                 if (ops.length) {
                   b = changeBoard(b.id, ops.splice(0), "agent").board;

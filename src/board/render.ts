@@ -321,3 +321,234 @@ export async function drawLayers(board: Board, ids: string[], opts: Parameters<t
   }
   return { images, boxes };
 }
+
+export interface LayoutIssue {
+  kind: "clipped-text" | "overflow" | "overlap" | "zero-size";
+  id: string;
+  name: string;
+  artboard: string;
+  detail: string;
+  withId?: string;
+  withName?: string;
+}
+
+/**
+ * Fast text-only layout audit: lays out the requested artboards/subtrees in headless Chrome
+ * without taking screenshots, and flags clipped text, overflowing children, colliding siblings,
+ * and zero-size visible layers.
+ */
+export async function auditLayers(board: Board, ids: string[]): Promise<{ checked: number; issues: LayoutIssue[] }> {
+  const byRoot = new Map<string, string[]>();
+  for (const id of ids) {
+    if (!board.nodes[id]) throw new Error(`There's no layer ${id} on this board.`);
+    const r = rootOf(board, id);
+    byRoot.set(r, [...(byRoot.get(r) ?? []), id]);
+  }
+  const teamAssets = await ensureBoardTeamAssets(board).catch(() => new Map<string, string>());
+  await maskFontsFor(board);
+  const allIssues: LayoutIssue[] = [];
+  let checked = 0;
+
+  for (const [rootId, scopeIds] of byRoot) {
+    const allowedSet = new Set<string>();
+    for (const sid of scopeIds) for (const x of subtree(board, sid)) allowedSet.add(x);
+    const allowed = [...allowedSet];
+    const nodeMeta: Record<string, { type: string; name: string; parent: string | null; children: string[]; hasMaskChild: boolean }> = {};
+    for (const id of allowed) {
+      const n = board.nodes[id];
+      if (!n || n.hidden) continue;
+      const kids = (n.children ?? []).filter((c) => allowedSet.has(c) && board.nodes[c] && !board.nodes[c].hidden);
+      nodeMeta[id] = {
+        type: n.type,
+        name: n.name,
+        parent: n.parent && allowedSet.has(n.parent) ? n.parent : null,
+        children: kids,
+        hasMaskChild: (n.children ?? []).some((c) => Boolean(board.nodes[c]?.mask)),
+      };
+    }
+
+    const dir = await mkdtemp(path.join(tmpdir(), "screenshotter-audit-"));
+    const file = path.join(dir, "board.html");
+    await writeFile(file, artboardDocument(board, rootId, teamAssets));
+    try {
+      const found = await withBrowserLock(async () => {
+        const page = await newPage();
+        try {
+          await page.setViewport({ width: 1600, height: 1000, deviceScaleFactor: 1 });
+          await page.goto(pathToFileURL(file).href, { waitUntil: "load", timeout: 60_000 });
+          await page.evaluate(async () => {
+            await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 6000))]);
+            await Promise.all(
+              Array.from(document.images).map((img) =>
+                Promise.race([
+                  (img.complete
+                    ? Promise.resolve()
+                    : new Promise<void>((res) => {
+                        img.addEventListener("load", () => res(), { once: true });
+                        img.addEventListener("error", () => res(), { once: true });
+                      })
+                  ).then(() => (img.decode ? img.decode().catch(() => undefined) : undefined)),
+                  new Promise<void>((res) => setTimeout(res, 4000)),
+                ]),
+              ),
+            );
+          });
+          return await page.evaluate(
+            (meta: typeof nodeMeta, artboardId: string) => {
+              const issues: Array<{ kind: "clipped-text" | "overflow" | "overlap" | "zero-size"; id: string; name: string; artboard: string; detail: string; withId?: string; withName?: string }> = [];
+              const els = new Map<string, HTMLElement>();
+              const rects = new Map<string, DOMRect>();
+              const styles = new Map<string, CSSStyleDeclaration>();
+              for (const el of Array.from(document.querySelectorAll<HTMLElement>("[data-id]"))) {
+                const id = el.dataset.id;
+                if (!id || !meta[id]) continue;
+                const cs = getComputedStyle(el);
+                if (cs.display === "none" || cs.visibility === "hidden") continue;
+                els.set(id, el);
+                rects.set(id, el.getBoundingClientRect());
+                styles.set(id, cs);
+              }
+
+              const num = (v: string) => {
+                const n = parseFloat(v);
+                return Number.isFinite(n) ? n : 0;
+              };
+              const isClip = (ov: string) => ov === "hidden" || ov === "clip";
+              const isScroll = (ov: string) => ov === "auto" || ov === "scroll";
+
+              for (const [id, info] of Object.entries(meta)) {
+                const el = els.get(id);
+                const r = rects.get(id);
+                const cs = styles.get(id);
+                if (!el || !r || !cs) continue;
+
+                // 1. Zero-size visible layers (ignore 1px dividers / border-only rules and vector subparts)
+                if (info.type !== "vector") {
+                  const hasBorderH = num(cs.borderTopWidth) + num(cs.borderBottomWidth) > 0;
+                  const hasBorderW = num(cs.borderLeftWidth) + num(cs.borderRightWidth) > 0;
+                  if ((r.width < 0.5 && !hasBorderW) || (r.height < 0.5 && !hasBorderH)) {
+                    issues.push({
+                      kind: "zero-size",
+                      id,
+                      name: info.name,
+                      artboard: artboardId,
+                      detail: `rendered ${Math.round(r.width)}×${Math.round(r.height)}px`,
+                    });
+                    continue;
+                  }
+                }
+
+                // 2. Clipped / overflowing text inside its own box
+                if (info.type === "text") {
+                  const overH = el.clientHeight > 0 ? Math.round(el.scrollHeight - el.clientHeight) : 0;
+                  const overW = el.clientWidth > 0 && cs.textOverflow !== "ellipsis" ? Math.round(el.scrollWidth - el.clientWidth) : 0;
+                  if (overH > 3 || overW > 3) {
+                    const parts: string[] = [];
+                    if (overH > 3) parts.push(`height +${overH}px (box ${Math.round(el.clientHeight)}px, content ${Math.round(el.scrollHeight)}px)`);
+                    if (overW > 3) parts.push(`width +${overW}px (box ${Math.round(el.clientWidth)}px, content ${Math.round(el.scrollWidth)}px)`);
+                    issues.push({
+                      kind: "clipped-text",
+                      id,
+                      name: info.name,
+                      artboard: artboardId,
+                      detail: `text overflows ${parts.join(" and ")}`,
+                    });
+                  }
+                }
+
+                // 3. Child extending outside its parent (when parent clips or is the artboard)
+                if (info.parent && info.type !== "vector") {
+                  const pInfo = meta[info.parent];
+                  const pRect = rects.get(info.parent);
+                  const pCs = styles.get(info.parent);
+                  if (pInfo && pRect && pCs && !pInfo.hasMaskChild) {
+                    const checkX = (info.parent === artboardId || isClip(pCs.overflowX)) && !isScroll(pCs.overflowX);
+                    const checkY = (info.parent === artboardId || isClip(pCs.overflowY)) && !isScroll(pCs.overflowY);
+                    const sides: string[] = [];
+                    if (checkX) {
+                      const oL = Math.round(pRect.left - r.left);
+                      const oR = Math.round(r.right - pRect.right);
+                      if (oL > 2) sides.push(`left +${oL}px`);
+                      if (oR > 2) sides.push(`right +${oR}px`);
+                    }
+                    if (checkY) {
+                      const oT = Math.round(pRect.top - r.top);
+                      const oB = Math.round(r.bottom - pRect.bottom);
+                      if (oT > 2) sides.push(`top +${oT}px`);
+                      if (oB > 2) sides.push(`bottom +${oB}px`);
+                    }
+                    if (sides.length) {
+                      issues.push({
+                        kind: "overflow",
+                        id,
+                        name: info.name,
+                        artboard: artboardId,
+                        detail: `extends past "${pInfo.name}" (#${info.parent}) on ${sides.join(", ")}`,
+                      });
+                    }
+                  }
+                }
+
+                // 4. Unintentional sibling overlap inside the same frame
+                if (info.type === "frame" && !info.hasMaskChild && info.children.length > 1) {
+                  const kids = info.children
+                    .filter((cid) => meta[cid]?.type !== "vector" && rects.has(cid) && (rects.get(cid)!.width >= 1 && rects.get(cid)!.height >= 1))
+                    .slice(0, 60);
+                  for (let i = 0; i < kids.length; i++) {
+                    const aId = kids[i];
+                    const ra = rects.get(aId)!;
+                    const csa = styles.get(aId)!;
+                    const aAbs = csa.position === "absolute" || csa.position === "fixed";
+                    const aNegMargin = num(csa.marginTop) < -0.5 || num(csa.marginRight) < -0.5 || num(csa.marginBottom) < -0.5 || num(csa.marginLeft) < -0.5;
+                    for (let j = i + 1; j < kids.length; j++) {
+                      const bId = kids[j];
+                      const rb = rects.get(bId)!;
+                      const csb = styles.get(bId)!;
+                      const ix = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+                      const iy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+                      if (ix <= 2 || iy <= 2) continue;
+                      const bAbs = csb.position === "absolute" || csb.position === "fixed";
+                      if (!aAbs && !bAbs) {
+                        const bNegMargin = num(csb.marginTop) < -0.5 || num(csb.marginRight) < -0.5 || num(csb.marginBottom) < -0.5 || num(csb.marginLeft) < -0.5;
+                        if (aNegMargin || bNegMargin) continue;
+                      } else {
+                        const bothText = meta[aId].type === "text" && meta[bId].type === "text";
+                        if (!bothText) {
+                          const interArea = ix * iy;
+                          const minArea = Math.min(ra.width * ra.height, rb.width * rb.height);
+                          if (minArea <= 0) continue;
+                          const ratio = interArea / minArea;
+                          // Skip intentional full-containment overlays (background behind content, badge on card)
+                          if (ratio >= 0.85 || ratio <= 0.15 || ix <= 4 || iy <= 4) continue;
+                        }
+                      }
+                      issues.push({
+                        kind: "overlap",
+                        id: aId,
+                        name: meta[aId].name,
+                        withId: bId,
+                        withName: meta[bId].name,
+                        artboard: artboardId,
+                        detail: `overlaps "${meta[bId].name}" (#${bId}) by ${Math.round(ix)}×${Math.round(iy)}px`,
+                      });
+                    }
+                  }
+                }
+              }
+              return { checked: els.size, issues };
+            },
+            nodeMeta,
+            rootId,
+          );
+        } finally {
+          await page.close().catch(() => undefined);
+        }
+      });
+      checked += found.checked;
+      allIssues.push(...found.issues);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+  return { checked, issues: allIssues };
+}

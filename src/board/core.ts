@@ -705,6 +705,251 @@ export function inlineSvgStyles(el: HEl, warnings: string[] = []): HEl {
   return apply(el);
 }
 
+interface SimpleSel {
+  tag?: string;
+  id?: string;
+  classes: string[];
+  pseudos: Array<{ kind: "first" | "last" | "only" | "nth"; a?: number; b?: number }>;
+}
+interface HtmlCssRule {
+  parts: Array<{ sel: SimpleSel; comb?: " " | ">" }>;
+  spec: number;
+  order: number;
+  style: Style;
+}
+
+/** Parse a `:nth-child(...)` argument (`odd`, `even`, `3`, `2n+1`, `-n+3`, etc.). */
+function parseNth(raw: string): { a: number; b: number } | null {
+  const s = raw.trim().toLowerCase().replace(/\s+/g, "");
+  if (s === "odd") return { a: 2, b: 1 };
+  if (s === "even") return { a: 2, b: 0 };
+  if (/^[+-]?\d+$/.test(s)) return { a: 0, b: Number(s) };
+  const m = /^([+-]?\d*)n([+-]\d+)?$/.exec(s);
+  if (!m) return null;
+  const a = m[1] === "" || m[1] === "+" ? 1 : m[1] === "-" ? -1 : Number(m[1]);
+  const b = m[2] ? Number(m[2]) : 0;
+  return { a, b };
+}
+
+/** Parse one compound CSS selector (`div.card.active:first-child`) into structured match criteria. */
+function parseCompoundSel(tok: string): SimpleSel | null {
+  let rest = tok.trim();
+  if (!rest) return null;
+  let tag: string | undefined;
+  let id: string | undefined;
+  const classes: string[] = [];
+  const pseudos: SimpleSel["pseudos"] = [];
+  const tm = /^(\*|[a-zA-Z][\w-]*)/.exec(rest);
+  if (tm) {
+    if (tm[1] !== "*") tag = tm[1].toLowerCase();
+    rest = rest.slice(tm[0].length);
+  }
+  while (rest.length) {
+    if (rest[0] === "#") {
+      const m = /^#([\w-]+)/.exec(rest);
+      if (!m) return null;
+      id = m[1];
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === ".") {
+      const m = /^\.([\w-]+)/.exec(rest);
+      if (!m) return null;
+      classes.push(m[1]);
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === ":") {
+      const m = /^:(first-child|last-child|only-child|nth-child\(([^)]+)\))/i.exec(rest);
+      if (!m) return null;
+      const name = m[1].toLowerCase();
+      if (name === "first-child") pseudos.push({ kind: "first" });
+      else if (name === "last-child") pseudos.push({ kind: "last" });
+      else if (name === "only-child") pseudos.push({ kind: "only" });
+      else {
+        const nth = parseNth(m[2] ?? "");
+        if (!nth) return null;
+        pseudos.push({ kind: "nth", a: nth.a, b: nth.b });
+      }
+      rest = rest.slice(m[0].length);
+    } else {
+      return null;
+    }
+  }
+  return { tag, id, classes, pseudos };
+}
+
+/** Parse a full CSS selector with optional descendant (` `) and direct-child (`>`) combinators. */
+function parseHtmlSelector(raw: string): HtmlCssRule["parts"] | null {
+  // Normalize spaces around `>` without touching spaces inside `:nth-child(...)`.
+  const parts: HtmlCssRule["parts"] = [];
+  let cur = "";
+  let paren = 0;
+  let comb: " " | ">" | undefined;
+  const flush = (nextComb?: " " | ">") => {
+    const t = cur.trim();
+    cur = "";
+    if (!t) return true;
+    const sel = parseCompoundSel(t);
+    if (!sel) return false;
+    parts.push(parts.length ? { sel, comb: comb ?? " " } : { sel });
+    comb = nextComb;
+    return true;
+  };
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "(") paren++;
+    else if (ch === ")") paren = Math.max(0, paren - 1);
+    if (paren === 0 && ch === ">") {
+      if (!flush(">")) return null;
+      comb = ">";
+      continue;
+    }
+    if (paren === 0 && /\s/.test(ch)) {
+      if (cur.trim()) {
+        if (!flush(" ")) return null;
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim() && !flush()) return null;
+  return parts.length ? parts : null;
+}
+
+/**
+ * Compile `<style>` rules in HTML fragments/documents directly onto matching elements' inline
+ * `style` attributes (specificity + source order, with existing inline styles winning). Skips
+ * `<svg>` subtrees (handled by `inlineSvgStyles`) and `:root` custom properties (handled by
+ * `extractRootTokens`).
+ */
+export function inlineHtmlStyles(doc: HEl, warnings: string[] = []): { definedClasses: Set<string>; handledStyles: Set<HEl> } {
+  const handledStyles = new Set<HEl>();
+  const sheets: string[] = [];
+  const gather = (el: HEl) => {
+    if (el.tag === "svg") return;
+    if (el.tag === "style") {
+      if (el.attrs["data-board-tokens"] === undefined) {
+        sheets.push(el.children.filter((c): c is string => typeof c === "string").join(""));
+      }
+      handledStyles.add(el);
+      return;
+    }
+    for (const c of el.children) if (typeof c !== "string") gather(c);
+  };
+  gather(doc);
+  const definedClasses = new Set<string>();
+  if (!sheets.length) return { definedClasses, handledStyles };
+
+  const rules: HtmlCssRule[] = [];
+  const skipped: string[] = [];
+  const css = sheets.join("\n").replace(/\/\*[\s\S]*?\*\//g, "");
+  let i = 0;
+  while (i < css.length) {
+    const open = css.indexOf("{", i);
+    const semi = css.indexOf(";", i);
+    const head = css.slice(i, open < 0 ? undefined : open).replace(/^[\s;]+/, "").trim();
+    if (/^@/.test(css.slice(i).trim()) && semi >= 0 && (open < 0 || semi < open)) {
+      skipped.push(css.slice(i, semi).trim().split(/\s+/)[0]);
+      i = semi + 1;
+      continue;
+    }
+    if (open < 0) break;
+    let depth = 1;
+    let j = open + 1;
+    for (; j < css.length && depth > 0; j++) depth += css[j] === "{" ? 1 : css[j] === "}" ? -1 : 0;
+    const body = css.slice(open + 1, j - 1);
+    i = j;
+    if (head.startsWith("@")) {
+      skipped.push(head.split(/\s+/)[0]);
+      continue;
+    }
+    const rawStyle = parseStyle(body);
+    // Keep non-custom-property declarations (custom properties on :root are extracted as tokens).
+    const decls: Style = {};
+    for (const [k, v] of Object.entries(rawStyle)) if (!k.startsWith("--")) decls[k] = v;
+    for (const selText of head.split(",").map((x) => x.trim()).filter(Boolean)) {
+      if (selText === ":root") continue;
+      const parts = parseHtmlSelector(selText);
+      if (!parts) {
+        skipped.push(selText);
+        continue;
+      }
+      for (const p of parts) for (const cls of p.sel.classes) definedClasses.add(cls);
+      if (!Object.keys(decls).length) continue;
+      let spec = 0;
+      for (const p of parts) {
+        if (p.sel.id) spec += 10000;
+        spec += (p.sel.classes.length + p.sel.pseudos.length) * 100;
+        if (p.sel.tag) spec += 1;
+      }
+      rules.push({ parts, spec, order: rules.length, style: decls });
+    }
+  }
+  rules.sort((a, b) => a.spec - b.spec || a.order - b.order);
+  if (skipped.length) {
+    const uniq = [...new Set(skipped)];
+    warnings.push(`Some <style> selectors/at-rules can't be inlined and were skipped: ${uniq.slice(0, 4).join(", ")}${uniq.length > 4 ? "…" : ""}.`);
+  }
+  if (!rules.length) return { definedClasses, handledStyles };
+
+  type Entry = { el: HEl; index: number; total: number };
+  const matchesSimple = (entry: Entry, sel: SimpleSel): boolean => {
+    const { el, index, total } = entry;
+    if (sel.tag && sel.tag !== el.tag) return false;
+    if (sel.id && sel.id !== el.attrs.id) return false;
+    if (sel.classes.length) {
+      const cls = (el.attrs.class ?? "").split(/\s+/).filter(Boolean);
+      if (sel.classes.some((c) => !cls.includes(c))) return false;
+    }
+    for (const p of sel.pseudos) {
+      if (p.kind === "first" && index !== 1) return false;
+      if (p.kind === "last" && index !== total) return false;
+      if (p.kind === "only" && total !== 1) return false;
+      if (p.kind === "nth") {
+        const a = p.a ?? 0;
+        const b = p.b ?? 0;
+        if (a === 0) {
+          if (index !== b) return false;
+        } else {
+          const d = index - b;
+          if (d % a !== 0 || d / a < 0) return false;
+        }
+      }
+    }
+    return true;
+  };
+  const matchesRule = (stack: Entry[], rule: HtmlCssRule): boolean => {
+    const parts = rule.parts;
+    const matchFrom = (si: number, pi: number): boolean => {
+      if (!matchesSimple(stack[si], parts[pi].sel)) return false;
+      if (pi === 0) return true;
+      const comb = parts[pi].comb ?? " ";
+      if (comb === ">") return si > 0 && matchFrom(si - 1, pi - 1);
+      for (let k = si - 1; k >= 0; k--) if (matchFrom(k, pi - 1)) return true;
+      return false;
+    };
+    return matchFrom(stack.length - 1, parts.length - 1);
+  };
+
+  const walk = (parent: HEl, ancestors: Entry[]) => {
+    const elKids = parent.children.filter((c): c is HEl => typeof c !== "string");
+    const total = elKids.length;
+    let idx = 0;
+    for (const c of parent.children) {
+      if (typeof c === "string") continue;
+      idx++;
+      if (c.tag === "svg" || c.tag === "style" || c.tag === "script") continue;
+      const entry: Entry = { el: c, index: idx, total };
+      const stack = [...ancestors, entry];
+      const merged: Style = {};
+      for (const r of rules) if (matchesRule(stack, r)) Object.assign(merged, r.style);
+      if (Object.keys(merged).length) {
+        c.attrs = { ...c.attrs, style: styleText({ ...merged, ...parseStyle(c.attrs.style) }) };
+      }
+      walk(c, stack);
+    }
+  };
+  walk(doc, []);
+  return { definedClasses, handledStyles };
+}
+
 /** A text layer's inline HTML: styled runs and line breaks only, whitespace as the browser shows it. */
 export function inlineHtml(nodes: HNode[]): string {
   const out = nodes.map(inlineOf).join("");
@@ -1181,6 +1426,7 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
     for (const c of el.children) if (typeof c !== "string") scanStyles(c);
   };
   scanStyles(doc);
+  const { definedClasses, handledStyles } = inlineHtmlStyles(doc, warnings);
   const extractedTokens: BoardToken[] = [...extractedTokenMap].map(([name, value]) => ({ name, value }));
   const findBody = (el: HEl): HEl | undefined => {
     for (const c of el.children) {
@@ -1201,18 +1447,21 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
 
   const convert = (el: HEl, parent: string | null, inFlowColumn: boolean): string | undefined => {
     if (SKIP.has(el.tag)) {
-      if (el.tag === "style" && !tokenOnlyStyles.has(el)) styles++;
+      if (el.tag === "style" && !tokenOnlyStyles.has(el) && !handledStyles.has(el)) styles++;
       return undefined;
     }
     if (el.tag === "br" || el.tag === "wbr") return undefined;
-    if (el.attrs.class) classes++;
+    if (el.attrs.class) {
+      const elClasses = el.attrs.class.split(/\s+/).filter(Boolean);
+      if (elClasses.some((c) => !definedClasses.has(c))) classes++;
+    }
     const own = gridLonghands(parseStyle(el.attrs.style));
     if (own.display === "none") return undefined;
     // Something that sat in a line (inline, inline-block) keeps its own width when its parent becomes a column.
     const inlineLevel = INLINE.has(el.tag) ? !own.display || own.display.startsWith("inline") : (own.display ?? "").startsWith("inline");
     const style: Style = { ...own };
     if (inFlowColumn && inlineLevel && !style.alignSelf) style.alignSelf = "flex-start";
-    if (opts.component && (el.tag === "component" || el.attrs["data-copy-of"] !== undefined)) {
+    if (opts.component && (el.tag === "component" || el.tag === "clone" || el.attrs["data-copy-of"] !== undefined)) {
       const copy = opts.component(el, parent, style, nodes, warnings);
       if (copy) return copy;
     }
@@ -1277,9 +1526,10 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
     if (el.tag === "hr") {
       return add({ type: "frame", name: nameFor(el, "Divider"), parent, style: { alignSelf: "stretch", height: "1px", backgroundColor: "#e4e4e7", flexShrink: "0", ...style }, children: [] });
     }
-    // Words (with inline tags) are a text layer, unless the element lays its children out itself.
+    // Words (with inline tags) are a text layer, unless the element lays its children out itself or is a component frame.
     const laysOut = /^(inline-)?(flex|grid)$/.test(own.display ?? "");
-    if (!laysOut && !shader && isInlineOnly(el) && hasWords(el)) {
+    const isComponentEl = el.attrs["data-component"] !== undefined || el.attrs["data-component-set"] !== undefined;
+    if (!laysOut && !shader && !isComponentEl && isInlineOnly(el) && hasWords(el)) {
       const text = inlineHtml(el.children);
       return add({ type: "text", name: nameFor(el, "Text", plainText(text)), parent, style: { ...TAG_TEXT[el.tag], ...style }, text });
     }
@@ -1420,7 +1670,7 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
       if (nd.interactions?.length) nd.interactions = remapInteractions(nd.interactions, htmlIds);
     }
   }
-  if (classes) warnings.push(`${classes} element${classes === 1 ? "" : "s"} had class names. Boards read inline styles only (style="…"), so those classes did nothing: give the styles inline.`);
+  if (classes) warnings.push(`${classes} element${classes === 1 ? "" : "s"} had undefined class names (not in any <style> block). Define them in <style> or pass inline styles.`);
   if (styles) warnings.push(`<style> blocks are not read: put each element's styles in its style attribute.`);
   return {
     roots,
@@ -2926,7 +3176,7 @@ function followerIn(board: Board, root: string, master: string): string | undefi
 }
 
 /** A copy of a layer and what's inside it, each copy following the layer it was made from. */
-function followingCopy(board: Board, id: string, parent: string | null, rootAsInstance?: string): { id: string; nodes: Record<string, BoardNode> } {
+function followingCopy(board: Board, id: string, parent: string | null, rootAsInstance?: string): { id: string; nodes: Record<string, BoardNode>; map: Record<string, string> } {
   const nodes: Record<string, BoardNode> = {};
   const map: Record<string, string> = {};
   const copy = (x: string, p: string | null, top: boolean): string => {
@@ -2942,11 +3192,11 @@ function followingCopy(board: Board, id: string, parent: string | null, rootAsIn
   for (const nd of Object.values(nodes)) {
     if (nd.interactions?.length) nd.interactions = remapInteractions(nd.interactions, map);
   }
-  return { id: root, nodes };
+  return { id: root, nodes, map };
 }
 
 /** A new copy of a component (or of a component set's default variant). */
-export function instanceTree(board: Board, main: string, parent: string | null): { id: string; nodes: Record<string, BoardNode> } {
+export function instanceTree(board: Board, main: string, parent: string | null): { id: string; nodes: Record<string, BoardNode>; map: Record<string, string> } {
   let targetId = main;
   if (defNode(board, main)?.isComponentSet) {
     const def = defaultVariantOf(board, main);
@@ -2967,7 +3217,7 @@ export function instanceTree(board: Board, main: string, parent: string | null):
  * A copy for duplicating or pasting: a component's (or component set's) copy is a copy of it (so
  * it follows it); anything else is copied as it is (copies of components inside it stay copies).
  */
-export function copyTree(board: Board, id: string, parent: string | null): { id: string; nodes: Record<string, BoardNode> } {
+export function copyTree(board: Board, id: string, parent: string | null): { id: string; nodes: Record<string, BoardNode>; map: Record<string, string> } {
   const n = board.nodes[id];
   if (n?.isComponent || n?.isComponentSet) {
     const t = instanceTree(board, id, parent);
@@ -3006,7 +3256,7 @@ export function copyTree(board: Board, id: string, parent: string | null): { id:
       }
     }
   }
-  return { id: t.id, nodes: t.nodes };
+  return { id: t.id, nodes: t.nodes, map: t.map };
 }
 
 /** How a layer sits in its frame or on the page: never taken from a component by its copies. */

@@ -2460,6 +2460,301 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
     sqNode.style.cornerShape === "squircle" && sqHtml.includes("corner-shape:squircle"),
     "corner-shape: squircle round-trips cleanly through HTML and board storage",
   );
+
+  // --- MCP Efficiency Batch 1: <style> class inlining, smart duplicate (items + cross-frame/page/board), and <clone> ---
+  const b1Src = (await call("board_create", { name: "Batch1 Source" })).json.id;
+  const b1Write = await call("board_write_html", {
+    board: b1Src,
+    html: `<style>
+      :root { --accent: #ff5500; --card-bg: #18181b; }
+      .screen { width: 390px; padding: 20px; display: flex; flex-direction: column; gap: 12px; background: #09090b; }
+      .card { display: flex; flex-direction: column; gap: 6px; padding: 16px; border-radius: 14px; background: var(--card-bg); }
+      .card.featured { border: 1px solid var(--accent); }
+      .card > p { font-size: 14px; color: #e4e4e7; }
+      .card p:first-child { font-size: 18px; font-weight: 700; color: #ffffff; }
+      .badge { padding: 4px 8px; border-radius: 999px; background: var(--accent); color: #ffffff; font-size: 11px; }
+    </style>
+    <div class="screen" data-name="Home">
+      <div class="card featured" data-name="MetricCard" style="padding: 20px">
+        <p data-name="Title">Revenue</p>
+        <p data-name="Value">$12,400</p>
+        <span class="badge" data-name="Badge">Live</span>
+      </div>
+    </div>`,
+  });
+  const b1BoardAfterStyle = store.getBoard(b1Src);
+  const b1HomeId = b1Write.json.created[0].id;
+  const b1CardId = b1BoardAfterStyle.nodes[b1HomeId].children![0];
+  const b1Card = b1BoardAfterStyle.nodes[b1CardId];
+  const b1Title = b1BoardAfterStyle.nodes[b1Card.children![0]];
+  const b1Val = b1BoardAfterStyle.nodes[b1Card.children![1]];
+  const b1Badge = b1BoardAfterStyle.nodes[b1Card.children![2]];
+  check(
+    !b1Write.json.warnings?.length &&
+      b1BoardAfterStyle.tokens.some((t) => t.name === "--accent" && t.value === "#ff5500") &&
+      b1Card.style.background === "var(--card-bg)" &&
+      b1Card.style.border === "1px solid var(--accent)" &&
+      b1Card.style.padding === "20px" &&
+      b1Title.style.fontSize === "18px" &&
+      b1Title.style.fontWeight === "700" &&
+      b1Val.style.fontSize === "14px" &&
+      b1Badge.style.borderRadius === "999px",
+    "<style> rules compile into inline styles with specificity, :first-child, inline override precedence, and :root tokens",
+  );
+
+  // Smart duplicate with `items`: 2 new cards with different names, styles, text, and hidden badge in one call.
+  const b1Dup = await call("board_edit", {
+    board: b1Src,
+    changes: [
+      {
+        do: "duplicate",
+        id: b1CardId,
+        items: [
+          { name: "UsersCard", set: { Title: "Active Users", Value: "1,842", Badge: false } },
+          { name: "ChurnCard", style: { background: "#27272a" }, set: { Title: "Churn", Value: "1.2%", Badge: { text: "Low", style: { background: "#16a34a" } } } },
+        ],
+      },
+    ],
+  });
+  const [usersCardId, churnCardId] = b1Dup.json.results[0].copies;
+  const b1AfterDup = store.getBoard(b1Src);
+  const usersKids = (b1AfterDup.nodes[usersCardId].children ?? []).map((id) => b1AfterDup.nodes[id]);
+  const churnKids = (b1AfterDup.nodes[churnCardId].children ?? []).map((id) => b1AfterDup.nodes[id]);
+  check(
+    b1AfterDup.nodes[b1HomeId].children?.length === 3 &&
+      b1AfterDup.nodes[usersCardId].name === "UsersCard" &&
+      usersKids.find((k) => k.name === "Title")?.text === "Active Users" &&
+      usersKids.find((k) => k.name === "Value")?.text === "1,842" &&
+      usersKids.find((k) => k.name === "Badge")?.hidden === true &&
+      b1AfterDup.nodes[churnCardId].style.background === "#27272a" &&
+      churnKids.find((k) => k.name === "Badge")?.text === "Low" &&
+      churnKids.find((k) => k.name === "Badge")?.style.background === "#16a34a",
+    "board_edit duplicate with items creates N customized copies in one call",
+  );
+
+  // Cross-board duplicate + <clone from="..." board="..."> in board_write_html
+  const b1Dst = (await call("board_create", { name: "Batch1 Target" })).json.id;
+  const crossDup = await call("board_edit", {
+    board: b1Dst,
+    changes: [
+      { do: "duplicate", fromBoard: "Batch1 Source", id: "Home", name: "Home Copy", set: { Title: "Q4 Revenue" } },
+    ],
+  });
+  const crossHomeId = crossDup.json.results[0].copies[0];
+  const b1DstBoard = store.getBoard(b1Dst);
+  const crossHomeKids = core.subtree(b1DstBoard, crossHomeId).map((id) => b1DstBoard.nodes[id]);
+  check(
+    b1DstBoard.nodes[crossHomeId].name === "Home Copy" &&
+      crossHomeKids.some((k) => k.name === "Title" && k.text === "Q4 Revenue") &&
+      b1DstBoard.tokens.some((t) => t.name === "--accent" && t.value === "#ff5500"),
+    "board_edit duplicate copies frames across boards with child overrides and referenced tokens",
+  );
+
+  const cloneWrite = await call("board_write_html", {
+    board: b1Dst,
+    html: `<div data-name="SummaryScreen" style="width:390px;padding:16px;display:flex;flex-direction:column;gap:12px;background:#000">
+      <clone from="MetricCard" board="Batch1 Source" name="ClonedMetric">
+        <set name="Title">Net Margin</set>
+        <set name="Value">42%</set>
+        <set name="Badge" hidden="true"></set>
+      </clone>
+    </div>`,
+  });
+  const sumScreenId = cloneWrite.json.created[0].id;
+  const b1DstAfterClone = store.getBoard(b1Dst);
+  const clonedCardId = b1DstAfterClone.nodes[sumScreenId].children![0];
+  const clonedKids = (b1DstAfterClone.nodes[clonedCardId].children ?? []).map((id) => b1DstAfterClone.nodes[id]);
+  check(
+    !cloneWrite.json.warnings?.length &&
+      b1DstAfterClone.nodes[clonedCardId].name === "ClonedMetric" &&
+      clonedKids.find((k) => k.name === "Title")?.text === "Net Margin" &&
+      clonedKids.find((k) => k.name === "Value")?.text === "42%" &&
+      clonedKids.find((k) => k.name === "Badge")?.hidden === true,
+    "<clone from board> embeds and customizes any existing frame inside board_write_html",
+  );
+
+  // --- MCP Efficiency Batch 2: query-based lookup/edits (where + board_read find) & in-batch aliases (as / $ref) ---
+  const b2Id = (await call("board_create", { name: "Batch2 Query & Aliases" })).json.id;
+  await call("board_write_html", {
+    board: b2Id,
+    html: `<div data-name="Kit" style="width:390px;padding:16px;display:flex;flex-direction:column;gap:12px;background:#ffffff">
+      <div data-component-set data-name="Pill" style="display:flex;gap:8px">
+        <div data-component data-name="Tone=Blue" style="padding:4px 10px;border-radius:999px;background:#007aff"><span data-name="Label" style="color:#ffffff;font-size:12px">Active</span></div>
+        <div data-component data-name="Tone=Green" style="padding:4px 10px;border-radius:999px;background:#16a34a"><span data-name="Label" style="color:#ffffff;font-size:12px">Paid</span></div>
+      </div>
+    </div>`,
+  });
+  const b2Setup = await call("board_write_html", {
+    board: b2Id,
+    html: `<div data-name="Seed" style="width:390px;padding:16px;display:flex;flex-direction:column;gap:12px;background:#ffffff">
+      <div data-name="PlanCard" style="padding:16px;border-radius:12px;background:#f4f4f5;display:flex;flex-direction:column;gap:8px">
+        <h3 data-name="Title" style="margin:0;font-size:18px;color:#111111">Starter</h3>
+        <p data-name="Price" style="margin:0;font-size:14px;color:#52525b">$9/mo</p>
+        <component name="Pill" variant="Tone=Blue">Popular</component>
+        <div data-name="CTA" style="display:flex;padding:10px 14px;border-radius:8px;background:#007aff"><span data-name="CTA Label" style="color:#ffffff;font-size:14px">Choose</span></div>
+      </div>
+    </div>`,
+  });
+  const b2SeedId = b2Setup.json.created[0].id;
+  const b2SeedBoard = store.getBoard(b2Id);
+  const b2PlanCardId = Object.values(b2SeedBoard.nodes).find((n) => n.name === "PlanCard")!.id;
+
+  // 1) One atomic board_edit using `as` + `$alias` + `$alias[i]` + `$alias/ChildName` + interaction target alias.
+  const b2AliasEdit = await call("board_edit", {
+    board: b2Id,
+    changes: [
+      { do: "page", name: "Checkout Flow", as: "flowPage" },
+      { do: "artboard", name: "Plans", width: 390, height: 844, page: "$flowPage", as: "plans" },
+      { do: "artboard", name: "Checkout", width: 390, height: 844, page: "$flowPage", as: "checkout" },
+      {
+        do: "duplicate",
+        id: b2PlanCardId,
+        into: "$plans",
+        items: [
+          { name: "StarterCard", set: { Title: "Starter", Price: "$9/mo" } },
+          { name: "ProCard", set: { Title: "Pro", Price: "$29/mo" } },
+        ],
+        as: "cards",
+      },
+      { do: "style", ids: ["$cards/Title"], style: { color: "#0f172a", fontSize: 20 } },
+      { do: "text", id: "$cards[1]/Price", text: "$39/mo" },
+      { do: "interact", id: "$cards[0]/CTA", interaction: { trigger: "click", action: "navigate", target: "$checkout", transition: "slide-left" } },
+    ],
+  });
+  const b2AfterAlias = store.getBoard(b2Id);
+  const flowPageId = b2AliasEdit.json.results[0].page;
+  const plansId = b2AliasEdit.json.results[1].artboard;
+  const checkoutId = b2AliasEdit.json.results[2].artboard;
+  const [starterCardId, proCardId] = b2AliasEdit.json.results[3].copies;
+  const starterKids = (b2AfterAlias.nodes[starterCardId].children ?? []).map((id) => b2AfterAlias.nodes[id]);
+  const proKids = (b2AfterAlias.nodes[proCardId].children ?? []).map((id) => b2AfterAlias.nodes[id]);
+  const starterCta = starterKids.find((k) => k.name === "CTA");
+  check(
+    b2AfterAlias.pages.some((p) => p.id === flowPageId && p.children.includes(plansId) && p.children.includes(checkoutId)) &&
+      b2AfterAlias.nodes[starterCardId].parent === plansId &&
+      starterKids.find((k) => k.name === "Title")?.style.fontSize === "20px" &&
+      proKids.find((k) => k.name === "Title")?.style.color === "#0f172a" &&
+      proKids.find((k) => k.name === "Price")?.text === "$39/mo" &&
+      starterCta?.interactions?.[0]?.action === "navigate" &&
+      starterCta?.interactions?.[0]?.target === checkoutId,
+    "board_edit aliases (as, $alias, $alias[i], $alias/ChildName) wire pages, artboards, copies, child edits, and interactions in one batch",
+  );
+
+  // 2) board_read { what: "find", where } by inside, name glob/regex, text, style (kebab-case + bare number), and component.
+  const findBlueBtns = await call("board_read", { board: b2Id, what: "find", where: { inside: plansId, style: { "background-color": "#007AFF" } } });
+  const findPrices = await call("board_read", { board: b2Id, what: "find", where: { inside: plansId, name: "Price", text: "/mo" } });
+  const findCardsGlob = await call("board_read", { board: b2Id, what: "find", where: { inside: plansId, name: "*Card" } });
+  const findPills = await call("board_read", { board: b2Id, what: "find", where: { inside: plansId, component: "Pill" } });
+  const findRegex = await call("board_read", { board: b2Id, what: "find", where: { inside: plansId, text: "/\\$\\d+\\/mo/" } });
+  check(
+    findBlueBtns.json.count === 4 &&
+      findPrices.json.count === 2 &&
+      findCardsGlob.json.count === 2 &&
+      findPills.json.count === 2 &&
+      findRegex.json.count === 2,
+    `board_read find filters layers by style, name glob, text substring/regex, component, and inside (${findBlueBtns.json.count}/${findPrices.json.count}/${findCardsGlob.json.count}/${findPills.json.count}/${findRegex.json.count})`,
+  );
+
+  // 3) board_edit with `where`: batch style, batch swap by component, batch visibility, and graceful zero-match.
+  const b2WhereEdit = await call("board_edit", {
+    board: b2Id,
+    changes: [
+      { do: "style", where: { inside: plansId, name: "CTA", style: { background: "#007aff" } }, style: { background: "#7c3aed" } },
+      { do: "swap", where: { inside: plansId, component: "Pill" }, variant: { Tone: "Green" } },
+      { do: "visibility", where: { inside: plansId, name: "Price" }, hidden: true },
+      { do: "style", where: { inside: plansId, name: "NonExistentLayer" }, style: { opacity: 0.5 } },
+    ],
+  });
+  const b2AfterWhere = store.getBoard(b2Id);
+  const plansSub = core.subtree(b2AfterWhere, plansId).slice(1).map((id) => b2AfterWhere.nodes[id]);
+  const purpleCtas = plansSub.filter((n) => n.name === "CTA" && n.style.background === "#7c3aed");
+  const hiddenPrices = plansSub.filter((n) => n.name === "Price" && n.hidden === true);
+  const swappedPills = plansSub.filter((n) => n.instanceOf && b2AfterWhere.nodes[n.instanceOf]?.name === "Tone=Green");
+  check(
+    b2WhereEdit.json.results[0].styled === 2 &&
+      b2WhereEdit.json.results[1].swapped === 2 &&
+      b2WhereEdit.json.results[2].hidden === 2 &&
+      b2WhereEdit.json.results[3].matched === 0 &&
+      purpleCtas.length === 2 &&
+      hiddenPrices.length === 2 &&
+      swappedPills.length === 2 &&
+      b2AfterWhere.nodes[b2SeedId].children!.length > 0,
+    "board_edit where restyles, swaps component instances, toggles visibility across matches, and safely handles zero matches",
+  );
+
+  // --- MCP Efficiency Batch 3: compact board_list, compact SVG in html, outlineDepth, and text-only layout check ---
+  const b3Id = (await call("board_create", { name: "Batch3 Compact Audit" })).json.id;
+
+  // 1) board_list compact default, details: true, and search filter
+  const listCompact = (await call("board_list", {})).json;
+  const listEntry = listCompact.find((x: any) => x.id === b3Id);
+  const listDetailed = (await call("board_list", { details: true, search: "Batch3 Compact" })).json;
+  check(
+    typeof listEntry?.pages === "number" &&
+      typeof listEntry?.artboards === "number" &&
+      Array.isArray(listEntry?.working) &&
+      listDetailed.length === 1 &&
+      Array.isArray(listDetailed[0].pages),
+    "board_list returns compact summaries by default, full details with details:true, and filters with search",
+  );
+
+  // 2) board_write_html outlineDepth (default 2, 0 omits, 5 shows deep descendants) + compact SVG in board_read html
+  const bigSvgPath = "M0 0 " + Array.from({ length: 40 }, (_, i) => `L${i * 4} ${(i % 2) * 20}`).join(" ");
+  const b3Deep = await call("board_write_html", {
+    board: b3Id,
+    html: `<div data-name="CleanScreen" style="width:360px;padding:16px;display:flex;flex-direction:column;gap:12px;background:#ffffff">
+      <div data-name="Section" style="display:flex;flex-direction:column;gap:8px;padding:12px;background:#f4f4f5">
+        <div data-name="InnerRow" style="display:flex;gap:8px">
+          <span data-name="DeepLabel" style="font-size:14px;color:#111111">Hello</span>
+        </div>
+      </div>
+      <svg data-name="BigChart" width="200" height="60" viewBox="0 0 200 60"><path d="${bigSvgPath}" fill="none" stroke="#111111" stroke-width="2"/></svg>
+    </div>`,
+  });
+  const b3NoOutline = await call("board_write_html", {
+    board: b3Id,
+    outlineDepth: 0,
+    html: `<div data-name="SilentCard" style="width:200px;height:80px;background:#fafafa"><p style="margin:0;font-size:14px;color:#111">Quiet</p></div>`,
+  });
+  const b3CleanId = b3Deep.json.created[0].id;
+  const b3HtmlCompact = (await call("board_read", { board: b3Id, what: "html", node: b3CleanId })).text;
+  const b3HtmlFull = (await call("board_read", { board: b3Id, what: "html", node: b3CleanId, fullSvg: true })).text;
+  check(
+    !b3Deep.json.outline.includes("DeepLabel") &&
+      b3Deep.json.outline.includes("Section") &&
+      b3NoOutline.json.outline === undefined &&
+      b3HtmlCompact.includes("svg omitted") &&
+      !b3HtmlCompact.includes("L156 20") &&
+      b3HtmlFull.includes("L156 20"),
+    "board_write_html defaults outlineDepth to 2 (0 omits) and board_read html collapses bulky nested SVGs unless fullSvg:true",
+  );
+
+  // 3) board_read { what: "check" }: clean layout passes; broken layout reports clipped-text, overflow, overlap, and zero-size
+  const cleanAudit = (await call("board_read", { board: b3Id, what: "check", node: b3CleanId })).json;
+  const brokenWrite = await call("board_write_html", {
+    board: b3Id,
+    outlineDepth: 0,
+    html: `<div data-name="BrokenScreen" style="width:300px;height:260px;position:relative;overflow:hidden;background:#ffffff">
+      <p data-name="ClippedCopy" style="position:absolute;left:16px;top:16px;width:120px;height:18px;overflow:hidden;margin:0;font-size:16px;line-height:22px;color:#111">This paragraph is way too long to fit inside eighteen pixels of height</p>
+      <div data-name="WideOverflow" style="position:absolute;left:220px;top:60px;width:140px;height:36px;background:#ef4444"></div>
+      <p data-name="CollideA" style="position:absolute;left:16px;top:120px;width:160px;margin:0;font-size:16px;color:#111">First text line</p>
+      <p data-name="CollideB" style="position:absolute;left:40px;top:124px;width:160px;margin:0;font-size:16px;color:#111">Overlapping text</p>
+      <div data-name="InvisibleEmpty" style="position:absolute;left:16px;top:200px;width:0px;height:0px"></div>
+    </div>`,
+  });
+  const b3BrokenId = brokenWrite.json.created[0].id;
+  const brokenAudit = (await call("board_read", { board: b3Id, what: "check", node: b3BrokenId })).json;
+  const kinds = new Set((brokenAudit.issues ?? []).map((i: any) => i.kind));
+  check(
+    cleanAudit.ok === true &&
+      cleanAudit.issueCount === 0 &&
+      brokenAudit.ok === false &&
+      kinds.has("clipped-text") &&
+      kinds.has("overflow") &&
+      kinds.has("overlap") &&
+      kinds.has("zero-size"),
+    `board_read check passes clean layouts and flags clipped-text, overflow, overlap, and zero-size (${[...kinds].join(", ")})`,
+  );
 }
 designServer.close();
 
