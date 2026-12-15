@@ -2827,6 +2827,23 @@ const CHECKS: Record<string, Check> = {
     const back = `${await rows()} ${await draws()}`;
     return back === `${first} ${before}` ? "ok" : `undone, it shows ${back.slice(0, 200)}`;
   },
+  async "TEMP repro gradient"(page) {
+    const t = await openTestBoard(page);
+    const phone = t.byName("Phone");
+    await S(page, async (id: string) => { const s = await import("/ui/board-state.js" as string); s.commit([{ op: "set", id, style: { background: "linear-gradient(90deg, #ff0000 0%, #0000ff 100%)", backgroundColor: null } }]); s.select(id); }, phone);
+    await page.waitForTimeout(400);
+    const bg = () => boards.getBoard(t.id).nodes[phone].style.background;
+    await page.locator(".bd-right section", { has: page.locator("h3", { hasText: /^Fill$/ }) }).locator(".bd-prow-main").first().click();
+    await page.waitForTimeout(300);
+    const bar = (await page.locator(".bd-grad-bar").boundingBox())!;
+    const out: string[] = [`bar ${Math.round(bar.width)}x${Math.round(bar.height)}`];
+    const say = async (what: string) => { await page.waitForTimeout(350); out.push(`${what}: ${(await page.locator(".bd-stop-head span").first().textContent())} picker ${await page.locator(".pop .cp input").inputValue()} | ${bg()}`); };
+    await say("start");
+    await page.mouse.click(bar.x + bar.width, bar.y + bar.height / 2); await say("click on the last stop");
+    await page.mouse.click(bar.x + bar.width - 11, bar.y + bar.height / 2); await say("click 11px beside it");
+    await page.mouse.click(bar.x + bar.width / 2, bar.y + bar.height / 2); await say("click the middle");
+    return out.join("\n   ");
+  },
   async "on a board, text shows the size and colour it draws with, wherever they come from"(page) {
     const t = await openTestBoard(page);
     const phone = t.byName("Phone");
@@ -2969,8 +2986,8 @@ const CHECKS: Record<string, Check> = {
     await sel(page, [t.byName("Two")]);
     await page.waitForTimeout(300);
     const PANELS = ["BoardApp", "PagesList", "LayersList", "Inspector"];
-    // The pointer over another layer: its outline on the canvas and its row in the list draw
-    // again, nothing else.
+    // The pointer over another layer: its outline on the canvas and its row class in the list
+    // update directly with zero Preact panel or row re-renders.
     const one = await boxOf(page, t.byName("One"));
     const hovered = await drawsDuring(page, [...PANELS, "Row"], async () => {
       await page.mouse.move(one.x + one.width / 2, one.y + one.height / 2);
@@ -2980,7 +2997,7 @@ const CHECKS: Record<string, Check> = {
       const hover = (await import("/ui/board-state.js" as string)).B.hover as string | null;
       return { hover, box: Boolean(document.querySelector(".bd-hover")), row: Boolean(hover && document.querySelector(`.bd-row.hover[data-lid="${hover}"]`)) };
     });
-    if (hovered.BoardApp || hovered.PagesList || hovered.Inspector || !hovered.LayersList || hovered.Row !== 1) return `the pointer drew ${JSON.stringify(hovered)}`;
+    if (hovered.BoardApp || hovered.PagesList || hovered.Inspector || hovered.LayersList || hovered.Row) return `the pointer drew ${JSON.stringify(hovered)}`;
     if (!shown.hover || !shown.box || !shown.row) return `hovering a layer shows ${JSON.stringify(shown)}`;
     // Two-finger scrolls and pinches: the camera moves the design (its layers aren't drawn again),
     // what's over it (labels, selection) and the zoom in the bar follow; the panels stay.
