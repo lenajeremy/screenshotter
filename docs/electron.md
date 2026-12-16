@@ -43,6 +43,7 @@ download: `node node_modules/electron/install.js`.
   opened from Finder or dropped on the Dock icon too (they wait until the page has loaded).
 - Quitting gives the page up to 1.5 s to save its last edit.
 - `<app> mcp`: the engine's MCP server for agents, as before.
+  macOS counts such a copy as the app being open, though it has no window, so opening Glassine used to switch to it and show nothing (16 December). Now the copy opens the real app, or brings it forward, with any files that were opened (`handOverToWindow` in `desktop/main.js`).
 - Updates: Electron's updater reads `site/desktop-feed.json` (written by
   `scripts/release-feed.mjs` beside Sparkle's appcast). Only the main app updates itself.
 

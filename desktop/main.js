@@ -51,8 +51,37 @@ const APP_ID = `com.screenshotter.${NAME.toLowerCase().replace(/[^a-z0-9]+/g, "-
 // ---------------------------------------------------------------------------------------------
 // `<app> mcp`: the engine's MCP server on stdin/stdout, for agents (claude mcp add … -- <app> mcp)
 
+/**
+ * macOS counts an agent's copy as the app being open: opening the app (the Dock, Spotlight, Finder, a file)
+ * then only switches to that copy, which has no window, and nothing appears. So it opens the real one, or
+ * brings it forward if it's running (its single-instance lock), with the files that were opened.
+ */
+function handOverToWindow() {
+  const bundle = path.resolve(process.execPath, "../../..");
+  if (!bundle.endsWith(".app")) return;
+  // Not the agent's environment, which is only for its own copy. A throwaway copy (tests) keeps its folders.
+  const env = process.env.GLASSINE_USER_DATA ? process.env : Object.fromEntries(["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG"].flatMap((k) => (process.env[k] ? [[k, process.env[k]]] : [])));
+  let files = [];
+  let timer = null;
+  const open = () => {
+    timer = null;
+    const args = ["-n", "-a", bundle, ...(files.length ? ["--args", ...files] : [])];
+    files = [];
+    execFile("/usr/bin/open", args, { env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", ...env } }, () => {});
+  };
+  // Opening a file sends both events, and a click can come twice: one window for all of it.
+  const soon = () => (timer ??= setTimeout(open, 150));
+  app.on("activate", soon);
+  app.on("open-file", (e, file) => {
+    e.preventDefault();
+    files.push(file);
+    soon();
+  });
+}
+
 async function mcp() {
   app.dock?.hide();
+  if (IS_MAC && app.isPackaged) handOverToWindow();
   // Windows keeps the keys with safeStorage, which answers once the app is ready.
   if (!IS_MAC) await app.whenReady();
   const args = process.argv.slice(process.argv.indexOf("mcp") + 1);
@@ -930,7 +959,7 @@ function markShortcuts() {
   }
 }
 
-/** Files opened with the app: from Finder's open-file event (macOS), or on its command line (Windows' Open with, a second launch). */
+/** Files opened with the app: from Finder's open-file event (macOS), or on its command line (Windows' Open with, a second launch, an agent's copy handing over). */
 function openFiles(files) {
   if (!files.length) return;
   if (pageReady) upload(files);
@@ -945,14 +974,15 @@ function main() {
   if (!app.requestSingleInstanceLock()) return app.quit();
   app.on("second-instance", (_e, argv) => {
     showStudio();
-    if (!IS_MAC) openFiles(filesIn(argv));
+    if (IS_MAC) app.focus({ steal: true });
+    openFiles(filesIn(argv));
   });
   // Files opened with the app can arrive before the engine and the page are up: they wait.
   app.on("open-file", (e, file) => {
     e.preventDefault();
     openFiles([file]);
   });
-  if (!IS_MAC) pendingOpen.push(...filesIn(process.argv));
+  pendingOpen.push(...filesIn(process.argv));
   // Windows shows the app's notifications under this name (the installer registers it with its icon).
   if (IS_WIN) app.setAppUserModelId(APP_ID);
   app.on("activate", () => showStudio());
