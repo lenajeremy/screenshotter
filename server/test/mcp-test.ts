@@ -293,6 +293,8 @@ try {
 
   const guide = await use(c, "board_design_guide", { path: "designer" });
   check(!guide.isError && words(guide).length > 2000, "it can read the design guide");
+  check(/# What Glassine can do/.test(words(guide)) && /Liquid Glass/.test(words(guide)) && !/board_import_|Your own files/.test(words(guide)), "with the list of what Glassine can do, less what needs a computer");
+  check(!/# What Glassine can do/.test(words(await use(c, "board_design_guide", { path: "designer" }))), "which comes once");
   check((await use(c, "board_design_guide", { path: "designer/../../package.json" })).isError, "and nothing beside it");
   const effects = json(await use(c, "board_write_html", { board: made.id, html: `<div data-name="Fx" style="width:400px;height:300px;background:#123;position:relative"><div data-name="Mesh" data-shader="mesh-gradient" style="position:absolute;left:0;top:0;width:400px;height:300px"></div><img src="${cup?.src}" style="position:absolute;left:20px;top:20px;width:120px;height:120px"><div data-name="Lens" data-glass style="position:absolute;left:90px;top:80px;width:200px;height:120px;border-radius:40px"></div></div>` }));
   const fx = await use(c, "board_screenshot", { board: made.id, nodes: [effects?.created?.[0]?.id] });

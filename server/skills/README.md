@@ -10,6 +10,11 @@ inside the app and works offline.
 | [designer](designer/SKILL.md) | Good design (the interface, measured on about 100 pages and 24 live sites), creative design (the idea, the world, one rule, set pieces, the page as a film, making assets), and the 17 styles as directions, each with the decisions it asks for |
 | [product-illustration](product-illustration/SKILL.md) | Product illustrations built in HTML and CSS to the standard of Stripe, Raycast and Linear |
 
+[glassine.md](glassine.md) is the short list of what Glassine can do (Liquid Glass, effects, shaders,
+vectors, components, prototypes), with how an agent asks for each. Agents get it with the guide's
+index, or with the first skill they open. **When Glassine gains something agents can use, add a line
+here.** `scripts/board-test.ts` checks that everything it names exists and that it stays short.
+
 ## Where it comes from
 
 This is Glassine's edition of the skills in the original skills folder (`~/Desktop/skills`), which

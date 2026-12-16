@@ -116,7 +116,7 @@ import { importFig } from "./fig-import.js";
 import { importWebsite } from "./web-import.js";
 import { anchorFor, describeAnchor, getComments, keysOf, reply, sentOnly, startThread, threadForAgent, writeSyncedComments } from "./comments.js";
 import { SHADER_PRESETS, cleanShaderCode, cleanShaderParams, cleanShaderSpec, parseShaderParams, presetOf, shaderCatalog, shaderCode, shaderKey, shaderPresetName, shaderUsers, shaderValues, type ShaderSpec } from "./core.js";
-import { EFFECT_TYPES, cleanEffects, defaultEffect, effectsCatalog } from "./core.js";
+import { EFFECT_TYPES, cleanEffects, effectsCatalog, glassForText } from "./core.js";
 import { compileShaders, errorWords } from "./shader-check.js";
 import { runBooleanOp, type BooleanOp } from "./boolean.js";
 import { listVersions, restoreVersion, saveVersion } from "./versions.js";
@@ -2490,8 +2490,10 @@ export function registerBoardTools(server: McpServer) {
                   ops.push({ op: "set", id: n.id, effects: null });
                   continue;
                 }
-                const list = c.add ? [...(n.effects ?? []), c.add] : c.effects ?? [defaultEffect("glass")];
-                const cleaned = cleanEffects(list);
+                // Glass a text layer has already keeps the shape it was given.
+                const fresh = (fx: unknown) => (n.type === "text" && !n.effects?.some((e) => e.type === "glass") ? glassForText(fx, n.style) : fx);
+                const list = c.add ? [...(n.effects ?? []), fresh(c.add)] : (c.effects ?? [{ type: "glass" }]).map(fresh);
+                const cleaned = cleanEffects(list, n.type);
                 if (!cleaned) throw new Error(`No valid effects given. Available types: ${EFFECT_TYPES.join(", ")}.`);
                 ops.push({ op: "set", id: n.id, effects: cleaned });
                 lastTypes = cleaned.map((e) => e.type);
@@ -3045,7 +3047,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Read Glassine's design guide",
       description:
-        'How to make a design beautiful and specific to the product rather than generic: read it before you design a website, landing page, app screen, component or product illustration. Three skills: website-design (the whole job, from a request to a finished design, where you make every creative decision yourself), designer (what good interfaces and creative direction are, measured on the best sites; for any design) and product-illustration (product windows, scenes, callouts, diagrams and charts in HTML). No path gives the index. A path reads a skill ("website-design"), one of its files ("designer/references/colour.md"), or the library they cite, fetched from Glassine when you ask: a frame of a real site\'s scroll ("air/frames/0020.jpg"), a 2x screen ("stripe-com s03"), a style\'s sample sheet ("samples/glass.jpg"), a site\'s study ("air/analysis.md").',
+        'How to make a design beautiful and specific to the product rather than generic: read it before you design a website, landing page, app screen, component or product illustration. Three skills: website-design (the whole job, from a request to a finished design, where you make every creative decision yourself), designer (what good interfaces and creative direction are, measured on the best sites; for any design) and product-illustration (product windows, scenes, callouts, diagrams and charts in HTML). No path gives the index and the list of what Glassine can do (Liquid Glass on panes, letters and shapes, shaders, effects, vectors, components, prototypes), which "glassine" gives alone. A path reads a skill ("website-design"), one of its files ("designer/references/colour.md"), or the library they cite, fetched from Glassine when you ask: a frame of a real site\'s scroll ("air/frames/0020.jpg"), a 2x screen ("stripe-com s03"), a style\'s sample sheet ("samples/glass.jpg"), a site\'s study ("air/analysis.md").',
       inputSchema: z.object({
         path: z.string().max(300).optional().describe('What to read. None: the index. A skill ("designer"), a file of one ("designer/references/styles/glass.md"), or the library ("air/frames/0020.jpg", "stripe-com s03", "samples/glass.jpg", "air" for all of a site\'s frames).'),
         part: z.number().int().min(1).optional().describe("A long text comes in parts: the part to read (the answer says how many there are)."),

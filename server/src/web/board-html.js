@@ -999,7 +999,7 @@ var EFFECT_DEFS = [
     type: "glass",
     name: "Liquid Glass",
     category: "glass",
-    blurb: "Physical WebGL2 liquid glass with 3D bevel depth, refract-before-frost, rim mirroring, and soft elevation.",
+    blurb: "Physical WebGL2 liquid glass with 3D bevel depth, refract-before-frost, rim mirroring, and soft elevation. On a vector (a shape, a logo, text turned into a vector) the glass takes its exact outline, and on a text layer shape: letters makes the words themselves glass, like the iPhone's lock screen clock.",
     defaultTarget: "behind",
     params: [
       {
@@ -1012,6 +1012,17 @@ var EFFECT_DEFS = [
           { value: "tinted", label: "Tinted" }
         ],
         default: "clear"
+      },
+      {
+        key: "shape",
+        label: "Shape",
+        kind: "choice",
+        options: [
+          { value: "box", label: "Box" },
+          { value: "letters", label: "Letters" }
+        ],
+        default: "box",
+        textOnly: true
       },
       { key: "lightAngle", label: "Light angle", kind: "number", min: -180, max: 180, step: 1, unit: "°", default: -55 },
       { key: "lightIntensity", label: "Light", kind: "number", min: 0, max: 100, step: 1, unit: "%", default: 85 },
@@ -1296,7 +1307,7 @@ var isSafeColor = (v) => {
   if (!s || s.length > 160 || /[;{}<>"'`\\]|url\(|expression/i.test(s)) return false;
   return /^#[0-9a-f]{3,8}$/i.test(s) || /^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\([-\w\s.,%/+()#]*\)$/i.test(s) || /^[a-z]{3,30}$/i.test(s) || /^var\(\s*--[\w-]+\s*(,[^;{}<>"'`\\]*)?\)$/i.test(s);
 };
-function cleanEffect(raw) {
+function cleanEffect(raw, layer) {
   if (!raw || typeof raw !== "object") return null;
   const r = raw;
   const rawType0 = typeof r.type === "string" ? r.type.trim().toLowerCase().replace(/[\s_]+/g, "-") : "";
@@ -1309,6 +1320,7 @@ function cleanEffect(raw) {
   if (r.disabled === true) out.disabled = true;
   for (const p of def.params) {
     const v = r[p.key];
+    if (p.textOnly && layer !== void 0 && layer !== "text") continue;
     if (p.kind === "number") {
       const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v.trim().replace(/(px|%|°|deg)$/i, "")) : NaN;
       const clamped = Number.isFinite(n) ? Math.min(p.max ?? n, Math.max(p.min ?? n, n)) : Number(p.default);
@@ -1318,14 +1330,14 @@ function cleanEffect(raw) {
     } else {
       const opts = p.options ?? [];
       const found = typeof v === "string" ? opts.find((o) => o.value.toLowerCase() === v.trim().toLowerCase()) : void 0;
-      out[p.key] = found ? found.value : String(p.default);
+      if (!p.textOnly || found && found.value !== p.default) out[p.key] = found ? found.value : String(p.default);
     }
   }
   return out;
 }
-function cleanEffects(raw) {
+function cleanEffects(raw, layer) {
   if (!Array.isArray(raw)) return void 0;
-  const out = raw.slice(0, 8).map(cleanEffect).filter((x) => Boolean(x));
+  const out = raw.slice(0, 8).map((e) => cleanEffect(e, layer)).filter((x) => Boolean(x));
   return out.length ? out : void 0;
 }
 var escAttr2 = (s) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
@@ -2390,7 +2402,7 @@ function applyOpsOnBoard(board, ops, copyAncestors) {
           const prevVal = n[k];
           back[k] = prevVal === void 0 ? null : k === "interactions" ? cloneInteractions(prevVal) ?? null : Array.isArray(prevVal) ? prevVal.slice() : k === "variantProps" ? { ...prevVal } : prevVal;
           if (k === "effects") {
-            const cleaned = op.effects ? cleanEffects(op.effects) : void 0;
+            const cleaned = op.effects ? cleanEffects(op.effects, n.type) : void 0;
             if (!cleaned) delete n.effects;
             else n.effects = cleaned;
           } else if (k === "interactions") {

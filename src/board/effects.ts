@@ -43,6 +43,8 @@ export interface EffectParamDef {
   px?: boolean;
   options?: Array<{ value: string; label: string }>;
   default: number | string;
+  /** A setting only text layers have. It's left out when it's the default. */
+  textOnly?: boolean;
 }
 
 export interface EffectDef {
@@ -84,7 +86,7 @@ export const EFFECT_DEFS: EffectDef[] = [
     type: "glass",
     name: "Liquid Glass",
     category: "glass",
-    blurb: "Physical WebGL2 liquid glass with 3D bevel depth, refract-before-frost, rim mirroring, and soft elevation.",
+    blurb: "Physical WebGL2 liquid glass with 3D bevel depth, refract-before-frost, rim mirroring, and soft elevation. On a vector (a shape, a logo, text turned into a vector) the glass takes its exact outline, and on a text layer shape: letters makes the words themselves glass, like the iPhone's lock screen clock.",
     defaultTarget: "behind",
     params: [
       {
@@ -97,6 +99,17 @@ export const EFFECT_DEFS: EffectDef[] = [
           { value: "tinted", label: "Tinted" },
         ],
         default: "clear",
+      },
+      {
+        key: "shape",
+        label: "Shape",
+        kind: "choice",
+        options: [
+          { value: "box", label: "Box" },
+          { value: "letters", label: "Letters" },
+        ],
+        default: "box",
+        textOnly: true,
       },
       { key: "lightAngle", label: "Light angle", kind: "number", min: -180, max: 180, step: 1, unit: "°", default: -55 },
       { key: "lightIntensity", label: "Light", kind: "number", min: 0, max: 100, step: 1, unit: "%", default: 85 },
@@ -394,8 +407,8 @@ const isSafeColor = (v: unknown): v is string => {
   return /^#[0-9a-f]{3,8}$/i.test(s) || /^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\([-\w\s.,%/+()#]*\)$/i.test(s) || /^[a-z]{3,30}$/i.test(s) || /^var\(\s*--[\w-]+\s*(,[^;{}<>"'`\\]*)?\)$/i.test(s);
 };
 
-/** Sanitize a single effect spec, filling defaults and clamping numbers into valid bounds. */
-export function cleanEffect(raw: unknown): LayerEffect | null {
+/** Sanitize a single effect spec, filling defaults and clamping numbers into valid bounds. `layer` is the type of the layer it's for. */
+export function cleanEffect(raw: unknown, layer?: string): LayerEffect | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
   const rawType0 = typeof r.type === "string" ? r.type.trim().toLowerCase().replace(/[\s_]+/g, "-") : "";
@@ -408,6 +421,7 @@ export function cleanEffect(raw: unknown): LayerEffect | null {
   if (r.disabled === true) out.disabled = true;
   for (const p of def.params) {
     const v = r[p.key];
+    if (p.textOnly && layer !== undefined && layer !== "text") continue;
     if (p.kind === "number") {
       const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v.trim().replace(/(px|%|°|deg)$/i, "")) : NaN;
       const clamped = Number.isFinite(n) ? Math.min(p.max ?? n, Math.max(p.min ?? n, n)) : Number(p.default);
@@ -417,16 +431,28 @@ export function cleanEffect(raw: unknown): LayerEffect | null {
     } else {
       const opts = p.options ?? [];
       const found = typeof v === "string" ? opts.find((o) => o.value.toLowerCase() === v.trim().toLowerCase()) : undefined;
-      out[p.key] = found ? found.value : String(p.default);
+      if (!p.textOnly || (found && found.value !== p.default)) out[p.key] = found ? found.value : String(p.default);
     }
   }
   return out;
 }
 
-export function cleanEffects(raw: unknown): LayerEffect[] | undefined {
+export function cleanEffects(raw: unknown, layer?: string): LayerEffect[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const out = raw.slice(0, 8).map(cleanEffect).filter((x): x is LayerEffect => Boolean(x));
+  const out = raw.slice(0, 8).map((e) => cleanEffect(e, layer)).filter((x): x is LayerEffect => Boolean(x));
   return out.length ? out : undefined;
+}
+
+/**
+ * New glass for a text layer is in the shape of its words, unless it says otherwise or the layer has a
+ * background of its own (a pill, a button), which the glass then fills.
+ */
+export function glassForText(raw: unknown, style: Record<string, string>): unknown {
+  const fx = raw as { type?: unknown; shape?: unknown } | null;
+  if (!fx || typeof fx !== "object" || fx.shape !== undefined || !/^(liquid[\s_-]+)?glass$/i.test(String(fx.type ?? "").trim())) return raw;
+  const clipped = /text/i.test(`${style.backgroundClip ?? ""}${style.WebkitBackgroundClip ?? ""}${style.webkitBackgroundClip ?? ""}`);
+  const ground = [style.background, style.backgroundColor, style.backgroundImage].some((v) => v && !/^(none|transparent|initial|unset)$/i.test(v.trim()));
+  return ground && !clipped ? raw : { ...fx, shape: "letters" };
 }
 
 /** Scale px-valued effect parameters when the Scale tool scales a layer by `k`. */
@@ -461,24 +487,29 @@ export function effectsAttrs(list: LayerEffect[] | undefined): string {
 }
 
 /** Parse `data-effects` or shorthand `data-glass` attributes from HTML. */
-export function effectsFromAttrs(attrs: Record<string, string>, warnings: string[] = []): LayerEffect[] | undefined {
+export function effectsFromAttrs(attrs: Record<string, string>, warnings: string[] = [], layer?: { type: string; style: Record<string, string> }): LayerEffect[] | undefined {
   const out: LayerEffect[] = [];
+  const glass = (given: Record<string, unknown> = {}) => {
+    const fx = layer?.type === "text" ? (glassForText({ ...given, type: "glass" }, layer.style) as Record<string, unknown>) : given;
+    const made = defaultEffect("glass", fx);
+    out.push(cleanEffect(made, layer?.type) ?? made);
+  };
   if (attrs["data-glass"] !== undefined && attrs["data-glass"] !== "false") {
     const raw = attrs["data-glass"].trim();
-    if (!raw || raw === "true") out.push(defaultEffect("glass"));
+    if (!raw || raw === "true") glass();
     else {
       try {
-        out.push(defaultEffect("glass", JSON.parse(raw)));
+        glass(JSON.parse(raw));
       } catch {
         warnings.push(`data-glass isn't valid JSON: write data-glass or data-glass='{"refraction":100,"depth":100,"dispersion":100}'.`);
-        out.push(defaultEffect("glass"));
+        glass();
       }
     }
   }
   if (attrs["data-effects"]) {
     try {
       const parsed = JSON.parse(attrs["data-effects"]);
-      const cleaned = cleanEffects(Array.isArray(parsed) ? parsed : [parsed]);
+      const cleaned = cleanEffects(Array.isArray(parsed) ? parsed : [parsed], layer?.type);
       if (cleaned) out.push(...cleaned);
     } catch {
       warnings.push(`data-effects isn't valid JSON: write data-effects='[{"type":"glass","refraction":80}]'.`);
@@ -512,7 +543,7 @@ export function effectsCatalog(): string {
         ? `${p.key} ${p.min}..${p.max} (${p.default}${p.unit ?? ""})`
         : p.kind === "color"
           ? `${p.key} colour (${p.default})`
-          : `${p.key} ${(p.options ?? []).map((o) => o.value).join("|")} (${p.default})`,
+          : `${p.key} ${(p.options ?? []).map((o) => o.value).join("|")} (${p.default}${p.textOnly ? ", text layers only" : ""})`,
     );
     return `- ${d.type} [${d.defaultTarget}${d.switchableTarget ? "|switchable" : ""}]: ${d.blurb} Params: ${ps.join(", ")}.`;
   }).join("\n");

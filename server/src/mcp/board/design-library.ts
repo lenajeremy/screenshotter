@@ -23,9 +23,12 @@ export interface GuideSession {
   opened: boolean;
   lastSkill: string | null;
   lastFolder: string | null;
+  listed: boolean;
 }
-const sessions = new Map<string, GuideSession>();
+const sessions = new Map<string, GuideSession & { at: number }>();
 const MAX_SESSIONS = 2000;
+/** Read longer ago than this, it was most likely another conversation. */
+const SESSION_MS = 60 * 60_000;
 
 /**
  * What this person's app read last. `opened` is always true: requests don't know which conversation
@@ -34,7 +37,10 @@ const MAX_SESSIONS = 2000;
 export function guideSession(): GuideSession {
   const c = ctx();
   const key = `${c.user.id}\n${c.agent.key}`;
-  const s = sessions.get(key) ?? { opened: true, lastSkill: null, lastFolder: null };
+  const now = Date.now();
+  const known = sessions.get(key);
+  const s = known && now - known.at < SESSION_MS ? known : { opened: true, lastSkill: null, lastFolder: null, listed: false, at: now };
+  s.at = now;
   sessions.delete(key);
   sessions.set(key, s);
   if (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value!);
@@ -59,3 +65,12 @@ export async function fetchLibraryFile(rel: string): Promise<string | null> {
 
 export const libraryRef = (rel: string, _file: string) => `${ctx().baseUrl}/design/${rel.split("/").map(encodeURIComponent).join("/")}`;
 export const scriptPlace = (_file: string) => "(This script runs on a computer, not from here: read it for the method.)\n\n";
+
+/** The list of what Glassine can do, without what needs the person's computer (see LEFT_OUT in tools.ts). */
+export const capabilitiesHere = (list: string): string =>
+  list
+    .split("\n")
+    .filter((l) => !l.includes("board_import_"))
+    .join("\n")
+    .replace("Your own files and URLs are copied onto the board.", "Pictures on the web are copied onto the board from their address.")
+    .replace("## Bringing work in, checking it, handing it over", "## Checking work, handing it over");

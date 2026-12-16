@@ -380,6 +380,56 @@ await check("`<app> mcp` serves MCP on stdin/stdout", async () => {
   return /"serverInfo"/.test(out) ? true : `answered: ${out.slice(0, 120) || "nothing"}`;
 });
 
+// macOS takes an agent's copy (`<app> mcp`, which has no window) for the app being open, and only switches to it.
+if (BUILT && !WIN) {
+  const bundle = path.resolve(exe, "../../..");
+  const copies = () =>
+    execFileSync("/bin/ps", ["-axo", "pid=,command="], { encoding: "utf8" })
+      .split("\n")
+      .map((l) => /^\s*(\d+)\s+(.*)$/.exec(l))
+      .filter((m): m is RegExpExecArray => Boolean(m));
+  const name = path.basename(bundle, ".app");
+  const running = () => copies().some((m) => m[2].includes(`/${name}.app/Contents/MacOS/${name}`));
+  // The copy the check before this one used takes a moment to go.
+  for (let i = 0; i < 40 && running(); i++) await sleep(150);
+  const others = running();
+  if (others) console.log(`SKIP opening the app while an agent's copy runs: another ${name} is running (build one with its own name: SCREENSHOTTER_APP_NAME="Glassine Check")`);
+  else
+    await check("opening the app while only an agent's copy of it runs opens its window, with the file that was opened", async () => {
+      const child = spawn(exe, ["mcp"], { env: { ...process.env, ...ENV }, stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "desktop-check", version: "1" } } }) + "\n");
+      /** The app itself: its window's copy, or one that was opened with a file. */
+      const windows = () => copies().filter((m) => m[2] === exe || (m[2].startsWith(`${exe} `) && !/ mcp$| [^ ]*index\.js/.test(m[2])));
+      const until = async (ok: () => boolean, ms: number) => {
+        for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) if (ok()) return true;
+        return ok();
+      };
+      try {
+        if (!(await until(() => out.includes('"id":1'), 15000))) return "the agent's copy didn't answer";
+        await sleep(1500);
+        if (windows().length) return "the agent's copy opened a window by itself";
+        const pic = path.join(tmp, "Opened with it.png");
+        copyFileSync(path.join(ROOT, "server", "site", "icon-192.png"), pic);
+        execFileSync("/usr/bin/open", ["-a", bundle, pic]);
+        if (!(await until(() => windows().length === 1, 10000))) return `${windows().length} windows' copies run after opening it`;
+        const log = path.join(ENV.GLASSINE_LOG_DIR, "engine.log");
+        const arrived = () => existsSync(log) && execFileSync("/usr/bin/find", [LIB, "-name", "opened-with-it*"], { encoding: "utf8" }).trim() !== "";
+        if (!(await until(arrived, 15000))) return "the file that was opened didn't reach the library";
+        // Opened again, it's the same one that comes forward.
+        execFileSync("/usr/bin/open", ["-a", bundle]);
+        await sleep(2500);
+        return windows().length === 1 ? true : `${windows().length} of them after opening it twice`;
+      } finally {
+        for (const m of windows()) process.kill(Number(m[1]));
+        child.stdin.end();
+        child.kill();
+        await sleep(1200);
+      }
+    });
+}
+
 if (errors.length) {
   failed++;
   console.log(`FAIL page errors: ${[...new Set(errors)].slice(0, 3).join(" | ")}`);

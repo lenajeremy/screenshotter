@@ -32,7 +32,7 @@ interface Prepared {
   box: { width: number; height: number };
   /** The numbers its letters (and its lines) are painted in: the first of them, in reading order. */
   from: number;
-  letters: Array<{ ch: string; paint: number; /** Its middle. */ x: number; y: number; /** Back to where it sits in the words. */ dx: number; dy: number }>;
+  letters: Array<{ ch: string; paint: number; /** Its middle. */ x: number; y: number; /** Back to where it sits in the words. */ dx: number; dy: number; /** The line it stands on, as the page has it. */ floor?: number }>;
   /** What the browser adds of its own, the "…" of words cut short: painted in the number after the lines'. */
   rest: { at: number; paint: number };
   paints: Array<{ fill: string; gradient?: { css: string; x: number; y: number; width: number; height: number }; stroke?: string; strokeWidth?: string; order?: string; font: { family: string; size: string; weight: string; style: string } }>;
@@ -316,7 +316,7 @@ function prepare(ids: string[]): { texts: Prepared[]; width: number; height: num
     const align = cs.alignSelf === "auto" ? ps?.alignItems : cs.alignSelf;
     // Lined up with its neighbours by its baseline, which a vector doesn't have: where that put it.
     const top = up && ps && /flex|grid/.test(ps.display) && /baseline/.test(align ?? "") && cs.position !== "absolute" ? r.top - up.getBoundingClientRect().top - up.clientTop - px(ps.paddingTop) : undefined;
-    return { width: r.width, height: r.height, top };
+    return { width: r.width, height: r.height, top, was: r.top };
   });
 
   const keep = new Set<Element>();
@@ -333,7 +333,7 @@ function prepare(ids: string[]): { texts: Prepared[]; width: number; height: num
   const color = (n: number) => `rgb(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255})`;
   const texts = layers.map((el, i): Prepared => {
     const { paints, words, lined, marked, shadow, rest } = layerInfo[i];
-    const { width, height, top } = size[i];
+    const { width, height, top, was } = size[i];
     // Room for what reaches past the box: an italic's end, a tall accent.
     const room = Math.ceil(2 * Math.max(16, px(layerInfo[i].cs.fontSize)));
     const place = (e: HTMLElement, at: number) => {
@@ -380,6 +380,7 @@ function prepare(ids: string[]): { texts: Prepared[]; width: number; height: num
     // Letters on their own are each rounded to the browser's grid, which can nudge them along (and the
     // last word of a tight line onto the next one): where each one sits in the words is what counts.
     const range = document.createRange();
+    const pen = document.createElement("canvas").getContext("2d")!;
     const seat = (t: Text, from: number, to: number) => {
       range.setStart(t, from);
       range.setEnd(t, to);
@@ -387,7 +388,23 @@ function prepare(ids: string[]): { texts: Prepared[]; width: number; height: num
       return rects.reverse().find((r) => r.width > 0) ?? rects[0] ?? null;
     };
     const seats: Array<DOMRect | null> = [];
-    for (const { t } of words) for (const { segment, index } of seg.segment(t.data)) if (segment.trim()) seats.push(seat(t, index, index + segment.length));
+    // The line a letter stands on, as the page paints it: on a whole pixel, which paper doesn't have. (A drawing's
+    // box is put on one too.)
+    const landed = (y: number) => Math.round(was + y - spot) - Math.round(was) + spot;
+    const floors: Array<number | undefined> = [];
+    for (const { t } of words) {
+      const cs = getComputedStyle(t.parentElement!);
+      pen.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      const m = pen.measureText("x");
+      const up = Math.round(m.fontBoundingBoxAscent);
+      const tall = up + Math.round(m.fontBoundingBoxDescent);
+      for (const { segment, index } of seg.segment(t.data)) {
+        if (!segment.trim()) continue;
+        const s = seat(t, index, index + segment.length);
+        seats.push(s);
+        floors.push(s && cs.writingMode.startsWith("horizontal") && Math.abs(s.height - tall) < 0.6 ? landed(s.top + up) : undefined);
+      }
+    }
     for (const { t, paint } of words) {
       const span = document.createElement("span");
       for (const { segment } of seg.segment(t.data)) {
@@ -421,8 +438,8 @@ function prepare(ids: string[]): { texts: Prepared[]; width: number; height: num
     el.style.setProperty("-webkit-text-fill-color", color(++count), "important");
     spans.forEach((one, k) => {
       const r = one.getBoundingClientRect();
-      const was = seats[k] ?? r;
-      Object.assign(letters[k], { x: was.left + was.width / 2, y: was.top + was.height / 2, dx: was.left - r.left, dy: was.top - r.top });
+      const sat = seats[k] ?? r;
+      Object.assign(letters[k], { x: sat.left + sat.width / 2, y: sat.top + sat.height / 2, dx: sat.left - r.left, dy: sat.top - r.top, floor: floors[k] });
     });
     const bx = px(getComputedStyle(el).borderLeftWidth) + px(getComputedStyle(el).borderRightWidth);
     const by = px(getComputedStyle(el).borderTopWidth) + px(getComputedStyle(el).borderBottomWidth);
@@ -480,7 +497,7 @@ function gather(t: Prepared, drawn: Map<number, Drawn[]>): TextOutline {
   }
   let words = 0;
   let last: { part: OutlinePart; at: Rect } | null = null;
-  [...t.letters.map((l, i) => ({ ...l, n: t.from + i })), { ch: "…", paint: t.rest.paint, x: 0, y: 0, dx: 0, dy: 0, n: t.rest.at }].forEach(({ ch, paint, x, y, dx, dy, n }) => {
+  [...t.letters.map((l, i) => ({ ...l, n: t.from + i })), { ch: "…", paint: t.rest.paint, x: 0, y: 0, dx: 0, dy: 0, floor: undefined, n: t.rest.at }].forEach(({ ch, paint, x, y, dx, dy: nudge, floor, n }) => {
     // (The spaces between words are drawn too, as nothing, in the colour of the rest.)
     const got = (drawn.get(n) ?? []).filter((g) => n !== t.rest.at || g.segs.length);
     if (!got.length) {
@@ -488,6 +505,8 @@ function gather(t: Prepared, drawn: Map<number, Drawn[]>): TextOutline {
       if (last && n !== t.rest.at && x > last.at.x && x < last.at.x + last.at.width && y > last.at.y - last.at.height && y < last.at.y + last.at.height * 2) last.part.name += ch;
       return;
     }
+    const off = floor === undefined ? Infinity : floor - got[0].y;
+    const dy = Math.abs(off) < 1.5 ? off : nudge;
     const p = t.paints[paint];
     const fill = fillOf(paint);
     const edge: Record<string, string> = p.stroke ? { stroke: p.stroke, "stroke-width": p.strokeWidth!, ...(p.order && p.order !== "normal" ? { "paint-order": p.order } : {}) } : {};

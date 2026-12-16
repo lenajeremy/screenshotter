@@ -1931,12 +1931,52 @@ check((await call("board_list", {})).json.find((x: any) => x.id === board).worki
   check(fxPng.width === 400 && fxPng.height === 300 && fxPx[3] === 255, `board_screenshot renders a Liquid Glass frame cleanly (${fxPng.width}x${fxPng.height}, center ${fxPx.slice(0, 3)})`);
   const fxRemoved = await call("board_edit", { board: fxBoard, changes: [{ do: "effects", id: lensId, remove: true }] });
   check(fxRemoved.json.results?.[0]?.removedEffects === lensId, "board_edit removes effects cleanly");
+
+  // Glass in the shape of words and vectors, as agents ask for it.
+  const shaped = (
+    await call("board_write_html", {
+      board: fxBoard,
+      html: `<div data-name="Shaped" style="width:600px;height:300px;position:relative;background:repeating-linear-gradient(90deg,#1d4ed8 0 20px,#f97316 20px 40px)">
+        <h1 data-name="Zero" data-glass style="position:absolute;left:20px;top:20px;white-space:nowrap;font:800 240px/1 Inter;color:#fff">0</h1>
+        <svg data-name="Ring" data-glass='{"shape":"letters"}' style="position:absolute;left:320px;top:40px;width:220px;height:220px" viewBox="0 0 100 100"><path fill="#fff" fill-rule="evenodd" d="M50 0A50 50 0 1 1 49.900 0ZM50 30A20 20 0 1 0 50.100 30Z"/></svg>
+        <p data-name="Pane" data-glass='{"shape":"box"}' style="position:absolute;left:220px;top:250px;font:600 16px Inter">Boxed</p>
+        <p data-name="Plain" style="position:absolute;left:220px;top:20px;font:600 16px Inter">Later</p>
+        <p data-name="Chip" data-glass style="position:absolute;left:220px;top:60px;padding:8px;background:rgba(255,255,255,.2);font:600 16px Inter">Chip</p>
+      </div>`,
+    })
+  ).json.created[0].id;
+  const { getBoard: boardNow } = await import("../src/board/store.js");
+  const layers = () => boardNow(fxBoard).nodes;
+  const named = (name: string) => Object.values(layers()).find((n) => n.name === name)!;
+  const shapeOf = (name: string) => named(name).effects?.find((e) => e.type === "glass")?.shape;
+  check(shapeOf("Zero") === "letters" && shapeOf("Pane") === undefined && shapeOf("Chip") === undefined && named("Ring").effects?.length === 1 && shapeOf("Ring") === undefined, "glass on bare words is the words; on a chip, or when asked for a box, it's the box; a vector needs no setting");
+  await call("board_edit", { board: fxBoard, changes: [{ do: "effects", id: named("Plain").id, add: { type: "glass" } }] });
+  check(shapeOf("Plain") === "letters", "board_edit's glass on bare words is the words too");
+  const ringShot = decodePng((await call("board_screenshot", { board: fxBoard, nodes: [shaped] })).images[0]);
+  const bareId = (await call("board_write_html", { board: fxBoard, html: `<div data-name="Bare" style="width:600px;height:300px;background:repeating-linear-gradient(90deg,#1d4ed8 0 20px,#f97316 20px 40px)"></div>` })).json.created[0].id;
+  const bareShot = decodePng((await call("board_screenshot", { board: fxBoard, nodes: [bareId] })).images[0]);
+  const changed = (x: number, y: number) => Math.max(...[0, 1, 2].map((i) => Math.abs(pixelAt(ringShot, x, y)[i] - pixelAt(bareShot, x, y)[i])));
+  check(changed(430, 150) < 40 && changed(324, 44) < 40 && changed(430, 62) > 8, `a ring's glass leaves its hole and its corners alone (${changed(430, 150)}, ${changed(324, 44)}, ${changed(430, 62)})`);
 }
 
 // The design guide: the skills come with the app, the library they cite from Glassine's server.
 {
   const index = await call("board_design_guide", {});
   check(/- website-design: /.test(index.text) && /- designer: /.test(index.text) && /- product-illustration: /.test(index.text) && /"air\/frames\/0020\.jpg"/.test(index.text), "board_design_guide with no path lists the three skills and how to reach the library");
+  // What Glassine can do: with the index, or alone, and everything it names is there to use.
+  const can = (await call("board_design_guide", { path: "glassine" })).text;
+  check(index.text.includes(can.trim()) && /Liquid Glass/.test(can) && can.length < 5000, `the index carries the list of what Glassine can do (${can.length} characters)`);
+  const { EFFECT_DEFS } = await import("../src/board/effects.js");
+  const { SHADER_PRESETS } = await import("../src/board/shaders.js");
+  const missing = EFFECT_DEFS.map((d) => d.type).filter((t) => !can.includes(t === "glass" ? "data-glass" : t));
+  const counted = can.includes(`**${EFFECT_DEFS.length - 1} more effects**`) && can.includes(`${SHADER_PRESETS.length} presets`);
+  check(!missing.length && counted, `it names every effect and counts the shaders right (${missing.join(", ") || "all"})`);
+  const editDoes = (await client.listTools()).tools.find((t) => t.name === "board_edit")!;
+  const dos = JSON.stringify(editDoes.inputSchema);
+  const said = [...can.matchAll(/do: "(\w+)"/g)].map((m) => m[1]);
+  const tools = new Set((await client.listTools()).tools.map((t) => t.name));
+  const toolsSaid = [...can.matchAll(/board_\w+/g)].map((m) => m[0]);
+  check(said.length > 8 && said.every((d) => dos.includes(`"${d}"`)) && toolsSaid.every((t) => tools.has(t)), `every change and tool it names exists (${[...said.filter((d) => !dos.includes(`"${d}"`)), ...toolsSaid.filter((t) => !tools.has(t))].join(", ") || "all"})`);
   const skill = await call("board_design_guide", { path: "website-design" });
   check(/^---\nname: website-design/.test(skill.text) && !/AskUserQuestion|Agentman|Desktop\/skills/.test(skill.text), "a skill reads by its name, Glassine's edition (no questions for the person, nothing of this Mac's own setup)");
   const colour = await call("board_design_guide", { path: "references/colour.md" });

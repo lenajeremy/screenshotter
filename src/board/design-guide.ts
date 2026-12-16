@@ -11,9 +11,12 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { previewBase64 } from "../util/image.js";
-import { fetchLibraryFile, guideDir, guideSession, libraryRef, scriptPlace } from "./design-library.js";
+import { capabilitiesHere, fetchLibraryFile, guideDir, guideSession, libraryRef, scriptPlace } from "./design-library.js";
 
 export const GUIDE_SKILLS = ["website-design", "designer", "product-illustration"] as const;
+
+/** The short list of what Glassine can do (Liquid Glass, shaders, vectors, components…), with how to ask for each. */
+const CAPABILITIES = "glassine.md";
 
 /** About 15,000 tokens: a long reference comes in parts, so no agent cuts it short unseen. */
 const PART_CHARS = 60_000;
@@ -143,6 +146,7 @@ export function resolveGuidePath(input: string | undefined): GuidePath {
   if (!p) return { kind: "index" };
   if (p.split("/").some((s) => s === ".." || s === ".")) throw new Error(`"${input}" isn't a path in the design guide.`);
   const dir = guideDir();
+  if (/^(glassine|capabilities|features)$/i.test(p)) return { kind: "file", rel: CAPABILITIES, file: path.join(dir, CAPABILITIES) };
   if ((GUIDE_SKILLS as readonly string[]).includes(p)) return { kind: "file", rel: `${p}/SKILL.md`, file: path.join(dir, p, "SKILL.md") };
   const inGuide = (rel: string): GuidePath | null => {
     const full = path.join(dir, ...rel.split("/"));
@@ -208,6 +212,8 @@ function describeSkill(name: string): string {
   return /^description:\s*(.+)$/m.exec(raw)?.[1]?.trim() ?? "";
 }
 
+const capabilities = () => capabilitiesHere(readFileSync(path.join(guideDir(), CAPABILITIES), "utf8")).trim();
+
 function index(): string {
   const skills = GUIDE_SKILLS.map((s) => `- ${s}: ${describeSkill(s)}`).join("\n");
   return `Glassine's design guide: how to make designs that are beautiful and specific to the product, not generic or templated. You make the creative decisions yourself (the direction, the idea, the assets) and explain each one in a board comment; the person steers with comments.
@@ -222,7 +228,9 @@ The library the skills cite, fetched from Glassine's server when you ask (and ke
 - a 2x screen of a page whose product illustrations were studied: "stripe-com s03" (with its computed CSS: "stripe-com/screens/s03.json"); the page's study "stripe-com/illustrations.md"; all its screens "stripe-com"
 - a style's sample sheet: "samples/glass.jpg" (the 17 at once: "samples/_overview.jpg"); a style's full study "styles/analysis/styles/glass.md"
 - pictures of the guide's worked examples: "examples/node-graph.png"
-Look at pictures one at a time and small (maxEdge), and don't open the same one twice.`;
+Look at pictures one at a time and small (maxEdge), and don't open the same one twice.
+
+${capabilities()}`;
 }
 
 /** What board_design_guide answers. */
@@ -230,7 +238,10 @@ export async function readGuide(a: { path?: string; part?: number; maxEdge?: num
   const session = guideSession();
   session.opened = true;
   const where = resolveGuidePath(a.path);
-  if (where.kind === "index") return [{ type: "text", text: index() }];
+  if (where.kind === "index") {
+    session.listed = true;
+    return [{ type: "text", text: index() }];
+  }
   if (where.kind === "folder") {
     const list: string[] = [];
     const walk = (dir: string, rel: string) => {
@@ -250,7 +261,12 @@ export async function readGuide(a: { path?: string; part?: number; maxEdge?: num
     if (!TEXT.test(where.file)) throw new Error(`${where.rel} isn't a text file of the guide.`);
     // A script is run from where it is: say where that is.
     const body = readFileSync(where.file, "utf8");
-    return paged(where.rel, /\.py$/i.test(where.file) ? scriptPlace(where.file) + body : body, a.part);
+    const text = where.rel === CAPABILITIES ? capabilitiesHere(body) : body;
+    const out = paged(where.rel, /\.py$/i.test(where.file) ? scriptPlace(where.file) + text : text, a.part);
+    // Most agents go straight to a skill: what Glassine can do comes with the first thing they read.
+    if (!session.listed && where.rel !== CAPABILITIES) out.push({ type: "text", text: `Also from Glassine's design guide ({ path: "glassine" }), so you know what you have to work with:\n\n${capabilities()}` });
+    session.listed = true;
+    return out;
   }
   for (const rel of where.candidates) {
     const file = await fetchLibraryFile(rel);

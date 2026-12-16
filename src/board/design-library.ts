@@ -27,8 +27,10 @@ export interface GuideSession {
   lastSkill: string | null;
   /** The folder of the file read last, for a link to a file beside it ("critic.md"). */
   lastFolder: string | null;
+  /** It has been given the list of what Glassine can do (skills/glassine.md). */
+  listed: boolean;
 }
-const session: GuideSession = { opened: false, lastSkill: null, lastFolder: null };
+const session: GuideSession = { opened: false, lastSkill: null, lastFolder: null, listed: false };
 /** This agent's reading (an engine serves one agent). */
 export const guideSession = (): GuideSession => session;
 
@@ -59,3 +61,6 @@ export async function fetchLibraryFile(rel: string): Promise<string | null> {
 export const libraryRef = (_rel: string, file: string) => file;
 /** Where a script of the guide can be run from, if the agent can reach it. */
 export const scriptPlace = (file: string) => `(This script is at ${file}: run it from there.)\n\n`;
+
+/** The list of what Glassine can do, as it is here: all of it, on a computer. */
+export const capabilitiesHere = (list: string): string => list;
