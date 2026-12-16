@@ -11,13 +11,15 @@ const K = Number(process.env.K ?? 6), N = Number(process.env.N ?? 15);
 const lib = fs.mkdtempSync(path.join((await import("node:os")).tmpdir(), "screenshotter-agents-"));
 const env = { ...process.env, SCREENSHOTTER_OUTPUT_DIR: lib, SCREENSHOTTER_STUDIO_FILE: path.join(lib, "studio.json"), SCREENSHOTTER_SEEN_FILE: path.join(lib, "seen.json"), SCREENSHOTTER_STYLE_FILE: path.join(lib, "style.json"), SCREENSHOTTER_NO_KEYCHAIN: "1" } as Record<string, string>;
 const connect = async (i: number) => { const c = new Client({ name: `agent-${i}`, version: "1" }); await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(path.dirname(new URL(import.meta.url).pathname), "..", "dist", "index.js")], env, stderr: "ignore" })); return c; };
-const json = (r: any) => JSON.parse(r.content.find((x: any) => x.type === "text").text);
+// A note about listening for comments can come before a tool's own answer.
+const answer = (r: any): string => r.content.find((x: any) => x.type === "text" && !x.text.startsWith("Glassine: "))?.text ?? "";
+const json = (r: any) => JSON.parse(answer(r));
 const agents = await Promise.all(Array.from({ length: K }, (_, i) => connect(i)));
 const call = (c: Client, name: string, args: any) => c.callTool({ name, arguments: args }, undefined, { timeout: 60000 });
 const board = json(await call(agents[0], "board_create", { name: "Many agents" })).id;
 const shared = json(await call(agents[0], "board_write_html", { board, html: `<div data-name="Shared" style="width:800px;height:fit-content;padding:40px;display:flex;flex-direction:column;gap:8px"><h1 style="margin:0">Shared title</h1><div data-name="Stack" style="display:flex;flex-direction:column;gap:4px"></div></div>` }));
 const treeR: any = await call(agents[0], "board_read", { board, what: "tree" });
-const outline: string = treeR.content.find((x: any) => x.type === "text").text;
+const outline = answer(treeR);
 const idOf = (name: string) => (outline.match(new RegExp(`"${name}" #([a-z0-9]+)`)) ?? [])[1];
 const stack = idOf("Stack"), title = idOf("Shared title");
 const errors: string[] = [];

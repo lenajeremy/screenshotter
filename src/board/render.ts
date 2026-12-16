@@ -5,44 +5,26 @@
  * A layer is always drawn inside its whole artboard, so it looks as it does on the canvas (its
  * inherited fonts and colours, a size that fills its parent), then cut out.
  */
-import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { newPage, scriptedDrawingReady, withBrowserLock } from "../render/browser.js";
+import { pathToFileURL } from "node:url";
+import { newPage, pageFetch, scriptedDrawingReady, withBrowserLock } from "../render/browser.js";
 import { ensureBoardTeamAssets } from "../cloud/client.js";
 import { convertImage, longestSide } from "../util/imageops.js";
 import { joinPngs, type PngPiece } from "../util/png.js";
 import { BOARD_CSS, BOARD_TEXT, fontFaceCss, fontFamilies, fontLinks, nodeHtml, pxValue, rootOf, styleText, tokenCss, type Board } from "./core.js";
 import { loadMaskFonts, subtree } from "./core.js";
+import { effectsRuntime, shaderRuntime } from "./runtimes.js";
 
 // ---------------------------------------------------------------------------------------------
 // Shaders: a page showing shaders carries the script that draws them (the Studio's own,
 // src/studio/ui/board-shader-runtime.js) as its first script.
 
-let runtimeText: string | undefined;
-/** The shader runtime's source, read once (from the build, or from the source when running from it). */
-export function shaderRuntime(): string {
-  if (runtimeText !== undefined) return runtimeText;
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const file = [path.join(here, "..", "studio", "ui", "board-shader-runtime.js"), path.join(here, "..", "..", "src", "studio", "ui", "board-shader-runtime.js")].find((f) => existsSync(f));
-  runtimeText = file ? readFileSync(file, "utf8") : "";
-  return runtimeText;
-}
+export { effectsRuntime, shaderRuntime } from "./runtimes.js";
 
 /** Whether any shown layer in these is a shader. */
 const hasShaders = (board: Board, ids: string[]) => ids.some((id) => subtree(board, id).some((x) => board.nodes[x]?.shader && !board.nodes[x].hidden));
-
-let effectsRuntimeText: string | undefined;
-/** The optical/layer effects runtime's source, read once. */
-export function effectsRuntime(): string {
-  if (effectsRuntimeText !== undefined) return effectsRuntimeText;
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const file = [path.join(here, "..", "studio", "ui", "board-effects-runtime.js"), path.join(here, "..", "..", "src", "studio", "ui", "board-effects-runtime.js")].find((f) => existsSync(f));
-  effectsRuntimeText = file ? readFileSync(file, "utf8") : "";
-  return effectsRuntimeText;
-}
 
 const hasEffects = (board: Board, ids: string[]) => ids.some((id) => subtree(board, id).some((x) => board.nodes[x]?.effects?.some((e) => !e.disabled) && !board.nodes[x].hidden));
 
@@ -70,7 +52,7 @@ export function shaderScript(board: Board, ids: string[], mode: "live" | "still"
  */
 export async function maskFontsFor(board: Board): Promise<void> {
   if (!Object.values(board.nodes).some((n) => n.mask && n.type === "text")) return;
-  await Promise.race([loadMaskFonts(board, globalThis.fetch as never, { node: true }).catch(() => false), new Promise((r) => setTimeout(r, 8000))]);
+  await Promise.race([loadMaskFonts(board, pageFetch as never, { node: true }).catch(() => false), new Promise((r) => setTimeout(r, 8000))]);
 }
 
 export interface Box {
