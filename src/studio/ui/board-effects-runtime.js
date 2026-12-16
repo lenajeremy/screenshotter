@@ -184,6 +184,24 @@
     return `<svg xmlns="${NS}" width="${w}" height="${h}" viewBox="${-room} ${-room} ${w} ${h}">${new XMLSerializer().serializeToString(clone)}</svg>`;
   }
 
+  /** A drawing behind glass, upright and with its colours written out: tokens and currentColor only resolve on the page. */
+  const svgPictureCache = new WeakMap();
+  function pictureOfSvg(svg, cs, W, H) {
+    const sig = `${W}|${H}|${cs.color}|${cs.overflow}|${svg.outerHTML}`;
+    const known = svgPictureCache.get(svg);
+    if (known && known.sig === sig) return known;
+    const shapes = Array.from(svg.querySelectorAll(SHAPES)).filter((s) => !s.closest(PAINT_HOLDERS) && !s.closest("defs, symbol"));
+    const room = cs.overflow === "visible" ? roomFor(reachOfSvg(svg, shapes, W, H), W, H) : 0;
+    const markup = svgPicture(svg, W, H, room, (was, copy) => {
+      const c = getComputedStyle(was);
+      for (const p of ["fill", "stroke"]) if (c[p] && !c[p].startsWith("url(")) copy.style[p] = c[p];
+      if (was.tagName.toLowerCase() === "text") for (const p of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "letterSpacing"]) copy.style[p] = c[p];
+    });
+    const made = { sig, markup, room };
+    svgPictureCache.set(svg, made);
+    return made;
+  }
+
   /**
    * Inspect a layer that is one `<svg>`: what shape its glass takes and the colours it's tinted with.
    * shapeMode 1 is an exact ellipse, 2 follows the drawing's own outline.
@@ -405,7 +423,7 @@
         if (holderOfGradient) {
           const g = getComputedStyle(holderOfGradient);
           const r = holderOfGradient.getBoundingClientRect();
-          gradient = gradients.push({ image: g.backgroundImage, size: g.backgroundSize, x: r.left - at.left, y: r.top - at.top, w: r.width, h: r.height }) - 1;
+          gradient = gradients.push({ image: g.backgroundImage, css: { backgroundSize: g.backgroundSize, backgroundPosition: g.backgroundPosition, backgroundRepeat: g.backgroundRepeat }, x: r.left - at.left, y: r.top - at.top, w: r.width, h: r.height }) - 1;
         }
         const colour = paintIsOff(ps.webkitTextFillColor) && !holderOfGradient && stroke ? ps.webkitTextStrokeColor : ps.webkitTextFillColor || ps.color;
         const add = (from, to) => {
@@ -501,7 +519,7 @@
         over.height = c.height;
         const oc = over.getContext("2d");
         oc.setTransform(ctx.getTransform());
-        for (let k = layers.length - 1; k >= 0; k--) paintBgLayer(oc, layers[k], g.x, g.y, g.w, g.h, { backgroundSize: g.size }, null);
+        for (let k = layers.length - 1; k >= 0; k--) paintBgLayer(oc, layers[k], g.x, g.y, g.w, g.h, g.css, null, k);
         cc.setTransform(1, 0, 0, 1, 0, 0);
         cc.drawImage(over, 0, 0);
         c.remove();
@@ -548,15 +566,21 @@
   /**
    * The shape's map: for every point, how far the edge is (CSS px, negative inside), and a softened copy
    * of it. The softened one has no crease where the two sides of a stroke meet, so light and bend turn over
-   * gently in the middle of a letter. `budget` is how many points it may have.
+   * gently in the middle of a letter. `budget` is how many points it may have, `sharp` how many per px it needs
+   * (more when it's looked at from close by).
    */
-  function shapeField(entry, budget) {
-    if (entry.field && entry.field.budget >= budget) return entry.field;
-    if (!entry.paint) return null;
+  function shapeField(entry, budget, sharp = 2) {
     const { W, H, room } = entry;
     const fullW = W + room * 2;
     const fullH = H + room * 2;
-    const s = Math.min(2, 1600 / Math.max(fullW, fullH), Math.sqrt(budget / (fullW * fullH)));
+    const within = (most, points) => Math.min(most, 1600 / Math.max(fullW, fullH), Math.sqrt(points / (fullW * fullH)));
+    // From close by, a small shape gets a finer map, but not so fine that making it holds up a frame or two.
+    const s = Math.max(within(2, budget), within(clamp(sharp, 2, 4), Math.min(budget, 200_000)));
+    if (entry.field && entry.field.scale >= s * 0.9) {
+      entry.field.budget = Math.max(entry.field.budget, budget);
+      return entry.field;
+    }
+    if (!entry.paint) return null;
     const cw = Math.max(8, Math.round(fullW * s));
     const ch = Math.max(8, Math.round(fullH * s));
     const c = document.createElement("canvas");
@@ -698,7 +722,7 @@
     // Where this map lies in the glass (its box and its room), which isn't a whole number of points.
     const kx = cw / fullW, ky = ch / fullH;
     const map = [ox / kx - room + m, oy / ky - room + m, w / kx, h / ky];
-    entry.field = { budget, data, w, h, margin: m, half, texel: 1 / s, map };
+    entry.field = { budget, scale: s, data, w, h, margin: m, half, texel: 1 / s, map };
     return entry.field;
   }
 
@@ -1702,8 +1726,16 @@ vec2 softOut(vec2 p, vec2 b, float e) {
   return g / max(length(g), 0.6);
 }
 
+// How deep inside the shape a point is, without a crease where two sides meet, and easing out into the thin tips.
+float depthAt(vec2 p, vec2 b) {
+  if (uShape != 2) return -shapeSdf(p, b);
+  float x = -fieldAt(p, b).y;
+  float k = uFieldInfo.x * 0.16;
+  return 0.5 * (x + sqrt(x * x + k * k));
+}
+
 float bevelHeight(vec2 p, vec2 b, float bevel, float flatPow) {
-  float t = pow(clamp(-shapeSdf(p, b) / max(bevel, 1.0), 0.0, 1.0), flatPow);
+  float t = pow(clamp(depthAt(p, b) / max(bevel, 1.0), 0.0, 1.0), flatPow);
   return sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0));
 }
 
@@ -1754,6 +1786,8 @@ void main() {
   if (shapeAlpha <= 0.001) discard;
 
   float d = max(0.0, -sd);
+  // What shapes the body of the glass. Only the thin lines of light along the edge use the exact distance.
+  float dIn = (uShape == 2) ? depthAt(p, halfSize) : d;
   vec2 rrQ = (p.x > 0.0) ? uRadii.xy : uRadii.zw;
   float localRad = (uShape == 2) ? 44.0 : (uShape == 1) ? maxR : ((p.y > 0.0) ? rrQ.y : rrQ.x);
   float roundness = smoothstep(0.0, 22.0, localRad);
@@ -1782,7 +1816,7 @@ void main() {
     shapeSdf(p + vec2(0.0, eps), halfSize) - shapeSdf(p - vec2(0.0, eps), halfSize)
   ) + vec2(1e-6));
 
-  if (uShape == 2) dir = mix(dir, softOut(p, halfSize, eps), smoothstep(0.0, maxR * 0.30, d));
+  if (uShape == 2) dir = mix(dir, softOut(p, halfSize, eps), smoothstep(0.8, 3.2, d));
 
   // Gently smoothed refraction direction across 90-degree corner miters while strictly preserving exact edge distance d.
   float epsB = clamp(bevel * 0.12, eps, 3.0);
@@ -1794,9 +1828,9 @@ void main() {
 
   // Circular Glisse bezel pull curve using TRUE edge distance d (scales cleanly down to thin 1.5px rim).
   float bezelW = clamp(bevel * mix(0.68, 1.0, uSplay), 1.5, maxR);
-  float bx = clamp(d / bezelW, 0.0, 1.0);
+  float bx = clamp(dIn / bezelW, 0.0, 1.0);
   float bezelPull = 1.0 - sqrt(max((2.0 - bx) * bx, 0.0));
-  float edgeSmooth = 1.0 - smoothstep(0.0, max(1.5, bevel * mix(0.55, 0.94, uSplay)), d);
+  float edgeSmooth = 1.0 - smoothstep(0.0, max(1.5, bevel * mix(0.55, 0.94, uSplay)), dIn);
   float pull = mix(bezelPull, pow(edgeSmooth, 1.65), 0.35);
 
   float texPxPerCss = min(uTexPx.x / max(uTexRect.z, 1.0), uTexPx.y / max(uTexRect.w, 1.0));
@@ -1955,14 +1989,17 @@ void main() {
   if (uShape == 2 && uStyle != 1) {
     float plain = 1.0 - smoothstep(0.04, 0.20, tChroma) * 0.6;
     vec3 lit = 1.0 - (1.0 - col) * (1.0 - col);
-    col = mix(col, lit, 0.62 * uLightIntensity * plain);
-    float edgeGlow = pow(1.0 - clamp(d / max(maxR * 0.62, 1.5), 0.0, 1.0), 2.0) * bevelSculpt * uLightIntensity;
+    col = mix(col, lit, 0.44 * uLightIntensity * plain);
+    float edgeGlow = pow(1.0 - clamp(dIn / max(maxR * 0.55, 1.5), 0.0, 1.0), 2.2) * bevelSculpt * uLightIntensity;
     vec3 glowHue = mix(vec3(1.0), clamp(col * 1.5 + 0.12, 0.0, 1.0), 0.65);
     col = 1.0 - (1.0 - col) * (1.0 - glowHue * edgeGlow * (0.16 + 0.34 * facing + 0.22 * away));
   }
 
   // 3-band 3D inner bevel volume shading: rotates with Light angle and scales smoothly to ZERO at Depth = 0.
   float inner = (0.132 * pow(uDepth, 1.35)) * (1.0 - frostCardAmt * 0.78) * (0.48 + 0.52 * onLight) * (0.25 + 0.75 * uLightIntensity);
+  // Strokes are narrow: more than a hint of shading reads as dirt on the glass, except on white, where it draws them.
+  float onWhite = smoothstep(0.80, 0.94, sceneLum);
+  if (uShape == 2) inner *= mix(0.22, 1.15, onWhite);
   if (inner > 0.002 && bevel > 2.5) {
     // Band 1: tight inner rim bevel lip on lit & grazing edges
     float innerBand = smoothstep(bevel * -0.20, bevel * -0.024, sd);
@@ -2524,7 +2561,10 @@ void main() {
    * edges are in this picture, so a wide word gets more of them.
    */
   const SHAPE_MAX = 3072;
-  function glassPixels(geom, scale) {
+  function glassPixels(geom, zoom) {
+    const dpr = Math.min(2, typeof devicePixelRatio === "number" ? devicePixelRatio : 2);
+    const close = geom.shape ? Math.min(16, dpr * zoom) : Math.min(4, dpr * Math.min(zoom, 2.5));
+    const scale = zoom > 1.05 ? close : zoom < 0.85 ? Math.max(0.5, dpr * Math.max(zoom, 0.35)) : dpr;
     const most = geom.shape ? SHAPE_MAX : 1024;
     if (!geom.shape) return [clamp(Math.round(geom.W * scale), 32, most), clamp(Math.round(geom.H * scale), 32, most)];
     const k = Math.min(scale, most / Math.max(geom.W, geom.H), Math.sqrt(5e6 / (geom.W * geom.H)));
@@ -2534,10 +2574,7 @@ void main() {
   function drawGlassPass(Gctx, outCanvas, srcTex, sharpTex, geom, pad, fx, tintRgba, zoom, texOriginX, texOriginY, texSpanX, texSpanY, texPxW = 0, texPxH = 0, cursorDir = null, cursorMix = 0) {
     const { gl, isGL2, canvas, glassProg, glassU } = Gctx;
     const { W, H, rTL, rTR, rBR, rBL } = geom;
-    const dpr = Math.min(2, typeof devicePixelRatio === "number" ? devicePixelRatio : 2);
-    const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
-    const effScale = z > 1.05 ? Math.min(4, dpr * Math.min(z, 2.5)) : z < 0.85 ? Math.max(0.5, dpr * Math.max(z, 0.35)) : dpr;
-    const [outW, outH] = glassPixels(geom, effScale);
+    const [outW, outH] = glassPixels(geom, Number.isFinite(zoom) && zoom > 0 ? zoom : 1);
 
     if (canvas.width < outW || canvas.height < outH) {
       canvas.width = Math.min(SHAPE_MAX, Math.max(canvas.width, outW));
@@ -2873,8 +2910,96 @@ void main() {
     }
   }
 
-  function paintBgLayer(ctx, layerStr, x, y, w, h, cs, onAssetLoad) {
+  /** One value of a CSS position or size, in px: a length, a share of `whole`, or both in a calc(). */
+  function cssLength(value, whole, zoom) {
+    let sum = 0;
+    for (const [, sign, n, unit] of String(value).matchAll(/([+-]\s+)?(-?[\d.]+(?:e-?\d+)?)(px|%)/g)) {
+      sum += (sign?.startsWith("-") ? -1 : 1) * (unit === "%" ? (Number(n) / 100) * whole : Number(n) * zoom);
+    }
+    return sum;
+  }
+
+  /** The two values of "50% 10px", "center" or "calc(100% - 4px) 0px". */
+  function cssPair(value, missing) {
+    const parts = splitTopLevel(String(value || "").trim(), " ").filter(Boolean);
+    return [parts[0] ?? missing, parts[1] ?? missing];
+  }
+
+  /** Where a background picture or gradient starts and how big one of it is, when it doesn't simply fill its box. */
+  function bgTile(cs, i, w, h, zoom, natural) {
+    const nth = (list, d) => {
+      const all = splitTopLevel(String(list || d), ",");
+      return all[i % all.length] || d;
+    };
+    const size = nth(cs.backgroundSize, "auto");
+    let tw = w, th = h;
+    if (size === "cover" || size === "contain") {
+      if (natural) {
+        const s = size === "cover" ? Math.max(w / natural[0], h / natural[1]) : Math.min(w / natural[0], h / natural[1]);
+        tw = natural[0] * s;
+        th = natural[1] * s;
+      }
+    } else {
+      const [sw, sh] = cssPair(size, "auto");
+      const autoW = sw === "auto", autoH = sh === "auto";
+      if (!autoW) tw = cssLength(sw, w, zoom);
+      if (!autoH) th = cssLength(sh, h, zoom);
+      if (natural) {
+        if (autoW && autoH) [tw, th] = [natural[0] * zoom, natural[1] * zoom];
+        else if (autoW) tw = (natural[0] / natural[1]) * th;
+        else if (autoH) th = (natural[1] / natural[0]) * tw;
+      }
+    }
+    if (!(tw > 0.05) || !(th > 0.05)) return null;
+    const [px, py] = cssPair(nth(cs.backgroundPosition, "0% 0%"), "50%");
+    const repeat = nth(cs.backgroundRepeat, "repeat").split(/\s+/);
+    const again = (v) => v !== "no-repeat";
+    const rx = repeat[0] === "repeat-y" ? false : again(repeat[0]);
+    const ry = repeat[0] === "repeat-x" ? false : again(repeat[1] ?? repeat[0]);
+    return { x: cssLength(px, w - tw, zoom), y: cssLength(py, h - th, zoom), w: tw, h: th, rx: rx || repeat[0] === "repeat-x", ry: ry || repeat[0] === "repeat-y" };
+  }
+
+  /** Paint one background layer of a box the way CSS does: at its size, in its place, repeated or not. */
+  function paintBgLayer(ctx, layerStr, x, y, w, h, cs, onAssetLoad, i = 0, zoom = 1) {
     if (!layerStr || layerStr === "none") return;
+    let img = null;
+    if (layerStr.startsWith("url(")) {
+      const m = /^url\(\s*["']?([^"')]+)["']?\s*\)/.exec(layerStr);
+      img = m && loadCachedImage(`bg:${m[1]}`, m[1], onAssetLoad);
+      if (!img || !(img.naturalWidth > 0)) return;
+    }
+    const t = bgTile(cs, i, w, h, zoom, img ? [img.naturalWidth, img.naturalHeight] : null);
+    if (!t) return;
+    const paint = (c, px, py, pw, ph) => (img ? c.drawImage(img, px, py, pw, ph) : paintGradient(c, layerStr, px, py, pw, ph));
+    const covers = t.x <= 0.5 && t.y <= 0.5 && t.x + t.w >= w - 0.5 && t.y + t.h >= h - 0.5;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    if (covers || (!t.rx && !t.ry)) {
+      ctx.beginPath();
+      ctx.rect(x + t.x, y + t.y, t.w, t.h);
+      ctx.clip();
+      paint(ctx, x + t.x, y + t.y, t.w, t.h);
+    } else {
+      // Many small ones (a dot grid, stripes): drawn once, then repeated.
+      const m = ctx.getTransform();
+      const s = Math.max(0.1, Math.hypot(m.a, m.b));
+      const one = document.createElement("canvas");
+      one.width = clamp(Math.round(t.w * s), 1, 2048);
+      one.height = clamp(Math.round(t.h * s), 1, 2048);
+      const oc = one.getContext("2d");
+      oc.scale(one.width / t.w, one.height / t.h);
+      paint(oc, 0, 0, t.w, t.h);
+      const tile = ctx.createPattern(one, t.rx && t.ry ? "repeat" : t.rx ? "repeat-x" : "repeat-y");
+      tile.setTransform(new DOMMatrix().translate(x + t.x, y + t.y).scale(t.w / one.width, t.h / one.height));
+      ctx.fillStyle = tile;
+      ctx.fillRect(x, y, w, h);
+    }
+    ctx.restore();
+  }
+
+  function paintGradient(ctx, layerStr, x, y, w, h) {
     const isRepLinear = layerStr.startsWith("repeating-linear-gradient(");
     if (isRepLinear || layerStr.startsWith("linear-gradient(")) {
       const inner = layerStr.slice(isRepLinear ? 26 : 16, -1);
@@ -2993,26 +3118,20 @@ void main() {
       addStops(g, parseGradientStops(parts.slice(stopStart), 0), isRepConic);
       ctx.fillStyle = g;
       ctx.fillRect(x, y, w, h);
-      return;
-    }
-    if (layerStr.startsWith("url(")) {
-      const m = /^url\(\s*["']?([^"')]+)["']?\s*\)/.exec(layerStr);
-      if (!m) return;
-      const img = loadCachedImage(`bg:${m[1]}`, m[1], onAssetLoad);
-      if (img && img.naturalWidth > 0) drawFittedImage(ctx, img, x, y, w, h, cs.backgroundSize === "contain" ? "contain" : "cover");
     }
   }
 
-  function drawFittedImage(ctx, img, x, y, w, h, fit) {
-    const iw = img.naturalWidth || img.width || 1;
-    const ih = img.naturalHeight || img.height || 1;
-    if (fit === "cover" || fit === "contain") {
-      const s = fit === "cover" ? Math.max(w / iw, h / ih) : Math.min(w / iw, h / ih);
-      const dw = iw * s, dh = ih * s;
-      ctx.drawImage(img, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh);
-    } else {
-      ctx.drawImage(img, x, y, w, h);
-    }
+  /** A picture or a film in its box: object-fit, and the focal point from object-position. */
+  function drawFittedImage(ctx, img, x, y, w, h, cs, zoom) {
+    const iw = img.naturalWidth || img.videoWidth || img.width || 1;
+    const ih = img.naturalHeight || img.videoHeight || img.height || 1;
+    const fit = cs.objectFit || "fill";
+    if (fit === "fill") return ctx.drawImage(img, x, y, w, h);
+    const inside = Math.min(w / iw, h / ih);
+    const s = fit === "cover" ? Math.max(w / iw, h / ih) : fit === "contain" ? inside : fit === "scale-down" ? Math.min(zoom, inside) : zoom;
+    const dw = iw * s, dh = ih * s;
+    const [px, py] = cssPair(cs.objectPosition, "50%");
+    ctx.drawImage(img, x + cssLength(px, w - dw, zoom), y + cssLength(py, h - dh, zoom), dw, dh);
   }
 
   function roundRectPath(ctx, x, y, w, h, cs, zoom) {
@@ -3029,20 +3148,73 @@ void main() {
     else ctx.rect(x, y, w, h);
   }
 
+  /** What a layer's own CSS does to its box besides moving it (turned, mirrored, scaled, slanted), or null. */
+  function ownTransform(cs) {
+    let css = "";
+    if (cs.rotate && cs.rotate !== "none") {
+      const r = cs.rotate.split(/\s+/);
+      css += r.length === 1 ? `rotate(${r[0]})` : r.length === 2 ? `rotate${r[0].toUpperCase()}(${r[1]})` : `rotate3d(${r.join(",")})`;
+    }
+    if (cs.scale && cs.scale !== "none") css += ` scale(${cs.scale.split(/\s+/).slice(0, 2).join(",")})`;
+    if (cs.transform && cs.transform !== "none") css += ` ${cs.transform}`;
+    if (!css) return null;
+    try {
+      const m = new DOMMatrix(css);
+      return new DOMMatrix([m.a, m.b, m.c, m.d, 0, 0]);
+    } catch {
+      return null;
+    }
+  }
+
   function ancestorMatrix(el) {
     const chain = [];
     for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) chain.push(cur);
     let m = new DOMMatrix();
     for (let i = chain.length - 1; i >= 0; i--) {
-      const tf = getComputedStyle(chain[i]).transform;
-      if (tf && tf !== "none") {
-        try { m = m.multiply(new DOMMatrix(tf)); } catch {}
-      }
+      const own = ownTransform(getComputedStyle(chain[i]));
+      if (own) m = m.multiply(own);
     }
     return m;
   }
 
-  function paintTextNode(ctx, textNode, parentCs, zoom, cull, colour = "") {
+  /** How much a matrix enlarges, and what else it does: null when it only enlarges. */
+  function splitMatrix(m) {
+    const zoom = Math.max(0.01, Math.hypot(m.a, m.b));
+    const turn = new DOMMatrix([m.a / zoom, m.b / zoom, m.c / zoom, m.d / zoom, 0, 0]);
+    const straight = Math.abs(turn.a - 1) < 1e-4 && Math.abs(turn.b) < 1e-4 && Math.abs(turn.c) < 1e-4 && Math.abs(turn.d - 1) < 1e-4;
+    return { zoom, turn: straight ? null : turn };
+  }
+
+  function undo(turn) {
+    if (!turn) return null;
+    const det = turn.a * turn.d - turn.b * turn.c;
+    return Math.abs(det) < 1e-5 ? null : turn.inverse();
+  }
+
+  /**
+   * Where a layer's box is before it's turned. The browser only gives the upright box around a turned layer,
+   * but the two share their middle. `turn` is then what to draw it with (screen px), or null when it's upright.
+   */
+  function boxOf(el, cs, rect, m) {
+    const { zoom, turn } = splitMatrix(m);
+    if (!turn) return { box: rect, zoom, turn: null };
+    const side = (css, whole, pads) => {
+      const v = parseFloat(css);
+      if (!Number.isFinite(v)) return whole || 0;
+      return cs.boxSizing === "border-box" ? v : v + pads.reduce((sum, p) => sum + (parseFloat(cs[p]) || 0), 0);
+    };
+    const w = side(cs.width, el.offsetWidth, ["paddingLeft", "paddingRight", "borderLeftWidth", "borderRightWidth"]) * zoom;
+    const h = side(cs.height, el.offsetHeight, ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"]) * zoom;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    return {
+      box: { left: cx - w / 2, top: cy - h / 2, right: cx + w / 2, bottom: cy + h / 2, width: w, height: h },
+      zoom,
+      turn: new DOMMatrix().translate(cx, cy).multiply(turn).translate(-cx, -cy),
+    };
+  }
+
+  function paintTextNode(ctx, textNode, parentCs, zoom, cull, colour = "", turn = null) {
     const raw = textNode.nodeValue;
     if (!raw || !raw.trim()) return;
     const ws = parentCs.whiteSpace || "normal";
@@ -3077,8 +3249,18 @@ void main() {
       ctx.fillText(s, r.left, baseY);
     };
 
+    // In a turned layer, words are found by their middle, which is the same before and after it's turned.
+    const back = undo(turn);
+    const upright = (r, str) => {
+      if (!back) return r;
+      const p = back.transformPoint(new DOMPoint(r.left + r.width / 2, r.top + r.height / 2));
+      const m = ctx.measureText(xform(str.trim()));
+      const height = (m.fontBoundingBoxAscent || fontSize * 0.8) + (m.fontBoundingBoxDescent || fontSize * 0.2);
+      return { left: p.x - m.width / 2, right: p.x + m.width / 2, width: m.width, top: p.y - height / 2, bottom: p.y + height / 2, height };
+    };
+
     if (allRects.length === 1) {
-      drawChunk(text, allRects[0]);
+      drawChunk(text, upright(allRects[0], text));
       return;
     }
     // Multi-line wrapped text: walk word spans to group words on each visual line accurately
@@ -3091,8 +3273,9 @@ void main() {
     while ((m = wordRe.exec(raw))) {
       range.setStart(textNode, m.index);
       range.setEnd(textNode, Math.min(len, m.index + m[0].trimEnd().length));
-      const wr = range.getBoundingClientRect();
-      if (!wr.width && !wr.height) continue;
+      const seen = range.getBoundingClientRect();
+      if (!seen.width && !seen.height) continue;
+      const wr = upright(seen, m[0]);
       if (curLineTop === null) {
         curLineTop = wr.top;
         curLineRect = { left: wr.left, top: wr.top, right: wr.right, bottom: wr.bottom, height: wr.height };
@@ -3112,14 +3295,14 @@ void main() {
   }
 
   /** Words filled by their layer's background (background-clip: text). */
-  function paintGradientWords(ctx, node, nr, cs, zoom, cull, onAssetLoad) {
+  function paintGradientWords(ctx, node, nr, cs, zoom, cull, onAssetLoad, turn = null) {
     const c = document.createElement("canvas");
     c.width = ctx.canvas.width;
     c.height = ctx.canvas.height;
     const words = c.getContext("2d");
     words.setTransform(ctx.getTransform());
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-    for (let t = walker.nextNode(); t; t = walker.nextNode()) paintTextNode(words, t, getComputedStyle(t.parentElement), zoom, cull, "#fff");
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) paintTextNode(words, t, getComputedStyle(t.parentElement), zoom, cull, "#fff", turn);
     words.globalCompositeOperation = "source-in";
     const fill = document.createElement("canvas");
     fill.width = c.width;
@@ -3132,7 +3315,7 @@ void main() {
     }
     if (cs.backgroundImage !== "none") {
       const layers = splitTopLevel(cs.backgroundImage, ",");
-      for (let i = layers.length - 1; i >= 0; i--) paintBgLayer(f, layers[i], nr.left, nr.top, nr.width, nr.height, cs, onAssetLoad);
+      for (let i = layers.length - 1; i >= 0; i--) paintBgLayer(f, layers[i], nr.left, nr.top, nr.width, nr.height, cs, onAssetLoad, i, zoom);
     }
     words.setTransform(1, 0, 0, 1, 0, 0);
     words.drawImage(fill, 0, 0);
@@ -3195,17 +3378,17 @@ void main() {
     const elRect = targetEl.getBoundingClientRect();
     if (!elRect.width || !elRect.height) return { ok: false, hasLiveShader: false };
 
-    const M = ancestorMatrix(targetEl);
-    const zoom = Math.max(0.01, Math.hypot(M.a, M.b));
-    const rot = Math.atan2(M.b, M.a);
+    // The picture is taken the way the glass lies: what's behind it is turned back by as much as the glass is turned.
+    const { zoom, turn: glassTurn } = splitMatrix(ancestorMatrix(targetEl));
+    const back = undo(glassTurn);
     const cx = regionOpts ? regionOpts.cx : elRect.left + elRect.width * 0.5;
     const cy = regionOpts ? regionOpts.cy : elRect.top + elRect.height * 0.5;
 
     const totalW = regionOpts ? regionOpts.totalW : W + pad * 2;
     const totalH = regionOpts ? regionOpts.totalH : H + pad * 2;
-    const maxDim = regionOpts?.maxDim || (geom.shape ? 1280 : 768);
+    const maxDim = regionOpts?.maxDim || (geom.shape ? 1600 : 768);
     const dpr = Math.min(2, typeof devicePixelRatio === "number" ? devicePixelRatio : 2);
-    const targetScale = zoom > 1.05 ? Math.min(3, dpr * Math.min(zoom, 2)) : zoom < 0.85 ? Math.max(0.5, dpr * Math.max(zoom, 0.35)) : dpr;
+    const targetScale = zoom > 1.05 ? (geom.shape ? Math.min(12, dpr * zoom) : Math.min(3, dpr * Math.min(zoom, 2))) : zoom < 0.85 ? Math.max(0.5, dpr * Math.max(zoom, 0.35)) : dpr;
     const texScale = Math.min(targetScale, maxDim / Math.max(totalW, totalH));
     const capW = Math.max(32, Math.round(totalW * texScale));
     const capH = Math.max(32, Math.round(totalH * texScale));
@@ -3227,11 +3410,11 @@ void main() {
     // Map screen pixel space -> targetEl's padded local canvas coordinates
     ctx.translate(capW * 0.5, capH * 0.5);
     ctx.scale(texScale / zoom, texScale / zoom);
-    if (Math.abs(rot) > 1e-4) ctx.rotate(-rot);
+    if (back) ctx.transform(back.a, back.b, back.c, back.d, 0, 0);
     ctx.translate(-cx, -cy);
 
     // Generous screen-space culling AABB covering rotated + padded capture bounds
-    const diag = Math.hypot(totalW, totalH) * 0.55 * zoom;
+    const diag = Math.hypot(totalW, totalH) * 0.55 * zoom * (glassTurn ? Math.max(1, Math.hypot(glassTurn.c, glassTurn.d)) : 1);
     const cull = { left: cx - diag, right: cx + diag, top: cy - diag, bottom: cy + diag };
     let hasLiveShader = false;
 
@@ -3257,6 +3440,13 @@ void main() {
     let drawCtx = ctx;
 
     const clipStack = [];
+    const turnBy = (c, t) => t && c.transform(t.a, t.b, t.c, t.d, t.e, t.f);
+    const clipTo = (c, { box, cs, zoom: z, turn }) => {
+      turnBy(c, turn);
+      roundRectPath(c, box.left, box.top, box.width, box.height, cs, z);
+      c.clip();
+      turnBy(c, undo(turn));
+    };
     const ensureOverCtx = () => {
       if (overCtx) return overCtx;
       overCanvas = document.createElement("canvas");
@@ -3266,12 +3456,10 @@ void main() {
       overCtx.setTransform(1, 0, 0, 1, 0, 0);
       overCtx.translate(capW * 0.5, capH * 0.5);
       overCtx.scale(texScale / zoom, texScale / zoom);
-      if (Math.abs(rot) > 1e-4) overCtx.rotate(-rot);
+      if (back) overCtx.transform(back.a, back.b, back.c, back.d, 0, 0);
       overCtx.translate(-cx, -cy);
       for (let i = 0; i < clipStack.length; i++) {
-        const cl = clipStack[i];
-        roundRectPath(overCtx, cl.l, cl.t, cl.w, cl.h, cl.cs, zoom);
-        overCtx.clip();
+        clipTo(overCtx, clipStack[i]);
       }
       return overCtx;
     };
@@ -3280,7 +3468,7 @@ void main() {
     const ancestorsOfTarget = new Set();
     for (let p = targetEl.parentElement; p; p = p.parentElement) ancestorsOfTarget.add(p);
 
-    const walk = (node) => {
+    const walk = (node, outer) => {
       if (node === targetEl) return true;
       if (node.nodeType !== 1) return false;
       const tag = node.tagName;
@@ -3298,6 +3486,12 @@ void main() {
         return false;
       }
 
+      const own = ownTransform(cs);
+      const m = own ? outer.multiply(own) : outer;
+      const placed = boxOf(node, cs, nr, m);
+      const { box, turn, zoom: z } = placed;
+      if (turn && !undo(turn)) return false; // edge-on: there's nothing of it to see
+
       const activeCtx = drawCtx;
       activeCtx.save();
       if (op < 0.999) activeCtx.globalAlpha *= op;
@@ -3306,28 +3500,37 @@ void main() {
         if (fastShader) fastFailed = true;
         try { activeCtx.globalCompositeOperation = cs.mixBlendMode; } catch {}
       }
+      /** Paint in the layer's own upright box, cut to its corners. */
+      const inBox = (paint, cut = true) => {
+        activeCtx.save();
+        turnBy(activeCtx, turn);
+        if (cut) {
+          roundRectPath(activeCtx, box.left, box.top, box.width, box.height, cs, z);
+          activeCtx.clip();
+        }
+        try { paint(); } catch {}
+        activeCtx.restore();
+      };
 
       // Paint node's own box (solid fill + CSS gradients / background-image)
       const bgCol = cs.backgroundColor;
       const bgImg = cs.backgroundImage;
       const hasFill = (bgCol && bgCol !== "rgba(0, 0, 0, 0)" && bgCol !== "transparent") || (bgImg && bgImg !== "none");
       if (overlaps && hasFill && (cs.webkitBackgroundClip || cs.backgroundClip) === "text") {
-        paintGradientWords(activeCtx, node, nr, cs, zoom, cull, onAssetLoad);
+        inBox(() => paintGradientWords(activeCtx, node, box, cs, z, cull, onAssetLoad, turn), false);
       } else if (overlaps && hasFill) {
-        activeCtx.save();
-        roundRectPath(activeCtx, nr.left, nr.top, nr.width, nr.height, cs, zoom);
-        activeCtx.clip();
-        if (bgCol && bgCol !== "rgba(0, 0, 0, 0)" && bgCol !== "transparent") {
-          activeCtx.fillStyle = bgCol;
-          activeCtx.fillRect(nr.left, nr.top, nr.width, nr.height);
-        }
-        if (bgImg && bgImg !== "none") {
-          const layers = splitTopLevel(bgImg, ",");
-          for (let i = layers.length - 1; i >= 0; i--) paintBgLayer(activeCtx, layers[i], nr.left, nr.top, nr.width, nr.height, cs, onAssetLoad);
-        }
-        activeCtx.restore();
+        inBox(() => {
+          if (bgCol && bgCol !== "rgba(0, 0, 0, 0)" && bgCol !== "transparent") {
+            activeCtx.fillStyle = bgCol;
+            activeCtx.fillRect(box.left, box.top, box.width, box.height);
+          }
+          if (bgImg && bgImg !== "none") {
+            const layers = splitTopLevel(bgImg, ",");
+            for (let i = layers.length - 1; i >= 0; i--) paintBgLayer(activeCtx, layers[i], box.left, box.top, box.width, box.height, cs, onAssetLoad, i, z);
+          }
+        });
       }
-      if (overlaps) paintBorders(activeCtx, nr, cs, zoom);
+      if (overlaps) inBox(() => paintBorders(activeCtx, box, cs, z), false);
 
       // Paint replaced media elements: <canvas> (all 24 WebGL Shaders & lower Glass layers!), <img>, <video>, <svg>
       if (overlaps && tag === "CANVAS") {
@@ -3337,7 +3540,7 @@ void main() {
             shaderCanvases.push(node);
             shaderGens.push(node.dataset?.shaderGen || "");
             if (node.dataset?.shaderState === "playing") hasLiveShader = true;
-            if (!regionOpts?.skipFastShader && !fastFailed && !fastShader && !hasBlend && Math.abs(rot) <= 1e-4 && op >= 0.999 && node.parentElement?.contains(targetEl)) {
+            if (!regionOpts?.skipFastShader && !fastFailed && !fastShader && !hasBlend && !glassTurn && !turn && op >= 0.999 && node.parentElement?.contains(targetEl)) {
               const s = texScale / zoom;
               const dx = capW * 0.5 + (nr.left - cx) * s;
               const dy = capH * 0.5 + (nr.top - cy) * s;
@@ -3357,11 +3560,7 @@ void main() {
           } else if (fastShader) {
             fastFailed = true;
           }
-          activeCtx.save();
-          roundRectPath(activeCtx, nr.left, nr.top, nr.width, nr.height, cs, zoom);
-          activeCtx.clip();
-          try { activeCtx.drawImage(node, nr.left, nr.top, nr.width, nr.height); } catch {}
-          activeCtx.restore();
+          inBox(() => activeCtx.drawImage(node, box.left, box.top, box.width, box.height));
           if (fastShader && !fastFailed && isShader) {
             drawCtx = ensureOverCtx();
           }
@@ -3370,40 +3569,24 @@ void main() {
         return false;
       }
       if (overlaps && tag === "IMG") {
-        if (node.complete && node.naturalWidth > 0) {
-          activeCtx.save();
-          roundRectPath(activeCtx, nr.left, nr.top, nr.width, nr.height, cs, zoom);
-          activeCtx.clip();
-          try { drawFittedImage(activeCtx, node, nr.left, nr.top, nr.width, nr.height, cs.objectFit || "fill"); } catch {}
-          activeCtx.restore();
-        } else if (onAssetLoad) {
-          node.addEventListener("load", onAssetLoad, { once: true });
-        }
+        if (node.complete && node.naturalWidth > 0) inBox(() => drawFittedImage(activeCtx, node, box.left, box.top, box.width, box.height, cs, z));
+        else if (onAssetLoad) node.addEventListener("load", onAssetLoad, { once: true });
         activeCtx.restore();
         return false;
       }
       if (overlaps && tag === "VIDEO") {
         if (node.readyState >= 2) {
           if (fastShader) fastFailed = true;
-          activeCtx.save();
-          roundRectPath(activeCtx, nr.left, nr.top, nr.width, nr.height, cs, zoom);
-          activeCtx.clip();
-          try { activeCtx.drawImage(node, nr.left, nr.top, nr.width, nr.height); } catch {}
-          activeCtx.restore();
+          inBox(() => drawFittedImage(activeCtx, node, box.left, box.top, box.width, box.height, cs, z));
         }
         activeCtx.restore();
         return false;
       }
       if (overlaps && tag === "svg") {
-        const clone = node.cloneNode(true);
-        if (!clone.getAttribute("xmlns")) clone.setAttribute("xmlns", NS);
-        if (!clone.getAttribute("width")) clone.setAttribute("width", String(Math.round(nr.width / zoom)));
-        if (!clone.getAttribute("height")) clone.setAttribute("height", String(Math.round(nr.height / zoom)));
-        const markup = new XMLSerializer().serializeToString(clone);
-        const svgImg = loadCachedImage(`svg:${markup}`, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}`, onAssetLoad);
-        if (svgImg) {
-          try { activeCtx.drawImage(svgImg, nr.left, nr.top, nr.width, nr.height); } catch {}
-        }
+        const pic = pictureOfSvg(node, cs, box.width / z, box.height / z);
+        const svgImg = loadCachedImage(`svg:${pic.markup}`, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(pic.markup)}`, onAssetLoad);
+        const far = pic.room * z;
+        if (svgImg) inBox(() => activeCtx.drawImage(svgImg, box.left - far, box.top - far, box.width + far * 2, box.height + far * 2), false);
         activeCtx.restore();
         return false;
       }
@@ -3412,9 +3595,8 @@ void main() {
       const clipped = overlaps && (cs.overflow === "hidden" || cs.overflow === "clip" || cs.overflowX === "hidden");
       if (clipped) {
         activeCtx.save();
-        roundRectPath(activeCtx, nr.left, nr.top, nr.width, nr.height, cs, zoom);
-        activeCtx.clip();
-        if (activeCtx === ctx) clipStack.push({ l: nr.left, t: nr.top, w: nr.width, h: nr.height, cs });
+        clipTo(activeCtx, { box, cs, zoom: z, turn });
+        if (activeCtx === ctx) clipStack.push({ box, cs, zoom: z, turn });
       }
 
       // Walk children in CSS stacking order (read inline zIndex directly instead of eager getComputedStyle on every sibling).
@@ -3436,9 +3618,15 @@ void main() {
       let found = false;
       for (const item of kids) {
         if (item.ch.nodeType === 3) {
-          if (overlaps) paintTextNode(drawCtx, item.ch, cs, zoom, cull);
+          if (overlaps) {
+            const words = drawCtx;
+            words.save();
+            turnBy(words, turn);
+            paintTextNode(words, item.ch, cs, z, cull, "", turn);
+            words.restore();
+          }
         } else {
-          if (walk(item.ch)) {
+          if (walk(item.ch, m)) {
             found = true;
             break;
           }
@@ -3450,23 +3638,11 @@ void main() {
         if (activeCtx === ctx && clipStack.length) clipStack.pop();
       }
 
-      // Paint element's own border
-      const bw = parseFloat(cs.borderTopWidth) || 0;
-      if (overlaps && bw > 0 && cs.borderTopStyle !== "none" && cs.borderTopColor !== "rgba(0, 0, 0, 0)") {
-        const bCtx = drawCtx;
-        bCtx.save();
-        roundRectPath(bCtx, nr.left + (bw * zoom) * 0.5, nr.top + (bw * zoom) * 0.5, Math.max(0, nr.width - bw * zoom), Math.max(0, nr.height - bw * zoom), cs, zoom);
-        bCtx.strokeStyle = cs.borderTopColor;
-        bCtx.lineWidth = bw * zoom;
-        bCtx.stroke();
-        bCtx.restore();
-      }
-
       activeCtx.restore();
       return found;
     };
 
-    if (root) walk(root);
+    if (root) walk(root, root.parentElement ? ancestorMatrix(root.parentElement) : new DOMMatrix());
     if (overCanvas) {
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -3474,7 +3650,7 @@ void main() {
       ctx.restore();
     }
     const shaderPlan = fastShader && !fastFailed ? { ...fastShader, overCanvas } : null;
-    return { ok: true, hasLiveShader, zoom, rot, shaderCanvases, shaderGens, shaderPlan, root };
+    return { ok: true, hasLiveShader, zoom, shaderCanvases, shaderGens, shaderPlan, root };
   }
 
   // -------------------------------------------------------------------------------------------
@@ -3575,19 +3751,22 @@ void main() {
     const isWorldRoot = root.classList?.contains("bd-world");
     const rr = isWorldRoot ? null : root.getBoundingClientRect();
     if (!er.width || !er.height || (!isWorldRoot && (!rr.width || !rr.height))) return null;
-    const M = ancestorMatrix(el);
-    const zoom = Math.max(0.01, Math.hypot(M.a, M.b));
-    const rot = Math.atan2(M.b, M.a);
+    const { zoom, turn } = splitMatrix(ancestorMatrix(el));
+    const back = undo(turn) || new DOMMatrix();
     const erCx = er.left + er.width * 0.5;
     const erCy = er.top + er.height * 0.5;
     const margin = pad + 48;
     const rootW = isWorldRoot ? 1600 : rr.width / zoom + margin * 2;
     const rootH = isWorldRoot ? 1400 : rr.height / zoom + margin * 2;
     // Cap atlas window to keep crisp pixel density on giant tall landing pages; seamlessly re-centers if dragged past edge.
-    const aW = Math.max(geom.W + pad * 2 + 128, Math.min(rootW, 1800));
-    const aH = Math.max(geom.H + pad * 2 + 128, Math.min(rootH, 1600));
-    const aCx = !isWorldRoot && rootW <= 1800 ? rr.left + rr.width * 0.5 : erCx;
-    const aCy = !isWorldRoot && rootH <= 1600 ? rr.top + rr.height * 0.5 : erCy;
+    // A drawn shape seen from close by gets a smaller window, so what's in it stays as sharp as it is at rest.
+    const near = geom.shape ? Math.max(1, zoom / 1.4) : 1;
+    const mostW = 1800 / near;
+    const mostH = 1600 / near;
+    const aW = Math.max(geom.W + pad * 2 + 128, Math.min(rootW, mostW));
+    const aH = Math.max(geom.H + pad * 2 + 128, Math.min(rootH, mostH));
+    const aCx = !isWorldRoot && rootW <= mostW ? rr.left + rr.width * 0.5 : erCx;
+    const aCy = !isWorldRoot && rootH <= mostH ? rr.top + rr.height * 0.5 : erCy;
 
     const atlasCanvas = document.createElement("canvas");
     const cap = captureBackdrop(el, geom, pad, atlasCanvas, null, {
@@ -3595,7 +3774,7 @@ void main() {
       cy: aCy,
       totalW: aW,
       totalH: aH,
-      maxDim: 1536,
+      maxDim: geom.shape ? 2048 : 1536,
       skipFastShader: false,
     });
     if (!cap.ok) return null;
@@ -3604,9 +3783,8 @@ void main() {
 
     const dxW = (erCx - aCx) / zoom;
     const dyW = (erCy - aCy) / zoom;
-    const cr = Math.cos(-rot), sr = Math.sin(-rot);
-    const dxL = dxW * cr - dyW * sr;
-    const dyL = dxW * sr + dyW * cr;
+    const dxL = back.a * dxW + back.c * dyW;
+    const dyL = back.b * dxW + back.d * dyW;
     return {
       atlasCanvas,
       texSharp: textures.texSharp,
@@ -3620,9 +3798,7 @@ void main() {
       baseOriginX: aW * 0.5 + dxL - geom.W * 0.5,
       baseOriginY: aH * 0.5 + dyL - geom.H * 0.5,
       zoom,
-      rot,
-      cosNegRot: cr,
-      sinNegRot: sr,
+      back,
       geom,
       pad,
       fx,
@@ -3758,6 +3934,13 @@ void main() {
     return -1;
   }
 
+  /** Where the glass now is in its drag picture, after moving this far on the board. */
+  function atlasOrigin(a, worldDx, worldDy, zoom) {
+    const dx = ((worldDx - a.originWdx) * zoom) / a.zoom;
+    const dy = ((worldDy - a.originWdy) * zoom) / a.zoom;
+    return [a.baseOriginX + a.back.a * dx + a.back.c * dy, a.baseOriginY + a.back.b * dx + a.back.d * dy];
+  }
+
   function updateDrag(worldDx, worldDy) {
     if (!dragSession) return;
     dragSession.lastWdx = worldDx;
@@ -3778,12 +3961,7 @@ void main() {
       }
       if (m.atlas && Gctx) {
         const a = m.atlas;
-        const dwx = worldDx - a.originWdx;
-        const dwy = worldDy - a.originWdy;
-        const ldx = dwx * a.cosNegRot - dwy * a.sinNegRot;
-        const ldy = dwx * a.sinNegRot + dwy * a.cosNegRot;
-        const ox = a.baseOriginX + ldx;
-        const oy = a.baseOriginY + ldy;
+        const [ox, oy] = atlasOrigin(a, worldDx, worldDy, zoom);
         const marginOk = ox >= a.pad * 0.5 && oy >= a.pad * 0.5 && ox + a.geom.W + a.pad * 0.5 <= a.aW && oy + a.geom.H + a.pad * 0.5 <= a.aH;
         if (marginOk) {
           drawGlassPass(Gctx, a.glCanvas, a.texBlur, a.texSharp, a.geom, a.pad, a.fx, a.tint, a.zoom, ox, oy, a.aW, a.aH, a.aw, a.ah, null, 0);
@@ -3910,11 +4088,8 @@ void main() {
             if (sync > 0) {
               const Gctx = ensureGlassGL();
               const a = dragEntry.atlas;
-              const dwx = dragSession.lastWdx - a.originWdx;
-              const dwy = dragSession.lastWdy - a.originWdy;
-              const ldx = dwx * a.cosNegRot - dwy * a.sinNegRot;
-              const ldy = dwx * a.sinNegRot + dwy * a.cosNegRot;
-              if (Gctx) drawGlassPass(Gctx, a.glCanvas, a.texBlur, a.texSharp, a.geom, a.pad, a.fx, a.tint, a.zoom, a.baseOriginX + ldx, a.baseOriginY + ldy, a.aW, a.aH, a.aw, a.ah, null, 0);
+              const [ox, oy] = atlasOrigin(a, dragSession.lastWdx, dragSession.lastWdy, dragSession.zoom);
+              if (Gctx) drawGlassPass(Gctx, a.glCanvas, a.texBlur, a.texSharp, a.geom, a.pad, a.fx, a.tint, a.zoom, ox, oy, a.aW, a.aH, a.aw, a.ah, null, 0);
             } else if (sync < 0) {
               disposeAtlasEntry(dragEntry);
               dragEntry.fallback = true;
@@ -4166,8 +4341,8 @@ void main() {
       // A shape's shadow fits its strokes, not the box around them.
       if (geom.shape) {
         const t = clamp(geom.shape.field.half, 2, 60);
-        const far = `0 ${(0.5 + t * 0.18 * s).toFixed(1)}px ${(1.5 + t * 0.5 * s).toFixed(1)}px rgba(0, 0, 0, ${(0.24 * s).toFixed(3)})`;
-        return { box: "", drop: `drop-shadow(${far}) drop-shadow(0 0.5px 1.5px rgba(0, 0, 0, ${(0.1 * s).toFixed(3)}))` };
+        const far = `0 ${(0.5 + t * 0.22 * s).toFixed(1)}px ${(1.5 + t * 0.45 * s).toFixed(1)}px rgba(0, 0, 0, ${(0.18 * s).toFixed(3)})`;
+        return { box: "", drop: `drop-shadow(${far}) drop-shadow(0 0.5px 1px rgba(0, 0, 0, ${(0.08 * s).toFixed(3)}))` };
       }
       const minDim = Math.min(geom.W || 100, geom.H || 100);
       const isCard = minDim > 90;
@@ -4282,9 +4457,7 @@ void main() {
 
     function needsZoomSharpen(z) {
       if (!glActive || !lastGeom || !glCanvas) return false;
-      const dpr = Math.min(2, typeof devicePixelRatio === "number" ? devicePixelRatio : 2);
-      const effScale = z > 1.05 ? Math.min(4, dpr * Math.min(z, 2.5)) : z < 0.85 ? Math.max(0.5, dpr * Math.max(z, 0.35)) : dpr;
-      const [wantW, wantH] = glassPixels(lastGeom, effScale);
+      const [wantW, wantH] = glassPixels(lastGeom, z);
       return wantW > glCanvas.width * 1.12 || wantH > glCanvas.height * 1.12;
     }
 
@@ -4315,7 +4488,7 @@ void main() {
         lastShapeKey = outline.key;
         lastShapeAt = now;
       }
-      const field = shapeField(entry, now < coarseUntil ? 60_000 : FIELD_POINTS);
+      const field = shapeField(entry, now < coarseUntil ? 60_000 : FIELD_POINTS, 2 * splitMatrix(ancestorMatrix(el)).zoom);
       clearTimeout(refineTimer);
       if (field && field.budget < FIELD_POINTS) refineTimer = setTimeout(() => glActive && el.isConnected && renderGlass(false), 240);
       const m = field?.margin ?? 0;

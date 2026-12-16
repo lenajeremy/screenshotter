@@ -7,7 +7,7 @@ import { addVariantOps, ancestors, applyOps, cleanAttrs, parseVariantName, varia
 import { loadMaskFonts, maskActive, maskCss, maskOf, maskRuns, onMaskFonts, styleText } from "./board-core.js";
 import { mapSvgImages, propertiesToReset, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
 import { CANVAS_ONLY } from "./board-state.js";
-import { B, bset, clearNudge, commit, currentPage, flashDrop, node, notify, onBoard, preview, recordSelectionUndo, saving, select, sendLivePresence, setHistoryStepHook, setUndoCue, useBoard, useMeasure } from "./board-state.js";
+import { B, bset, clearNudge, commit, currentPage, flashDrop, node, notify, onBoard, preview, recordSelectionUndo, redrawNow, saving, select, sendLivePresence, setHistoryStepHook, setUndoCue, useBoard, useMeasure } from "./board-state.js";
 import { QuickAiOverlay } from "./board-quick-ai.js";
 import { html } from "./controls.js";
 import { Icon } from "./icons.js";
@@ -1557,6 +1557,8 @@ export function applyView() {
   } else {
     sharpenSoon = setTimeout(() => {
       upgradeVisibleImages();
+      // Glass that was off screen when the zoom settled, or a jump straight to this zoom.
+      globalThis.BoardEffects?.onZoomSettled?.(B.view.z);
       if (B.id && picking() && pointer && !B.dragging) hoverAt(pointer.x, pointer.y, cmdDown);
     }, 220);
   }
@@ -4449,6 +4451,7 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null, autoPan = kind 
     applyView();
     move(lastEv);
     notify(["view", "guides", "drop"]);
+    redrawNow();
     panRaf = requestAnimationFrame(tickPan);
   };
   const maybePan = () => {
@@ -4468,6 +4471,7 @@ function drag(e, { move, up, cancel, threshold = 3, kind = null, autoPan = kind 
     if (done || !live || !ev) return;
     move(ev);
     maybePan();
+    redrawNow();
   };
   const cleanup = () => {
     stopPan();

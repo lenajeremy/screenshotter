@@ -6451,6 +6451,111 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     if (previewed > 0.012) return `${pct(previewed)} of Preview isn't what the canvas shows`;
     return "ok";
   },
+  async "on a board, Liquid Glass shows what's really behind it: turned, mirrored, cropped and repeated pictures, zoomed in and while it's dragged, with the selection box right on it"(page) {
+    // A picture that looks different whichever way it's turned or cropped.
+    const file = path.join(LIB, "images", "corners.png");
+    const rgba = Buffer.alloc(400 * 300 * 4);
+    for (let y = 0; y < 300; y++)
+      for (let x = 0; x < 400; x++) {
+        const c = y < 40 ? [20, 20, 30] : x < 200 ? (y < 150 ? [235, 70, 60] : [50, 120, 235]) : y < 150 ? [250, 205, 60] : [40, 170, 110];
+        rgba.set([...c, 255], (y * 400 + x) * 4);
+      }
+    writeFileSync(file, encodePng({ width: 400, height: 300, rgba }));
+    // Glass that bends and lights nothing: what's seen through it has to be what's there without it.
+    const clear = `data-effects='${JSON.stringify([{ type: "glass", style: "clear", lightIntensity: 0, refraction: 0, depth: 0, dispersion: 0, frost: 0, splay: 0, shadow: 0 }])}'`;
+    const star = `viewBox="0 0 24 24"><path fill="#fff" d="M12 1.500l3.200 6.900 7.300.9-5.400 5.100 1.400 7.400L12 18.100 5.500 21.800l1.400-7.400L1.500 9.300l7.300-.9z"/></svg>`;
+    const pane = (name: string, css: string) => `<div data-name="${name}" ${clear} style="position:absolute;width:130px;height:110px;border-radius:20px;${css}"></div>`;
+    const t = await openMaskBoard(
+      page,
+      `<div data-name="Wall" style="position:relative;width:860px;height:460px;background:radial-gradient(circle at 50% 50%,#c33 0 5px,transparent 5.5px) 4px 7px/30px 30px,#fff">
+        <img data-name="Turned" src="${file}" style="position:absolute;left:40px;top:40px;width:180px;height:200px;object-fit:cover;object-position:80% 50%;transform:rotate(90deg)">
+        <img data-name="Mirrored" src="${file}" style="position:absolute;left:260px;top:40px;width:200px;height:170px;object-fit:cover;transform:scaleX(-1)">
+        <div data-name="Tilted" style="position:absolute;left:520px;top:50px;width:240px;height:150px;overflow:hidden;border-radius:30px;background:#223;transform:rotate(-24deg)"><img src="${file}" style="position:absolute;left:60px;top:20px;width:150px;height:110px"></div>
+        <svg data-name="Star" ${clear} style="position:absolute;left:60px;top:70px;width:140px;height:140px" ${star}
+        ${pane("Over mirrored", "left:300px;top:70px;transform:rotate(15deg)")}
+        ${pane("Over tilted", "left:580px;top:70px;transform:scaleX(-1)")}
+        ${pane("Over dots", "left:300px;top:290px")}
+      </div>`,
+    );
+    const names = ["Star", "Over mirrored", "Over tilted", "Over dots"];
+    const look = (z: number, x: number, y: number) => S(page, async (v: { x: number; y: number; z: number }) => (await import("/ui/board-state.js" as string)).bset({ view: v, sel: [] }), { x, y, z });
+    const wrong = async (name: string) => {
+      const id = t.byName(name);
+      const b = await boxOf(page, id);
+      const w = Math.min(b.width, 420) * 0.5;
+      const h = Math.min(b.height, 420) * 0.5;
+      const clip = { x: b.x + b.width / 2 - w / 2, y: b.y + b.height / 2 - h / 2, width: w, height: h };
+      const hide = (v: string) => page.evaluate(([i, v]) => ((document.querySelector(`.bd-world [data-bid="${i}"] canvas[data-glass-gl]`) as HTMLElement).style.visibility = v), [id, v]);
+      const on = decodePng(await page.screenshot({ clip }));
+      await hide("hidden");
+      const off = decodePng(await page.screenshot({ clip }));
+      await hide("");
+      let n = 0;
+      for (let i = 0; i < on.rgba.length; i += 4) if (Math.max(...[0, 1, 2].map((k) => Math.abs(on.rgba[i + k] - off.rgba[i + k]))) > 50) n++;
+      return (100 * n) / (on.width * on.height);
+    };
+    await look(1, 60, 80);
+    await page.waitForTimeout(900);
+    await picture(page, "glass-behind-1");
+    for (const name of names) {
+      const bad = await wrong(name);
+      if (bad > 3) return `${bad.toFixed(1)}% of what “${name}” shows isn't what's behind it`;
+    }
+    await commitOps(page, [{ op: "set", id: t.byName("Turned"), style: { transform: "rotate(200deg)" } }]);
+    await page.waitForTimeout(400);
+    const after = await wrong("Star");
+    if (after > 3) return `${after.toFixed(1)}% is wrong once the picture is turned further`;
+
+    // From close by, a small shape is drawn as finely as the screen shows it.
+    await look(8, -380, -420);
+    await page.waitForTimeout(900);
+    await picture(page, "glass-behind-2-close");
+    const fine = await page.evaluate((id) => {
+      const c = document.querySelector(`.bd-world [data-bid="${id}"] canvas[data-glass-gl]`) as HTMLCanvasElement;
+      return c.width / (c.getBoundingClientRect().width * devicePixelRatio);
+    }, t.byName("Star"));
+    if (fine < 0.9) return `zoomed in, the glass has ${(fine * 100).toFixed(0)}% of the screen's pixels`;
+
+    // Dragged, the glass, what it shows and the selection box all move in the same frame.
+    const id = t.byName("Star");
+    await S(page, async (x: string[]) => (await import("/ui/board-state.js" as string)).select(x), [id]);
+    await page.waitForTimeout(250);
+    const b = await boxOf(page, id);
+    const [cx, cy] = [b.x + b.width / 2, b.y + b.height / 2];
+    await page.evaluate((id) => {
+      const w = window as unknown as { gaps: number[]; stop: boolean };
+      w.gaps = [];
+      w.stop = false;
+      const each = {
+        frame() {
+          const a = document.querySelector(`.bd-world [data-bid="${id}"]`)!.getBoundingClientRect();
+          const s = document.querySelector(`[data-sel-id="${id}"]`)?.getBoundingClientRect();
+          if (s) w.gaps.push(Math.max(Math.abs(s.left + s.width / 2 - a.left - a.width / 2), Math.abs(s.top + s.height / 2 - a.top - a.height / 2)));
+          if (!w.stop) requestAnimationFrame(each.frame);
+        },
+      };
+      requestAnimationFrame(each.frame);
+    }, id);
+    await page.mouse.move(cx, cy);
+    await page.mouse.down();
+    for (let i = 1; i <= 24; i++) {
+      await page.mouse.move(cx + i * 7, cy + Math.sin(i / 3) * 40);
+      await page.waitForTimeout(12);
+    }
+    await page.waitForTimeout(120);
+    await picture(page, "glass-behind-3-dragged");
+    const midway = await wrong("Star");
+    const gaps = await page.evaluate(() => {
+      const w = window as unknown as { gaps: number[]; stop: boolean };
+      w.stop = true;
+      return w.gaps;
+    });
+    await page.mouse.up();
+    if (midway > 4) return `${midway.toFixed(1)}% is wrong while it's dragged`;
+    const worst = Math.max(...gaps);
+    if (gaps.length < 10 || worst > 1.5) return `while dragging, the selection box was ${worst.toFixed(1)}px away from the layer (${gaps.filter((g) => g > 1.5).length} of ${gaps.length} frames)`;
+    return "ok";
+  },
 };
 
 const engines = { chromium, webkit } as const;

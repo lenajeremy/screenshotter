@@ -125,15 +125,24 @@ export function notify(keys) {
   }
   if (keys) for (const k of keys) changed.add(k);
   else changedAll = true;
-  if (frame) return;
-  frame = requestAnimationFrame(() => {
-    frame = 0;
-    const all = changedAll;
-    const keys = [...changed];
-    changedAll = false;
-    changed.clear();
-    for (const [l, ignore] of listeners) if (all || !ignore || keys.some((k) => !ignore.has(k))) l();
-  });
+  if (!frame) frame = requestAnimationFrame(redraw);
+}
+function redraw() {
+  frame = 0;
+  const all = changedAll;
+  const keys = [...changed];
+  changedAll = false;
+  changed.clear();
+  for (const [l, ignore] of listeners) if (all || !ignore || keys.some((k) => !ignore.has(k))) l();
+}
+/**
+ * Redraw what's waiting in this frame instead of the next. For code that already runs at the start of a frame
+ * and moves a layer itself, so the selection box is drawn together with the layer and not a frame behind it.
+ */
+export function redrawNow() {
+  if (!frame) return;
+  cancelAnimationFrame(frame);
+  redraw();
 }
 export function toggleShowLabels() {
   const next = !B.showLabels;
