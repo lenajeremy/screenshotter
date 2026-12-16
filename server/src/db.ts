@@ -239,6 +239,22 @@ create table if not exists libraries (
 );
 create index if not exists libraries_team on libraries (team_id, published_at desc);
 create index if not exists libraries_owner on libraries (owner_id, published_at desc);
+
+-- When each person's connected app (ChatGPT, Claude...) last used Glassine over MCP (connections.ts).
+create table if not exists mcp_uses (
+  user_id text not null references "user"(id) on delete cascade,
+  client_id text not null,
+  at timestamptz not null default now(),
+  primary key (user_id, client_id)
+);
+
+-- How many tool calls each person's connected apps have made, a row a month (mcp/allowance.ts).
+create table if not exists mcp_calls (
+  user_id text not null references "user"(id) on delete cascade,
+  month date not null,
+  calls integer not null default 0,
+  primary key (user_id, month)
+);
 `;
 
 /** Bring the database up to date: Better Auth's tables, then the server's own. */

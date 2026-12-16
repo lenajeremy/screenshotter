@@ -1,0 +1,698 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1440">
+<title>Strata Figure Diagrams</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* ---------- tokens ---------- */
+:root{
+  --paper:#f4f4f1;
+  /* ink-3 was #88959b (2.7:1 on the panels); every small mono label now clears 4.5:1 */
+  --ink:#15191b; --ink-2:#4b575d; --ink-3:#5e6a70;
+  --rule:rgba(21,25,27,.12); --rule-2:rgba(21,25,27,.07);
+  --accent:#ff6a2b; --accent-deep:#6e2a0c; --accent-ink:#c4430f;
+
+  /* fig 2: cool slate stage, tones step inward */
+  --stage:#d6e1e6; --stripe:rgba(24,52,66,.05);
+  --panel:#ebf1f3; --panel-b:#9fb1b9;
+  --pool:#f6f9fa;  --pool-b:#8396a0;
+  --node:#c8d9e0;  --node-hd:#e1ebef; --node-b:#1a2023;
+  --sub:#b4c9d2;   --sub-b:#738b96;
+  --callout:#15191c; --callout-2:#262c30;
+
+  /* fig 3: charcoal stage */
+  --d-band:#101213; --d-fig:#151819; --d-well:#0c0e0f;
+  --d-rule:rgba(255,255,255,.08); --d-grid:rgba(255,255,255,.055);
+  --d-ink:#eceeef; --d-ink-2:#9aa3a8; --d-ink-3:#78838a;   /* was #5f686d, 3.4:1 on the well */
+  --sans:"Geist",ui-sans-serif,system-ui,sans-serif;
+  --mono:"Geist Mono",ui-monospace,"SFMono-Regular",Menlo,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--paper);color:var(--ink);font:15px/1.5 var(--sans);-webkit-font-smoothing:antialiased;text-rendering:geometricPrecision}
+.page{width:1440px;margin:0 auto;position:relative}
+
+/* page rails: vertical hairlines with tick marks where sections meet */
+.page::before,.page::after{content:"";position:absolute;top:0;bottom:0;width:1px;background:var(--rule);z-index:3;pointer-events:none}
+.page::before{left:40px}.page::after{right:40px}
+.rule{position:relative;height:1px;background:var(--rule)}
+.rule::after{content:"";position:absolute;left:40px;right:40px;top:1px;height:6px;
+  background:repeating-linear-gradient(90deg,var(--rule) 0 1px,transparent 1px 170px)}
+.dark .rule,.rule.on-dark{background:var(--d-rule)}
+.rule.on-dark::after{background:repeating-linear-gradient(90deg,var(--d-rule) 0 1px,transparent 1px 170px)}
+
+/* ---------- top strip ---------- */
+.top{height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 80px}
+.brand{display:flex;align-items:center;gap:10px;font:500 16px/1 var(--sans);letter-spacing:-.01em}
+.brand svg{display:block}
+.top .meta{font:11px/1 var(--mono);letter-spacing:.06em;color:var(--ink-3)}
+
+/* ---------- section head ---------- */
+section{position:relative;padding:64px 80px 80px}
+.head{display:grid;grid-template-columns:120px 1fr;align-items:baseline;margin-bottom:28px}
+.num{font:11px/1 var(--mono);letter-spacing:.08em;color:var(--ink-3)}
+.head h2{margin:0;font:500 30px/1.15 var(--sans);letter-spacing:-.025em}
+.head p{grid-column:2;margin:8px 0 0;color:var(--ink-2);font-size:15px}
+
+/* ---------- figure frame (one system for both figures) ---------- */
+.fig{margin:0;background:#eceff0;border:1px solid var(--rule)}
+.fig-bar{position:relative;height:40px;display:flex;align-items:center;justify-content:center;
+  font:11px/1 var(--mono);letter-spacing:.07em;color:var(--ink-3)}
+.fig-ctl{all:unset;position:absolute;right:16px;top:9px;width:22px;height:22px;box-sizing:border-box;
+  background:#fff;border:1px solid var(--rule);display:grid;place-items:center;cursor:pointer}
+.fig-ctl:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.fig-ctl i{width:8px;height:8px;border:1px solid var(--ink-2);border-width:0 2px;box-sizing:border-box}
+.fig-ctl[aria-pressed="true"] i{border:0;width:0;height:0;border-left:7px solid var(--ink-2);border-top:4.5px solid transparent;border-bottom:4.5px solid transparent;margin-left:2px}
+.well{margin:0 16px;border:1px solid var(--rule);position:relative}
+.fig-foot{height:46px;padding:0 16px;display:flex;align-items:center;justify-content:space-between;
+  font:11px/1 var(--mono);letter-spacing:.04em;color:var(--ink-3)}
+.legend{display:flex;gap:22px;align-items:center}
+.legend span{display:flex;align-items:center;gap:8px}
+.sw{display:inline-block;width:14px;height:10px}
+
+/* =========================================================
+   FIG 2 — architecture
+   ========================================================= */
+.well-arch{background:repeating-linear-gradient(90deg,transparent 0 11px,var(--stripe) 11px 12px),var(--stage);
+  padding:30px 0 30px;overflow:hidden}
+.arch{position:relative;width:1200px;height:672px;margin:0 auto}
+.arch>*{position:absolute}
+.box{background:var(--panel);border:1px solid var(--panel-b)}
+.box-title{position:absolute;left:23px;top:20px;display:flex;align-items:baseline;gap:12px;font:500 15px/1 var(--sans);letter-spacing:-.01em}
+.mono{font-family:var(--mono);font-weight:400;letter-spacing:.02em}
+.t3{color:var(--ink-3);font-size:11px}
+.pool{background:var(--pool);border:1px dashed var(--pool-b)}
+.pool-title{position:absolute;left:21px;right:21px;top:18px;display:flex;align-items:center;gap:8px;font:14px/1 var(--sans);color:var(--ink)}
+.pool-title svg{flex:none}
+.pool-title .t3{margin-left:6px}
+.node{background:var(--node);border:1px solid var(--node-b);text-align:center}
+.node-name{font:500 15px/1.2 var(--sans);letter-spacing:-.01em;color:var(--ink)}
+.node-sub{font:11px/1.3 var(--mono);color:var(--ink-2);margin-top:5px;letter-spacing:.02em}
+.node .hd{height:30px;border-bottom:1px solid var(--node-b);background:var(--node-hd);
+  font:12px/29px var(--sans);color:var(--ink-2)}
+.node .bd{display:flex;flex-direction:column;justify-content:center;align-items:center}
+.subs{display:flex;gap:10px;padding:0 15px;margin-top:18px}
+.sub{flex:1;height:80px;background:var(--sub);border:1px solid var(--sub-b);display:flex;flex-direction:column;justify-content:center;align-items:center}
+.sub b{font:400 13.5px/1.2 var(--sans);color:var(--ink)}
+.sub span{font:11px/1 var(--mono);color:#3a454a;margin-top:6px;letter-spacing:.03em}
+/* the branch is a rear layer: paler fill and borders, text still above 4:1 (opacity .5 left it at 2.1:1) */
+.ghost{border-color:#a3b2b8;background:repeating-linear-gradient(135deg,transparent 0 5px,rgba(30,50,60,.075) 5px 6px),#e9eef0}
+.ghost .node-name,.ghost .sub b{color:#5d696f}
+.ghost .node-sub,.ghost .sub span{color:#647077}
+.ghost .sub{background:#edf1f3;border-color:#b6c2c7}
+.app{background:#fbfcfc;border:1px solid #8a9aa2;display:flex;align-items:center;gap:12px;padding:0 18px;font:15px/1 var(--sans)}
+.app-sub{font:11px/1.45 var(--mono);color:var(--ink-2);letter-spacing:.02em}
+.strata{display:flex;flex-direction:column;gap:6px}
+.layer{height:34px;border:1px solid var(--sub-b);display:flex;align-items:center;justify-content:space-between;padding:0 9px;
+  font:11px/1 var(--mono);letter-spacing:.03em;color:#273035}
+.layer.d{background-image:repeating-linear-gradient(135deg,transparent 0 4px,rgba(28,48,58,.08) 4px 5px)}
+
+.wires{left:0;top:0;width:1200px;height:672px;overflow:visible;pointer-events:none}
+.wires text{font:11px var(--mono);fill:var(--ink);letter-spacing:.02em}
+.wires .lbl-3{fill:var(--ink-3)}
+
+/* node markers: 12px orange squares, "+" when idle, black core when selected */
+.mk{all:unset;position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;box-sizing:border-box;
+  background:var(--accent);border:1px solid var(--accent-deep);z-index:4;cursor:default}
+.mk::before,.mk::after{content:"";position:absolute;background:#2a1004;left:50%;top:50%}
+.mk::before{width:6px;height:1px;margin:-.5px 0 0 -3px}
+.mk::after{width:1px;height:6px;margin:-3px 0 0 -.5px}
+button.mk{cursor:pointer}
+button.mk:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.mk.on::before{width:6px;height:6px;margin:-3px 0 0 -3px;background:#111}
+.mk.on::after{display:none}
+
+/* the one black callout */
+.callout{left:0;top:0;width:236px;background:var(--callout);color:#f2f4f5;padding:10px 10px 14px;z-index:5;
+  box-shadow:0 1px 0 rgba(255,255,255,.04) inset,0 14px 28px -14px rgba(10,20,26,.55);
+  transition:transform .7s cubic-bezier(.2,.75,.2,1)}
+.co-glyph{display:block;width:216px;height:48px;background:var(--callout-2)}
+.co-body{padding:12px 4px 0;transition:opacity .2s}
+.co-body.swap{opacity:0}
+.co-title{font:500 16px/1 var(--mono);letter-spacing:.06em}   /* the one line that reads at 1x */
+.co-lines{margin-top:10px;font:12px/17px var(--mono);color:#aab4b9;letter-spacing:.02em;white-space:pre}
+.leader{left:0;top:0;width:1200px;height:672px;overflow:visible;pointer-events:none;z-index:4}
+
+/* =========================================================
+   FIG 3 — billed compute (dark stage)
+   ========================================================= */
+.dark{background:var(--d-band);color:var(--d-ink)}
+.dark .num{color:var(--d-ink-3)}
+.dark .head p{color:var(--d-ink-2)}
+.dark .page::before,.dark .page::after{background:var(--d-rule)}
+.fig.d{background:var(--d-fig);border-color:var(--d-rule)}
+.fig.d .fig-bar,.fig.d .fig-foot{color:var(--d-ink-3)}
+.fig.d .fig-ctl{background:#1d2123;border-color:var(--d-rule)}
+.fig.d .fig-ctl i{border-color:var(--d-ink-2)}
+.fig.d .fig-ctl[aria-pressed="true"] i{border-left-color:var(--d-ink-2)}
+.fig.d .fig-ctl.replay i{all:unset;width:9px;height:9px;border:1.5px solid var(--d-ink-2);border-radius:50%;border-top-color:transparent;transform:rotate(45deg)}
+.well-use{background:var(--d-well);border-color:var(--d-rule);padding:28px 30px 22px}
+.uh{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:26px}
+.eyebrow{font:11px/1 var(--mono);letter-spacing:.05em;color:var(--d-ink-3)}
+.big{display:flex;align-items:baseline;gap:14px;margin-top:14px}
+.big b{font:500 46px/1 var(--sans);letter-spacing:-.035em;font-variant-numeric:tabular-nums}
+.big span{font:12px/1 var(--mono);color:var(--d-ink-2);letter-spacing:.02em}
+.stats{display:flex;margin:0}
+.stats>div{padding:0 26px;border-left:1px solid var(--d-rule)}
+.stats>div:last-child{padding-right:4px}
+.stats dt{font:11px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--d-ink-3);display:flex;align-items:center;gap:7px}
+.stats dd{margin:10px 0 0;font:500 20px/1 var(--mono);letter-spacing:-.01em;color:var(--d-ink);font-variant-numeric:tabular-nums}
+.stats small{display:block;margin-top:7px;font:11px/1 var(--mono);color:var(--d-ink-2)}
+.live-dot{width:6px;height:6px;background:var(--accent);box-shadow:0 0 0 3px rgba(255,106,43,.18);animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+
+.chart{position:relative;width:1182px;height:340px;outline:none}
+.chart svg{display:block;overflow:visible}
+.chart text{font:11px var(--mono);fill:var(--d-ink-3);letter-spacing:.02em;font-variant-numeric:tabular-nums}
+.chart .strip-lbl{fill:#fff;font-size:12px;font-weight:500}
+.chart .idle-lbl{fill:var(--d-ink-2)}
+/* a short tooltip (78px) so it fits in the headroom above the bars instead of sitting on them */
+.tip{position:absolute;left:0;top:0;width:232px;background:#1b1f21;border:1px solid rgba(255,255,255,.13);border-radius:0;
+  padding:11px 13px;font:11px/1 var(--mono);color:var(--d-ink-2);letter-spacing:.02em;pointer-events:none;
+  box-shadow:0 18px 40px -16px rgba(0,0,0,.8),0 0 0 1px rgba(0,0,0,.4);
+  transition:transform .22s cubic-bezier(.2,.8,.2,1),opacity .3s}
+.tip::before{content:"";position:absolute;left:-6px;top:var(--ny,22px);width:10px;height:10px;background:#1b1f21;
+  border-left:1px solid rgba(255,255,255,.13);border-bottom:1px solid rgba(255,255,255,.13);transform:rotate(45deg)}
+.tip.flip::before{left:auto;right:-6px;transform:rotate(-135deg)}
+.tip-h{display:flex;justify-content:space-between;align-items:baseline}
+.tip-v{font:500 22px/1 var(--mono);color:var(--d-ink);letter-spacing:-.01em}
+.tip-v small{font-size:12px;color:var(--d-ink-2);font-weight:400;margin-left:5px;letter-spacing:.02em}
+.tip-r{display:flex;justify-content:space-between}
+.tip-r b{font-weight:400}
+.tip-r b.acc{color:#ff8a57}
+.tip-rule{height:1px;background:rgba(255,255,255,.08);margin:11px -13px 9px}
+.chart.hide-tip .tip,.chart.hide-tip .xhair{opacity:0}
+.xhair{transition:opacity .3s}
+
+@media (prefers-reduced-motion: reduce){
+  .callout,.tip,.co-body{transition:none}
+  .live-dot{animation:none}
+}
+</style>
+</head>
+<body>
+
+<div class="page">
+  <header class="top">
+    <div class="brand">
+      <svg width="20" height="18" viewBox="0 0 20 18" aria-hidden="true"><rect x="0" y="0" width="14" height="4" fill="#15191b"/><rect x="3" y="7" width="14" height="4" fill="#15191b"/><rect x="6" y="14" width="14" height="4" fill="#ff6a2b"/></svg>
+      Strata
+    </div>
+    <div class="meta">figure-diagrams · 2 plates</div>
+  </header>
+  <div class="rule"></div>
+
+  <!-- ===================== 01 architecture ===================== -->
+  <section>
+    <div class="head">
+      <span class="num">01</span>
+      <h2>Architecture diagram</h2>
+      <p>Nested solid and dashed boxes, a hatched ghost branch, 12px node markers, one black callout on a leader line, mono labels and a bracketed figure caption.</p>
+    </div>
+
+    <figure class="fig" id="fig-arch">
+      <figcaption class="fig-bar">[ fig. 1 · storage and compute ]
+        <button class="fig-ctl" id="arch-pause" aria-pressed="false" aria-label="Pause the callout tour"><i></i></button>
+      </figcaption>
+      <div class="well well-arch">
+        <div class="arch" id="arch">
+
+          <!-- client -->
+          <div class="app" style="left:24px;top:280px;width:196px;height:56px">
+            <svg width="20" height="16" viewBox="0 0 20 16" fill="none" stroke="#56636a" aria-hidden="true"><rect x=".5" y=".5" width="19" height="15"/><path d="M.5 4.5h19"/><rect x="2.5" y="2" width="1.2" height="1.2" fill="#56636a" stroke="none"/><rect x="4.7" y="2" width="1.2" height="1.2" fill="#56636a" stroke="none"/></svg>
+            Your application
+          </div>
+          <div class="app-sub" style="left:24px;top:346px;width:220px">ledgerline-api · node 22<br>pgwire · tls 1.3</div>
+
+          <!-- strata outer box -->
+          <div class="box" style="left:270px;top:96px;width:906px;height:552px">
+            <div class="box-title">Strata <span class="mono t3">eu-west-2 · ledgerline-prod</span></div>
+          </div>
+
+          <!-- compute pool -->
+          <div class="pool" style="left:294px;top:160px;width:300px;height:464px">
+            <div class="pool-title">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="#56636a" stroke-width="1.1" aria-hidden="true"><path d="M8.5 1.5h4v4M12.5 1.5 8 6M5.5 12.5h-4v-4M1.5 12.5 6 8"/></svg>
+              Compute <span class="mono t3">0 – 8 CU</span>
+            </div>
+          </div>
+          <div class="node" style="left:318px;top:212px;width:252px;height:172px;padding-top:24px">
+            <div class="node-name">Query engine</div>
+            <div class="node-sub">postgres 17.2</div>
+            <div class="subs">
+              <div class="sub"><b>Buffer pool</b><span>RAM · 8 GB</span></div>
+              <div class="sub"><b>Local cache</b><span>NVMe</span></div>
+            </div>
+          </div>
+          <div class="node ghost" style="left:318px;top:424px;width:252px;height:176px;padding-top:26px">
+            <div class="node-name">Query engine</div>
+            <div class="node-sub">(branch · pr-482 · @amensah)</div>
+            <div class="subs">
+              <div class="sub"><b>Buffer pool</b><span>RAM</span></div>
+              <div class="sub"><b>Local cache</b><span>NVMe</span></div>
+            </div>
+          </div>
+
+          <!-- storage pool -->
+          <div class="pool" style="left:670px;top:160px;width:482px;height:464px">
+            <div class="pool-title">
+              <svg width="16" height="12" viewBox="0 0 16 12" fill="none" stroke="#56636a" stroke-width="1.1" aria-hidden="true"><path d="M4.2 11.2h8a3 3 0 0 0 .4-6A4.4 4.4 0 0 0 4.2 4 3.6 3.6 0 0 0 4.2 11.2Z"/></svg>
+              Storage <span class="mono t3">3 zones · copy-on-write</span>
+            </div>
+          </div>
+          <div class="node" style="left:694px;top:212px;width:190px;height:132px">
+            <div class="hd">Serves reads</div>
+            <div class="bd" style="height:100px"><div class="node-name">Page server</div><div class="node-sub">(NVMe · 3.4 TB)</div></div>
+          </div>
+          <div class="node" style="left:694px;top:452px;width:190px;height:148px">
+            <div class="hd">Handle writes</div>
+            <div class="bd" style="height:116px"><div class="node-name">Log service</div><div class="node-sub">(3 × safekeeper)</div></div>
+          </div>
+          <div class="node" style="left:950px;top:212px;width:178px;height:388px">
+            <div class="hd">Page history</div>
+            <div class="bd" style="height:84px;padding-top:8px"><div class="node-name">Object store</div><div class="node-sub">(S3 · 41.2 GB)</div></div>
+            <div class="strata" style="padding:0 11px">
+              <div class="layer"   style="background-color:#dfe8eb"><span>image</span><span>3F2A1C8</span></div>
+              <div class="layer d" style="background-color:#d3dfe4"><span>delta</span><span>3E91F00</span></div>
+              <div class="layer d" style="background-color:#c7d6dc"><span>delta</span><span>3D07B40</span></div>
+              <div class="layer"   style="background-color:#bacdd5"><span>image</span><span>3B5E2A0</span></div>
+              <div class="layer d" style="background-color:#adc3cc"><span>delta</span><span>39C1D18</span></div>
+              <div class="layer"   style="background-color:#a0b8c2"><span>image</span><span>3800000</span></div>
+            </div>
+          </div>
+
+          <!-- wires -->
+          <svg class="wires" id="wires" viewBox="0 0 1200 672" aria-hidden="true">
+            <defs>
+              <marker id="ah" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                <path d="M0 .8 8 4 0 7.2z" fill="#15191b"/>
+              </marker>
+            </defs>
+            <g fill="none" stroke="#15191b" stroke-width="1">
+              <path id="w-app"    d="M220 308.5H240.5Q246.5 308.5 246.5 302.5V268.5Q246.5 262.5 252.5 262.5H318" marker-end="url(#ah)"/>
+              <path id="w-reads"  d="M570 282.5H694" marker-end="url(#ah)"/>
+              <path id="w-writes" d="M570 340.5H598Q604 340.5 604 346.5V520.5Q604 526.5 610 526.5H694" marker-end="url(#ah)"/>
+              <path id="w-wal"    d="M789.5 452V344" marker-end="url(#ah)"/>
+              <path id="w-hist"   d="M884 282.5H950" marker-start="url(#ah)" marker-end="url(#ah)"/>
+              <path id="w-off"    d="M884 526.5H950" marker-end="url(#ah)"/>
+              <path d="M444.5 384V424" stroke="#6f8189" stroke-dasharray="3 3"/>
+            </g>
+            <text x="632" y="274" text-anchor="middle">reads</text>
+            <text x="637" y="518" text-anchor="middle">writes</text>
+            <text x="799" y="402">WAL</text>
+            <text x="917" y="518" text-anchor="middle">offload</text>
+            <text x="454" y="408" class="lbl-3">fork @ 0/3F2A1C8</text>
+          </svg>
+
+          <!-- markers -->
+          <span class="mk" style="left:444px;top:160px" title="Compute pool: autoscales 0.25 – 8 CU"></span>
+          <button class="mk on" data-s="0" style="left:444px;top:212px" aria-label="Callout: scales with load"></button>
+          <button class="mk" data-s="1" style="left:444px;top:424px" aria-label="Callout: branch in 1.2 seconds"></button>
+          <span class="mk" style="left:632px;top:297px" title="Reads: p50 0.8 ms from local cache"></span>
+          <button class="mk" data-s="2" style="left:1039px;top:212px" aria-label="Callout: restore to any second"></button>
+          <span class="mk" style="left:789px;top:600px" title="Writes ack after 2 of 3 safekeepers"></span>
+
+          <!-- leader + callout -->
+          <svg class="leader" viewBox="0 0 1200 672" aria-hidden="true"><line id="leader" stroke="#15191b" stroke-width="1"/></svg>
+          <div class="callout" id="callout" role="status" aria-live="polite">
+            <canvas class="co-glyph" id="glyph" width="432" height="96"></canvas>
+            <div class="co-body" id="co-body">
+              <div class="co-title" id="co-title">SCALES WITH LOAD</div>
+              <div class="co-lines" id="co-lines">load ↑   compute ↑
+idle 5 min → suspend
+suspended → $0.00 / h</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="fig-foot">
+        <div class="legend">
+          <span><i class="sw" style="background:var(--node);border:1px solid var(--node-b)"></i>node</span>
+          <span><i class="sw" style="background:var(--pool);border:1px dashed var(--pool-b)"></i>pool</span>
+          <span><i class="sw" style="border:1px solid #a3b2b8;background:repeating-linear-gradient(135deg,transparent 0 2px,rgba(30,50,60,.2) 2px 3px),#e9eef0"></i>branch, copy-on-write</span>
+          <span><i class="sw" style="width:10px;background:var(--accent);border:1px solid var(--accent-deep)"></i>hotspot</span>
+        </div>
+        <span id="arch-step">01 / 03 · scales with load</span>
+      </div>
+    </figure>
+  </section>
+</div>
+
+<!-- ===================== 02 billed compute ===================== -->
+<div class="dark">
+  <div class="page">
+    <div class="rule on-dark"></div>
+    <section>
+      <div class="head">
+        <span class="num">02</span>
+        <h2>Usage timeline</h2>
+        <p>Hatched bars for billed time, a $0.00 idle line, one scrubbable tooltip with a boxed axis value, hairline axes, mono numbers and one accent colour.</p>
+      </div>
+
+      <figure class="fig d" id="fig-use">
+        <figcaption class="fig-bar">[ fig. 2 · billed compute, thu 12 nov ]
+          <button class="fig-ctl replay" id="use-replay" aria-label="Replay the chart"><i></i></button>
+        </figcaption>
+        <div class="well well-use">
+          <div class="uh">
+            <div>
+              <div class="eyebrow">billed compute · ledgerline-prod / main · 00:00 – 22:41 utc</div>
+              <div class="big"><b>$5.03</b><span>−74% vs a fixed 6 CU instance</span></div>
+            </div>
+            <dl class="stats">
+              <div><dt>billed</dt><dd>15h 34m</dd><small>35.90 CU-h</small></div>
+              <div><dt>suspended</dt><dd>7h 07m</dd><small>$0.00</small></div>
+              <div><dt>peak</dt><dd>6.00 CU</dd><small>14:00 – 14:30</small></div>
+              <div><dt><i class="live-dot"></i>billing now</dt><dd id="tick">02:02:14</dd><small>since cold start 20:39</small></div>
+            </dl>
+          </div>
+
+          <div class="chart" id="chart" tabindex="0" aria-label="Billed compute per 30 minutes. Use left and right arrow keys to read each slot.">
+            <svg id="use-svg" width="1182" height="340" viewBox="0 0 1182 340">
+              <defs>
+                <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <rect width="6" height="6" fill="#ff6a2b" fill-opacity=".14"/>
+                  <rect width="1.6" height="6" fill="#ff6a2b" fill-opacity=".78"/>
+                </pattern>
+                <pattern id="hatch-on" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <rect width="6" height="6" fill="#ff6a2b"/>
+                  <rect width="1.6" height="6" fill="#fff" fill-opacity=".32"/>
+                </pattern>
+                <pattern id="hatch-live" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                  <rect width="6" height="6" fill="#ff6a2b" fill-opacity=".14"/>
+                  <rect width="1.6" height="6" fill="#ff6a2b" fill-opacity=".9">
+                    <animate attributeName="x" from="0" to="6" dur=".9s" repeatCount="indefinite"/>
+                  </rect>
+                  <rect x="-6" width="1.6" height="6" fill="#ff6a2b" fill-opacity=".9">
+                    <animate attributeName="x" from="-6" to="0" dur=".9s" repeatCount="indefinite"/>
+                  </rect>
+                </pattern>
+                <clipPath id="sweep"><rect id="sweep-r" x="0" y="0" width="1182" height="340"/></clipPath>
+              </defs>
+              <g id="grid"></g>
+              <g id="xh-under" class="xhair"></g>
+              <g id="bars" clip-path="url(#sweep)"></g>
+              <g id="strip" clip-path="url(#sweep)"></g>
+              <g id="nowg"></g>
+              <g id="xh" class="xhair"></g>
+            </svg>
+            <div class="tip" id="tip">
+              <div class="tip-h"><span class="tip-v"><span id="tip-v">6.00</span><small>CU avg</small></span><span id="tip-t">14:00 – 14:30</span></div>
+              <div class="tip-rule"></div>
+              <div class="tip-r"><span id="tip-a">30m at $0.14 / CU-h</span><b class="acc" id="tip-c">$0.420</b></div>
+            </div>
+          </div>
+        </div>
+        <div class="fig-foot">
+          <div class="legend">
+            <span><svg class="sw" viewBox="0 0 14 10"><rect width="14" height="10" fill="url(#hatch)"/><rect width="14" height="1.5" fill="#ff6a2b"/></svg>billed compute</span>
+            <span><svg class="sw" viewBox="0 0 14 10"><path d="M0 5.5H14" stroke="#9aa3a8"/></svg>suspended, $0.00</span>
+            <span><svg class="sw" viewBox="0 0 14 10"><path d="M7 0V10" stroke="#ff6a2b" stroke-dasharray="2 2"/></svg>now</span>
+          </div>
+          <span>scale to zero after 5 min idle · scrub to read</span>
+        </div>
+      </figure>
+    </section>
+  </div>
+</div>
+
+<script>
+(() => {
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ================= FIG 2: callout tour ================= */
+const arch = document.getElementById('arch');
+const callout = document.getElementById('callout');
+const leader = document.getElementById('leader');
+const body = document.getElementById('co-body');
+const title = document.getElementById('co-title');
+const lines = document.getElementById('co-lines');
+const step = document.getElementById('arch-step');
+const pauseBtn = document.getElementById('arch-pause');
+const marks = [...arch.querySelectorAll('button.mk')];
+const STATES = [
+  {x:600, y:-14, edge:'left',  title:'SCALES WITH LOAD', lines:'load ↑   compute ↑\nidle 5 min → suspend\nsuspended → $0.00 / h', glyph:'load',   name:'scales with load'},
+  {x:16,  y:398, edge:'right', dy:14, title:'BRANCH IN 1.2 S',   lines:'copy-on-write fork\n0 bytes copied\nreads at 0/3F2A1C8',        glyph:'branch', name:'branch in 1.2 s'},
+  {x:716, y:-14, edge:'right', title:'RESTORE ANY SECOND', lines:'history kept 30 days\nimage + delta layers\npick a time → new branch', glyph:'layers', name:'restore any second'},
+];
+let cur = 0, paused = reduce, timer = null, raf = 0;
+
+function pos(el){ return {x:parseFloat(el.style.left), y:parseFloat(el.style.top)}; }
+function drawLeader(){
+  const a = arch.getBoundingClientRect(), c = callout.getBoundingClientRect();
+  const t = pos(marks[cur]), s = STATES[cur];
+  const L = c.left - a.left, T = c.top - a.top, R = L + c.width, B = T + c.height;
+  const x = s.edge === 'left' ? L : R;   // leave from the edge that faces the target
+  const y = s.dy != null ? T + s.dy : Math.min(Math.max(t.y, T + 14), B - 22);
+  leader.setAttribute('x1', x); leader.setAttribute('y1', y);
+  leader.setAttribute('x2', t.x); leader.setAttribute('y2', t.y);
+}
+function follow(ms){
+  cancelAnimationFrame(raf);
+  const end = performance.now() + ms;
+  const loop = () => { drawLeader(); if (performance.now() < end) raf = requestAnimationFrame(loop); };
+  loop();
+}
+function setState(i){
+  cur = i; const s = STATES[i];
+  marks.forEach((m, k) => m.classList.toggle('on', k === i));
+  callout.style.transform = `translate(${s.x}px,${s.y}px)`;
+  step.textContent = `0${i+1} / 03 · ${s.name}`;
+  if (reduce){ title.textContent = s.title; lines.textContent = s.lines; drawLeader(); glyph.mode = s.glyph; glyph.draw(); return; }
+  body.classList.add('swap');
+  setTimeout(() => { title.textContent = s.title; lines.textContent = s.lines; glyph.mode = s.glyph; body.classList.remove('swap'); }, 260);
+  follow(800);
+}
+function schedule(){ clearInterval(timer); if (!paused) timer = setInterval(() => setState((cur + 1) % STATES.length), 4200); }
+marks.forEach(m => m.addEventListener('click', () => { setState(+m.dataset.s); paused = true; pauseBtn.setAttribute('aria-pressed','true'); schedule(); }));
+pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.setAttribute('aria-pressed', paused); pauseBtn.setAttribute('aria-label', paused ? 'Play the callout tour' : 'Pause the callout tour'); schedule(); });
+if (reduce) pauseBtn.setAttribute('aria-pressed','true');
+
+/* pixel glyph in the callout header: white blocks with a dithered halo */
+const glyph = (() => {
+  const cv = document.getElementById('glyph'), g = cv.getContext('2d');
+  const C = 4, W = 54, H = 12;              // 4px cells, 216 x 48 css px
+  const S = cv.width / (W * C);             // canvas is 2x
+  let t = 0, mode = 'load';
+  // compute units over time: a slow swell with a sharp peak, 2 to 10 cells tall
+  const SERIES = [2,2,3,3,4,6,8,10,9,7,5,4,3,3,2,2,3,5,6,5,4,3,2,2];
+  function cell(x, y, a){ g.fillStyle = `rgba(255,255,255,${a})`; g.fillRect(x*C*S, y*C*S + S, C*S, (C-1)*S); }   // 1px seam between rows
+  function dith(x, y){ g.fillStyle = 'rgba(255,255,255,.3)'; g.fillRect(x*C*S, y*C*S, 2*S, 2*S); g.fillRect((x*C+2)*S, (y*C+2)*S, 2*S, 2*S); }
+  function draw(){
+    g.clearRect(0, 0, cv.width, cv.height);
+    const on = Array.from({length:H}, () => Array(W).fill(0));   // alpha per cell
+    const hot = Array.from({length:H}, () => Array(W).fill(0));  // cells that throw a dithered halo
+    const put = (x, y, a, h) => { if (x < 0 || x >= W || y < 0 || y >= H) return; on[y][x] = a; if (h) hot[y][x] = 1; };
+    if (mode === 'load'){
+      // 12 columns, 3 cells wide with a 1-cell gap; older columns step down in brightness
+      for (let k = 0; k < 12; k++){
+        const h = SERIES[(k + t) % SERIES.length], x0 = 4 + k * 4, last = k === 11;
+        const a = last ? 1 : [.22,.22,.3,.3,.38,.38,.48,.48,.6,.6,.74][k];
+        for (let y = H - 1; y >= H - h; y--) for (let x = x0; x < x0 + 3; x++) put(x, y, a, last);
+      }
+    } else if (mode === 'branch'){
+      for (let x = 3; x < W - 3; x++) put(x, 9, .55);                        // main
+      const fork = 14, len = 6 + (t % 16) * 2;
+      for (let k = 0; k <= len && fork + k < W - 3; k++){
+        const y = k < 6 ? 9 - k : 3;
+        put(fork + k, y, 1, k === len || fork + k === W - 4);
+      }
+      put(fork, 9, 1, true); put(fork, 10, 1); put(fork + 1, 10, 1); put(fork + 1, 9, 1);   // fork node
+    } else {
+      // four strata bands, alternating solid and dithered, with a restore cursor sweeping through
+      [[1,.32,0],[4,.5,1],[7,.68,0],[10,.9,1]].forEach(([y, a, dit]) => {
+        for (let x = 3; x < W - 3; x++) for (let r = 0; r < 2; r++) if (!dit || (x + r) % 2 === 0) put(x, y + r - (y === 10 ? 1 : 0), a);
+      });
+      const cx = 4 + (t % (W - 8));
+      for (let y = 0; y < H; y++) put(cx, y, 1, true);
+    }
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++){
+      if (on[y][x]) continue;
+      let near = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if ((hot[y+dy] || [])[x+dx]) near = 1;
+      if (near) dith(x, y);
+    }
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (on[y][x]) cell(x, y, on[y][x]);
+    // corner tick, like a crop mark
+    g.fillStyle = 'rgba(255,255,255,.55)';
+    g.fillRect(2*S, (48-9)*S, 1*S, 7*S); g.fillRect(2*S, (48-3)*S, 6*S, 1*S);
+  }
+  return { get mode(){return mode}, set mode(m){mode = m; draw();}, draw, tick(){ t++; draw(); } };
+})();
+setState(0);
+callout.style.transition = 'none'; drawLeader(); requestAnimationFrame(() => callout.style.transition = '');
+if (!reduce) setInterval(() => glyph.tick(), 380);
+schedule();
+addEventListener('resize', drawLeader);
+
+/* ================= FIG 3: billed compute ================= */
+const NS = 'http://www.w3.org/2000/svg';
+const RATE = 0.14;
+// [avg CU while active, active minutes] per 30-minute slot, 00:00 → 22:41 (now)
+const D = [[.5,30],[.25,10],0,0,0,0,0,0,0,0,0,0,0,[.25,8],[.5,30],[1,30],[1.5,30],[2.25,30],[2.75,30],[3,30],[3.5,30],[3.25,30],
+  [2.75,30],[2.5,30],[2.25,30],[2.75,30],[3.5,30],[4.75,30],[6,30],[5.25,30],[4.25,30],[3.5,30],[3,30],[2.75,30],[2.25,30],
+  [1.75,30],[1.25,30],[.75,30],[.5,30],[.25,14],0,[.5,21],[1,30],[1.25,30],[.75,30],[.5,11]];
+const X0 = 52, SL = 23, BW = 17, TOP = 24, BASE = 264, PX = 30;   // 30px per CU, 0–8 CU
+const NOW = 22*60 + 41, LIVE = 45, PEAK = 28;
+const svg = document.getElementById('use-svg');
+const el = (n, a, p) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); p && p.appendChild(e); return e; };
+const xOf = m => X0 + m / 30 * SL;                   // minutes → x
+const hhmm = m => `${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`;
+
+// grid + axes
+const grid = document.getElementById('grid');
+for (let cu = 0; cu <= 8; cu += 2){
+  const y = BASE - cu * PX + .5;
+  el('path', {d:`M${X0} ${y}H${X0 + 48*SL}`, stroke: cu ? 'rgba(255,255,255,.06)' : 'rgba(255,255,255,.26)'}, grid);
+  el('text', {x:X0 - 14, y:y + 4, 'text-anchor':'end'}, grid).textContent = cu.toFixed(0);
+}
+el('text', {x:X0 - 14, y:TOP - 12, 'text-anchor':'end'}, grid).textContent = 'CU';
+for (let h = 0; h <= 24; h += 3){
+  const x = Math.round(xOf(h*60)) + .5;
+  el('path', {d:`M${x} ${BASE + 1}V${BASE + 6}`, stroke:'rgba(255,255,255,.26)'}, grid);
+  el('path', {d:`M${x} ${TOP}V${BASE}`, stroke:'rgba(255,255,255,.035)'}, grid);
+  el('text', {x, y:BASE + 22, 'text-anchor': h === 0 ? 'start' : h === 24 ? 'end' : 'middle'}, grid).textContent = `${String(h).padStart(2,'0')}:00`;
+}
+// future zone after now
+el('rect', {x:xOf(NOW), y:TOP, width:X0 + 48*SL - xOf(NOW), height:BASE - TOP, fill:'rgba(255,255,255,.018)'}, grid);
+
+// bars
+const bars = document.getElementById('bars'), barEls = [];
+D.forEach((d, i) => {
+  if (!d) return;
+  const h = Math.max(3, Math.round(d[0] * PX)), x = X0 + i*SL + 3, y = BASE - h;
+  const g = el('g', {}, bars);
+  const r = el('rect', {x, y, width:BW, height:h, fill: i === LIVE ? 'url(#hatch-live)' : 'url(#hatch)'}, g);
+  el('path', {d:`M${x} ${y + .75}H${x + BW}`, stroke:'#ff7a3d', 'stroke-width':1.5}, g);
+  el('path', {d:`M${x + .5} ${y + 1.5}V${BASE}M${x + BW - .5} ${y + 1.5}V${BASE}`, stroke:'#ff6a2b', 'stroke-opacity':.35}, g);
+  barEls[i] = {r, x, y, h};
+});
+// idle gaps in the chart
+[[2,13,'suspended 6h 12m · 0 CU'],[40,41,'']].forEach(([a, b, t]) => {
+  if (!t) return;
+  const mx = (X0 + a*SL + X0 + b*SL)/2;
+  el('rect', {x:mx - 86, y:BASE - 25, width:172, height:18, fill:'#0c0e0f'}, bars);
+  el('text', {x:mx, y:BASE - 12, 'text-anchor':'middle', class:'idle-lbl'}, bars).textContent = t;
+});
+
+// billing strip under the axis: hatched when billed, a thin line at $0.00 when suspended
+const strip = document.getElementById('strip'), SY = 304, SH = 22;
+el('text', {x:X0 - 14, y:SY + 15, 'text-anchor':'end'}, strip).textContent = '$';
+const SEG = [[0,40,'$0.04'],[40,412,null],[412,1184,'$4.74'],[1184,1239,null],[1239,NOW,'$0.25']];
+let lead = 0;   // room taken by a price set beside a segment too narrow for its chip
+SEG.forEach(([a, b, price]) => {
+  const x1 = xOf(a), x2 = xOf(b);
+  if (price){
+    el('rect', {x:x1, y:SY, width:x2 - x1, height:SH, fill: b === NOW ? 'url(#hatch-live)' : 'url(#hatch)'}, strip);
+    el('path', {d:`M${x1} ${SY + .75}H${x2}`, stroke:'#ff7a3d', 'stroke-width':1.5}, strip);
+    if (x2 - x1 > 60){                       // price on a knocked-out chip so the hatch never runs through the digits
+      const mid = (x1 + x2)/2;
+      el('rect', {x:mid - 29, y:SY + 3, width:58, height:SH - 4, fill:'#0c0e0f'}, strip);
+      el('text', {x:mid, y:SY + 15.8, 'text-anchor':'middle', class:'strip-lbl'}, strip).textContent = price;
+    } else {
+      el('text', {x:x2 + 6, y:SY + 15.8, class:'strip-lbl'}, strip).textContent = price;
+      lead = 6 + price.length * 7.4 + 4;
+    }
+  } else {
+    const mid = (x1 + x2)/2, w = x2 - x1, lbl = w > 120 ? '$0.00' : '';
+    const gap = lbl ? 27 : 0, s0 = x1 + lead + 4; lead = 0;
+    el('path', {d:`M${s0} ${SY + 11.5}H${mid - gap}M${mid + gap} ${SY + 11.5}H${x2 - 4}`, stroke:'#9aa3a8', 'stroke-width':1.5}, strip);
+    [s0, x2 - 4].forEach(cx => el('rect', {x:cx - 1.5, y:SY + 10, width:3, height:3, fill:'#9aa3a8'}, strip));
+    if (lbl) el('text', {x:mid, y:SY + 15.8, 'text-anchor':'middle', class:'strip-lbl', fill:'#fff'}, strip).textContent = lbl;
+  }
+});
+
+// cold start: the price of scaling to zero, pinned to the first bar after the evening suspend
+{
+  // two short lines right of the pin, over the bars it explains (set left of it, it read as a label for 18:00)
+  const cx = Math.round(xOf(1239)) + .5, ty = 186, by = barEls[41].y - 3;
+  el('path', {d:`M${cx} ${ty + 2}V${by}`, stroke:'rgba(255,255,255,.34)', 'stroke-dasharray':'2 2'}, bars);
+  el('rect', {x:cx - 2, y:ty - 2, width:4, height:4, fill:'#9aa3a8'}, bars);
+  el('text', {x:cx + 7, y:ty + 4, class:'idle-lbl'}, bars).textContent = 'cold start';
+  el('text', {x:cx + 7, y:ty + 18, style:'fill:#eceeef'}, bars).textContent = '+410 ms';
+}
+
+// now line
+const nowg = document.getElementById('nowg'), nx = Math.round(xOf(NOW)) + .5;
+el('path', {d:`M${nx} ${TOP - 6}V${SY + SH + 6}`, stroke:'#ff6a2b', 'stroke-dasharray':'2 3'}, nowg);
+const nb = el('g', {}, nowg);
+el('rect', {x:nx - 23, y:TOP - 24, width:46, height:17, fill:'#0c0e0f', stroke:'#ff6a2b', 'stroke-opacity':.7}, nb);
+el('text', {x:nx, y:TOP - 12, 'text-anchor':'middle', fill:'#ff8a57', style:'fill:#ff8a57'}, nb).textContent = hhmm(NOW);
+
+// crosshair + axis value box + tooltip
+const xh = document.getElementById('xh'), chart = document.getElementById('chart'), tip = document.getElementById('tip');
+const vline = el('path', {stroke:'rgba(255,255,255,.45)', 'stroke-dasharray':'2 3'}, xh);
+const hline = el('path', {stroke:'rgba(255,255,255,.16)', 'stroke-dasharray':'1 3'}, document.getElementById('xh-under'));
+const vbox = el('rect', {width:38, height:17, fill:'#0c0e0f', stroke:'#ff6a2b'}, xh);
+const vtxt = el('text', {'text-anchor':'middle', style:'fill:#ff8a57'}, xh);
+let sel = -1;
+function select(i){
+  if (!D[i] || i === sel) return;
+  if (sel >= 0) barEls[sel].r.setAttribute('fill', sel === LIVE ? 'url(#hatch-live)' : 'url(#hatch)');
+  sel = i; const b = barEls[i], [cu, mins] = D[i];
+  b.r.setAttribute('fill', 'url(#hatch-on)');
+  const cx = b.x + BW/2 + .5 - .5, y = b.y;
+  vline.setAttribute('d', `M${Math.round(cx) + .5} ${TOP}V${y - 4}`);
+  hline.setAttribute('d', `M${X0 - 4} ${y + .5}H${b.x - 3}`);
+  vbox.setAttribute('x', X0 - 46); vbox.setAttribute('y', y - 8);
+  vtxt.setAttribute('x', X0 - 27); vtxt.setAttribute('y', y + 4); vtxt.textContent = cu.toFixed(2);
+  const start = i*30, end = Math.min(start + 30, NOW);
+  document.getElementById('tip-t').textContent = `${hhmm(start)} – ${hhmm(end)}`;
+  document.getElementById('tip-v').textContent = cu.toFixed(2);
+  document.getElementById('tip-a').textContent = `${mins}m at $${RATE.toFixed(2)} / CU-h`;
+  document.getElementById('tip-c').textContent = `$${(cu * mins / 60 * RATE).toFixed(3)}`;
+  const TW = tip.offsetWidth, TH = tip.offsetHeight;
+  const flip = cx + 12 + TW > 1182;
+  tip.classList.toggle('flip', flip);
+  const tx = flip ? cx - 12 - TW : cx + 12;
+  let roof = BASE;                                  // top of the tallest bar the tooltip would cover
+  barEls.forEach((e, k) => { if (e && k !== i && e.x + BW > tx && e.x < tx + TW) roof = Math.min(roof, e.y); });
+  const ty = Math.max(TOP - 12, Math.min(y - TH/2, roof - TH - 14));
+  const ny = Math.max(14, Math.min(TH - 14, y - 2 - ty));   // the notch meets the crosshair just above the bar
+  tip.style.setProperty('--ny', `${ny - 6}px`);
+  tip.style.transform = `translate(${tx}px,${ty}px)`;
+}
+chart.addEventListener('pointermove', e => {
+  const r = chart.getBoundingClientRect(), i = Math.floor((e.clientX - r.left - X0) / SL);
+  if (i >= 0 && i < D.length) select(i);
+});
+chart.addEventListener('pointerleave', () => select(PEAK));
+chart.addEventListener('keydown', e => {
+  const dir = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+  if (!dir) return; e.preventDefault();
+  let i = sel + dir; while (i >= 0 && i < D.length && !D[i]) i += dir;
+  if (i >= 0 && i < D.length) select(i);
+});
+select(PEAK);
+tip.style.transition = 'none'; requestAnimationFrame(() => tip.style.transition = '');
+
+// sweep the day in from the left, then show the tooltip
+const sweep = document.getElementById('sweep-r');
+function play(){
+  if (reduce){ sweep.setAttribute('width', 1182); chart.classList.remove('hide-tip'); return; }
+  chart.classList.add('hide-tip');
+  const t0 = performance.now(), dur = 1500;
+  const f = now => {
+    const k = Math.min(1, Math.max(0, (now - t0) / dur)), e = 1 - Math.pow(1 - k, 3);
+    sweep.setAttribute('width', X0 + (xOf(NOW) - X0 + 4) * e);
+    if (k < 1) requestAnimationFrame(f); else { sweep.setAttribute('width', 1182); chart.classList.remove('hide-tip'); }
+  };
+  requestAnimationFrame(f);
+}
+document.getElementById('use-replay').addEventListener('click', play);
+if (reduce) svg.pauseAnimations();
+play();
+
+// live billing clock
+let secs = 2*3600 + 2*60 + 14;
+const tick = document.getElementById('tick');
+setInterval(() => { secs++; const h = Math.floor(secs/3600), m = Math.floor(secs/60) % 60, s = secs % 60;
+  tick.textContent = [h, m, s].map(n => String(n).padStart(2,'0')).join(':'); }, 1000);
+})();
+</script>
+</body>
+</html>

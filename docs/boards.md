@@ -152,6 +152,20 @@ A board's versions live where its history panel reads them: on the server for a 
 - Auto-saves of an online board keep the local pace (10 minutes or 25 changes, or 3 minutes after the person stops) and skip a state already saved.
 - Known server issue: the server restores from its saved copy of a board, which the live room refreshes every 2 seconds, so a restore within about 2 seconds of an edit is overwritten by the live copy. It affects the panel's restore too. Not fixed yet (a server change).
 
+## Boards from Claude and ChatGPT: remote MCP (16 December 2026)
+
+Claude (web, desktop, phone) and ChatGPT use people's online boards over MCP at `https://glassine.thesunset.live/mcp`, with nothing running on their computer. `/connect` in the web dashboard has the steps and the apps connected.
+
+- **Signing in** (`server/src/auth.ts`, `pages.ts`, `connections.ts`): OAuth from Better Auth's MCP plugin. An app finds out how from the 401, registers itself, and sends its person to `/signin` and `/consent`. An app is named by the address it goes back to (`identify`), because anyone can register as "Claude"; one we don't know gets a warning. Its tokens work at `/mcp` only. Every request checks that it's still connected, so **Disconnect** stops it at once.
+- **The tools are the app's own.** `server/scripts/shared.mjs` copies `src/board/mcp.ts` and what it needs into `server/src/mcp/`, unchanged. What touches a computer (files, the Studio, the browser, the library) has a server version under the same name there, and who's asking is in `context.ts` (AsyncLocalStorage). After changing a shared file run `node server/scripts/shared.mjs`; `npm run deploy` refuses if it's behind.
+- **Left out online** (`LEFT_OUT` in `tools.ts`): `board_listen`, `board_wait_comments`, `board_connect`, the website and Figma imports, and the scratchpad. They need a computer.
+- **Part of Pro, with a limit** (`server/src/mcp/allowance.ts`): Pro and Team accounts get 100,000 tool calls a month each (`MCP_CALLS_PER_MONTH`). The count is per person, across all their connected apps, kept in Postgres (`mcp_calls`), and starts again on the 1st (UTC). `board_account` is free, and so is a call that failed because of the server. A Free account is told it's part of Pro on `/consent` and `/connect`; if its plan ends after connecting, each call is refused with the reason. `/connect` shows the calls used. With `PLANS=preview` (the default) every account has Pro, so only the limit applies. The app's own MCP server on a person's computer stays free and isn't counted.
+- **Changes go through the live room** (`live.ts` `seat`), so people with the board open see the agent's cursor and its changes as they land. The server can't measure a layer placed by flex or grid, so whoever is watching puts the cursor on the layer it names (`viewer.js`, `board-presence.js`).
+- **Drawing** (`server/src/mcp/render/browser.ts`): headless Chromium in the server's container. It draws what anyone put on a board, so it reaches no network or file: each request a page makes is answered by the server, which fetches public addresses only (`safe-fetch.ts`). Chromium's own sandbox can't start in a container, so `start.sh` runs it as a user of its own that can't read the server's keys.
+- **Memory:** Pier's default is 1 GB, which fits two drawings at once of up to 24 million pixels, big ones in turn (measured 16 December: 250 to 400 MB used). The limits grow with the container's, up to 3 GB: Pier › the project's Settings › Memory limit.
+- **Photos** (`unsplash:`) need `UNSPLASH_ACCESS_KEY` on the server. Without it agents are told it isn't set up.
+- **Tests:** `cd server && npm run test:mcp`, with MCP's own client, from signing in to disconnecting.
+
 ## Next, in rough order
 
 1. **Released app.** The board tools reach agents once a release ships them: the installed app's MCP is the released one.

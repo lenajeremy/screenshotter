@@ -1,0 +1,657 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1440">
+<title>Dark Glass Window</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --page:#07080a;
+  --ink:#f5f6f8;
+  --ink-2:rgba(255,255,255,.64);
+  --ink-3:rgba(255,255,255,.42);
+  --ink-4:rgba(255,255,255,.26);
+  --amber:#ffb547;
+  --amber-deep:#ff8f3f;
+  --sans:"Inter",system-ui,-apple-system,sans-serif;
+  --mono:"Geist Mono",ui-monospace,"SF Mono",monospace;
+  --ease-out:cubic-bezier(.2,.7,.2,1);
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--page)}
+body{width:1440px;margin:0 auto;color:var(--ink);font-family:var(--sans);-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;overflow-x:hidden}
+svg{display:block}
+kbd{font-family:inherit}
+
+/* ---------- page chrome ---------- */
+.top{display:flex;justify-content:space-between;align-items:center;height:56px;padding:0 64px;border-bottom:1px solid rgba(255,255,255,.06);font:500 12px/1 var(--mono);letter-spacing:.04em;color:var(--ink-4)}
+.top b{color:var(--ink-2);font-weight:500}
+.sec-head{text-align:center;padding:104px 0 48px}
+.kicker{font:500 12px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--amber)}
+.sec-head h2{margin:18px 0 14px;font:600 40px/1.1 var(--sans);letter-spacing:-.028em;color:var(--ink)}
+.sec-head.tight{padding-top:8px}
+.sec-head p{margin:0 auto;max-width:760px;font:400 16px/1.55 var(--sans);color:var(--ink-3)}
+
+/* ---------- shared key caps ---------- */
+.k{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:18px;padding:0 4px;border-radius:6px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.2);font:500 11px/1 var(--sans);color:rgba(255,255,255,.6)}
+.k svg{width:11px;height:11px}
+.keys{display:inline-flex;gap:3px}
+
+/* =========================================================
+   01  Launcher window
+   ========================================================= */
+.stage1{position:relative;width:1440px;height:960px;
+  -webkit-mask-image:linear-gradient(#000 80%,transparent 100%);mask-image:linear-gradient(#000 80%,transparent 100%)}
+.halo{position:absolute;left:200px;right:200px;top:360px;bottom:0;filter:blur(40px);
+  background:radial-gradient(50% 50% at 50% 62%,rgba(255,140,60,.2),transparent 72%)}
+.frame{position:absolute;left:120px;top:24px;width:1200px;height:936px;border-radius:19px;
+  background:radial-gradient(85.77% 49.97% at 51% 5.12%,rgba(255,196,150,.11) 0%,rgba(222,226,255,.08) 45.83%,rgba(241,242,255,.02) 100%),rgba(0,0,0,.44);
+  border:1px solid rgba(255,255,255,.08);
+  box-shadow:0 0 40px 20px rgba(255,255,255,.03),inset 0 .5px 0 rgba(255,255,255,.3);
+  -webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
+.screen{position:absolute;inset:8px;border-radius:12px;background:#07080a;overflow:hidden;
+  border:1px solid rgba(255,255,255,.08);
+  box-shadow:0 0 2px rgba(255,255,255,.19),inset 0 .5px 0 rgba(255,255,255,.1)}
+
+/* wallpaper: rays of light converging behind the dock */
+.wall{position:absolute;inset:0;overflow:hidden}
+.rays{position:absolute;inset:-40px;filter:blur(14px);
+  background:conic-gradient(from -84deg at 50% 88%,
+    transparent 0deg, rgba(196,46,104,.4) 9deg, transparent 19deg,
+    transparent 27deg, rgba(255,77,96,.42) 37deg, rgba(255,77,96,.3) 43deg, transparent 53deg,
+    transparent 60deg, rgba(255,128,64,.5) 70deg, transparent 77deg,
+    rgba(255,186,96,.66) 84deg,
+    transparent 92deg, rgba(255,128,64,.42) 100deg, transparent 109deg,
+    transparent 115deg, rgba(255,77,96,.42) 125deg, rgba(255,77,96,.3) 131deg, transparent 141deg,
+    transparent 151deg, rgba(196,46,104,.26) 160deg, transparent 168deg, transparent 360deg);
+  -webkit-mask-image:radial-gradient(80% 108% at 50% 88%,#000 0%,rgba(0,0,0,.6) 36%,transparent 76%);
+          mask-image:radial-gradient(80% 108% at 50% 88%,#000 0%,rgba(0,0,0,.6) 36%,transparent 76%)}
+.streaks{position:absolute;inset:0;opacity:.5;
+  background:repeating-conic-gradient(from -90deg at 50% 88%,rgba(255,214,160,.10) 0deg,rgba(255,214,160,.10) .35deg,transparent .35deg,transparent 4.2deg);
+  -webkit-mask-image:radial-gradient(62% 86% at 50% 88%,#000 0%,rgba(0,0,0,.35) 40%,transparent 70%);
+          mask-image:radial-gradient(62% 86% at 50% 88%,#000 0%,rgba(0,0,0,.35) 40%,transparent 70%)}
+.core{position:absolute;left:50%;top:680px;width:900px;height:340px;margin-left:-450px;filter:blur(34px);
+  background:radial-gradient(50% 50% at 50% 60%,rgba(255,170,84,.5) 0%,rgba(255,86,92,.24) 46%,transparent 76%)}
+.dim{position:absolute;inset:0;background:linear-gradient(#07080a 0%,rgba(7,8,10,.86) 20%,rgba(7,8,10,.38) 52%,rgba(7,8,10,0) 80%)}
+.grain{position:absolute;inset:0;width:100%;height:100%;mix-blend-mode:overlay;opacity:.35;pointer-events:none}
+
+/* menu bar */
+.menubar{position:absolute;left:0;right:0;top:0;height:34px;display:flex;align-items:center;padding:0 18px;gap:20px;font:500 13px/1 var(--sans);color:rgba(255,255,255,.84);text-shadow:0 1px 2px rgba(0,0,0,.45)}
+.menubar .app{font-weight:650;color:#fff}
+.menubar .right{margin-left:auto;display:flex;align-items:center;gap:16px}
+.menubar .right svg{width:16px;height:16px;color:rgba(255,255,255,.86)}
+.menubar .event{display:flex;align-items:center;gap:7px}
+
+/* the window */
+.win{position:absolute;left:201px;top:104px;width:780px;height:480px;border-radius:24px;
+  background:linear-gradient(rgba(17,18,23,.96),rgba(17,18,23,.98));
+  -webkit-backdrop-filter:blur(30px);backdrop-filter:blur(30px);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.09),
+    inset 0 0 0 1px rgba(255,255,255,.045),
+    0 0 0 .5px rgba(0,0,0,.75),
+    0 4px 8px rgba(0,0,0,.4),
+    0 12px 32px rgba(0,0,0,.8),
+    0 16px 48px 8px rgba(0,0,0,.2),
+    0 48px 120px -24px rgba(0,0,0,.65);
+  animation:rise 1s var(--ease-out) both}
+@keyframes rise{from{opacity:0;transform:translateY(28px) scale(.985)}}
+.win-content{position:absolute;inset:0;
+  -webkit-mask-image:linear-gradient(#000 calc(100% - 92px),rgba(0,0,0,.25) calc(100% - 46px),transparent calc(100% - 8px));
+          mask-image:linear-gradient(#000 calc(100% - 92px),rgba(0,0,0,.25) calc(100% - 46px),transparent calc(100% - 8px))}
+.search{height:64px;display:flex;align-items:center;gap:12px;padding:0 20px 0 22px;border-bottom:1px solid rgba(255,255,255,.06)}
+.search .glass-i{width:18px;height:18px;color:rgba(255,255,255,.42)}
+.q{display:flex;align-items:center;font:400 19px/1 var(--sans);letter-spacing:-.005em;color:#fff}
+.caret{width:2px;height:22px;margin-left:2px;border-radius:1px;background:var(--amber);animation:blink 1.06s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.scope{margin-left:auto;display:flex;align-items:center;gap:8px;font:500 14px/1 var(--sans);color:rgba(255,255,255,.62)}
+.scope svg{width:16px;height:16px}
+.scope .chev{width:14px;height:14px;color:rgba(255,255,255,.5)}
+
+.list{position:relative;padding:2px 8px 0}
+.group{padding:14px 12px 8px;font:500 12px/1 var(--sans);letter-spacing:.01em;color:rgba(255,255,255,.4)}
+.row{position:relative;z-index:1;height:44px;display:flex;align-items:center;gap:12px;padding:0 12px;border-radius:10px}
+.row .t{font:500 14.5px/1 var(--sans);color:rgba(255,255,255,.9);white-space:nowrap}
+.row .s{font:400 14px/1 var(--sans);color:rgba(255,255,255,.4);white-space:nowrap}
+.row.is-sel .t{color:#fff}
+.acc{margin-left:auto;display:flex;align-items:center;gap:10px;font:400 13px/1 var(--sans);color:rgba(255,255,255,.4);white-space:nowrap}
+.soon{color:rgba(255,190,110,.86)}
+.alias{height:18px;padding:0 6px;display:inline-flex;align-items:center;border-radius:5px;background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.1);font:500 11px/1 var(--mono);color:rgba(255,255,255,.62)}
+.sel{position:absolute;left:8px;right:8px;top:0;height:44px;border-radius:10px;background:rgba(255,255,255,.1);transition:transform .18s cubic-bezier(.3,.8,.25,1)}
+
+/* app icons */
+.ico{flex:none;width:22px;height:22px;border-radius:6px;display:grid;place-items:center;color:#fff;
+  box-shadow:inset 0 .5px 0 rgba(255,255,255,.4),inset 0 0 0 .5px rgba(255,255,255,.12),0 1px 2px rgba(0,0,0,.4)}
+.ico svg{width:13px;height:13px}
+.ico-cad{background:linear-gradient(#ff8466,#ec4436)}
+.ico-quill{background:linear-gradient(#58dda6,#139768)}
+.ico-audio{background:linear-gradient(#a2a2ae,#5b5b67)}
+.file{flex:none;width:22px;height:22px}
+
+/* floating glass pills */
+.pill{position:absolute;bottom:12px;height:36px;display:flex;align-items:center;gap:10px;padding:0 9px 0 14px;border-radius:18px;
+  background:linear-gradient(rgba(255,255,255,.15),rgba(255,255,255,.12) 20%,rgba(255,255,255,.12) 80%,rgba(255,255,255,.15));
+  -webkit-backdrop-filter:blur(24px) saturate(1.5);backdrop-filter:blur(24px) saturate(1.5);
+  mix-blend-mode:plus-lighter;
+  box-shadow:0 0 0 .5px rgba(0,0,0,.25);
+  font:500 14px/1 var(--sans);color:rgba(255,255,255,.92);white-space:nowrap}
+.pill.l{left:12px;padding-left:12px}
+.pill.l .spark{width:16px;height:16px;color:var(--amber)}
+.pill.r{right:12px}
+.pill .dim-t{color:rgba(255,255,255,.6);margin-left:8px}
+.act-label{display:inline-block;overflow:hidden;line-height:20px;transition:width .22s var(--ease-out)}
+
+/* dock */
+.tooltip{position:absolute;top:606px;left:467px;transform:translateX(-50%);display:flex;align-items:center;gap:10px;height:28px;padding:0 6px 0 10px;border-radius:6px;
+  background:linear-gradient(137deg,#111214 4.87%,#0c0d0f 75.88%);border:1px solid rgba(255,255,255,.06);
+  box-shadow:0 4px 4px rgba(0,0,0,.25);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+  font:500 14px/22px var(--sans);letter-spacing:.2px;color:#fff;animation:fade-up .8s .35s var(--ease-out) both}
+.tooltip .k{height:18px}
+.dock{position:absolute;top:646px;left:424px;height:72px;display:flex;align-items:center;gap:8px;padding:0 9px;border-radius:20px;
+  background:linear-gradient(181deg,rgba(0,0,0,.1) 4.5%,rgba(255,255,255,.03) 99.51%);
+  border:1px solid rgba(255,255,255,.06);
+  -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
+  box-shadow:0 0 1px rgba(0,0,0,.2),0 2px 2px rgba(0,0,0,.17),0 4px 3px rgba(0,0,0,.1),0 7px 3px rgba(0,0,0,.03),0 4px 4px rgba(0,0,0,.25),inset 0 1px 0 rgba(255,255,255,.1);
+  animation:fade-up .8s .25s var(--ease-out) both}
+@keyframes fade-up{from{opacity:0;transform:translateY(10px)}}
+.tooltip{animation-name:fade-up-x}
+@keyframes fade-up-x{from{opacity:0;transform:translate(-50%,10px)}}
+.key{width:54px;height:54px;border-radius:12px;display:grid;place-items:center;color:rgba(255,255,255,.7);
+  border:1px solid #2f3031;
+  background:radial-gradient(1139.98% 138.18% at 0 0,rgba(255,255,255,.1) 0%,rgba(255,255,255,0) 100%),rgba(14,15,17,.72);
+  box-shadow:0 7px 3px rgba(0,0,0,.03),0 4px 4px rgba(0,0,0,.25)}
+.key svg{width:22px;height:22px}
+.key.on{width:68px;height:68px;margin-top:-14px;border-radius:16px;color:#fff;border-color:#434345;
+  background:radial-gradient(79.21% 79.21% at 42.35% 0,#787878 0%,#282828 100%);
+  box-shadow:0 8px 3.5px rgba(0,0,0,.03),0 4.6px 4.6px rgba(0,0,0,.25),inset 0 1.15px 0 rgba(255,255,255,.19),0 0 6px rgba(255,255,255,.25)}
+.key.on svg{width:26px;height:26px}
+
+/* =========================================================
+   02  Focus composition
+   ========================================================= */
+.stage2{position:relative;width:1440px;height:668px;overflow:hidden}
+
+/* the board: rear layer, cropped left and right, dissolved down and right (two masks) */
+.board{position:absolute;left:-72px;top:48px;width:1560px;height:620px;border:1px solid rgba(255,255,255,.08);border-radius:22px;
+  -webkit-mask-image:linear-gradient(#000 0%,#000 56%,rgba(0,0,0,.45) 80%,transparent 100%),linear-gradient(to right,#000 0%,#000 66%,transparent 94%);
+  -webkit-mask-composite:source-in;
+          mask-image:linear-gradient(#000 0%,#000 56%,rgba(0,0,0,.45) 80%,transparent 100%),linear-gradient(to right,#000 0%,#000 66%,transparent 94%);
+          mask-composite:intersect}
+.panel{position:absolute;left:8px;right:8px;top:8px;bottom:0;border-radius:12px 12px 0 0;background:#0f1011;box-shadow:inset 0 0 0 1px #23252a;opacity:.8;overflow:hidden}
+.panel .grain{opacity:.5}
+.col{position:absolute;top:0;width:300px}
+.col-h{height:62px;display:flex;align-items:center;gap:9px;padding:0 4px 0 6px;font:500 13px/1 var(--sans);color:rgba(255,255,255,.8)}
+.col-h .n{color:rgba(255,255,255,.42);font-weight:400;margin-left:2px}
+.col-h .tools{margin-left:auto;display:flex;gap:12px;color:rgba(255,255,255,.4)}
+.col-h .tools svg{width:14px;height:14px}
+.col-h .st{width:14px;height:14px}
+.cards{display:flex;flex-direction:column;gap:8px}
+.card{height:96px;padding:13px 14px 0;border-radius:9px;border:1px solid rgba(255,255,255,.08);
+  background:linear-gradient(rgba(255,255,255,.025),rgba(255,255,255,.025)),#0f1011}
+.c-top{display:flex;justify-content:space-between;align-items:center;height:14px}
+.cid{font:400 11.5px/1 var(--sans);color:rgba(255,255,255,.44);letter-spacing:.01em}
+.dot-av{width:16px;height:16px;border-radius:50%;background:var(--g);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.2)}
+.ct{margin-top:9px;font:500 13px/1.25 var(--sans);color:rgba(255,255,255,.74);white-space:nowrap;overflow:hidden;
+  -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+.chips{margin-top:11px;display:flex;gap:6px}
+.chip{height:24px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border-radius:12px;border:1px solid rgba(255,255,255,.08);font:500 12px/1 var(--sans);color:rgba(255,255,255,.54)}
+.chip i{width:7px;height:7px;border-radius:50%;background:var(--c)}
+.chip.sq{width:24px;padding:0;justify-content:center}
+.chip svg{width:12px;height:12px}
+.chip .k{box-shadow:none;min-width:0;padding:0;height:auto;color:inherit}
+.chip.fail{color:rgba(255,150,140,.8);border-color:rgba(235,87,87,.24)}
+.chip.fail svg{width:11px;height:11px}
+
+/* the card the thread creates: the board's one accent */
+.new-wrap{display:grid;grid-template-rows:0fr;margin-bottom:-8px;transition:grid-template-rows .55s var(--ease-out),margin .55s var(--ease-out)}
+.new-wrap>div{min-height:0;overflow:hidden;padding:0 1px;margin:0 -1px}
+.new-card{opacity:0;transform:translateY(-6px);border-color:rgba(255,255,255,.08);
+  transition:opacity .3s,transform .5s var(--ease-out)}
+.new-card .ct{color:rgba(255,255,255,.96)}
+.new-card .cid{color:rgba(255,205,140,.8)}
+.sent .new-wrap{grid-template-rows:1fr;margin-bottom:0;transition-delay:.9s}
+.sent .new-card{opacity:1;transform:none;border-color:rgba(255,190,90,.8);
+  background:linear-gradient(rgba(255,181,71,.07),rgba(255,181,71,.02)),#0f1011;
+  box-shadow:inset 0 0 0 1px rgba(255,181,71,.3),inset 0 1px 0 rgba(255,220,170,.18);
+  transition:opacity .5s 1s,transform .5s 1s var(--ease-out),border-color .3s 1.15s,background .3s 1.15s,box-shadow .3s 1.15s}
+/* settled: the flash calms to a ring that stays, so a still still shows which card is new */
+.sent.settled .new-card{border-color:rgba(255,190,90,.5);
+  background:linear-gradient(rgba(255,181,71,.045),rgba(255,181,71,.01)),#0f1011;
+  box-shadow:inset 0 0 0 1px rgba(255,181,71,.1),inset 0 1px 0 rgba(255,220,170,.12);
+  transition:border-color 1.6s,background 1.6s,box-shadow 1.6s}
+.sent.leaving .new-card,.sent.leaving .reply-in,.sent.leaving .cont-in{opacity:0;transition:opacity .3s}
+.reset *{transition:none!important}
+
+/* the bright card: the hero, the only layer at full strength */
+.thread{position:absolute;left:64px;top:0;width:496px;height:620px;border-radius:16px;overflow:hidden;
+  background:radial-gradient(70% 55% at 100% 0%,rgba(247,248,248,.05),transparent 70%),#151618;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.085),inset 0 1px 0 rgba(255,255,255,.07),
+    0 0 0 1px rgba(8,9,10,.7),0 8px 16px rgba(8,9,10,.45),0 0 72px 8px rgba(8,9,10,.8)}
+.thread .grain{opacity:.28}
+.shine{position:absolute;inset:0;border-radius:inherit;border:1px solid rgba(255,255,255,.22);pointer-events:none;
+  -webkit-mask-image:radial-gradient(220px 220px at var(--x,100%) var(--y,0%),#000 0%,rgba(0,0,0,.6) 30%,rgba(0,0,0,.2) 50%,transparent 70%);
+          mask-image:radial-gradient(220px 220px at var(--x,100%) var(--y,0%),#000 0%,rgba(0,0,0,.6) 30%,rgba(0,0,0,.2) 50%,transparent 70%)}
+.t-head{position:relative;height:60px;display:flex;align-items:center;gap:10px;padding:0 20px 0 22px;box-shadow:0 1px 0 rgba(0,0,0,.4)}
+.t-head .hash{width:18px;height:18px;color:rgba(255,255,255,.5)}
+.t-head b{font:600 16px/1 var(--sans);color:#f2f3f5;letter-spacing:-.01em}
+.t-head span{font:400 14.5px/1 var(--sans);color:rgba(255,255,255,.42)}
+.t-head .more{margin-left:auto;width:16px;height:16px;color:rgba(255,255,255,.45)}
+.msgs{position:absolute;top:61px;left:0;right:0;bottom:128px;display:flex;flex-direction:column;justify-content:flex-end;padding:0 26px 16px 22px;overflow:hidden;
+  -webkit-mask-image:linear-gradient(transparent 0,rgba(0,0,0,.35) 26px,#000 80px);mask-image:linear-gradient(transparent 0,rgba(0,0,0,.35) 26px,#000 80px)}
+.msg{display:flex;gap:14px}
+.msg+.msg{margin-top:20px}
+.av{flex:none;width:36px;height:36px;border-radius:9px;display:grid;place-items:center;font:600 13px/1 var(--sans);color:rgba(255,255,255,.92);letter-spacing:.01em;
+  background:var(--g);box-shadow:inset 0 1px 0 rgba(255,255,255,.18),inset 0 0 0 .5px rgba(255,255,255,.12)}
+.m-name{display:flex;align-items:baseline;gap:8px;font:600 15px/22px var(--sans);color:#eceef1}
+.m-name time{font:400 13px/1 var(--sans);color:rgba(255,255,255,.4)}
+.m-body{font:400 16px/24px var(--sans);color:rgba(255,255,255,.8);letter-spacing:-.006em}
+.m-body .k{vertical-align:1px;margin:0 1px}
+.cont-in .m-body{padding-left:50px;color:#f1f2f4}
+.badge{font:600 10px/1 var(--sans);letter-spacing:.04em;padding:3px 4px;border-radius:4px;background:rgba(255,255,255,.08);color:rgba(255,255,255,.6);transform:translateY(-2px)}
+.av-lumen{background:linear-gradient(160deg,#2a2b30,#121316);box-shadow:inset 0 1px 0 rgba(255,255,255,.16),inset 0 0 0 .5px rgba(255,255,255,.14)}
+.av-lumen svg{width:20px;height:20px}
+.unfurl{margin-top:10px;height:40px;display:flex;align-items:center;gap:10px;padding:0 12px;border-radius:8px;background:rgba(255,255,255,.035);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);font:500 13.5px/1 var(--sans);color:#eceef1}
+.unfurl .cid{font-size:12.5px;color:rgba(255,205,140,.8)}
+.unfurl .st{width:14px;height:14px}
+.unfurl .keys{margin-left:auto}
+.mention{color:#ffc56e;background:rgba(255,181,71,.13);border-radius:4px;padding:1px 4px}
+
+/* the sent line and the reply: collapsed until the send */
+.cont-wrap,.reply-wrap{display:grid;grid-template-rows:0fr;transition:grid-template-rows .45s var(--ease-out)}
+.cont-wrap>div,.reply-wrap>div{min-height:0;overflow:hidden}
+.cont-wrap{margin-top:0;transition:grid-template-rows .45s var(--ease-out),margin .45s var(--ease-out)}
+.reply-wrap{margin-top:0;transition:grid-template-rows .5s var(--ease-out),margin .5s var(--ease-out)}
+.cont-in{opacity:0;transform:translateY(8px);transition:opacity .3s,transform .4s var(--ease-out)}
+.reply-in{opacity:0;filter:blur(8px);transform:translateY(8px);transition:opacity .6s,filter .6s,transform .6s var(--ease-out)}
+.sent .cont-wrap{grid-template-rows:1fr;margin-top:4px}
+.sent .cont-in{opacity:1;transform:none;transition-delay:.1s}
+.sent .reply-wrap{grid-template-rows:1fr;margin-top:20px;transition-delay:.5s}
+.sent .reply-in{opacity:1;filter:blur(0);transform:none;transition-delay:.62s}
+
+.composer{position:absolute;left:12px;right:12px;bottom:12px;height:104px;border-radius:8px;background:rgba(255,255,255,.025);border:1px solid rgba(255,255,255,.06)}
+.field,.ph{position:absolute;left:0;top:0;padding:15px 18px;font:400 16px/22px var(--sans);transition:opacity .15s}
+.field{color:rgba(255,255,255,.9)}
+.ph{color:rgba(255,255,255,.3);opacity:0}
+.sent .field{opacity:0}
+.sent .ph{opacity:1;transition-delay:.2s}
+.tbar{position:absolute;left:12px;right:12px;bottom:11px;display:flex;align-items:center;gap:14px;color:rgba(255,255,255,.5)}
+.tbar svg{width:20px;height:20px}
+.tbar .plus{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.05)}
+.tbar .plus svg{width:16px;height:16px}
+.tbar .aa{font:400 18px/1 var(--sans);letter-spacing:-.02em}
+.tbar .sep{width:1px;height:20px;background:rgba(255,255,255,.09)}
+.send{margin-left:auto;height:28px;display:flex;align-items:center;gap:8px;padding:0 7px 0 10px;border-radius:6px;background:#f4ab3c;color:#1d1405;
+  box-shadow:0 0 0 3px rgba(244,171,60,.3),inset 0 1px 0 rgba(255,255,255,.35);transition:transform .12s,filter .12s,background .2s,color .2s,box-shadow .2s}
+.send svg{width:15px;height:15px}
+.send .div{width:1px;height:14px;background:currentColor;opacity:.25}
+.send .cv{width:12px;height:12px}
+.send.press{transform:scale(.94);filter:brightness(1.12)}
+/* nothing typed: the send button rests, so the thread's amber stays on the mention */
+.sent .send{background:rgba(255,255,255,.06);color:rgba(255,255,255,.34);box-shadow:inset 0 0 0 1px rgba(255,255,255,.04)}
+
+/* ---------- reduced motion ---------- */
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+}
+</style>
+</head>
+<body>
+
+<!-- icon sprite -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-search" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="M10.6 10.6 13.8 13.8"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 5h5.5M12 5h1.5M2.5 11h1.5M8 11h5.5"/><circle cx="10" cy="5" r="1.75"/><circle cx="6" cy="11" r="1.75"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 16 16" fill="currentColor"><path d="M7.2 1.8c.45 3.05 1.4 4 4.45 4.45-3.05.45-4 1.4-4.45 4.45-.45-3.05-1.4-4-4.45-4.45 3.05-.45 4-1.4 4.45-4.45Z"/><path d="M12.2 9.4c.22 1.5.68 1.96 2.18 2.18-1.5.22-1.96.68-2.18 2.18-.22-1.5-.68-1.96-2.18-2.18 1.5-.22 1.96-.68 2.18-2.18Z" opacity=".75"/></symbol>
+    <symbol id="i-return" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 3.5v4a1.75 1.75 0 0 1-1.75 1.75H3.75"/><path d="M6.25 6.5 3.5 9.25 6.25 12"/></symbol>
+    <symbol id="i-cmd" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M6 6V4.5A1.5 1.5 0 1 0 4.5 6H6Zm0 0h4M6 6v4m4-4V4.5A1.5 1.5 0 1 1 11.5 6H10Zm0 0v4m0 0h1.5A1.5 1.5 0 1 1 10 11.5V10Zm0 0H6m0 0v1.5A1.5 1.5 0 1 1 4.5 10H6Z"/></symbol>
+    <symbol id="i-opt" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5h3l4.25 7h3.75M9.75 4.5h3.75"/></symbol>
+    <symbol id="i-ctrl" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.25 9.25 8 5.5l3.75 3.75"/></symbol>
+    <symbol id="i-tab" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8h8.5M8.25 5.25 11 8l-2.75 2.75M13.5 4.5v7"/></symbol>
+    <symbol id="i-cal" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="2.5" y="3.5" width="11" height="10" rx="2.25"/><path d="M2.5 7h11M5.5 2v2.5M10.5 2v2.5"/></symbol>
+    <symbol id="i-calplus" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="2.5" y="3.5" width="11" height="10" rx="2.25"/><path d="M5.5 2v2.5M10.5 2v2.5M8 7.25v4M6 9.25h4"/></symbol>
+    <symbol id="i-pen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M10.25 3.25 12.75 5.75 6 12.5H3.5V10Z"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25"/><path d="M3.5 7.75a4.5 4.5 0 0 0 9 0M8 12.25v1.75"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="5.5" y="4.5" width="13" height="16" rx="3"/><path d="M9 4.5V4a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 4v.5"/></symbol>
+    <symbol id="i-snip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5H6.5A1.5 1.5 0 0 0 5 6.5v3L3.5 12 5 14.5v3A1.5 1.5 0 0 0 6.5 19H8M16 5h1.5A1.5 1.5 0 0 1 19 6.5v3l1.5 2.5-1.5 2.5v3a1.5 1.5 0 0 1-1.5 1.5H16"/><path d="M10 12h.01M14 12h.01" stroke-width="2.4"/></symbol>
+    <symbol id="i-win" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M12 4.5v15M12 12h8.5"/></symbol>
+    <symbol id="i-ai" viewBox="0 0 24 24" fill="currentColor"><path d="M10.6 3.5c.7 4.6 2.1 6 6.7 6.7-4.6.7-6 2.1-6.7 6.7-.7-4.6-2.1-6-6.7-6.7 4.6-.7 6-2.1 6.7-6.7Z"/><path d="M17.8 14.4c.33 2.2 1 2.87 3.2 3.2-2.2.33-2.87 1-3.2 3.2-.33-2.2-1-2.87-3.2-3.2 2.2-.33 2.87-1 3.2-3.2Z" opacity=".8"/></symbol>
+    <symbol id="i-lumen" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.25" stroke="currentColor" stroke-width="2"/><circle cx="14.6" cy="9.4" r="3.4" fill="#ffb547"/></symbol>
+    <symbol id="i-wifi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 6.25a8.6 8.6 0 0 1 12 0M4.1 8.6a5.6 5.6 0 0 1 7.8 0M6.2 10.9a2.6 2.6 0 0 1 3.6 0"/><circle cx="8" cy="12.9" r=".4" fill="currentColor"/></symbol>
+    <symbol id="i-batt" viewBox="0 0 24 16" fill="none"><rect x="1" y="3" width="19" height="10" rx="3" stroke="currentColor" stroke-opacity=".55" stroke-width="1.2"/><rect x="3" y="5" width="13" height="6" rx="1.4" fill="currentColor"/><path d="M21.5 6.5v3" stroke="currentColor" stroke-opacity=".55" stroke-width="1.4" stroke-linecap="round"/></symbol>
+    <symbol id="i-hash" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6.25 2.5 5 13.5M11 2.5 9.75 13.5M2.75 5.75h11M2.25 10.25h11"/></symbol>
+    <symbol id="i-more" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="3.5" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="8" cy="12.5" r="1.3"/></symbol>
+    <symbol id="i-dots" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></symbol>
+    <symbol id="i-emoji" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="10" cy="10" r="7.25"/><path d="M7 11.75c1.6 1.75 4.4 1.75 6 0"/><circle cx="7.6" cy="8.1" r=".9" fill="currentColor" stroke="none"/><circle cx="12.4" cy="8.1" r=".9" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-at" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="10" cy="10" r="3"/><path d="M13 10v1.1a2 2 0 0 0 4 0V10a7 7 0 1 0-2.9 5.7"/></symbol>
+    <symbol id="i-video" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="5" width="10.5" height="10" rx="2.25"/><path d="m13 8.5 4.5-2.5v8L13 11.5"/></symbol>
+    <symbol id="i-mic2" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="7.25" y="2.5" width="5.5" height="9" rx="2.75"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5"/></symbol>
+    <symbol id="i-slash" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="3" width="14" height="14" rx="3"/><path d="M12 6.5 8 13.5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 16 16" fill="currentColor"><path d="M2.2 2.6c0-.5.5-.8.95-.6l10.9 5.4c.5.25.5.95 0 1.2L3.15 14c-.45.22-.95-.1-.95-.6l1-4.6 5.2-.8-5.2-.8-1-4.6Z"/></symbol>
+    <symbol id="i-bars" viewBox="0 0 16 16" fill="currentColor"><rect x="2.5" y="9" width="2.5" height="4.5" rx=".8"/><rect x="6.75" y="6" width="2.5" height="7.5" rx=".8"/><rect x="11" y="3" width="2.5" height="10.5" rx=".8" opacity=".35"/></symbol>
+    <symbol id="i-x" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="8" cy="8" r="6" stroke-width="1.4"/><path d="m6 6 4 4M10 6l-4 4"/></symbol>
+    <symbol id="i-run" viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.6v8.8c0 .5.55.8.97.53l6.6-4.4a.64.64 0 0 0 0-1.06l-6.6-4.4A.64.64 0 0 0 5 3.6Z"/></symbol>
+    <symbol id="s-req" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.6" stroke="#8a8f98" stroke-width="1.5" stroke-dasharray="2.4 1.6"/></symbol>
+    <symbol id="s-build" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.6" stroke="#f2b544" stroke-width="1.5"/><path d="M7 3.4a3.6 3.6 0 0 1 0 7.2Z" fill="#f2b544"/></symbol>
+    <symbol id="s-review" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.6" stroke="#9b8cff" stroke-width="1.5"/><path d="M7 3.4A3.6 3.6 0 1 1 3.4 7H7Z" fill="#9b8cff"/></symbol>
+    <symbol id="s-done" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="6.3" fill="#5e7bf0"/><path d="m4.4 7.1 1.8 1.8 3.5-3.6" stroke="#0f1011" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <!-- file icons -->
+    <symbol id="f-page" viewBox="0 0 22 22"><path d="M5 1.5h8.2L18 6.3V19a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 19V3a1.5 1.5 0 0 1 1-1.5Z" fill="url(#pg)"/><path d="M13.2 1.5V5a1.3 1.3 0 0 0 1.3 1.3H18Z" fill="#c3c6ce"/></symbol>
+    <linearGradient id="pg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6f7f9"/><stop offset="1" stop-color="#d9dce2"/></linearGradient>
+    <filter id="noise" x="0" y="0" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency=".85" numOctaves="2" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter>
+  </defs>
+</svg>
+
+<header class="top"><span><b>dark-glass-window</b> &nbsp;·&nbsp; tested example</span><span>Lumen is a fictional keyboard launcher for Mac</span></header>
+
+<!-- ======================= 01 ======================= -->
+<section>
+  <div class="sec-head">
+    <div class="kicker">01 · Launcher window</div>
+    <h2>A launcher made of dark glass</h2>
+    <p>Stacked shadows under a 0.5px black ring and a 1px top highlight, a list that fades under plus-lighter glass pills, and a desktop that dissolves into the page.</p>
+  </div>
+
+  <div class="stage1">
+    <div class="halo"></div>
+    <div class="frame">
+      <div class="screen">
+        <div class="wall">
+          <div class="rays"></div>
+          <div class="streaks"></div>
+          <div class="core"></div>
+          <div class="dim"></div>
+          <svg class="grain" aria-hidden="true"><rect width="100%" height="100%" filter="url(#noise)"/></svg>
+        </div>
+
+        <div class="menubar">
+          <span class="app">Finder</span><span>File</span><span>Edit</span><span>View</span><span>Go</span><span>Window</span><span>Help</span>
+          <div class="right">
+            <span class="event"><svg><use href="#i-lumen"/></svg>Design crit · in 4 min</span>
+            <svg><use href="#i-wifi"/></svg>
+            <svg style="width:24px"><use href="#i-batt"/></svg>
+            <span>Thu Nov 13&nbsp;&nbsp;10:26 AM</span>
+          </div>
+        </div>
+
+        <div class="win" id="launcher">
+          <div class="win-content">
+            <div class="search">
+              <svg class="glass-i"><use href="#i-search"/></svg>
+              <div class="q">meet<span class="caret"></span></div>
+              <div class="scope"><svg><use href="#i-sliders"/></svg>All Sources<svg class="chev"><use href="#i-chev"/></svg></div>
+            </div>
+            <div class="list">
+              <div class="sel"></div>
+              <div class="group">Top Hit</div>
+              <div class="row is-sel" data-action="Join Meeting">
+                <span class="ico ico-cad"><svg><use href="#i-cal"/></svg></span>
+                <span class="t">Join Next Meeting</span><span class="s">Design crit with Priya, Tomás</span>
+                <span class="acc"><span class="soon">Starts in 4 min</span><span class="keys"><kbd class="k"><svg><use href="#i-ctrl"/></svg></kbd><kbd class="k"><svg><use href="#i-opt"/></svg></kbd><kbd class="k">J</kbd></span></span>
+              </div>
+              <div class="group">Commands</div>
+              <div class="row" data-action="Open Command">
+                <span class="ico ico-cad"><svg><use href="#i-calplus"/></svg></span>
+                <span class="t">Schedule Meeting</span><span class="s">Cadence</span>
+                <span class="acc">Command</span>
+              </div>
+              <div class="row" data-action="Create Note">
+                <span class="ico ico-quill"><svg><use href="#i-pen"/></svg></span>
+                <span class="t">New Meeting Note</span><span class="s">Quill</span>
+                <span class="acc"><span class="alias">mn</span>Command</span>
+              </div>
+              <div class="row" data-action="Mute Mic">
+                <span class="ico ico-audio"><svg><use href="#i-mic"/></svg></span>
+                <span class="t">Mute Mic for Meetings</span><span class="s">System Audio</span>
+                <span class="acc"><span class="keys"><kbd class="k"><svg><use href="#i-ctrl"/></svg></kbd><kbd class="k"><svg><use href="#i-opt"/></svg></kbd><kbd class="k">M</kbd></span>Command</span>
+              </div>
+              <div class="group">Files</div>
+              <div class="row" data-action="Open File">
+                <svg class="file"><use href="#f-page"/><rect x="6" y="12.5" width="10" height="5" rx="1.2" fill="#4c7dff"/><text x="11" y="16.3" text-anchor="middle" font-family="Inter" font-weight="700" font-size="4.2" fill="#fff">MD</text></svg>
+                <span class="t">Q4 Planning — meeting notes.md</span><span class="s">~/Documents/Notes</span>
+                <span class="acc">Edited 2h ago</span>
+              </div>
+              <div class="row" data-action="Open File">
+                <svg class="file"><use href="#f-page"/><rect x="6" y="12.5" width="10" height="5" rx="1.2" fill="#8a5cf6"/><text x="11" y="16.3" text-anchor="middle" font-family="Inter" font-weight="700" font-size="4.2" fill="#fff">MOV</text></svg>
+                <span class="t">Meeting Recording 2026-11-12.mov</span><span class="s">~/Movies</span>
+                <span class="acc">1.4 GB</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="pill l"><svg class="spark"><use href="#i-spark"/></svg>Ask AI<kbd class="k"><svg><use href="#i-tab"/></svg></kbd></div>
+          <div class="pill r"><span class="act-label">Join Meeting</span><kbd class="k"><svg><use href="#i-return"/></svg></kbd><span class="dim-t">Actions</span><span class="keys"><kbd class="k"><svg><use href="#i-cmd"/></svg></kbd><kbd class="k">K</kbd></span></div>
+        </div>
+
+        <div class="tooltip">Launcher<span class="keys"><kbd class="k"><svg><use href="#i-opt"/></svg></kbd><kbd class="k">Space</kbd></span></div>
+        <div class="dock">
+          <div class="key on"><svg><use href="#i-lumen"/></svg></div>
+          <div class="key"><svg><use href="#i-clip"/></svg></div>
+          <div class="key"><svg><use href="#i-snip"/></svg></div>
+          <div class="key"><svg><use href="#i-win"/></svg></div>
+          <div class="key"><svg><use href="#i-ai"/></svg></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= 02 ======================= -->
+<section>
+  <div class="sec-head tight">
+    <div class="kicker">02 · Focus composition</div>
+    <h2>One bright card, the rest in the dark</h2>
+    <p>The thread is the only layer at full strength. The board behind runs at 30 to 60% and dissolves down and to the right, and the one card the thread made keeps an amber ring.</p>
+  </div>
+
+  <!-- markup is the finished frame (sent, settled); the script rewinds it only when motion is allowed -->
+  <div class="stage2 sent settled" id="focus">
+    <div class="board">
+      <div class="panel">
+        <svg class="grain" aria-hidden="true"><rect width="100%" height="100%" filter="url(#noise)"/></svg>
+
+        <div class="col" style="left:401px">
+          <div class="col-h"><svg class="st"><use href="#s-req"/></svg>Requested<span class="n">14</span><span class="tools"><svg><use href="#i-plus"/></svg><svg><use href="#i-dots"/></svg></span></div>
+          <div class="cards">
+            <div class="card"><div class="c-top"><span class="cid">CMD-247</span><span class="dot-av" style="--g:linear-gradient(135deg,#7d6bf0,#3d2f8f)"></span></div><div class="ct">Close tabs older than a week</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#4ea7fc"></i>Engineering</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-245</span><span class="dot-av" style="--g:linear-gradient(135deg,#d9805a,#9c4a2f)"></span></div><div class="ct">Translate selection into Portuguese</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#f2994a"></i>Support</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-240</span><span class="dot-av" style="--g:linear-gradient(135deg,#2f9e8f,#1d5f58)"></span></div><div class="ct">Look up a customer by order number</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#f2994a"></i>Support</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-236</span><span class="dot-av" style="--g:linear-gradient(135deg,#8a8f98,#4a4e55)"></span></div><div class="ct">Start a focus block until lunch</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#bb87fc"></i>Design</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-234</span><span class="dot-av" style="--g:linear-gradient(135deg,#c75b8f,#7a2c55)"></span></div><div class="ct">Snooze Slack until the build is green</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#4ea7fc"></i>Engineering</span></div></div>
+          </div>
+        </div>
+
+        <div class="col" style="left:713px">
+          <div class="col-h"><svg class="st"><use href="#s-build"/></svg>Building<span class="n" id="build-n">6</span><span class="tools"><svg><use href="#i-plus"/></svg><svg><use href="#i-dots"/></svg></span></div>
+          <div class="cards">
+            <div class="new-wrap"><div><div class="card new-card"><div class="c-top"><span class="cid">CMD-248</span><span class="dot-av" style="--g:linear-gradient(135deg,#d9805a,#9c4a2f)"></span></div><div class="ct">On-call handoff</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#4ea7fc"></i>Engineering</span><span class="chip"><kbd class="k"><svg><use href="#i-opt"/></svg></kbd><kbd class="k"><svg><use href="#i-cmd"/></svg></kbd>H</span></div></div></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-244</span><span class="dot-av" style="--g:linear-gradient(135deg,#7d6bf0,#3d2f8f)"></span></div><div class="ct">Deploy preview for current branch</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#4ea7fc"></i>Engineering</span><span class="chip"><svg><use href="#i-run"/></svg>212</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-239</span><span class="dot-av" style="--g:linear-gradient(135deg,#2f9e8f,#1d5f58)"></span></div><div class="ct">Refund the last order by email</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#f2994a"></i>Support</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-233</span><span class="dot-av" style="--g:linear-gradient(135deg,#c75b8f,#7a2c55)"></span></div><div class="ct">Rotate staging API keys</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#8a8f98"></i>Security</span><span class="chip fail"><svg><use href="#i-x"/></svg>2 of 9 runs failed</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-229</span><span class="dot-av" style="--g:linear-gradient(135deg,#8a8f98,#4a4e55)"></span></div><div class="ct">Paste hex colour as RGB</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#bb87fc"></i>Design</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-226</span><span class="dot-av" style="--g:linear-gradient(135deg,#2f9e8f,#1d5f58)"></span></div><div class="ct">Clear Downloads older than 30 days</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#4cb782"></i>Ops</span></div></div>
+          </div>
+        </div>
+
+        <div class="col" style="left:1025px">
+          <div class="col-h"><svg class="st"><use href="#s-review"/></svg>In Review<span class="n">4</span><span class="tools"><svg><use href="#i-plus"/></svg><svg><use href="#i-dots"/></svg></span></div>
+          <div class="cards">
+            <div class="card"><div class="c-top"><span class="cid">CMD-227</span><span class="dot-av" style="--g:linear-gradient(135deg,#2f9e8f,#1d5f58)"></span></div><div class="ct">Open today’s standup doc</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#4cb782"></i>Ops</span><span class="chip"><svg><use href="#i-run"/></svg>1,384</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-224</span><span class="dot-av" style="--g:linear-gradient(135deg,#7d6bf0,#3d2f8f)"></span></div><div class="ct">Find a teammate by handle</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#4cb782"></i>People</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-221</span><span class="dot-av" style="--g:linear-gradient(135deg,#d9805a,#9c4a2f)"></span></div><div class="ct">Summarize the PRs I’m tagged on</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#4ea7fc"></i>Engineering</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-219</span><span class="dot-av" style="--g:linear-gradient(135deg,#d9805a,#9c4a2f)"></span></div><div class="ct">Insert the signed NDA template</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><i style="--c:#8a8f98"></i>Legal</span><span class="chip"><svg><use href="#i-run"/></svg>96</span></div></div>
+          </div>
+        </div>
+
+        <div class="col" style="left:1337px">
+          <div class="col-h"><svg class="st"><use href="#s-done"/></svg>Published<span class="n">61</span></div>
+          <div class="cards">
+            <div class="card"><div class="c-top"><span class="cid">CMD-201</span><span class="dot-av" style="--g:linear-gradient(135deg,#8a8f98,#4a4e55)"></span></div><div class="ct">Copy my meeting link</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><svg><use href="#i-run"/></svg>4.8k</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-198</span><span class="dot-av" style="--g:linear-gradient(135deg,#2f9e8f,#1d5f58)"></span></div><div class="ct">Toggle the office VPN</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><svg><use href="#i-run"/></svg>3.1k</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-195</span><span class="dot-av" style="--g:linear-gradient(135deg,#7d6bf0,#3d2f8f)"></span></div><div class="ct">Convert a timestamp to local time</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><svg><use href="#i-run"/></svg>2.6k</span></div></div>
+            <div class="card"><div class="c-top"><span class="cid">CMD-190</span><span class="dot-av" style="--g:linear-gradient(135deg,#c75b8f,#7a2c55)"></span></div><div class="ct">Search the icon library</div><div class="chips"><span class="chip sq"><svg><use href="#i-bars"/></svg></span><span class="chip"><svg><use href="#i-run"/></svg>917</span></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="thread">
+      <svg class="grain" aria-hidden="true"><rect width="100%" height="100%" filter="url(#noise)"/></svg>
+      <div class="t-head"><svg class="hash"><use href="#i-hash"/></svg><b>Thread</b><span>#on-call</span><svg class="more"><use href="#i-more"/></svg></div>
+
+      <div class="msgs">
+        <!-- older: fills the top before the send, scrolls off under the fade after it -->
+        <div class="msg">
+          <div class="av" style="--g:linear-gradient(140deg,#2fa595,#1b5c55)">TL</div>
+          <div><div class="m-name">Tomás Lindqvist <time>10:58 AM</time></div>
+          <div class="m-body">Handing off at 11. Secondary is Priya this week, doc is pinned.</div></div>
+        </div>
+        <div class="msg">
+          <div class="av" style="--g:linear-gradient(140deg,#7462e0,#3b2d8c)">MO</div>
+          <div><div class="m-name">Maya Okafor <time>11:02 AM</time></div>
+          <div class="m-body">Every handoff I paste the same five links into the incident doc. Feels like it should be one keystroke.</div></div>
+        </div>
+        <div class="msg">
+          <div class="av" style="--g:linear-gradient(140deg,#2fa595,#1b5c55)">TL</div>
+          <div><div class="m-name">Tomás Lindqvist <time>11:04 AM</time></div>
+          <div class="m-body">Open the runbook, page the secondary and start the bridge call, all from one command?</div></div>
+        </div>
+        <div class="msg">
+          <div class="av" style="--g:linear-gradient(140deg,#dc855c,#9a472c)">PR</div>
+          <div><div class="m-name">Priya Raman <time>11:06 AM</time></div>
+          <div class="m-body">If it takes the incident ID, bind it to <kbd class="k"><svg><use href="#i-opt"/></svg></kbd><kbd class="k"><svg><use href="#i-cmd"/></svg></kbd><kbd class="k">H</kbd> for the whole rotation.</div></div>
+        </div>
+        <div class="cont-wrap"><div>
+          <div class="cont-in"><div class="m-body"><span class="mention">@Lumen</span> make it a team command, assign to me</div></div>
+        </div></div>
+        <div class="reply-wrap"><div>
+          <div class="msg reply-in">
+            <div class="av av-lumen"><svg style="color:#fff"><use href="#i-lumen"/></svg></div>
+            <div style="flex:1"><div class="m-name">Lumen <span class="badge">APP</span> <time>11:06 AM</time></div>
+            <div class="m-body">Done. It’s in Building, assigned to you.</div>
+            <div class="unfurl"><svg class="st"><use href="#s-build"/></svg><span class="cid">CMD-248</span>On-call handoff<span class="keys"><kbd class="k"><svg><use href="#i-opt"/></svg></kbd><kbd class="k"><svg><use href="#i-cmd"/></svg></kbd><kbd class="k">H</kbd></span></div></div>
+          </div>
+        </div></div>
+      </div>
+
+      <div class="composer">
+        <div class="field"><span class="mention">@Lumen</span><span class="typed"> make it a team command, assign to me</span></div>
+        <div class="ph">Reply…</div>
+        <div class="tbar">
+          <span class="plus"><svg><use href="#i-plus"/></svg></span>
+          <span class="aa">Aa</span>
+          <svg><use href="#i-emoji"/></svg>
+          <svg><use href="#i-at"/></svg>
+          <span class="sep"></span>
+          <svg><use href="#i-video"/></svg>
+          <svg><use href="#i-mic2"/></svg>
+          <span class="sep"></span>
+          <svg><use href="#i-slash"/></svg>
+          <span class="send"><svg><use href="#i-send"/></svg><span class="div"></span><svg class="cv"><use href="#i-chev"/></svg></span>
+        </div>
+      </div>
+      <div class="shine"></div>
+    </div>
+  </div>
+</section>
+
+<div style="height:56px"></div>
+
+<script>
+(() => {
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ---- 01: arrow keys walk the selection, the primary action follows ---- */
+  const win = document.getElementById('launcher');
+  const rows = [...win.querySelectorAll('.row')];
+  const sel = win.querySelector('.sel');
+  const label = win.querySelector('.act-label');
+  function setLabel(t) {
+    if (label.textContent === t) return;
+    const from = label.getBoundingClientRect().width;
+    label.textContent = t;
+    label.style.width = 'auto';
+    const to = label.getBoundingClientRect().width;   // natural width of the new label
+    label.style.width = from + 'px';
+    label.getBoundingClientRect();                     // commit the start width
+    label.style.width = to + 'px';
+    if (!reduce) label.animate([{ opacity: .35 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' });
+  }
+  function place(i) {
+    const r = rows[i];
+    sel.style.transform = `translateY(${r.offsetTop}px)`;
+    rows.forEach((x, j) => x.classList.toggle('is-sel', j === i));
+    setLabel(r.dataset.action);
+  }
+  const start = () => {
+    if (reduce) return;
+    const seq = [1, 2, 3, 2, 1, 0];
+    let k = 0;
+    const step = () => { const i = seq[k]; place(i); k = (k + 1) % seq.length; setTimeout(step, i === 0 ? 3400 : 760); };
+    setTimeout(step, 3600);
+  };
+  const whenSeen = (el, fn) => {
+    const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) { io.disconnect(); fn(); } }, { threshold: .5 });
+    io.observe(el);
+  };
+  document.fonts.ready.then(() => { place(0); whenSeen(win, start); });
+
+  /* ---- 02: pointer-following border shine ---- */
+  const stage = document.getElementById('focus');
+  const card = stage.querySelector('.thread');
+  const shine = card.querySelector('.shine');
+  stage.addEventListener('pointermove', e => {
+    const r = card.getBoundingClientRect();
+    shine.style.setProperty('--x', (e.clientX - r.left) + 'px');
+    shine.style.setProperty('--y', (e.clientY - r.top) + 'px');
+  });
+
+  /* ---- 02: the markup is the finished frame. With motion allowed, rewind it to
+     "typed, not sent" before it is seen, then play: send, the line posts, the reply
+     resolves out of blur, the board takes the card. Reduced motion keeps the end state. ---- */
+  if (reduce) return;
+  const typed = stage.querySelector('.typed');
+  const mention = stage.querySelector('.field .mention');
+  const send = stage.querySelector('.send');
+  const count = document.getElementById('build-n');
+  const text = typed.textContent;
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+  async function rewind() {
+    stage.classList.add('reset');
+    stage.classList.remove('sent', 'settled', 'leaving');
+    count.textContent = '5';
+    await frame();
+    stage.classList.remove('reset');
+  }
+  rewind();
+
+  async function loop() {
+    await wait(1400);
+    for (;;) {
+      send.classList.add('press'); await wait(140); send.classList.remove('press');
+      stage.classList.add('sent');
+      await wait(1000); count.textContent = '6';         // the card lands at 1s (see .sent .new-card)
+      await wait(1500); stage.classList.add('settled');
+      await wait(4200);
+      stage.classList.add('leaving'); await wait(340);
+      typed.textContent = ''; mention.style.visibility = 'hidden';
+      await rewind();
+      await wait(700);
+      mention.style.visibility = '';
+      await wait(260);
+      for (let i = 1; i <= text.length; i++) { typed.textContent = text.slice(0, i); await wait(24 + Math.random() * 30); }
+      await wait(1000);
+    }
+  }
+  whenSeen(stage, loop);
+})();
+</script>
+</body>
+</html>

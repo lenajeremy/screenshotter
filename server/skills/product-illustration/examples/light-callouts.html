@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1440">
+<title>Light Callouts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+/* ------------------------------------------------------------------
+   Tokens. One house shadow family (blue 50,50,93 + neutral black, both
+   with negative spread) scales from a 9px bead to the hero card.
+------------------------------------------------------------------- */
+:root{
+  --page:#f6f9fc;
+  --ink:#0b1f3a;
+  --slate:#56657d;
+  --mute:#8a96a8;
+  --line:#e6ebf1;
+  --soft:#f6f9fc;
+
+  --cyan:#13bdd6;      /* buyer  */
+  --cobalt:#2f5cff;    /* sellers, payouts */
+  --navy:#24305e;      /* the marketplace (platform) */
+  --green:#0f8a57;
+
+  --sh-xl:0 50px 100px -20px rgba(50,50,93,.25),0 30px 60px -30px rgba(0,0,0,.3);
+  --sh-node:0 6px 12px -2px rgba(50,50,93,.25),0 3px 7px -3px rgba(0,0,0,.3);
+  --sh-pill:0 2px 5px -1px rgba(50,50,93,.25),0 1px 3px -1px rgba(0,0,0,.3);
+  --sh-float:0 30px 45px -30px rgba(50,50,93,.25),0 18px 36px -18px rgba(0,0,0,.1);
+
+  --ease-out:cubic-bezier(.2,.8,.2,1);
+  --ease-pop:cubic-bezier(.3,1.4,.5,1);
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--page);color:var(--ink);font:400 14px/1.45 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;
+  -webkit-font-smoothing:antialiased;font-feature-settings:"cv11","ss03"}
+.num,.tab{font-variant-numeric:tabular-nums}
+
+.page{position:relative;width:1440px;margin:0 auto;overflow:hidden;padding-bottom:120px}
+/* dashed column guides behind everything (Stripe's page grid) */
+.guides{position:absolute;inset:0;pointer-events:none}
+.guides i{position:absolute;top:0;bottom:0;width:0;border-left:1px dashed rgba(10,37,64,.07)}
+
+/* ---------------- page header ---------------- */
+.top{position:relative;padding:64px 104px 8px}
+.brandrow{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--slate)}
+.brandrow b{color:var(--ink);font-weight:600;font-size:15px;letter-spacing:-.01em}
+.brandrow .sep{width:1px;height:14px;background:var(--line);margin:0 4px}
+h1{margin:28px 0 10px;font-size:44px;line-height:48px;font-weight:600;letter-spacing:-.03em}
+.top p{margin:0;font-size:18px;line-height:26px;color:var(--slate);max-width:640px}
+
+/* ---------------- section header ---------------- */
+.sec{position:relative;padding:0 104px;margin-top:96px}
+.sec-head{display:grid;grid-template-columns:auto 1fr auto;column-gap:14px;align-items:start;padding-bottom:8px}
+.sec-head .idx{font:500 12px/1 "JetBrains Mono",ui-monospace,monospace;color:var(--cobalt);
+  background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 7px;margin-top:1px}
+.sec-head h2{margin:0;font-size:24px;line-height:30px;font-weight:600;letter-spacing:-.02em}
+.sec-head p{margin:4px 0 0;font-size:15px;line-height:22px;color:var(--slate)}
+.replay{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px 0 10px;border-radius:999px;
+  border:1px solid var(--line);background:#fff;color:var(--slate);font:500 13px Inter,system-ui;cursor:pointer;
+  box-shadow:var(--sh-pill)}
+.replay:hover{color:var(--ink)}
+.replay svg{width:14px;height:14px}
+
+/* =================================================================
+   01  WIRED PRODUCT CARD
+================================================================= */
+.s1{position:relative;height:780px;margin-top:8px}
+/* stage: a straight lit band the card stands on, plus hairline rings centred on the card */
+.swoosh{position:absolute;left:-104px;top:0;overflow:visible;pointer-events:none}
+.rings{position:absolute;left:0;top:0;overflow:visible}
+.rings circle{fill:none;stroke:rgba(10,37,64,.07);stroke-width:1}
+
+/* the card: fixed geometry so the wires land on exact rows */
+.card{position:absolute;left:396px;top:70px;width:440px;height:500px;padding:24px 28px;background:#fff;
+  border-radius:10px;box-shadow:var(--sh-xl)}
+.c-head{display:flex;align-items:center;gap:12px;height:32px;margin-bottom:28px}
+.logo{flex:none;width:32px;height:32px;border-radius:8px;display:grid;place-items:center;
+  background:linear-gradient(145deg,#ff9a62,#e8553a);box-shadow:inset 0 0 0 1px rgba(0,0,0,.04)}
+.logo svg{width:20px;height:20px}
+.logo.sm{width:28px;height:28px;border-radius:7px}
+.logo.sm svg{width:17px;height:17px}
+.c-id{display:flex;flex-direction:column;line-height:16px}
+.c-id b{font-weight:600;font-size:14px}
+.c-id small{font-size:12px;color:var(--mute)}
+.chip{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:5px;font-size:12px;font-weight:500;white-space:nowrap}
+.chip svg{width:12px;height:12px}
+.chip.ok{margin-left:auto;background:#e9f8f0;color:var(--green);box-shadow:inset 0 0 0 1px #c6ecd8}
+.lbl{height:20px;line-height:20px;font-size:13px;color:var(--slate)}
+.big{height:40px;line-height:40px;margin-top:4px;font-size:34px;font-weight:600;letter-spacing:-.03em}
+.meta{height:20px;line-height:20px;margin-top:4px;font-size:13px;color:var(--mute)}
+.c-sec{margin:24px 0 8px;height:16px;line-height:16px;font-size:11px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--mute)}
+.row{display:flex;align-items:center;gap:12px;height:52px;border-top:1px solid var(--line)}
+.av{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:11px;font-weight:600;letter-spacing:.02em}
+.av.ao{background:#e8edff;color:#2f5cff}
+.av.mv{background:#fff0e6;color:#c45a26}
+.who{display:flex;flex-direction:column;line-height:17px;min-width:0}
+.who b{font-weight:500;font-size:14px}
+.who small{font-size:12px;color:var(--mute)}
+.amt{position:relative;margin-left:auto;font-weight:500;font-variant-numeric:tabular-nums}
+.ph{position:absolute;inset:-1px -2px;border-radius:4px;opacity:0;
+  background:linear-gradient(95deg,rgba(255,255,255,.3),rgba(255,255,255,0) 95%),linear-gradient(#fafafa,#ededed 90%)}
+.note{display:flex;align-items:center;justify-content:space-between;height:36px;border-top:1px solid var(--line);font-size:12px;color:var(--mute)}
+.foot{display:flex;align-items:center;gap:8px;margin-top:17px;height:47px;padding:0 12px;border-radius:8px;background:var(--soft);font-size:13px;color:var(--slate)}
+.foot svg{width:16px;height:16px;color:var(--mute)}
+.foot b{font-weight:500;color:var(--ink)}
+.chip.sepa{margin-left:auto;background:#eef1ff;color:var(--cobalt)}
+
+/* wires */
+.wires{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+.w{fill:none;stroke-width:1;stroke-dasharray:3 3;stroke-linecap:butt}
+.w.cyan{stroke:var(--cyan)} .w.cobalt{stroke:var(--cobalt)} .w.navy{stroke:var(--navy)}
+.mk{fill:none;stroke:#fff;stroke-width:6}
+
+/* beads: 9px dot with a white rim and the small shadow */
+.bead{position:absolute;width:9px;height:9px;margin:-4.5px 0 0 -4.5px;border-radius:50%;border:1px solid #fff;box-shadow:var(--sh-pill)}
+.bead.cyan{background:var(--cyan)} .bead.cobalt{background:var(--cobalt)} .bead.navy{background:var(--navy)}
+
+/* role pills: solid fill + a 1px dashed ring outside it */
+.role{position:absolute;height:34px;padding:0 18px;border-radius:999px;display:flex;align-items:center;
+  color:#fff;font-size:14px;font-weight:500;letter-spacing:-.005em;white-space:nowrap;
+  outline:1px dashed #cdd5df;outline-offset:3px}
+.role.cyan{background:var(--cyan)} .role.cobalt{background:var(--cobalt)} .role.navy{background:var(--navy)}
+.role.l{translate:-100% -50%} .role.r{translate:0 -50%}
+
+/* price pills sit on the wire */
+.price{position:absolute;translate:-50% -50%;height:24px;padding:0 10px;border-radius:999px;display:flex;align-items:center;
+  background:#fff;font-size:12px;font-weight:500;letter-spacing:.01em;color:var(--ink);box-shadow:var(--sh-pill);font-variant-numeric:tabular-nums}
+
+/* the check node (plus fills to a check) */
+.node{position:absolute;translate:0 -50%;display:flex;align-items:center;gap:10px;padding:10px 16px 10px 10px;border-radius:8px;
+  background:#fff;box-shadow:var(--sh-node)}
+.tick{position:relative;width:20px;height:20px;border-radius:50%;flex:none;
+  box-shadow:inset 0 0 0 2px #fff,inset 0 0 0 9px #abb5c5,0 0 0 1px #abb5c5}
+.tick .fill{position:absolute;inset:-1px;border-radius:50%;background:var(--cobalt);display:grid;place-items:center}
+.tick svg{width:12px;height:12px}
+.node b{display:block;font-size:13px;font-weight:500;line-height:16px}
+.node small{display:block;font-size:12px;color:var(--mute);line-height:16px}
+
+/* =================================================================
+   02  FROSTED DOUBLE FRAME
+================================================================= */
+.s2{position:relative;height:668px;margin-top:8px;border-radius:10px;overflow:hidden;isolation:isolate;
+  background:linear-gradient(115deg,#e7e4ff 0%,#b8bbff 20%,#7f88ff 40%,#7a4cff 60%,#c443e8 80%,#ff5fa8 100%)}
+.s2 .blob{position:absolute;border-radius:50%;filter:blur(10px)}
+.b1{left:-280px;bottom:-400px;width:940px;height:820px;background:radial-gradient(closest-side,#ff8a4c 0%,rgba(255,128,96,.9) 40%,rgba(255,128,96,0) 100%)}
+.b5{right:-300px;top:140px;width:680px;height:620px;opacity:.75;background:radial-gradient(closest-side,#ff4fb8 0%,rgba(255,79,184,.6) 45%,rgba(255,79,184,0) 100%)}
+.b2{right:-240px;top:-340px;width:800px;height:680px;background:radial-gradient(closest-side,#58d4ff 0%,rgba(88,212,255,.7) 40%,rgba(88,212,255,0) 100%)}
+.b3{right:-200px;bottom:-360px;width:860px;height:700px;background:radial-gradient(closest-side,#5a2bff 0%,rgba(90,43,255,.75) 45%,rgba(90,43,255,0) 100%)}
+.b4{left:160px;top:-480px;width:1040px;height:680px;background:radial-gradient(closest-side,rgba(251,250,255,.9) 0%,rgba(251,250,255,.55) 45%,rgba(251,250,255,0) 100%)}
+/* silk folds: a thin light ring riding just outside a soft shade ring. Their edges sit under the glass rim, where the blur shows */
+.fold{position:absolute;border-radius:50%;pointer-events:none;filter:blur(3px)}
+.f1{left:600px;top:-430px;width:1320px;height:780px;transform:rotate(-12deg);
+  background:radial-gradient(closest-side,rgba(255,255,255,0) 80%,rgba(70,20,170,.20) 89%,rgba(255,255,255,.55) 96.5%,rgba(255,255,255,0) 100%)}
+.f2{left:-560px;top:330px;width:1060px;height:720px;transform:rotate(10deg);
+  background:radial-gradient(closest-side,rgba(255,255,255,0) 80%,rgba(160,40,90,.16) 89%,rgba(255,236,224,.6) 96.5%,rgba(255,236,224,0) 100%)}
+.grain{position:absolute;inset:0;opacity:.22;mix-blend-mode:overlay;pointer-events:none;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .5  0 0 0 0 .5  0 0 0 0 .5  0 0 0 1 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>")}
+
+.glass{position:absolute;left:120px;top:64px;width:992px;height:760px;padding:0 6px 6px;border-radius:12px;
+  background:rgba(248,250,253,.45);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.32),inset 0 1px 0 rgba(255,255,255,.5),0 15px 35px rgba(23,23,23,.08)}
+.chrome{position:relative;height:34px;display:flex;align-items:center;gap:6px;padding-left:10px}
+.chrome i{width:8px;height:8px;border-radius:50%;background:rgba(10,37,64,.12)}
+.url{position:absolute;left:50%;top:7px;translate:-50% 0;width:360px;height:20px;border-radius:16px;background:rgba(255,255,255,.38);
+  display:flex;align-items:center;justify-content:center;gap:5px;font-size:12px;color:#4a5a73}
+.url svg{width:9px;height:9px}
+.pagein{display:flex;height:720px;border-radius:6px;background:#fff;box-shadow:0 3px 6px rgba(23,23,23,.06);overflow:hidden}
+
+.side{width:212px;flex:none;padding:18px 14px;border-right:1px solid #eef1f5}
+.ws{display:flex;align-items:center;gap:9px;height:28px;padding:0 6px;font-size:13px;font-weight:600}
+.ws .logo{width:24px;height:24px;border-radius:6px}
+.ws .logo svg{width:15px;height:15px}
+.ws svg.chev{width:12px;height:12px;margin-left:auto;color:var(--mute)}
+.nav{margin-top:18px;display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:10px;height:30px;padding:0 8px;border-radius:6px;color:#3c4a60;font-size:13px;text-decoration:none}
+.nav a svg{width:16px;height:16px;color:#8a96a8;flex:none}
+.nav a.on{background:#eef1ff;color:var(--cobalt);font-weight:500}
+.nav a.on svg{color:var(--cobalt)}
+.nav .grp{margin:16px 8px 6px;font-size:11px;font-weight:500;color:var(--mute)}
+
+.main{flex:1;padding:24px 32px}
+.m-head{display:flex;align-items:center;gap:8px;height:32px}
+.m-head h3{margin:0;font-size:22px;font-weight:600;letter-spacing:-.02em;margin-right:auto}
+.btn{height:30px;padding:0 12px;border-radius:6px;display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500}
+.btn.ghost{border:1px solid var(--line);color:#3c4a60;background:#fff;box-shadow:0 1px 1px rgba(10,37,64,.04)}
+.btn.pri{background:var(--cobalt);color:#fff;box-shadow:0 1px 2px rgba(47,92,255,.3),inset 0 1px 0 rgba(255,255,255,.12)}
+.btn svg{width:14px;height:14px}
+.tabs{display:flex;gap:22px;margin-top:14px;height:34px;border-bottom:1px solid var(--line);font-size:13px;color:var(--slate)}
+.tabs span{display:flex;align-items:center;margin-bottom:-1px;border-bottom:2px solid transparent}
+.tabs .on{color:var(--cobalt);font-weight:500;border-color:var(--cobalt)}
+.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:20px}
+.kpi{height:74px;padding:12px 14px;border-radius:8px;border:1px solid var(--line)}
+.kpi.on{border-color:var(--cobalt);box-shadow:inset 0 0 0 .5px var(--cobalt)}
+.kpi small{display:block;font-size:12px;color:var(--slate)}
+.kpi.on small{color:var(--cobalt)}
+.kpi b{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:20px;font-weight:600;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.kpi .up{font-size:12px;font-weight:500;letter-spacing:0;color:var(--green);background:#e9f8f0;border-radius:4px;padding:1px 5px}
+
+.chart{margin-top:22px}
+.ch-head{display:flex;align-items:center;font-size:13px;font-weight:600}
+.legend{margin-left:auto;display:flex;gap:14px;font-size:12px;font-weight:400;color:var(--slate)}
+.legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px}
+.plot{position:relative;height:132px;margin:14px 44px 0 0;border-bottom:1px solid var(--line)}
+.plot .gl{position:absolute;left:0;right:0;border-top:1px dashed #edf0f5}
+.plot .ax{position:absolute;right:-44px;width:36px;translate:0 -50%;font-size:12px;color:var(--mute);text-align:right}
+.bars{position:absolute;inset:0;display:flex;justify-content:space-around;align-items:flex-end}
+.bar{width:52px;display:flex;flex-direction:column;transform-origin:50% 100%}
+.bar .in{background:var(--cobalt);border-radius:3px 3px 0 0}
+.bar .st{background:#c3ceff;border-top:2px solid #fff}
+.xl{display:flex;justify-content:space-around;margin-right:44px;padding-top:6px;font-size:12px;color:var(--mute)}
+.xl span{width:52px;text-align:center}
+
+.tbl{margin-top:22px;font-size:13px}
+.tr{position:relative;display:grid;grid-template-columns:1.6fr 1fr 1fr .8fr 1fr;align-items:center;height:44px;border-top:1px solid var(--line)}
+.tr.th{height:30px;border-top:0;font-size:11px;font-weight:500;letter-spacing:.04em;text-transform:uppercase;color:var(--mute)}
+.tr .r{text-align:right;font-weight:500;font-variant-numeric:tabular-nums}
+.tr .s{display:flex;align-items:center;gap:10px;font-weight:500}
+.tr .s .av{width:24px;height:24px;font-size:10px}
+.tr .m{color:var(--slate)}
+.status{position:relative;display:inline-block}
+.chip.paid{background:#e9f8f0;color:var(--green);box-shadow:inset 0 0 0 1px #c6ecd8}
+.chip.transit{background:#eef1ff;color:var(--cobalt);box-shadow:inset 0 0 0 1px #d6defd}
+.chip.sched{background:#f3f5f8;color:var(--slate);box-shadow:inset 0 0 0 1px #e3e8ee}
+.status .was{position:absolute;left:0;top:0;opacity:0}
+.tr.hit::before{content:"";position:absolute;inset:0 -12px;border-radius:6px;background:rgba(47,92,255,.07);opacity:0;pointer-events:none}
+
+/* the toast that breaks the window edge */
+.toast{position:absolute;left:44px;top:452px;width:302px;padding:14px 16px 14px 14px;border-radius:10px;background:#fff;
+  display:flex;gap:12px;box-shadow:0 0 0 1px rgba(10,37,64,.07),var(--sh-pill),var(--sh-float),0 24px 48px -18px rgba(50,50,93,.28);z-index:3}
+.toast .ic{flex:none;width:30px;height:30px;border-radius:50%;background:#e4f6ec;display:grid;place-items:center;color:var(--green)}
+.toast .ic svg{width:15px;height:15px}
+.toast .tx{flex:1;min-width:0}
+.toast .t1{display:flex;align-items:baseline;font-size:13px;font-weight:600;line-height:18px}
+.toast .t1 small{margin-left:auto;font-size:12px;font-weight:400;color:var(--mute)}
+.toast .t2{font-size:13px;line-height:18px;color:var(--slate);margin-top:2px}
+.toast .t2 b{color:var(--ink);font-weight:500;font-variant-numeric:tabular-nums}
+.toast .t3{font-size:12px;line-height:16px;color:var(--mute);margin-top:2px}
+
+/* =================================================================
+   MOTION  (only when the visitor allows it; the resting CSS above
+   is the finished frame, so reduced motion simply shows it)
+================================================================= */
+@media (prefers-reduced-motion:no-preference){
+  /* hide the pieces until the stage is in view */
+  .js .s1:not(.in) :is(.card,.role,.price,.bead,.node,.swoosh){opacity:0}
+  .js .s1:not(.in) .ph{opacity:1}
+  .js .s1:not(.in) .mk{stroke-dashoffset:1}
+  .js .s2:not(.in) :is(.glass,.toast){opacity:0}
+  .js .s2:not(.in) .bar{scale:1 0}
+
+  .s1.in .swoosh{animation:fade .9s var(--ease-out) both}
+  .s1.in .card{animation:rise .8s var(--ease-out) both}
+  .s1.in .role,.s1.in .price,.s1.in .node{animation:pop .5s var(--ease-pop) var(--d,0s) both}
+  .s1.in .bead{animation:bead .35s var(--ease-pop) var(--d,0s) both}
+  .s1.in .mk{animation:draw .55s cubic-bezier(.4,0,.2,1) var(--d,0s) both}
+  .s1.in .ph{animation:phOut .35s ease var(--d,0s) both}
+  .s1.in .tick .fill{animation:fillIn .45s var(--ease-pop) var(--d,0s) both}
+  /* money keeps moving along the wires after they are drawn */
+  .s1.in .w{animation:march 1.1s linear infinite}
+  /* the band is a live gradient: its two lights drift slowly along the slope */
+  .s1 .glow{transform-box:view-box}
+  .s1 .glow.g1{animation:glowA 16s ease-in-out infinite alternate}
+  .s1 .glow.g2{animation:glowB 13s ease-in-out infinite alternate}
+
+  .s2 .blob{animation:drift 18s ease-in-out infinite alternate}
+  .s2 .b2{animation-duration:22s;animation-direction:alternate-reverse}
+  .s2 .b3{animation-duration:26s}
+  .s2.in .glass{animation:rise 1s var(--ease-out) both}
+  .s2.in .bar{animation:grow .9s var(--ease-out) calc(.35s + var(--i) * 70ms) both}
+  .s2.in .toast{animation:toast .7s var(--ease-pop) 1.5s both}
+  .s2.in .status .was{animation:was .3s ease 1.8s both}
+  .s2.in .status .now{animation:now .35s var(--ease-pop) 1.85s both}
+  .s2.in .tr.hit::before{animation:flash 1.8s ease 1.75s both}
+}
+@keyframes fade{from{opacity:0}}
+@keyframes rise{from{opacity:0;translate:0 24px}}
+@keyframes pop{0%{opacity:0;scale:.8}60%{opacity:1;scale:1.03}100%{scale:1}}
+@keyframes bead{from{opacity:0;scale:.2}}
+@keyframes draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes phOut{from{opacity:1}to{opacity:0}}
+@keyframes fillIn{from{scale:0}}
+@keyframes march{to{stroke-dashoffset:-6}}
+@keyframes drift{to{translate:60px -40px}}
+@keyframes glowA{to{translate:180px 27px}}
+@keyframes glowB{to{translate:-220px -33px}}
+@keyframes grow{from{scale:1 0}}
+@keyframes toast{0%{opacity:0;translate:-14px 10px;scale:.97}100%{opacity:1}}
+@keyframes was{0%{opacity:1}100%{opacity:0}}
+@keyframes now{0%{opacity:0;scale:.85}100%{opacity:1}}
+@keyframes flash{0%{opacity:0}15%{opacity:1}100%{opacity:0}}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="guides" aria-hidden="true"><i style="left:104px"></i><i style="left:412px"></i><i style="left:720px"></i><i style="left:1028px"></i><i style="left:1336px"></i></div>
+
+  <header class="top">
+    <div class="brandrow">
+      <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="tg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3d6bff"/><stop offset="1" stop-color="#7a5cff"/></linearGradient></defs><rect width="24" height="24" rx="7" fill="url(#tg)"/><g stroke="#fff" stroke-width="1.7" stroke-linecap="round"><path d="M7.5 7v10M10.5 7v10M13.5 7v10M16.5 7v10"/><path d="M5.5 15.5 18.5 8.5"/></g></svg>
+      <b>Tally</b><span class="sep"></span><span>Payments for marketplaces</span>
+    </div>
+    <h1>Light callouts</h1>
+    <p>Product UI explained by the lines drawn out of it, and framed in glass on a field of colour.</p>
+  </header>
+
+  <!-- ============================ 01 ============================ -->
+  <section class="sec">
+    <div class="sec-head">
+      <span class="idx">01</span>
+      <div class="grow"><h2>Wired product card</h2>
+        <p>White card on a two-layer blue shadow, wired by dashed hairlines to role pills, price pills and a check node, standing on a lit band in the brand colours.</p></div>
+      <button class="replay" data-for="s1"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4"/><path d="M2.5 2.5v3h3"/></svg>Replay</button>
+    </div>
+
+    <div class="s1 stage" id="s1">
+      <svg class="rings" width="1232" height="780" viewBox="0 0 1232 780" aria-hidden="true">
+        <defs><radialGradient id="rf" cx="616" cy="320" r="620" gradientUnits="userSpaceOnUse"><stop offset=".3" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+          <mask id="rm" maskUnits="userSpaceOnUse" x="-200" y="-200" width="1632" height="1100"><rect x="-200" y="-200" width="1632" height="1100" fill="url(#rf)"/></mask></defs>
+        <g mask="url(#rm)"><circle cx="616" cy="320" r="330"/><circle cx="616" cy="320" r="420"/><circle cx="616" cy="320" r="510"/><circle cx="616" cy="320" r="600"/></g>
+      </svg>
+      <!-- stage: one straight band at one angle (tan .15, about 8.5deg), falling from the buyer's side to the sellers'.
+           Its hues are the money's: buyer cyan on the left, Tally cobalt under the card, Tally violet on the right.
+           Light comes from inside it (a cyan sheen at the buyer end, a violet bloom at the far end) and spills onto the page. -->
+      <svg class="swoosh" width="1440" height="780" viewBox="0 0 1440 780" aria-hidden="true">
+        <defs>
+          <linearGradient id="sw" x1="0" y1="0" x2="1440" y2="0" gradientUnits="userSpaceOnUse">
+            <stop offset="0" stop-color="#22c7e4"/><stop offset=".26" stop-color="#36a0ff"/><stop offset=".5" stop-color="#3468ff"/>
+            <stop offset=".76" stop-color="#5a4cff"/><stop offset="1" stop-color="#8b5cff"/></linearGradient>
+          <radialGradient id="swSun" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(150 500) rotate(8.53) scale(380 90)">
+            <stop offset="0" stop-color="#d9f8ff" stop-opacity=".9"/><stop offset=".5" stop-color="#8fe6ff" stop-opacity=".35"/><stop offset="1" stop-color="#8fe6ff" stop-opacity="0"/></radialGradient>
+          <radialGradient id="swDeep" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(690 626) rotate(8.53) scale(420 80)">
+            <stop offset="0" stop-color="#1a22a8" stop-opacity=".28"/><stop offset="1" stop-color="#1a22a8" stop-opacity="0"/></radialGradient>
+          <radialGradient id="swBloom" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(1320 724) rotate(8.53) scale(360 110)">
+            <stop offset="0" stop-color="#d98bff" stop-opacity=".85"/><stop offset=".55" stop-color="#b36bff" stop-opacity=".3"/><stop offset="1" stop-color="#b36bff" stop-opacity="0"/></radialGradient>
+          <!-- a sheen that follows the slope: a vertical ramp skewed by the band's own angle -->
+          <linearGradient id="swSheen" x1="0" y1="449" x2="0" y2="494" gradientUnits="userSpaceOnUse" gradientTransform="skewY(8.53)">
+            <stop offset="0" stop-color="#fff" stop-opacity=".42"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+          <filter id="swSpill" filterUnits="userSpaceOnUse" x="-200" y="200" width="1840" height="820"><feGaussianBlur stdDeviation="42"/></filter>
+          <filter id="swGrain" filterUnits="userSpaceOnUse" x="-40" y="400" width="1520" height="440">
+            <feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2" stitchTiles="stitch"/>
+            <feColorMatrix values="0 0 0 0 .5  0 0 0 0 .5  0 0 0 0 .5  0 0 0 .9 0"/></filter>
+          <clipPath id="swClip"><path d="M-40 443L1480 671V806L-40 578Z"/></clipPath>
+        </defs>
+        <path class="spill" d="M-40 443L1480 671V806L-40 578Z" fill="url(#sw)" opacity=".2" filter="url(#swSpill)"/>
+        <g clip-path="url(#swClip)">
+          <rect x="-40" y="400" width="1520" height="440" fill="url(#sw)"/>
+          <rect class="glow g1" x="-40" y="400" width="1520" height="440" fill="url(#swSun)"/>
+          <rect x="-40" y="400" width="1520" height="440" fill="url(#swDeep)"/>
+          <rect class="glow g2" x="-40" y="400" width="1520" height="440" fill="url(#swBloom)"/>
+          <rect x="-40" y="400" width="1520" height="440" fill="url(#swSheen)"/>
+          <rect x="-40" y="400" width="1520" height="440" filter="url(#swGrain)" opacity=".1" style="mix-blend-mode:overlay"/>
+        </g>
+        <!-- the lit top edge -->
+        <path d="M-40 443.5L1480 671.5" stroke="#fff" stroke-opacity=".55" stroke-width="1" fill="none"/>
+      </svg>
+      
+
+      <div class="card">
+        <div class="c-head">
+          <span class="logo"><svg viewBox="0 0 20 20" fill="none"><path d="M5 16V9.5a5 5 0 0 1 10 0V16" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><path d="M10 15.2c-1.2 0-1.9-.8-1.9-1.8 0-1.2 1.1-1.7 1.4-2.9.7.6 2.4 1.7 2.4 3 0 .9-.7 1.7-1.9 1.7Z" fill="#fff"/></svg></span>
+          <div class="c-id"><b>Hearth Market</b><small>Order HM-20417</small></div>
+          <span class="chip ok"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m2.8 6.2 2.1 2.1 4.3-4.6"/></svg>Succeeded</span>
+        </div>
+        <div class="lbl">Payment from Marta Lindqvist</div>
+        <div class="big num">€248.00</div>
+        <div class="meta">Visa •••• 4417 · 12 Nov 2026, 14:32</div>
+        <div class="c-sec">Split</div>
+        <div class="row">
+          <span class="av ao">AO</span>
+          <div class="who"><b>Atelier Ondine</b><small>Stoneware bowls · 90% of €168.00</small></div>
+          <span class="amt">€151.20<i class="ph" style="--d:1.25s"></i></span>
+        </div>
+        <div class="row">
+          <span class="av mv">MV</span>
+          <div class="who"><b>Maison Vidal</b><small>Linen napkins · 90% of €80.00</small></div>
+          <span class="amt">€72.00<i class="ph" style="--d:1.35s"></i></span>
+        </div>
+        <div class="row">
+          <span class="logo sm"><svg viewBox="0 0 20 20" fill="none"><path d="M5 16V9.5a5 5 0 0 1 10 0V16" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><path d="M10 15.2c-1.2 0-1.9-.8-1.9-1.8 0-1.2 1.1-1.7 1.4-2.9.7.6 2.4 1.7 2.4 3 0 .9-.7 1.7-1.9 1.7Z" fill="#fff"/></svg></span>
+          <div class="who"><b>Hearth Market fee</b><small>10% of €248.00</small></div>
+          <span class="amt">€24.80<i class="ph" style="--d:1.95s"></i></span>
+        </div>
+        <div class="note"><span>Tally processing · 1.5% + €0.25, taken from the fee</span><span class="num">−€3.97</span></div>
+        <div class="foot">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="11" height="10" rx="2"/><path d="M2.5 6.5h11M5.5 2v3M10.5 2v3"/></svg>
+          <span>Next payout</span><b>Fri 13 Nov, 09:00</b>
+          <span class="chip sepa">SEPA</span>
+        </div>
+      </div>
+
+      <svg class="wires" width="1232" height="700" viewBox="0 0 1232 700" aria-hidden="true">
+        <defs>
+          <mask id="m1" maskUnits="userSpaceOnUse" x="0" y="0" width="1232" height="700"><path class="mk" pathLength="1" stroke-dasharray="1 1" style="--d:.75s" d="M236 198.5H412"/></mask>
+          <mask id="m2" maskUnits="userSpaceOnUse" x="0" y="0" width="1232" height="700"><path class="mk" pathLength="1" stroke-dasharray="1 1" style="--d:1.35s" d="M820 316.5H948.5A8 8 0 0 1 956.5 324.5V342.5H1000"/></mask>
+          <mask id="m3" maskUnits="userSpaceOnUse" x="0" y="0" width="1232" height="700"><path class="mk" pathLength="1" stroke-dasharray="1 1" style="--d:1.45s" d="M820 368.5H948.5A8 8 0 0 0 956.5 360.5V342.5"/></mask>
+          <mask id="m4" maskUnits="userSpaceOnUse" x="0" y="0" width="1232" height="700"><path class="mk" pathLength="1" stroke-dasharray="1 1" style="--d:2.05s" d="M412 420.5H212"/></mask>
+          <mask id="m5" maskUnits="userSpaceOnUse" x="0" y="0" width="1232" height="700"><path class="mk" pathLength="1" stroke-dasharray="1 1" style="--d:2.6s" d="M820 522.5H990"/></mask>
+        </defs>
+        <path class="w cyan"   mask="url(#m1)" d="M236 198.5H412"/>
+        <path class="w cobalt" mask="url(#m2)" d="M820 316.5H948.5A8 8 0 0 1 956.5 324.5V342.5H1000"/>
+        <path class="w cobalt" mask="url(#m3)" d="M820 368.5H948.5A8 8 0 0 0 956.5 360.5V342.5"/>
+        <path class="w navy"   mask="url(#m4)" d="M412 420.5H212"/>
+        <path class="w cobalt" mask="url(#m5)" d="M820 522.5H990"/>
+      </svg>
+
+      <!-- buyer -->
+      <span class="role cyan l" style="left:236px;top:198.5px;--d:.55s">Buyer</span>
+      <i class="bead cyan" style="left:236px;top:198.5px;--d:.7s"></i>
+      <span class="price" style="left:324px;top:198.5px;--d:.95s">€248.00</span>
+      <i class="bead cyan" style="left:412px;top:198.5px;--d:1.25s"></i>
+      <!-- sellers (forked) -->
+      <i class="bead cobalt" style="left:820px;top:316.5px;--d:1.3s"></i>
+      <i class="bead cobalt" style="left:820px;top:368.5px;--d:1.4s"></i>
+      <span class="price" style="left:884px;top:316.5px;--d:1.6s">€151.20</span>
+      <span class="price" style="left:884px;top:368.5px;--d:1.7s">€72.00</span>
+      <i class="bead cobalt" style="left:1000px;top:342.5px;--d:1.85s"></i>
+      <span class="role cobalt r" style="left:1000px;top:342.5px;--d:1.85s">Sellers</span>
+      <!-- marketplace fee -->
+      <i class="bead navy" style="left:412px;top:420.5px;--d:2s"></i>
+      <span class="price" style="left:306px;top:420.5px;--d:2.25s">€24.80</span>
+      <span class="role navy l" style="left:212px;top:420.5px;--d:2.5s">Hearth Market</span>
+      <i class="bead navy" style="left:212px;top:420.5px;--d:2.5s"></i>
+      <!-- payout node -->
+      <i class="bead cobalt" style="left:820px;top:522.5px;--d:2.55s"></i>
+      <span class="price" style="left:905px;top:522.5px;--d:2.85s">€223.20</span>
+      <div class="node" style="left:990px;top:522.5px;--d:3s">
+        <span class="tick"><span class="fill" style="--d:3.35s"><svg viewBox="0 0 12 12" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2.8 6.2 2.1 2.1 4.3-4.6"/></svg></span></span>
+        <div><b>IBANs verified</b><small>2 of 2 sellers</small></div>
+      </div>
+      <i class="bead cobalt" style="left:990px;top:522.5px;--d:3s"></i>
+    </div>
+  </section>
+
+  <!-- ============================ 02 ============================ -->
+  <section class="sec">
+    <div class="sec-head">
+      <span class="idx">02</span>
+      <div class="grow"><h2>Frosted double frame</h2>
+        <p>A 45% white window with a 12px backdrop blur around a white page, on a layered gradient field, with one toast breaking the window's edge.</p></div>
+      <button class="replay" data-for="s2"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4"/><path d="M2.5 2.5v3h3"/></svg>Replay</button>
+    </div>
+
+    <div class="s2 stage" id="s2">
+      <div class="blob b4"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b5"></div><div class="blob b1"></div>
+      <div class="fold f1"></div><div class="fold f2"></div><div class="grain"></div>
+
+      <div class="glass">
+        <div class="chrome"><i></i><i></i><i></i>
+          <div class="url"><svg viewBox="0 0 10 10" fill="#4a5a73"><path d="M3 4.3V3a2 2 0 0 1 4 0v1.3h.4c.4 0 .6.2.6.6v3.5c0 .4-.2.6-.6.6H2.6c-.4 0-.6-.2-.6-.6V4.9c0-.4.2-.6.6-.6Zm1-1.3v1.3h2V3a1 1 0 0 0-2 0Z"/></svg>dashboard.tally.com/payouts</div>
+        </div>
+        <div class="pagein">
+          <aside class="side">
+            <div class="ws"><span class="logo"><svg viewBox="0 0 20 20" fill="none"><path d="M5 16V9.5a5 5 0 0 1 10 0V16" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><path d="M10 15.2c-1.2 0-1.9-.8-1.9-1.8 0-1.2 1.1-1.7 1.4-2.9.7.6 2.4 1.7 2.4 3 0 .9-.7 1.7-1.9 1.7Z" fill="#fff"/></svg></span>Hearth Market
+              <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 4.5 2.5-2 2.5 2M3.5 7.5l2.5 2 2.5-2"/></svg></div>
+            <nav class="nav">
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2.5 7 8 2.5 13.5 7v6.5h-11Z"/><path d="M6.5 13.5v-4h3v4"/></svg>Home</a>
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="3.5" width="12" height="9" rx="1.8"/><path d="M2 6.5h12M4.5 10h2.5"/></svg>Payments</a>
+              <a class="on"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 13.5h11M3.5 11.5v-4M6.5 11.5v-4M9.5 11.5v-4M12.5 11.5v-4M2 6l6-3.5L14 6Z"/></svg>Payouts</a>
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="6" cy="5.5" r="2.3"/><path d="M1.8 13c.5-2.3 2.2-3.5 4.2-3.5s3.7 1.2 4.2 3.5"/><path d="M10.5 3.4a2.2 2.2 0 0 1 0 4.2M12 9.8c1.2.5 2 1.6 2.3 3.2"/></svg>Sellers</a>
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><ellipse cx="8" cy="4.5" rx="5" ry="2"/><path d="M3 4.5v3.5c0 1.1 2.2 2 5 2s5-.9 5-2V4.5M3 8v3.5c0 1.1 2.2 2 5 2s5-.9 5-2V8"/></svg>Balances</a>
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 2 13 4v4c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4Z"/></svg>Disputes</a>
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 13.5V9M8 13.5v-11M13 13.5V6.5"/></svg>Reports</a>
+              <div class="grp">Marketplace</div>
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="m5.6 8.1 1.7 1.7 3.2-3.4"/></svg>Onboarding</a>
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 4 4 12"/><circle cx="4.8" cy="4.8" r="1.6"/><circle cx="11.2" cy="11.2" r="1.6"/></svg>Fee rules</a>
+              <a><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M4 2h5.5L12.5 5v9h-8.5Z"/><path d="M9.5 2v3h3M6.5 8.5h3.5M6.5 11h3.5" stroke-linecap="round"/></svg>Tax forms</a>
+            </nav>
+          </aside>
+
+          <main class="main">
+            <div class="m-head"><h3>Payouts</h3>
+              <span class="btn ghost"><svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 2v7M4 6l3 3 3-3M2.5 11.5h9"/></svg>Export</span>
+              <span class="btn pri">Pay out now</span></div>
+            <div class="tabs"><span class="on">Overview</span><span>Scheduled</span><span>History</span><span>Settings</span></div>
+            <div class="kpis">
+              <div class="kpi on"><small>Paid out · last 7 days</small><b>€184,920.44<span class="up">+12.4%</span></b></div>
+              <div class="kpi"><small>Scheduled · Fri 13 Nov</small><b>€41,206.10</b></div>
+              <div class="kpi"><small>Sellers paid · last 7 days</small><b>1,284</b></div>
+            </div>
+            <div class="chart">
+              <div class="ch-head">Payout volume
+                <div class="legend"><span><i style="background:var(--cobalt)"></i>Instant</span><span><i style="background:#c3ceff"></i>Standard</span></div></div>
+              <div class="plot">
+                <span class="gl" style="top:0"></span><span class="gl" style="top:50%"></span>
+                <span class="ax" style="top:0">€50k</span><span class="ax" style="top:50%">€25k</span><span class="ax" style="top:100%">0</span>
+                <!-- 2.64px per k€ (132px = €50k). Instant 47.62k + standard 137.30k = €184.92k, the KPI above -->
+                <div class="bars">
+                  <div class="bar" style="--i:0"><div class="in" style="height:15.6px"></div><div class="st" style="height:46.4px"></div></div>
+                  <div class="bar" style="--i:1"><div class="in" style="height:7.4px"></div><div class="st" style="height:24.0px"></div></div>
+                  <div class="bar" style="--i:2"><div class="in" style="height:5.3px"></div><div class="st" style="height:17.9px"></div></div>
+                  <div class="bar" style="--i:3"><div class="in" style="height:24.8px"></div><div class="st" style="height:79.8px"></div></div>
+                  <div class="bar" style="--i:4"><div class="in" style="height:21.9px"></div><div class="st" style="height:65.8px"></div></div>
+                  <div class="bar" style="--i:5"><div class="in" style="height:27.9px"></div><div class="st" style="height:72.4px"></div></div>
+                  <div class="bar" style="--i:6"><div class="in" style="height:22.8px"></div><div class="st" style="height:56.2px"></div></div>
+                </div>
+              </div>
+              <div class="xl"><span>Fri 6</span><span>Sat 7</span><span>Sun 8</span><span>Mon 9</span><span>Tue 10</span><span>Wed 11</span><span>Thu 12</span></div>
+            </div>
+            <div class="tbl">
+              <div class="tr th"><span>Seller</span><span>Method</span><span>Status</span><span>Arrival</span><span class="r">Amount</span></div>
+              <div class="tr hit"><span class="s"><span class="av ao">AO</span>Atelier Ondine</span><span class="m">SEPA Instant</span>
+                <span><span class="status"><span class="chip transit was">In transit</span><span class="chip paid now">Paid</span></span></span><span class="m">8 s</span><span class="r">€4,218.40</span></div>
+              <div class="tr"><span class="s"><span class="av mv">MV</span>Maison Vidal</span><span class="m">SEPA</span>
+                <span><span class="chip transit">In transit</span></span><span class="m">Fri 13 Nov</span><span class="r">€1,902.75</span></div>
+              <div class="tr"><span class="s"><span class="av" style="background:#e9f6f3;color:#0f8a72">SK</span>Studio Kallio</span><span class="m">SEPA</span>
+                <span><span class="chip sched">Scheduled</span></span><span class="m">Fri 13 Nov</span><span class="r">€736.20</span></div>
+            </div>
+          </main>
+        </div>
+      </div>
+
+      <div class="toast" role="status">
+        <span class="ic"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m3.6 8.4 2.9 2.9 5.9-6.4"/></svg></span>
+        <div class="tx">
+          <div class="t1">Payout arrived<small>Just now</small></div>
+          <div class="t2"><b>€4,218.40</b> to Atelier Ondine</div>
+          <div class="t3">SEPA Instant · landed in 8 seconds</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+document.documentElement.classList.add('js');
+(function(){
+  var stages = document.querySelectorAll('.stage');
+  function play(s){ s.classList.remove('in'); void s.offsetWidth; s.classList.add('in'); }
+  if ('IntersectionObserver' in window){
+    var io = new IntersectionObserver(function(es){
+      es.forEach(function(e){ if (e.isIntersecting){ e.target.classList.add('in'); io.unobserve(e.target); } });
+    }, {threshold:.35});
+    stages.forEach(function(s){ io.observe(s); });
+  } else stages.forEach(function(s){ s.classList.add('in'); });
+  document.querySelectorAll('.replay').forEach(function(b){
+    b.addEventListener('click', function(){ play(document.getElementById(b.dataset.for)); });
+  });
+})();
+</script>
+</body>
+</html>

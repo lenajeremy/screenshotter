@@ -43,8 +43,17 @@ export interface Session {
   user: { id: string; email: string; name: string; image?: string | null };
 }
 
+/**
+ * Requests the server makes to its own routes for someone it has already let in (mcp/), by their
+ * headers object itself: nothing that comes from outside can be one of these.
+ */
+const inside = new WeakMap<Headers, Session>();
+export const actAs = (headers: Headers, session: Session): void => void inside.set(headers, session);
+
 /** Who's asking: their session from a cookie (pages) or a Bearer token (the Mac). */
 export async function sessionOf(auth: Auth, headers: Headers): Promise<Session | null> {
+  const here = inside.get(headers);
+  if (here) return here;
   const s = await auth.api.getSession({ headers });
   return s ? { user: { id: s.user.id, email: s.user.email, name: s.user.name, image: s.user.image } } : null;
 }
