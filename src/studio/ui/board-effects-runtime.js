@@ -85,116 +85,673 @@
     return out;
   }
 
-  /**
-   * Inspect a host element that wraps a direct `<svg>` shape (Ellipse, Circle, Star, Polygon, or
-   * vector path) so Liquid Glass can use an exact analytic ellipse SDF or crisp SVG silhouette mask,
-   * inherit its fill colour as tint, and suppress its flat opaque vector fill while glass is active.
-   */
-  const svgMaskCache = new Map();
-  function inspectSvgHost(el) {
+  // -------------------------------------------------------------------------------------------
+  // Glass in the shape of a vector: its real outline, whatever it is (a star, a logo, a letter of
+  // any font). The shape is painted once as a silhouette, and from that comes a map of how far every
+  // point is from the nearest edge. The glass shader bends and lights along that map, so the bevel
+  // follows every curve and every hole.
+
+  const SHAPES = "path, ellipse, circle, rect, polygon, polyline, line, text, use, image";
+  const PAINT_HOLDERS = "mask, clipPath, linearGradient, radialGradient, pattern, filter, marker";
+  const shapeCache = new Map(); // silhouette markup → its entry: pictures, map, GPU textures
+  const svgHostCache = new WeakMap(); // <svg> → what was read from it, until its markup changes
+
+  /** The element's only drawing: a direct `<svg>` child (glass canvases aside). */
+  function onlySvgOf(el) {
     if (!el || el.children.length === 0) return null;
     let svg = null;
     for (let i = 0; i < el.children.length; i++) {
       const ch = el.children[i];
       if (ch.tagName === "CANVAS") continue;
-      if (ch.tagName === "svg") {
-        if (svg) return null;
-        svg = ch;
-      } else {
-        return null;
-      }
+      if (ch.tagName !== "svg" || svg) return null;
+      svg = ch;
     }
-    if (!svg) return null;
-    const shapes = svg.querySelectorAll("path, ellipse, circle, rect, polygon, polyline");
-    let shapeMode = 0; // 0 = roundRect / masked, 1 = analytic ellipse
-    let fillColor = null;
-    let maskKey = "";
-    let maskSvg = null;
-    if (shapes.length >= 1) {
-      const first = shapes[0];
-      const fcs = getComputedStyle(first);
-      const rawFill = first.getAttribute("fill") || fcs.fill || "";
-      if (rawFill && rawFill !== "none" && rawFill !== "transparent") fillColor = rawFill;
-      if (shapes.length === 1) {
-        const tag = first.tagName.toLowerCase();
-        if (tag === "ellipse" || tag === "circle") {
-          shapeMode = 1;
-        } else if (tag === "path") {
-          const d = (first.getAttribute("d") || "").trim();
-          // Detect 4-cubic Bezier closed ellipse created by createVectorShape("ellipse")
-          const segs = d.match(/[A-Za-z]/g) || [];
-          if (segs.length === 6 && segs[0] === "M" && segs[1] === "C" && segs[2] === "C" && segs[3] === "C" && segs[4] === "C" && (segs[5] === "Z" || segs[5] === "z")) {
-            shapeMode = 1;
-          }
-        }
-      }
-      if (shapeMode === 0) {
-        // Arbitrary vector silhouette (star, diamond, polygon, custom path): build white mask + crisp rim contour SVG
-        const clone = svg.cloneNode(true);
-        clone.setAttribute("xmlns", NS);
-        clone.style.visibility = "visible";
-        clone.style.opacity = "1";
-        for (const s of clone.querySelectorAll("path, ellipse, circle, rect, polygon, polyline")) {
-          const fl = s.getAttribute("fill");
-          if (fl !== "none") s.setAttribute("fill", "#ffffff");
-          if (s.getAttribute("stroke") && s.getAttribute("stroke") !== "none") s.setAttribute("stroke", "#ffffff");
-        }
-        const markup = new XMLSerializer().serializeToString(clone);
-        maskKey = `gmask:${markup}`;
-        maskSvg = markup;
-
-        const rimClone = svg.cloneNode(true);
-        rimClone.setAttribute("xmlns", NS);
-        rimClone.style.visibility = "visible";
-        rimClone.style.opacity = "1";
-        const rimGrad = document.createElementNS(NS, "linearGradient");
-        rimGrad.setAttribute("id", "g-rim-grad");
-        rimGrad.setAttribute("x1", "0%");
-        rimGrad.setAttribute("y1", "0%");
-        rimGrad.setAttribute("x2", "100%");
-        rimGrad.setAttribute("y2", "100%");
-        rimGrad.innerHTML = `<stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/><stop offset="48%" stop-color="#ffffff" stop-opacity="0.22"/><stop offset="100%" stop-color="#ffffff" stop-opacity="0.72"/>`;
-        let defsEl = rimClone.querySelector("defs");
-        if (!defsEl) {
-          defsEl = document.createElementNS(NS, "defs");
-          rimClone.prepend(defsEl);
-        }
-        defsEl.appendChild(rimGrad);
-        for (const s of rimClone.querySelectorAll("path, ellipse, circle, rect, polygon, polyline")) {
-          s.setAttribute("fill", "none");
-          s.setAttribute("stroke", "url(#g-rim-grad)");
-          s.setAttribute("stroke-width", "2.6");
-          s.setAttribute("vector-effect", "non-scaling-stroke");
-        }
-        const rimMarkup = new XMLSerializer().serializeToString(rimClone);
-        return { svg, shapeMode, fillColor, maskKey, maskSvg, rimKey: `grim:${rimMarkup}`, rimSvg: rimMarkup, rimImg: null };
-      }
-    }
-    return { svg, shapeMode, fillColor, maskKey, maskSvg, rimKey: "", rimSvg: null, rimImg: null };
+    return svg;
   }
 
-  function loadSvgMask(key, markup, onReady) {
-    if (!key || !markup) return null;
-    let entry = svgMaskCache.get(key);
+  const paintIsOff = (v) => !v || v === "none" || v === "transparent" || /^rgba\([^)]*,\s*0(?:\.0+)?\)$/.test(v);
+
+  /** A solid white, grey or black: no colour to tint glass with, so what it fills is clear glass. */
+  const CLEAR = "rgba(255, 255, 255, 0.1)";
+  /** How much a solid colour tints the glass of a shape: enough to be that colour, and still glass. */
+  const SOLID = 0.62;
+  function isPlain(colour) {
+    const c = parseColor(colour);
+    return Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) < 0.05 && c[3] > 0.85;
+  }
+
+  /** True when a lone ellipse fills its whole layer, so its glass can use the exact ellipse maths. */
+  function isPlainEllipse(svg, shape, W, H) {
+    const cs = getComputedStyle(shape);
+    if (!paintIsOff(cs.stroke) || shape.getAttribute("transform") || (cs.transform && cs.transform !== "none")) return false;
+    const tag = shape.tagName.toLowerCase();
+    if (tag !== "ellipse" && tag !== "circle") {
+      if (tag !== "path") return false;
+      // The four curves an ellipse is drawn with here.
+      const segs = (shape.getAttribute("d") || "").match(/[A-Za-z]/g) || [];
+      if (segs.join("").toUpperCase() !== "MCCCCZ") return false;
+    }
+    try {
+      const bb = shape.getBBox();
+      const vb = svg.viewBox.baseVal;
+      const box = vb && vb.width > 0 && vb.height > 0 ? vb : { x: 0, y: 0, width: W, height: H };
+      if (svg.getAttribute("preserveAspectRatio") !== "none" && Math.abs(box.width / box.height - W / H) > 0.02 * (W / H)) return false;
+      const off = Math.max(Math.abs(bb.x - box.x) / box.width, Math.abs(bb.y - box.y) / box.height, Math.abs(bb.width - box.width) / box.width, Math.abs(bb.height - box.height) / box.height);
+      return off < 0.02;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Room around a layer for what reaches `far` px past its box, within reason. */
+  const roomFor = (far, W, H) => Math.ceil(clamp(far, 0, Math.max(400, W, H))) + 3;
+
+  /** How far a drawing's parts reach past its box, in px. */
+  function reachOfSvg(svg, shapes, W, H) {
+    let bb;
+    try {
+      bb = svg.getBBox();
+    } catch {
+      return 0;
+    }
+    const vb = svg.viewBox?.baseVal;
+    let kx = 1, ky = 1, x = 0, y = 0;
+    if (vb && vb.width > 0 && vb.height > 0) {
+      kx = W / vb.width;
+      ky = H / vb.height;
+      if (svg.getAttribute("preserveAspectRatio") !== "none") kx = ky = Math.min(kx, ky);
+      x = (W - vb.width * kx) / 2 - vb.x * kx;
+      y = (H - vb.height * ky) / 2 - vb.y * ky;
+    }
+    const pen = Math.max(0, ...shapes.map((s) => (paintIsOff(getComputedStyle(s).stroke) ? 0 : parseFloat(getComputedStyle(s).strokeWidth) || 0)));
+    const edge = pen * Math.max(kx, ky, 1);
+    return edge + Math.max(-(bb.x * kx + x), -(bb.y * ky + y), (bb.x + bb.width) * kx + x - W, (bb.y + bb.height) * ky + y - H, 0);
+  }
+
+  /** The picture of an svg with room around it, for parts that reach past the layer's box. */
+  function svgPicture(svg, W, H, room, edit) {
+    const clone = svg.cloneNode(true);
+    clone.removeAttribute("style");
+    clone.removeAttribute("class");
+    for (const [k, v] of [["x", 0], ["y", 0], ["width", W], ["height", H], ["overflow", room > 2 ? "visible" : "hidden"]]) clone.setAttribute(k, String(v));
+    const from = svg.querySelectorAll("*");
+    const to = clone.querySelectorAll("*");
+    for (let i = 0; i < from.length; i++) {
+      if (!from[i].closest(PAINT_HOLDERS)) edit(from[i], to[i]);
+    }
+    const w = W + room * 2;
+    const h = H + room * 2;
+    return `<svg xmlns="${NS}" width="${w}" height="${h}" viewBox="${-room} ${-room} ${w} ${h}">${new XMLSerializer().serializeToString(clone)}</svg>`;
+  }
+
+  /**
+   * Inspect a layer that is one `<svg>`: what shape its glass takes and the colours it's tinted with.
+   * shapeMode 1 is an exact ellipse, 2 follows the drawing's own outline.
+   */
+  function inspectSvgHost(el, W, H) {
+    const svg = onlySvgOf(el);
+    if (!svg) return null;
+    const sig = `${W}|${H}|${getComputedStyle(svg).color}|${svg.outerHTML}`;
+    const known = svgHostCache.get(svg);
+    if (known && known.sig === sig) return known.info;
+
+    const shapes = Array.from(svg.querySelectorAll(SHAPES)).filter((s) => !s.closest(PAINT_HOLDERS) && !s.closest("defs, symbol") && s.style.display !== "none" && s.getAttribute("display") !== "none");
+    const info = { svg, shapeMode: 0, fillColor: null, colours: null, key: "", load: null };
+    if (shapes.length) {
+      const paints = new Set();
+      let manyColoured = false;
+      for (const sh of shapes) {
+        const cs = getComputedStyle(sh);
+        const tag = sh.tagName.toLowerCase();
+        if (tag === "text" || tag === "image" || tag === "use") {
+          manyColoured = true; // an emoji, a picture
+          continue;
+        }
+        if (tag !== "line" && !paintIsOff(cs.fill)) paints.add(cs.fill);
+        if (!paintIsOff(cs.stroke)) paints.add(cs.stroke);
+      }
+      const list = [...paints];
+      info.fillColor = list.find((p) => !p.startsWith("url(")) ?? null;
+      if (list.length > 1 || list.some((p) => p.startsWith("url("))) manyColoured = true;
+      const plain = list.length === 1 && isPlain(list[0]) ? list[0] : "";
+
+      if (shapes.length === 1 && isPlainEllipse(svg, shapes[0], W, H)) info.shapeMode = 1;
+      else {
+        info.shapeMode = 2;
+        const room = getComputedStyle(svg).overflow === "visible" ? roomFor(reachOfSvg(svg, shapes, W, H), W, H) : 2;
+        const settled = (cs, sh) => {
+          if (sh.tagName.toLowerCase() === "text") for (const p of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "letterSpacing"]) sh.style[p] = cs[p];
+          if (cs.strokeWidth) sh.style.strokeWidth = cs.strokeWidth;
+        };
+        const mask = svgPicture(svg, W, H, room, (was, sh) => {
+          const cs = getComputedStyle(was);
+          settled(cs, sh);
+          // A see-through fill is still the whole shape: how strong it is tints the glass.
+          sh.style.fill = paintIsOff(cs.fill) ? "none" : "#fff";
+          sh.style.stroke = paintIsOff(cs.stroke) ? "none" : "#fff";
+          sh.style.fillOpacity = sh.style.strokeOpacity = "1";
+          if (parseFloat(cs.opacity) > 0.004) sh.style.opacity = "1";
+        });
+        const colour = manyColoured
+          ? svgPicture(svg, W, H, room, (was, sh) => {
+              const cs = getComputedStyle(was);
+              settled(cs, sh);
+              // Colours from tokens and currentColor only resolve on the page, so they're written out.
+              const emoji = was.tagName.toLowerCase() === "text";
+              if (!cs.fill.startsWith("url(")) sh.style.fill = cs.fill === plain && !emoji ? CLEAR : cs.fill;
+              if (!cs.stroke.startsWith("url(")) sh.style.stroke = cs.stroke === plain ? CLEAR : cs.stroke;
+            })
+          : "";
+        info.colours = manyColoured;
+        info.key = `${mask}\n${colour}`;
+        info.load = () => loadShape(info.key, W, H, room, mask, colour);
+      }
+    }
+    svgHostCache.set(svg, { sig, info });
+    return info;
+  }
+
+  /** A shape's pictures, loading them the first time. */
+  function loadShape(key, W, H, room, mask, colour) {
+    let entry = shapeCache.get(key);
     if (entry) {
-      if (entry.loaded) return entry.img;
-      if (onReady) entry.waiters.push(onReady);
+      shapeCache.delete(key);
+      shapeCache.set(key, entry);
+      return entry;
+    }
+    entry = { W, H, room, ready: false, failed: false, waiters: [], paint: null, paintColour: null, field: null, crop: null, textures: null };
+    const picture = (markup) =>
+      new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}`;
+      });
+    const draws = (img) => (ctx) => ctx.drawImage(img, -room, -room, W + room * 2, H + room * 2);
+    const p = Promise.all([picture(mask), colour ? picture(colour) : null]).then(([m, c]) => {
+      pendingAssetDecodes.delete(p);
+      entry.ready = Boolean(m);
+      entry.failed = !m;
+      if (m) entry.paint = draws(m);
+      if (c) entry.paintColour = draws(c);
+      for (const fn of entry.waiters.splice(0)) { try { fn(); } catch {} }
+    });
+    pendingAssetDecodes.add(p);
+    keepShape(key, entry);
+    return entry;
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Glass letters: a text layer whose words are the glass, and stay words. The browser lays them out in a
+  // copy of the layer, off the canvas at its real size, and each word is painted from where it landed.
+
+  const wantsLetters = (fx) => fx?.type === "glass" && fx.shape === "letters";
+  const LETTER_STYLE = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontVariantCaps", "fontVariantNumeric", "fontVariantLigatures", "fontFeatureSettings", "fontVariationSettings", "fontKerning", "fontOpticalSizing", "letterSpacing", "wordSpacing", "lineHeight", "textAlign", "textTransform", "textIndent", "whiteSpace", "wordBreak", "overflowWrap", "hyphens", "direction", "writingMode", "tabSize", "textWrap", "color"];
+  const PAINT_STYLE = ["background", "backgroundImage", "backgroundClip", "webkitBackgroundClip", "webkitTextFillColor", "webkitTextStroke", "padding", "border", "overflow"];
+  const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+  const textHostCache = new WeakMap();
+  const segmenter = typeof Intl !== "undefined" && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+  const graphemes = (str) => (segmenter ? Array.from(segmenter.segment(str), (g) => g.segment) : Array.from(str));
+  let fontsLoaded = 0;
+  let lettersHooked = false;
+
+  function hookLetters() {
+    if (lettersHooked) return;
+    lettersHooked = true;
+    // While its glass is drawn, the layer's own words are see-through. They're still there to select and read.
+    const css = document.createElement("style");
+    css.dataset.glassLetters = "1";
+    css.textContent =
+      "[data-glass-text],[data-glass-text] *{-webkit-text-fill-color:transparent!important;-webkit-text-stroke-color:transparent!important;text-shadow:none!important;text-decoration-color:transparent!important}" +
+      "[data-glass-text=clip],[data-glass-text=clip] *{background-image:none!important}";
+    (document.head || document.documentElement).appendChild(css);
+    document.fonts?.addEventListener?.("loadingdone", () => {
+      fontsLoaded++;
+      scheduleGlassRefresh(false);
+    });
+  }
+
+  function inspectTextHost(el, W, H) {
+    hookLetters();
+    const cs = getComputedStyle(el);
+    if (!String(cs.writingMode).startsWith("horizontal")) return null;
+    let words = "";
+    for (const ch of el.childNodes) words += ch.nodeType === 3 ? ch.nodeValue : ch.tagName === "CANVAS" ? "" : ch.outerHTML ?? "";
+    const sig = [W, H, fontsLoaded, words, ...LETTER_STYLE.map((p) => cs[p]), ...PAINT_STYLE.map((p) => el.style[p])].join("|");
+    const known = textHostCache.get(el);
+    if (known && known.sig === sig) return known.info;
+    const laid = layLetters(el, cs, W, H);
+    const colours = new Set(laid.runs.map((r) => (r.gradient ? "gradient" : r.colour)));
+    const list = [...colours].filter((c) => c !== "gradient" && !paintIsOff(c));
+    const plain = list.length === 1 && isPlain(list[0]) ? list[0] : "";
+    const many = colours.size > 1 || colours.has("gradient") || laid.runs.some((r) => EMOJI.test(r.text));
+    const key = `words|${sig}`;
+    const room = cs.overflowX === "visible" ? roomFor(laid.reach, W, H) : 2;
+    const info = {
+      shapeMode: 2,
+      fillColor: list[0] ?? null,
+      colours: many,
+      gradient: laid.gradients.length > 0,
+      key,
+      load: () => {
+        let entry = shapeCache.get(key);
+        if (entry) shapeCache.delete(key);
+        else {
+          entry = { W, H, room, ready: true, failed: false, waiters: [], field: null, crop: null, textures: null, paint: (ctx) => paintLetters(ctx, laid, W, H, () => "#fff") };
+          entry.paintColour = many ? (ctx) => paintLetters(ctx, laid, W, H, (r) => (EMOJI.test(r.text) ? "#000" : r.colour === plain ? CLEAR : r.colour), true) : null;
+        }
+        keepShape(key, entry);
+        return entry;
+      },
+    };
+    textHostCache.set(el, { sig, info });
+    return info;
+  }
+
+  /** Where every word of a text layer lands, in the layer's own px, with the font and colour it's in. */
+  function layLetters(el, cs, W, H) {
+    const holder = document.createElement("div");
+    holder.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;z-index:-1";
+    const copy = el.cloneNode(true);
+    for (const c of copy.querySelectorAll("canvas")) c.remove();
+    for (const x of [copy, ...copy.querySelectorAll("*")]) {
+      for (const a of ["data-glass-text", "data-bid", "data-id", "id", "data-effects", "data-glass"]) x.removeAttribute(a);
+    }
+    // Tokens: inner words may use them, and they're set higher up than the copy is.
+    if (el.innerHTML.includes("var(") || (el.getAttribute("style") || "").includes("var(")) {
+      try {
+        for (const [name, value] of el.computedStyleMap()) if (name.startsWith("--")) holder.style.setProperty(name, String(value));
+      } catch {}
+    }
+    for (const p of LETTER_STYLE) copy.style[p] = cs[p];
+    Object.assign(copy.style, { position: "absolute", left: "0", top: "0", right: "auto", bottom: "auto", margin: "0", transform: "none", rotate: "none", scale: "none", translate: "none", filter: "none", backdropFilter: "none", boxSizing: "border-box", width: `${W}px`, height: `${H}px`, minWidth: "0", maxWidth: "none", minHeight: "0", maxHeight: "none" });
+    holder.appendChild(copy);
+    const probe = document.createElement("canvas");
+    holder.appendChild(probe);
+    document.body.appendChild(holder);
+    const runs = [];
+    const gradients = [];
+    let reach = 0;
+    try {
+      const at = copy.getBoundingClientRect();
+      const ctx = probe.getContext("2d");
+      const range = document.createRange();
+      const walker = document.createTreeWalker(copy, NodeFilter.SHOW_TEXT);
+      const clips = (x) => {
+        for (let p = x; p && p !== holder; p = p.parentElement) {
+          const c = getComputedStyle(p);
+          if ((c.webkitBackgroundClip || c.backgroundClip) === "text" && c.backgroundImage !== "none") return p;
+        }
+        return null;
+      };
+      for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+        const str = t.nodeValue;
+        if (!str.trim()) continue;
+        const ps = getComputedStyle(t.parentElement);
+        const size = parseFloat(ps.fontSize) || 16;
+        const stroke = parseFloat(ps.webkitTextStrokeWidth) || 0;
+        const spaced = ps.fontVariantNumeric !== "normal" || ps.fontFeatureSettings !== "normal";
+        const font = {
+          font: `${ps.fontStyle} ${ps.fontWeight} ${ps.fontSize} ${ps.fontFamily}`,
+          css: { fontFeatureSettings: ps.fontFeatureSettings, fontVariantNumeric: ps.fontVariantNumeric, fontVariationSettings: ps.fontVariationSettings, fontOpticalSizing: ps.fontOpticalSizing, fontVariantLigatures: ps.fontVariantLigatures },
+          set: { letterSpacing: ps.letterSpacing === "normal" ? "0px" : ps.letterSpacing, fontKerning: ps.fontKerning, fontStretch: STRETCH[ps.fontStretch] ?? "normal", fontVariantCaps: ps.fontVariantCaps, direction: ps.direction },
+        };
+        useFont(ctx, font);
+        const fm = ctx.measureText("x");
+        const up = fm.fontBoundingBoxAscent;
+        const down = fm.fontBoundingBoxDescent;
+        const holderOfGradient = clips(t.parentElement);
+        let gradient = -1;
+        if (holderOfGradient) {
+          const g = getComputedStyle(holderOfGradient);
+          const r = holderOfGradient.getBoundingClientRect();
+          gradient = gradients.push({ image: g.backgroundImage, size: g.backgroundSize, x: r.left - at.left, y: r.top - at.top, w: r.width, h: r.height }) - 1;
+        }
+        const colour = paintIsOff(ps.webkitTextFillColor) && !holderOfGradient && stroke ? ps.webkitTextStrokeColor : ps.webkitTextFillColor || ps.color;
+        const add = (from, to) => {
+          range.setStart(t, from);
+          range.setEnd(t, to);
+          const rects = range.getClientRects();
+          if (!rects.length) return;
+          const raw = str.slice(from, to);
+          const split = spaced || EMOJI.test(raw) || Array.from(rects).some((r) => Math.abs(r.top - rects[0].top) > size * 0.4);
+          if (split && raw.length > 1) {
+            const parts = graphemes(raw);
+            if (parts.length > 1) {
+              let i = from;
+              for (const p of parts) {
+                add(i, i + p.length);
+                i += p.length;
+              }
+              return;
+            }
+          }
+          const r = rects[0];
+          let text = raw;
+          const tf = ps.textTransform;
+          if (tf === "uppercase") text = raw.toLocaleUpperCase();
+          else if (tf === "lowercase") text = raw.toLocaleLowerCase();
+          else if (tf === "capitalize" && (from === 0 || /\s/.test(str[from - 1]))) text = raw.charAt(0).toLocaleUpperCase() + raw.slice(1);
+          // The line's box is the font's height, rounded the way the browser rounds it.
+          const base = Math.abs(Math.round(up) + Math.round(down) - r.height) < 0.6 ? r.top + Math.round(up) : r.top + (r.height + up - down) / 2;
+          const x = r.left - at.left;
+          const y = Math.round(base - at.top); // (the page paints a line on a whole pixel)
+          const ink = ctx.measureText(text);
+          reach = Math.max(reach, stroke + Math.max(ink.actualBoundingBoxLeft - x, x + ink.actualBoundingBoxRight - W, ink.actualBoundingBoxAscent - y, y + ink.actualBoundingBoxDescent - H));
+          runs.push({ text, x, y, font, colour, stroke, hollow: paintIsOff(ps.webkitTextFillColor) && !holderOfGradient && stroke > 0, gradient: gradient >= 0, g: gradient });
+        };
+        const word = /\S+/g;
+        for (let m = word.exec(str); m; m = word.exec(str)) add(m.index, m.index + m[0].length);
+      }
+    } finally {
+      holder.remove();
+    }
+    return { runs, gradients, reach };
+  }
+
+  const STRETCH = { "50%": "ultra-condensed", "62.5%": "extra-condensed", "75%": "condensed", "87.5%": "semi-condensed", "112.5%": "semi-expanded", "125%": "expanded", "150%": "extra-expanded", "200%": "ultra-expanded" };
+
+  function useFont(ctx, f) {
+    // Features a canvas has no setting of its own for are taken from its element's CSS.
+    Object.assign(ctx.canvas.style, f.css);
+    ctx.font = f.font;
+    for (const k in f.set) if (k in ctx) ctx[k] = f.set[k];
+  }
+
+  function paintLetters(ctx, laid, W, H, colourOf, withGradients = false) {
+    const loose = !ctx.canvas.isConnected;
+    if (loose) {
+      ctx.canvas.style.cssText = "position:fixed;left:0;top:0;visibility:hidden;pointer-events:none";
+      document.body.appendChild(ctx.canvas);
+    }
+    ctx.save();
+    // A canvas moves level text to whole pixels. Leaning it by a hair (a hundredth of a pixel in a thousand)
+    // keeps every line exactly where the page has it.
+    ctx.transform(1, 1e-5, 0, 1, 0, 0);
+    ctx.textBaseline = "alphabetic";
+    ctx.textAlign = "left";
+    ctx.lineJoin = "round";
+    let font = null;
+    const draw = (c, r, colour) => {
+      if (r.font !== font || c !== ctx) useFont(c, r.font);
+      font = c === ctx ? r.font : font;
+      c.fillStyle = c.strokeStyle = colour;
+      if (!r.hollow) c.fillText(r.text, r.x, r.y);
+      if (r.stroke) {
+        c.lineWidth = r.stroke;
+        c.strokeText(r.text, r.x, r.y);
+      }
+    };
+    for (const r of laid.runs) if (!withGradients || !r.gradient) draw(ctx, r, colourOf(r));
+    if (withGradients) {
+      laid.gradients.forEach((g, i) => {
+        const c = document.createElement("canvas");
+        c.width = ctx.canvas.width;
+        c.height = ctx.canvas.height;
+        c.style.cssText = ctx.canvas.style.cssText;
+        document.body.appendChild(c);
+        const cc = c.getContext("2d");
+        cc.setTransform(ctx.getTransform());
+        cc.textBaseline = "alphabetic";
+        for (const r of laid.runs) if (r.g === i) draw(cc, r, "#fff");
+        cc.globalCompositeOperation = "source-in";
+        const layers = splitTopLevel(g.image, ",");
+        const over = document.createElement("canvas");
+        over.width = c.width;
+        over.height = c.height;
+        const oc = over.getContext("2d");
+        oc.setTransform(ctx.getTransform());
+        for (let k = layers.length - 1; k >= 0; k--) paintBgLayer(oc, layers[k], g.x, g.y, g.w, g.h, { backgroundSize: g.size }, null);
+        cc.setTransform(1, 0, 0, 1, 0, 0);
+        cc.drawImage(over, 0, 0);
+        c.remove();
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(c, 0, 0);
+        ctx.restore();
+        font = null;
+      });
+    }
+    ctx.restore();
+    if (loose) ctx.canvas.remove();
+  }
+
+  function keepShape(key, entry) {
+    shapeCache.set(key, entry);
+    while (shapeCache.size > 60) {
+      const [oldKey, old] = shapeCache.entries().next().value;
+      dropShapeTextures(old);
+      shapeCache.delete(oldKey);
+    }
+  }
+
+  function dropShapeTextures(entry) {
+    const t = entry?.textures;
+    if (t && gGL === t.Gctx && !t.Gctx.gl.isContextLost()) {
+      if (t.field) t.Gctx.gl.deleteTexture(t.field);
+      if (t.colour) t.Gctx.gl.deleteTexture(t.colour);
+    }
+    if (entry) entry.textures = null;
+  }
+
+  /** How far the edge is from the middle of a pixel covered by `a`, along the edge's normal. */
+  function edgeOffset(gx, gy, a) {
+    if (gx === 0 || gy === 0) return 0.5 - a;
+    let x = Math.abs(gx), y = Math.abs(gy);
+    if (x < y) [x, y] = [y, x];
+    const a1 = (0.5 * y) / x;
+    if (a < a1) return 0.5 * (x + y) - Math.sqrt(2 * x * y * a);
+    if (a < 1 - a1) return (0.5 - a) * x;
+    return -0.5 * (x + y) + Math.sqrt(2 * x * y * (1 - a));
+  }
+
+  /**
+   * The shape's map: for every point, how far the edge is (CSS px, negative inside), and a softened copy
+   * of it. The softened one has no crease where the two sides of a stroke meet, so light and bend turn over
+   * gently in the middle of a letter. `budget` is how many points it may have.
+   */
+  function shapeField(entry, budget) {
+    if (entry.field && entry.field.budget >= budget) return entry.field;
+    if (!entry.paint) return null;
+    const { W, H, room } = entry;
+    const fullW = W + room * 2;
+    const fullH = H + room * 2;
+    const s = Math.min(2, 1600 / Math.max(fullW, fullH), Math.sqrt(budget / (fullW * fullH)));
+    const cw = Math.max(8, Math.round(fullW * s));
+    const ch = Math.max(8, Math.round(fullH * s));
+    const c = document.createElement("canvas");
+    c.width = cw;
+    c.height = ch;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.setTransform(cw / fullW, 0, 0, ch / fullH, (room * cw) / fullW, (room * ch) / fullH);
+    entry.paint(ctx);
+    let px;
+    try {
+      px = ctx.getImageData(0, 0, cw, ch).data;
+    } catch {
+      entry.failed = true;
       return null;
     }
-    const img = new Image();
-    entry = { img, loaded: false, waiters: onReady ? [onReady] : [] };
-    if (svgMaskCache.size > 160) svgMaskCache.clear();
-    svgMaskCache.set(key, entry);
-    img.onload = () => {
-      entry.loaded = true;
-      for (const fn of entry.waiters.splice(0)) { try { fn(); } catch {} }
+    // Only as much room as the shape needs, the same on every side so the layer stays in the middle.
+    let x0 = cw, x1 = -1, y0 = ch, y1 = -1;
+    for (let y = 0, i = 3; y < ch; y++)
+      for (let x = 0; x < cw; x++, i += 4)
+        if (px[i] > 8) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+    if (x1 < 0) return null;
+    const rx = room * (cw / fullW), ry = room * (ch / fullH);
+    const over = Math.max(rx - x0, x1 + 1 - (cw - rx), ry - y0, y1 + 1 - (ch - ry), 0) / s;
+    const m = Math.min(room, Math.ceil(over) + 2);
+    const ox = Math.max(0, Math.round((room - m) * (cw / fullW)));
+    const oy = Math.max(0, Math.round((room - m) * (ch / fullH)));
+    const w = cw - ox * 2;
+    const h = ch - oy * 2;
+    const n = w * h;
+    const a = new Float32Array(n);
+    for (let y = 0; y < h; y++) for (let x = 0, i = y * w, j = ((y + oy) * cw + ox) * 4 + 3; x < w; x++, i++, j += 4) a[i] = px[j] / 255;
+
+    // Where the edge crosses each pixel on it, to a fraction of a pixel.
+    const sx = new Float32Array(n);
+    const sy = new Float32Array(n);
+    const best = new Float32Array(n).fill(1e12);
+    const at = (x, y) => (x < 0 || y < 0 || x >= w || y >= h ? 0 : a[y * w + x]);
+    for (let y = 0, i = 0; y < h; y++) {
+      for (let x = 0; x < w; x++, i++) {
+        const v = a[i];
+        if (v <= 0.004) continue;
+        if (v >= 0.996 && at(x - 1, y) > 0.004 && at(x + 1, y) > 0.004 && at(x, y - 1) > 0.004 && at(x, y + 1) > 0.004) continue;
+        let gx = at(x + 1, y - 1) + 1.41421356 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 1.41421356 * at(x - 1, y) - at(x - 1, y + 1);
+        let gy = at(x - 1, y + 1) + 1.41421356 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 1.41421356 * at(x, y - 1) - at(x + 1, y - 1);
+        const len = Math.hypot(gx, gy);
+        if (len > 1e-3) {
+          gx /= len;
+          gy /= len;
+        } else gx = gy = 0;
+        const off = edgeOffset(gx, gy, v);
+        sx[i] = x + off * gx;
+        sy[i] = y + off * gy;
+        best[i] = off * off * (len > 1e-3 ? 1 : 0);
+      }
+    }
+    // Pass the nearest edge point on from pixel to pixel, down the picture and back up.
+    const take = (i, j, x, y) => {
+      if (best[j] >= 1e12) return;
+      const dx = sx[j] - x, dy = sy[j] - y;
+      const d = dx * dx + dy * dy;
+      if (d < best[i]) {
+        best[i] = d;
+        sx[i] = sx[j];
+        sy[i] = sy[j];
+      }
     };
-    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}`;
-    return null;
+    for (let y = 0; y < h; y++) {
+      const r = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = r + x;
+        if (x > 0) take(i, i - 1, x, y);
+        if (y > 0) {
+          take(i, i - w, x, y);
+          if (x > 0) take(i, i - w - 1, x, y);
+          if (x < w - 1) take(i, i - w + 1, x, y);
+        }
+      }
+      for (let x = w - 2; x >= 0; x--) take(r + x, r + x + 1, x, y);
+    }
+    for (let y = h - 1; y >= 0; y--) {
+      const r = y * w;
+      for (let x = w - 1; x >= 0; x--) {
+        const i = r + x;
+        if (x < w - 1) take(i, i + 1, x, y);
+        if (y < h - 1) {
+          take(i, i + w, x, y);
+          if (x < w - 1) take(i, i + w + 1, x, y);
+          if (x > 0) take(i, i + w - 1, x, y);
+        }
+      }
+      for (let x = 1; x < w; x++) take(r + x, r + x - 1, x, y);
+    }
+    const sd = new Float32Array(n);
+    let deepest = 0, sum = 0, count = 0;
+    for (let i = 0; i < n; i++) {
+      const d = Math.sqrt(best[i]) / s;
+      if (a[i] >= 0.5) {
+        sd[i] = -d;
+        sum += d;
+        count++;
+        if (d > deepest) deepest = d;
+      } else sd[i] = d;
+    }
+    if (!count) return null;
+    // Half the width of a typical stroke: a straight stroke's points are, on average, half of that from its edge.
+    const half = clamp((sum / count) * 2.2, 0.75, Math.max(0.75, deepest));
+
+    const soft = new Float32Array(sd);
+    const r = Math.round(clamp(half * 0.3 * s - 0.5, 0, 60));
+    if (r >= 1) {
+      const line = new Float32Array(Math.max(w, h));
+      const blur = (start, step, len) => {
+        for (let k = 0; k < len; k++) line[k] = soft[start + k * step];
+        let acc = 0;
+        for (let k = -r; k <= r; k++) acc += line[clamp(k, 0, len - 1)];
+        const inv = 1 / (r * 2 + 1);
+        for (let k = 0; k < len; k++) {
+          soft[start + k * step] = acc * inv;
+          acc += line[Math.min(len - 1, k + r + 1)] - line[Math.max(0, k - r)];
+        }
+      };
+      for (let pass = 0; pass < 3; pass++) {
+        for (let y = 0; y < h; y++) blur(y * w, 1, w);
+        for (let x = 0; x < w; x++) blur(x, w, h);
+      }
+    }
+    const data = new Float32Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      data[i * 2] = sd[i];
+      data[i * 2 + 1] = soft[i];
+    }
+    dropShapeTextures(entry);
+    entry.crop = null;
+    // Where this map lies in the glass (its box and its room), which isn't a whole number of points.
+    const kx = cw / fullW, ky = ch / fullH;
+    const map = [ox / kx - room + m, oy / ky - room + m, w / kx, h / ky];
+    entry.field = { budget, data, w, h, margin: m, half, texel: 1 / s, map };
+    return entry.field;
+  }
+
+  const FIELD_POINTS = 600_000;
+
+  /** The shape's map (and its colours, when it has more than one) as textures on the graphics card. */
+  function shapeTextures(Gctx, entry) {
+    if (entry.textures && entry.textures.Gctx === Gctx) return entry.textures;
+    const { gl, makeTex } = Gctx;
+    const f = entry.field;
+    const field = makeTex();
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.bindTexture(gl.TEXTURE_2D, field);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, f.w, f.h, 0, gl.RG, gl.FLOAT, f.data);
+    let colour = null;
+    if (entry.paintColour) {
+      const gw = entry.W + f.margin * 2;
+      const gh = entry.H + f.margin * 2;
+      const k = Math.min(2, 1400 / Math.max(gw, gh));
+      const c = document.createElement("canvas");
+      c.width = Math.max(4, Math.round(gw * k));
+      c.height = Math.max(4, Math.round(gh * k));
+      const ctx = c.getContext("2d");
+      ctx.setTransform(c.width / gw, 0, 0, c.height / gh, (f.margin * c.width) / gw, (f.margin * c.height) / gh);
+      entry.paintColour(ctx);
+      colour = makeTex();
+      gl.bindTexture(gl.TEXTURE_2D, colour);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    }
+    entry.textures = { Gctx, field, colour };
+    return entry.textures;
+  }
+
+  /** The silhouette at the size the glass is drawn, which cuts it out with sharp edges at any zoom. */
+  function shapeCrop(entry, w, h) {
+    if (entry.crop && entry.crop.width === w && entry.crop.height === h) return entry.crop;
+    const m = entry.field.margin;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d");
+    const gw = entry.W + m * 2;
+    const gh = entry.H + m * 2;
+    ctx.setTransform(w / gw, 0, 0, h / gh, (m * w) / gw, (m * h) / gh);
+    entry.paint(ctx);
+    entry.crop = c;
+    return c;
   }
 
   /** Read actual element geometry & per-corner border radii in local design CSS px. */
-  function readGeom(el) {
+  function readGeom(el, fx = null) {
     const cs = getComputedStyle(el);
     const W = Math.max(1, el.offsetWidth || parseFloat(cs.width) || 100);
     const H = Math.max(1, el.offsetHeight || parseFloat(cs.height) || 100);
@@ -204,8 +761,10 @@
       const n = parseFloat(raw) || 0;
       return clamp(raw.includes("%") ? (n / 100) * Math.min(W, H) : n, 0, maxR);
     };
-    const svgInfo = inspectSvgHost(el);
-    const shapeMode = svgInfo ? svgInfo.shapeMode : 0;
+    // A drawing is measured to a fraction of a pixel: its edges are drawn, not cut by its box.
+    const exact = (whole, css) => (Math.abs(parseFloat(css) - whole) < 1 ? parseFloat(css) : whole);
+    const outline = wantsLetters(fx) && !onlySvgOf(el) ? inspectTextHost(el, exact(W, cs.width), exact(H, cs.height)) : inspectSvgHost(el, exact(W, cs.width), exact(H, cs.height));
+    const shapeMode = outline ? outline.shapeMode : 0;
     const rawShape = String(cs.cornerShape || el.style?.cornerShape || "").trim().toLowerCase();
     let cornerPow = 2;
     if (shapeMode === 0) {
@@ -221,13 +780,15 @@
     return {
       W,
       H,
+      boxW: shapeMode === 2 ? exact(W, cs.width) : W,
+      boxH: shapeMode === 2 ? exact(H, cs.height) : H,
       rTL: shapeMode === 1 ? maxR : rad("borderTopLeftRadius"),
       rTR: shapeMode === 1 ? maxR : rad("borderTopRightRadius"),
       rBR: shapeMode === 1 ? maxR : rad("borderBottomRightRadius"),
       rBL: shapeMode === 1 ? maxR : rad("borderBottomLeftRadius"),
       cornerPow,
       shapeMode,
-      svgInfo,
+      outline,
     };
   }
 
@@ -1084,6 +1645,10 @@ uniform vec2 uTexPx;
 uniform vec4 uRadii;
 uniform float uCornerPow;
 uniform int uShape;
+uniform sampler2D uField;
+uniform vec4 uFieldInfo;
+uniform vec4 uFieldMap;
+uniform sampler2D uPaint;
 uniform int uStyle;
 uniform float uRefraction;
 uniform float uDepth;
@@ -1120,8 +1685,21 @@ float sdEllipse(vec2 p, vec2 ab) {
   return k0 * (k0 - 1.0) / max(k1, 1e-5);
 }
 
+// A drawn shape's map: x is the true distance to its edge, y the same softened across the middle of a stroke.
+vec2 fieldAt(vec2 p, vec2 b) { return texture(uField, (p + b - uFieldMap.xy) / uFieldMap.zw).xy; }
+
 float shapeSdf(vec2 p, vec2 b) {
+  if (uShape == 2) return fieldAt(p, b).x;
   return (uShape == 1) ? sdEllipse(p, b) : sdRoundRect(p, b, uRadii);
+}
+
+// Which way is out of the shape, from the softened map: shorter where two sides meet, so nothing flips over.
+vec2 softOut(vec2 p, vec2 b, float e) {
+  vec2 g = vec2(
+    fieldAt(p + vec2(e, 0.0), b).y - fieldAt(p - vec2(e, 0.0), b).y,
+    fieldAt(p + vec2(0.0, e), b).y - fieldAt(p - vec2(0.0, e), b).y
+  ) / (2.0 * e);
+  return g / max(length(g), 0.6);
 }
 
 float bevelHeight(vec2 p, vec2 b, float bevel, float flatPow) {
@@ -1165,28 +1743,33 @@ void main() {
   vec2 px = vec2(fragNorm.x * uSize.x, (1.0 - fragNorm.y) * uSize.y);
   vec2 halfSize = uSize * 0.5;
   vec2 p = px - halfSize;
-  float maxR = min(halfSize.x, halfSize.y);
+  // Half the width of a drawn shape's strokes, or half the short side of a box.
+  float maxR = (uShape == 2) ? uFieldInfo.x : min(halfSize.x, halfSize.y);
   float pxPerCss = max(uRes.x / max(uSize.x, 1.0), 0.5);
 
   float sd = shapeSdf(p, halfSize);
   float aa = max(fwidth(sd), 0.65 / pxPerCss);
-  float shapeAlpha = smoothstep(aa, -aa, sd);
+  // A drawn shape is cut out afterwards by its own silhouette: the glass reaches a little past the edge.
+  float shapeAlpha = (uShape == 2) ? 1.0 - step(3.0 / pxPerCss + uFieldInfo.y, sd) : smoothstep(aa, -aa, sd);
   if (shapeAlpha <= 0.001) discard;
 
   float d = max(0.0, -sd);
   vec2 rrQ = (p.x > 0.0) ? uRadii.xy : uRadii.zw;
-  float localRad = (uShape == 1) ? maxR : ((p.y > 0.0) ? rrQ.y : rrQ.x);
+  float localRad = (uShape == 2) ? 44.0 : (uShape == 1) ? maxR : ((p.y > 0.0) ? rrQ.y : rrQ.x);
   float roundness = smoothstep(0.0, 22.0, localRad);
 
   // Scale bevel smoothly from wafer-thin 1.5px hairline (Depth = 0) to full sculpted crystal meniscus (Depth = 1).
   float depthEase = pow(uDepth, 1.15);
   float rawBevel = clamp(maxR * (0.025 + 0.575 * depthEase + 0.32 * uSplay), 1.5, maxR);
+  // Strokes are narrow: their two bevels take up most of the width, as on a moulded letter.
+  if (uShape == 2) rawBevel = clamp(maxR * (0.05 + 1.05 * depthEase + 0.30 * uSplay), 1.5, maxR * 1.15);
   float sharpCap = max(12.0, localRad * 1.35 + 12.0);
   float bevel = mix(min(rawBevel, sharpCap), rawBevel, roundness);
   float flatPow = 1.0 / mix(1.45, 0.92, uSplay);
 
   // Symmetric central-difference normal & outward edge direction following the exact shape boundary.
   float eps = max(0.40, 0.75 / pxPerCss);
+  if (uShape == 2) eps = max(eps, uFieldInfo.y);
   float h = bevelHeight(p, halfSize, bevel, flatPow);
   vec2 grad = vec2(
     bevelHeight(p + vec2(eps, 0.0), halfSize, bevel, flatPow) - bevelHeight(p - vec2(eps, 0.0), halfSize, bevel, flatPow),
@@ -1199,12 +1782,15 @@ void main() {
     shapeSdf(p + vec2(0.0, eps), halfSize) - shapeSdf(p - vec2(0.0, eps), halfSize)
   ) + vec2(1e-6));
 
+  if (uShape == 2) dir = mix(dir, softOut(p, halfSize, eps), smoothstep(0.0, maxR * 0.30, d));
+
   // Gently smoothed refraction direction across 90-degree corner miters while strictly preserving exact edge distance d.
   float epsB = clamp(bevel * 0.12, eps, 3.0);
   vec2 bendDir = normalize(vec2(
     shapeSdf(p + vec2(epsB, 0.0), halfSize) - shapeSdf(p - vec2(epsB, 0.0), halfSize),
     shapeSdf(p + vec2(0.0, epsB), halfSize) - shapeSdf(p - vec2(0.0, epsB), halfSize)
   ) + vec2(1e-6));
+  if (uShape == 2) bendDir = softOut(p, halfSize, epsB);
 
   // Circular Glisse bezel pull curve using TRUE edge distance d (scales cleanly down to thin 1.5px rim).
   float bezelW = clamp(bevel * mix(0.68, 1.0, uSplay), 1.5, maxR);
@@ -1217,7 +1803,7 @@ void main() {
   float lodShift = max(log2(max(texPxPerCss / 2.27, 0.25)), 0.0);
 
   // Center lens magnification when splay > 0, plus true 0..100% curved bezel pull (0 = zero bend).
-  vec2 magnified = p / (1.0 + uSplay * 0.24 * h * (0.25 + 0.75 * uRefraction));
+  vec2 magnified = (uShape == 2) ? p : p / (1.0 + uSplay * 0.24 * h * (0.25 + 0.75 * uRefraction));
   float refractPx = clamp(bevel * (1.36 * uRefraction), 0.0, uPad * 0.94);
   vec2 bend = -bendDir * refractPx * pull;
   vec2 baseAt = halfSize + magnified + bend;
@@ -1306,16 +1892,22 @@ void main() {
   col *= dim3(vec3(1.0) - vec3(1.0, 1.0, 0.76) * domeAmt);
 
   // Material tinting: Clear veil, Frosted airy/smoked card, or vivid Tinted crystal.
-  float tLum = dot(uTint.rgb, LUMA);
-  float tChroma = max(uTint.r, max(uTint.g, uTint.b)) - min(uTint.r, min(uTint.g, uTint.b));
+  // A drawing in several colours tints each part with its own.
+  vec4 tint = uTint;
+  if (uShape == 2 && uFieldInfo.z > 0.5) {
+    vec4 paint = texture(uPaint, (p + halfSize) / uSize);
+    tint = vec4(paint.rgb / max(paint.a, 0.004), paint.a * uFieldInfo.w);
+  }
+  float tLum = dot(tint.rgb, LUMA);
+  float tChroma = max(tint.r, max(tint.g, tint.b)) - min(tint.r, min(tint.g, tint.b));
   float bevelThin = 1.0 - pow(pull, 1.75) * 0.56 * uRefraction * bevelSculpt;
 
   if (uStyle == 1) {
     // Frosted card mode: airy milky veil on light scenes, rich smoked veil on dark scenes, scaling cleanly with Frost.
-    bool hasCustomTint = uTint.a > 0.02 && (tChroma >= 0.12 || (onLight > 0.5 && tLum < 0.75) || (onLight <= 0.5 && tLum > 0.45));
-    vec3 cardRgb = hasCustomTint ? uTint.rgb : mix(vec3(0.157, 0.157, 0.175), vec3(0.995, 0.995, 1.0), onLight);
+    bool hasCustomTint = tint.a > 0.02 && (tChroma >= 0.12 || (onLight > 0.5 && tLum < 0.75) || (onLight <= 0.5 && tLum > 0.45));
+    vec3 cardRgb = hasCustomTint ? tint.rgb : mix(vec3(0.157, 0.157, 0.175), vec3(0.995, 0.995, 1.0), onLight);
     float frostCoverScale = 0.38 + 0.62 * clamp(effFrost * 1.8, 0.0, 1.0);
-    float baseCover = (hasCustomTint ? clamp(uTint.a, 0.22, 0.84) : mix(0.54, 0.76, onLight)) * frostCoverScale;
+    float baseCover = (hasCustomTint ? clamp(tint.a, 0.22, 0.84) : mix(0.54, 0.76, onLight)) * frostCoverScale;
     float effA = clamp(baseCover * (1.0 - pow(pull, 1.55) * 0.62 * bevelSculpt), 0.0, 0.90);
     if (tChroma >= 0.14 && hasCustomTint) {
       vec3 normT = cardRgb / max(max(cardRgb.r, max(cardRgb.g, cardRgb.b)), 0.001);
@@ -1330,30 +1922,43 @@ void main() {
     }
   } else if (uStyle == 2) {
     // Tinted crystal glass: respects user fill color/opacity while giving rich chromatic absorption (even on unfilled frames).
-    bool hasFill = uTint.a > 0.005;
-    vec3 tintRgb = hasFill ? uTint.rgb : mix(vec3(0.32, 0.58, 0.98), vec3(0.16, 0.36, 0.78), onLight);
-    float rawA = hasFill ? uTint.a : 0.36;
+    bool hasFill = tint.a > 0.005;
+    vec3 tintRgb = hasFill ? tint.rgb : mix(vec3(0.32, 0.58, 0.98), vec3(0.16, 0.36, 0.78), onLight);
+    float rawA = hasFill ? tint.a : 0.36;
     float bodyCover = clamp((rawA * 1.15 + 0.18) * (1.0 - pow(pull, 1.75) * 0.36 * bevelSculpt), 0.18, 0.92);
     vec3 normT = tintRgb / max(max(tintRgb.r, max(tintRgb.g, tintRgb.b)), 0.001);
     vec3 trans = col * mix(vec3(1.0), normT * 0.88 + 0.12, bodyCover * 0.62);
     vec3 litTint = mix(tintRgb, clamp(tintRgb * 1.14 + vec3(0.04), 0.0, 1.0), pow(pull, 2.0) * 0.42 * bevelSculpt);
     col = mix(trans, litTint, bodyCover * 0.76);
-  } else if (uTint.a > 0.002) {
+  } else if (tint.a > 0.002) {
     // Clear glass: subtle optical tinting (guards against accidental opaque default grey fill).
-    bool isDefaultNeutral = tChroma < 0.05 && tLum > 0.65 && tLum < 0.92 && uTint.a > 0.85;
-    float safeAlpha = isDefaultNeutral ? 0.12 : uTint.a;
+    bool isDefaultNeutral = tChroma < 0.05 && tLum > 0.65 && tLum < 0.92 && tint.a > 0.85;
+    float safeAlpha = isDefaultNeutral ? 0.12 : tint.a;
     float effA = clamp(safeAlpha * bevelThin, 0.0, 0.86);
     if (tLum < 0.34 && tChroma < 0.16) {
-      vec3 absorbed = col * mix(vec3(1.0), uTint.rgb * 1.15 + vec3(0.18), effA);
-      col = mix(mix(col, uTint.rgb, effA * 0.66), absorbed, 0.54);
+      vec3 absorbed = col * mix(vec3(1.0), tint.rgb * 1.15 + vec3(0.18), effA);
+      col = mix(mix(col, tint.rgb, effA * 0.66), absorbed, 0.54);
+    } else if (tChroma >= 0.16 && uShape == 2) {
+      col = mix(col, tint.rgb, effA * 0.85);
     } else if (tChroma >= 0.16) {
-      vec3 normT = uTint.rgb / max(max(uTint.r, max(uTint.g, uTint.b)), 0.001);
+      vec3 normT = tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 0.001);
       vec3 trans = col * mix(vec3(1.0), normT * 0.92 + 0.08, effA * 0.60);
-      col = mix(trans, uTint.rgb, effA * 0.52);
+      col = mix(trans, tint.rgb, effA * 0.52);
     } else {
-      vec3 lifted = mix(col, max(col, uTint.rgb), effA * 0.42);
-      col = mix(lifted, uTint.rgb, effA * 0.54);
+      vec3 lifted = mix(col, max(col, tint.rgb), effA * 0.42);
+      col = mix(lifted, tint.rgb, effA * 0.54);
     }
+  }
+
+  // Light gathers inside a drawn shape: its colours come up brighter than the scene around it, most along the
+  // edges. It's what makes letters readable on any picture without a fill.
+  if (uShape == 2 && uStyle != 1) {
+    float plain = 1.0 - smoothstep(0.04, 0.20, tChroma) * 0.6;
+    vec3 lit = 1.0 - (1.0 - col) * (1.0 - col);
+    col = mix(col, lit, 0.62 * uLightIntensity * plain);
+    float edgeGlow = pow(1.0 - clamp(d / max(maxR * 0.62, 1.5), 0.0, 1.0), 2.0) * bevelSculpt * uLightIntensity;
+    vec3 glowHue = mix(vec3(1.0), clamp(col * 1.5 + 0.12, 0.0, 1.0), 0.65);
+    col = 1.0 - (1.0 - col) * (1.0 - glowHue * edgeGlow * (0.16 + 0.34 * facing + 0.22 * away));
   }
 
   // 3-band 3D inner bevel volume shading: rotates with Light angle and scales smoothly to ZERO at Depth = 0.
@@ -1799,7 +2404,7 @@ void main() {
 
       const uLocs = (prog, names) => Object.fromEntries(names.map((n) => [n, gl.getUniformLocation(prog, n)]));
       const glassU = isGL2
-        ? uLocs(glassProg, ["uTex", "uRes", "uSize", "uPad", "uTexRect", "uTexPx", "uRadii", "uCornerPow", "uShape", "uStyle", "uRefraction", "uDepth", "uDispersion", "uFrost", "uSplay", "uLightDir", "uLightIntensity", "uCursorDir", "uCursorMix", "uTint"])
+        ? uLocs(glassProg, ["uTex", "uRes", "uSize", "uPad", "uTexRect", "uTexPx", "uRadii", "uCornerPow", "uShape", "uField", "uFieldInfo", "uFieldMap", "uPaint", "uStyle", "uRefraction", "uDepth", "uDispersion", "uFrost", "uSplay", "uLightDir", "uLightIntensity", "uCursorDir", "uCursorMix", "uTint"])
         : uLocs(glassProg, ["uTex", "uTexSharp", "uRes", "uSize", "uPad", "uTexRect", "uRadii", "uCornerPow", "uRefraction", "uDepth", "uDispersion", "uFrost", "uSplay", "uLightDir", "uLightIntensity", "uTint"]);
       const blurU = blurProg ? uLocs(blurProg, ["uTex", "uRes", "uDir"]) : null;
 
@@ -1914,18 +2519,29 @@ void main() {
     return 0;
   }
 
-  function drawGlassPass(Gctx, outCanvas, srcTex, sharpTex, geom, pad, fx, tintRgba, zoom, texOriginX, texOriginY, texSpanX, texSpanY, texPxW = 0, texPxH = 0, cursorDir = null, cursorMix = 0, maskImg = null) {
+  /**
+   * How many pixels a glass layer is drawn with. A box keeps its sharp edges from CSS, but a drawn shape's
+   * edges are in this picture, so a wide word gets more of them.
+   */
+  const SHAPE_MAX = 3072;
+  function glassPixels(geom, scale) {
+    const most = geom.shape ? SHAPE_MAX : 1024;
+    if (!geom.shape) return [clamp(Math.round(geom.W * scale), 32, most), clamp(Math.round(geom.H * scale), 32, most)];
+    const k = Math.min(scale, most / Math.max(geom.W, geom.H), Math.sqrt(5e6 / (geom.W * geom.H)));
+    return [Math.max(4, Math.round(geom.W * k)), Math.max(4, Math.round(geom.H * k))];
+  }
+
+  function drawGlassPass(Gctx, outCanvas, srcTex, sharpTex, geom, pad, fx, tintRgba, zoom, texOriginX, texOriginY, texSpanX, texSpanY, texPxW = 0, texPxH = 0, cursorDir = null, cursorMix = 0) {
     const { gl, isGL2, canvas, glassProg, glassU } = Gctx;
     const { W, H, rTL, rTR, rBR, rBL } = geom;
     const dpr = Math.min(2, typeof devicePixelRatio === "number" ? devicePixelRatio : 2);
     const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
     const effScale = z > 1.05 ? Math.min(4, dpr * Math.min(z, 2.5)) : z < 0.85 ? Math.max(0.5, dpr * Math.max(z, 0.35)) : dpr;
-    const outW = clamp(Math.round(W * effScale), 32, 1024);
-    const outH = clamp(Math.round(H * effScale), 32, 1024);
+    const [outW, outH] = glassPixels(geom, effScale);
 
     if (canvas.width < outW || canvas.height < outH) {
-      canvas.width = Math.min(2048, Math.max(canvas.width, outW));
-      canvas.height = Math.min(2048, Math.max(canvas.height, outH));
+      canvas.width = Math.min(SHAPE_MAX, Math.max(canvas.width, outW));
+      canvas.height = Math.min(SHAPE_MAX, Math.max(canvas.height, outH));
     }
     if (outCanvas.width !== outW) outCanvas.width = outW;
     if (outCanvas.height !== outH) outCanvas.height = outH;
@@ -1959,7 +2575,20 @@ void main() {
     gl.uniform1f(glassU.uCornerPow, geom.cornerPow || 2.0);
     if (isGL2) {
       gl.uniform2f(glassU.uTexPx, texPxW || outW, texPxH || outH);
-      gl.uniform1i(glassU.uShape, geom.shapeMode === 1 ? 1 : 0);
+      const shape = geom.shape ? shapeTextures(Gctx, geom.shape) : null;
+      if (shape) {
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, shape.field);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, shape.colour);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, srcTex);
+        gl.uniform4f(glassU.uFieldInfo, geom.shape.field.half, geom.shape.field.texel, shape.colour ? 1 : 0, SOLID);
+        gl.uniform4f(glassU.uFieldMap, ...geom.shape.field.map);
+      }
+      gl.uniform1i(glassU.uField, 2);
+      gl.uniform1i(glassU.uPaint, 3);
+      gl.uniform1i(glassU.uShape, shape ? 2 : geom.shapeMode === 1 ? 1 : 0);
       gl.uniform1i(glassU.uStyle, glassStyleCode(fx));
       gl.uniform2f(glassU.uCursorDir, cursorDir ? cursorDir[0] : Math.cos(rad), cursorDir ? cursorDir[1] : Math.sin(rad));
       gl.uniform1f(glassU.uCursorMix, cursorMix || 0);
@@ -1977,19 +2606,9 @@ void main() {
     const outCtx = getCtx2d(outCanvas);
     outCtx.globalCompositeOperation = "copy";
     outCtx.drawImage(canvas, 0, canvas.height - outH, outW, outH, 0, 0, outW, outH);
-    if (maskImg) {
-      // Clip WebGL glass to exact vector silhouette, plus draw a crisp specular bevel rim along the vector contour.
+    if (geom.shape) {
       outCtx.globalCompositeOperation = "destination-in";
-      outCtx.drawImage(maskImg, 0, 0, outW, outH);
-      if (geom.svgInfo?.rimImg) {
-        const li = clamp(Number(fx.lightIntensity ?? 85) / 100, 0, 1);
-        if (li > 0.005) {
-          outCtx.globalCompositeOperation = "source-atop";
-          outCtx.globalAlpha = li * 0.82;
-          outCtx.drawImage(geom.svgInfo.rimImg, 0, 0, outW, outH);
-          outCtx.globalAlpha = 1;
-        }
-      }
+      outCtx.drawImage(shapeCrop(geom.shape, outW, outH), 0, 0);
     }
     outCtx.globalCompositeOperation = "source-over";
     return true;
@@ -2061,7 +2680,7 @@ void main() {
     return { texSharp, texBlur, aw, ah, bw, bh };
   }
 
-  function renderGlassWebGL(outCanvas, backdropCanvas, geom, pad, fx, tintRgba, zoom = 1, cursorDir = null, cursorMix = 0, maskImg = null) {
+  function renderGlassWebGL(outCanvas, backdropCanvas, geom, pad, fx, tintRgba, zoom = 1, cursorDir = null, cursorMix = 0) {
     const Gctx = ensureGlassGL();
     if (!Gctx) return false;
     const { gl, isGL2, blurProg, blurU } = Gctx;
@@ -2071,7 +2690,7 @@ void main() {
     const texIn = uploadPooledTex(Gctx, backdropCanvas);
 
     if (isGL2) {
-      return drawGlassPass(Gctx, outCanvas, texIn, texIn, geom, pad, fx, tintRgba, zoom, pad, pad, W + pad * 2, H + pad * 2, backdropCanvas.width, backdropCanvas.height, cursorDir, cursorMix, maskImg);
+      return drawGlassPass(Gctx, outCanvas, texIn, texIn, geom, pad, fx, tintRgba, zoom, pad, pad, W + pad * 2, H + pad * 2, backdropCanvas.width, backdropCanvas.height, cursorDir, cursorMix);
     }
 
     const frost = clamp(Number(fx.frost ?? 4) / 100, 0, 1);
@@ -2109,7 +2728,7 @@ void main() {
       srcTex = texB;
     }
 
-    return drawGlassPass(Gctx, outCanvas, srcTex, texIn, geom, pad, fx, tintRgba, zoom, pad, pad, W + pad * 2, H + pad * 2, backdropCanvas.width, backdropCanvas.height, cursorDir, cursorMix, maskImg);
+    return drawGlassPass(Gctx, outCanvas, srcTex, texIn, geom, pad, fx, tintRgba, zoom, pad, pad, W + pad * 2, H + pad * 2, backdropCanvas.width, backdropCanvas.height, cursorDir, cursorMix);
   }
 
   // -------------------------------------------------------------------------------------------
@@ -2423,7 +3042,7 @@ void main() {
     return m;
   }
 
-  function paintTextNode(ctx, textNode, parentCs, zoom, cull) {
+  function paintTextNode(ctx, textNode, parentCs, zoom, cull, colour = "") {
     const raw = textNode.nodeValue;
     if (!raw || !raw.trim()) return;
     const ws = parentCs.whiteSpace || "normal";
@@ -2443,7 +3062,7 @@ void main() {
     const fontStyle = parentCs.fontStyle || "normal";
     const fontFamily = parentCs.fontFamily || "sans-serif";
     ctx.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`;
-    ctx.fillStyle = parentCs.color || "#ffffff";
+    ctx.fillStyle = colour || parentCs.webkitTextFillColor || parentCs.color || "#ffffff";
     ctx.textBaseline = "alphabetic";
     const ls = parseFloat(parentCs.letterSpacing);
     if ("letterSpacing" in ctx) ctx.letterSpacing = Number.isFinite(ls) ? `${ls * zoom}px` : "0px";
@@ -2490,6 +3109,37 @@ void main() {
       }
     }
     if (curLineRect) drawChunk(raw.slice(lineStart).replace(/\s+/g, " "), curLineRect);
+  }
+
+  /** Words filled by their layer's background (background-clip: text). */
+  function paintGradientWords(ctx, node, nr, cs, zoom, cull, onAssetLoad) {
+    const c = document.createElement("canvas");
+    c.width = ctx.canvas.width;
+    c.height = ctx.canvas.height;
+    const words = c.getContext("2d");
+    words.setTransform(ctx.getTransform());
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) paintTextNode(words, t, getComputedStyle(t.parentElement), zoom, cull, "#fff");
+    words.globalCompositeOperation = "source-in";
+    const fill = document.createElement("canvas");
+    fill.width = c.width;
+    fill.height = c.height;
+    const f = fill.getContext("2d");
+    f.setTransform(ctx.getTransform());
+    if (!paintIsOff(cs.backgroundColor)) {
+      f.fillStyle = cs.backgroundColor;
+      f.fillRect(nr.left, nr.top, nr.width, nr.height);
+    }
+    if (cs.backgroundImage !== "none") {
+      const layers = splitTopLevel(cs.backgroundImage, ",");
+      for (let i = layers.length - 1; i >= 0; i--) paintBgLayer(f, layers[i], nr.left, nr.top, nr.width, nr.height, cs, onAssetLoad);
+    }
+    words.setTransform(1, 0, 0, 1, 0, 0);
+    words.drawImage(fill, 0, 0);
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(c, 0, 0);
+    ctx.restore();
   }
 
   function findBackdropRoot(el) {
@@ -2553,7 +3203,7 @@ void main() {
 
     const totalW = regionOpts ? regionOpts.totalW : W + pad * 2;
     const totalH = regionOpts ? regionOpts.totalH : H + pad * 2;
-    const maxDim = regionOpts?.maxDim || 768;
+    const maxDim = regionOpts?.maxDim || (geom.shape ? 1280 : 768);
     const dpr = Math.min(2, typeof devicePixelRatio === "number" ? devicePixelRatio : 2);
     const targetScale = zoom > 1.05 ? Math.min(3, dpr * Math.min(zoom, 2)) : zoom < 0.85 ? Math.max(0.5, dpr * Math.max(zoom, 0.35)) : dpr;
     const texScale = Math.min(targetScale, maxDim / Math.max(totalW, totalH));
@@ -2661,7 +3311,9 @@ void main() {
       const bgCol = cs.backgroundColor;
       const bgImg = cs.backgroundImage;
       const hasFill = (bgCol && bgCol !== "rgba(0, 0, 0, 0)" && bgCol !== "transparent") || (bgImg && bgImg !== "none");
-      if (overlaps && hasFill) {
+      if (overlaps && hasFill && (cs.webkitBackgroundClip || cs.backgroundClip) === "text") {
+        paintGradientWords(activeCtx, node, nr, cs, zoom, cull, onAssetLoad);
+      } else if (overlaps && hasFill) {
         activeCtx.save();
         roundRectPath(activeCtx, nr.left, nr.top, nr.width, nr.height, cs, zoom);
         activeCtx.clip();
@@ -2976,7 +3628,6 @@ void main() {
       fx,
       tint,
       glCanvas,
-      maskImg: info.maskImg || null,
       originWdx: 0,
       originWdy: 0,
       shaderCanvases: cap.shaderCanvases || null,
@@ -3135,7 +3786,7 @@ void main() {
         const oy = a.baseOriginY + ldy;
         const marginOk = ox >= a.pad * 0.5 && oy >= a.pad * 0.5 && ox + a.geom.W + a.pad * 0.5 <= a.aW && oy + a.geom.H + a.pad * 0.5 <= a.aH;
         if (marginOk) {
-          drawGlassPass(Gctx, a.glCanvas, a.texBlur, a.texSharp, a.geom, a.pad, a.fx, a.tint, a.zoom, ox, oy, a.aW, a.aH, a.aw, a.ah, null, 0, a.maskImg);
+          drawGlassPass(Gctx, a.glCanvas, a.texBlur, a.texSharp, a.geom, a.pad, a.fx, a.tint, a.zoom, ox, oy, a.aW, a.aH, a.aw, a.ah, null, 0);
           continue;
         }
         // Dragged past a capped atlas window on a huge artboard: recenter once at the new position.
@@ -3145,7 +3796,7 @@ void main() {
           rebuilt.originWdx = worldDx;
           rebuilt.originWdy = worldDy;
           m.atlas = rebuilt;
-          drawGlassPass(Gctx, rebuilt.glCanvas, rebuilt.texBlur, rebuilt.texSharp, rebuilt.geom, rebuilt.pad, rebuilt.fx, rebuilt.tint, rebuilt.zoom, rebuilt.baseOriginX, rebuilt.baseOriginY, rebuilt.aW, rebuilt.aH, rebuilt.aw, rebuilt.ah, null, 0, rebuilt.maskImg);
+          drawGlassPass(Gctx, rebuilt.glCanvas, rebuilt.texBlur, rebuilt.texSharp, rebuilt.geom, rebuilt.pad, rebuilt.fx, rebuilt.tint, rebuilt.zoom, rebuilt.baseOriginX, rebuilt.baseOriginY, rebuilt.aW, rebuilt.aH, rebuilt.aw, rebuilt.ah, null, 0);
           continue;
         }
       }
@@ -3263,7 +3914,7 @@ void main() {
               const dwy = dragSession.lastWdy - a.originWdy;
               const ldx = dwx * a.cosNegRot - dwy * a.sinNegRot;
               const ldy = dwx * a.sinNegRot + dwy * a.cosNegRot;
-              if (Gctx) drawGlassPass(Gctx, a.glCanvas, a.texBlur, a.texSharp, a.geom, a.pad, a.fx, a.tint, a.zoom, a.baseOriginX + ldx, a.baseOriginY + ldy, a.aW, a.aH, a.aw, a.ah, null, 0, a.maskImg);
+              if (Gctx) drawGlassPass(Gctx, a.glCanvas, a.texBlur, a.texSharp, a.geom, a.pad, a.fx, a.tint, a.zoom, a.baseOriginX + ldx, a.baseOriginY + ldy, a.aW, a.aH, a.aw, a.ah, null, 0);
             } else if (sync < 0) {
               disposeAtlasEntry(dragEntry);
               dragEntry.fallback = true;
@@ -3452,7 +4103,10 @@ void main() {
     let appliedBoxShadow = false;
     let hiddenSvg = null;
     let savedSvgVis = "";
-    let lastMaskImg = null;
+    let lastShapeKey = "";
+    let lastShapeAt = 0;
+    let coarseUntil = 0;
+    let refineTimer = 0;
     let lastBehindKey = "";
     let lastLayerKey = "";
     let lastSpecKey = "";
@@ -3485,6 +4139,7 @@ void main() {
         glCanvas = null;
       }
       restoreHiddenSvg();
+      delete el.dataset.glassText;
       if (appliedBoxShadow) {
         el.style.boxShadow = savedBoxShadow;
         appliedBoxShadow = false;
@@ -3496,7 +4151,8 @@ void main() {
         invalidateGlassOrder();
         el.style.isolation = savedIso;
       }
-      lastMaskImg = null;
+      clearTimeout(refineTimer);
+      lastShapeKey = "";
       shaderPlan = null;
       shaderCanvases = null;
       shaderGens = null;
@@ -3507,6 +4163,12 @@ void main() {
     function glassElevationCss(geom, fx) {
       const s = clamp(Number(fx?.shadow ?? 55) / 100, 0, 1);
       if (s <= 0.01 || !geom) return { box: "", drop: "" };
+      // A shape's shadow fits its strokes, not the box around them.
+      if (geom.shape) {
+        const t = clamp(geom.shape.field.half, 2, 60);
+        const far = `0 ${(0.5 + t * 0.18 * s).toFixed(1)}px ${(1.5 + t * 0.5 * s).toFixed(1)}px rgba(0, 0, 0, ${(0.24 * s).toFixed(3)})`;
+        return { box: "", drop: `drop-shadow(${far}) drop-shadow(0 0.5px 1.5px rgba(0, 0, 0, ${(0.1 * s).toFixed(3)}))` };
+      }
       const minDim = Math.min(geom.W || 100, geom.H || 100);
       const isCard = minDim > 90;
       const a1 = (isCard ? 0.16 : 0.22) * s;
@@ -3524,7 +4186,7 @@ void main() {
       const baseLayer = curOpts.baseFilter || "";
       const baseShadow = curOpts.baseBoxShadow !== undefined ? curOpts.baseBoxShadow : savedHasUserShadow ? savedBoxShadow : "";
       const nextBack = behindId ? `url(#${behindId})${baseBack ? ` ${baseBack}` : ""}` : baseBack;
-      const isSvgShape = Boolean(glActive && lastGeom?.svgInfo);
+      const isSvgShape = Boolean(glActive && lastGeom?.outline);
       const elev = glActive && glGlassFx ? glassElevationCss(lastGeom, glGlassFx) : { box: "", drop: "" };
       let nextLayer = layerId ? `url(#${layerId})${baseLayer ? ` ${baseLayer}` : ""}` : baseLayer;
       if (isSvgShape && elev.drop) nextLayer = nextLayer ? `${nextLayer} ${elev.drop}` : elev.drop;
@@ -3594,7 +4256,7 @@ void main() {
           shaderGens[i] = shaderCanvases[i].dataset?.shaderGen || "";
         }
         h.hasLiveShader = shaderCanvases.some((sc) => sc.dataset?.shaderState === "playing");
-        renderGlassWebGL(glCanvas, backdropCanvas, lastGeom, lastPad, glGlassFx, lastTint, lastZoom, cursorState.dirFor(el), cursorState.mix, lastMaskImg);
+        renderGlassWebGL(glCanvas, backdropCanvas, lastGeom, lastPad, glGlassFx, lastTint, lastZoom, cursorState.dirFor(el), cursorState.mix);
         return;
       }
       backdropDirty = true;
@@ -3603,38 +4265,73 @@ void main() {
 
     function relightGlass() {
       if (!glActive || !glGlassFx || !el.isConnected || !glCanvas || !backdropCanvas || !backdropCanvas.width || !lastGeom || !lastTint) return;
-      renderGlassWebGL(glCanvas, backdropCanvas, lastGeom, lastPad, glGlassFx, lastTint, lastZoom, cursorState.dirFor(el), cursorState.mix, lastMaskImg);
+      renderGlassWebGL(glCanvas, backdropCanvas, lastGeom, lastPad, glGlassFx, lastTint, lastZoom, cursorState.dirFor(el), cursorState.mix);
     }
 
     function resolveHostTint(geom) {
-      const bg = getComputedStyle(el).backgroundColor || "rgba(0,0,0,0)";
-      const parsed = parseColor(bg, el);
-      if (parsed[3] > 0.004) return parsed;
-      if (geom?.svgInfo?.fillColor) {
-        const sp = parseColor(geom.svgInfo.fillColor, el);
-        const lum = sp[0] * 0.2126 + sp[1] * 0.7152 + sp[2] * 0.0722;
-        const chr = Math.max(sp[0], sp[1], sp[2]) - Math.min(sp[0], sp[1], sp[2]);
-        // Treat default drawn-shape neutral grey (#d9d9de) as clean clear glass veil.
-        if (chr < 0.05 && lum > 0.65 && lum < 0.92 && sp[3] > 0.85) return [1, 1, 1, 0.10];
-        return sp;
+      if (geom?.outline) {
+        // Plain shapes are clear glass, except in Tinted, which takes the colour as it is. A see-through one is
+        // tinted by as much as it's filled.
+        const fill = geom.outline.fillColor;
+        if (!fill || (isPlain(fill) && glassStyleCode(glGlassFx) !== 2)) return parseColor(CLEAR, el);
+        const c = parseColor(fill, el);
+        return geom.shapeMode === 2 ? [c[0], c[1], c[2], c[3] * SOLID] : c;
       }
-      return parsed;
+      return parseColor(getComputedStyle(el).backgroundColor || "rgba(0,0,0,0)", el);
     }
 
     function needsZoomSharpen(z) {
       if (!glActive || !lastGeom || !glCanvas) return false;
       const dpr = Math.min(2, typeof devicePixelRatio === "number" ? devicePixelRatio : 2);
       const effScale = z > 1.05 ? Math.min(4, dpr * Math.min(z, 2.5)) : z < 0.85 ? Math.max(0.5, dpr * Math.max(z, 0.35)) : dpr;
-      const wantW = clamp(Math.round(lastGeom.W * effScale), 32, 1024);
-      const wantH = clamp(Math.round(lastGeom.H * effScale), 32, 1024);
+      const [wantW, wantH] = glassPixels(lastGeom, effScale);
       return wantW > glCanvas.width * 1.12 || wantH > glCanvas.height * 1.12;
+    }
+
+    /**
+     * The geometry of glass that follows a drawing's outline: the layer's box, and room for what reaches past
+     * it. While a shape keeps changing (its points are dragged, its box is resized) it's drawn from a coarser
+     * map, and again from the full one when it rests.
+     */
+    /** What was last drawn, when this is the same shape at the same size. */
+    function sameShape(geom) {
+      return lastGeom?.shape && geom.outline?.key === lastGeom.outline?.key && geom.boxW === lastGeom.boxW && geom.boxH === lastGeom.boxH ? lastGeom : geom;
+    }
+
+    function shapedGeom(geom) {
+      const { outline } = geom;
+      const entry = outline.load();
+      if (!entry.ready && !entry.failed) {
+        entry.waiters.push(() => {
+          if (!glActive) return;
+          renderGlass(false);
+          applyCss();
+        });
+        return null;
+      }
+      const now = performance.now();
+      if (outline.key !== lastShapeKey) {
+        coarseUntil = lastShapeKey && now - lastShapeAt < 400 ? now + 200 : 0;
+        lastShapeKey = outline.key;
+        lastShapeAt = now;
+      }
+      const field = shapeField(entry, now < coarseUntil ? 60_000 : FIELD_POINTS);
+      clearTimeout(refineTimer);
+      if (field && field.budget < FIELD_POINTS) refineTimer = setTimeout(() => glActive && el.isConnected && renderGlass(false), 240);
+      const m = field?.margin ?? 0;
+      return { ...geom, W: geom.boxW + m * 2, H: geom.boxH + m * 2, shape: field ? entry : null, margin: m, empty: !field };
     }
 
     function renderGlass(forceCapture = false, geomArg = null) {
       if (!glActive || !glGlassFx || !el.isConnected) return;
-      const geom = geomArg || readGeom(el);
+      let geom = geomArg || readGeom(el, glGlassFx);
+      if (geom.shapeMode === 2 && !geom.shape) {
+        geom = shapedGeom(geom);
+        if (!geom) return; // its picture is loading: the layer stays as it was till then
+      }
+      if (lastGeom?.W !== geom.W || lastGeom?.H !== geom.H) backdropDirty = true;
       lastGeom = geom;
-      h.lastRoSize = `${Math.round(geom.W)}x${Math.round(geom.H)}`;
+      h.lastRoSize = `${Math.round(geom.boxW)}x${Math.round(geom.boxH)}`;
       const pad = clamp(Math.round(Math.min(geom.W, geom.H) * 0.42), 28, 104);
       lastPad = pad;
       if (!glCanvas || !glCanvas.isConnected) {
@@ -3648,26 +4345,28 @@ void main() {
           el.prepend(glCanvas);
         }
       }
-      // Handle `<svg>` shape hosts (Ellipse, Star, Polygon): suppress opaque flat vector fill while glass draws
-      // and prepare an optional silhouette mask for non-ellipse shapes.
-      if (geom.svgInfo?.svg) {
-        if (hiddenSvg && hiddenSvg !== geom.svgInfo.svg) restoreHiddenSvg();
+      // A vector's own flat drawing steps aside while its glass is drawn.
+      const room = geom.margin ?? 0;
+      const inset = room ? `${-room}px` : "0px";
+      if (glCanvas.style.inset !== inset) {
+        glCanvas.style.inset = inset;
+        glCanvas.style.width = glCanvas.style.height = room ? `calc(100% + ${room * 2}px)` : "100%";
+      }
+      if (geom.outline?.svg) {
+        if (hiddenSvg && hiddenSvg !== geom.outline.svg) restoreHiddenSvg();
         if (!hiddenSvg) {
-          hiddenSvg = geom.svgInfo.svg;
+          hiddenSvg = geom.outline.svg;
           savedSvgVis = hiddenSvg.style.visibility;
         }
         if (hiddenSvg.style.visibility !== "hidden") hiddenSvg.style.visibility = "hidden";
         glCanvas.style.borderRadius = geom.shapeMode === 1 ? "50%" : "0";
         glCanvas.style.cornerShape = "round";
-        lastMaskImg = geom.svgInfo.maskSvg
-          ? loadSvgMask(geom.svgInfo.maskKey, geom.svgInfo.maskSvg, () => renderGlass(false))
-          : null;
-        if (geom.svgInfo.rimSvg) {
-          geom.svgInfo.rimImg = loadSvgMask(geom.svgInfo.rimKey, geom.svgInfo.rimSvg, () => renderGlass(false));
-        }
+        glCanvas.style.display = geom.empty ? "none" : "block";
       } else {
         restoreHiddenSvg();
-        lastMaskImg = null;
+        if (geom.shape) el.dataset.glassText = geom.outline.gradient ? "clip" : "1";
+        else delete el.dataset.glassText;
+        glCanvas.style.display = geom.empty ? "none" : "block";
         if (glCanvas.style.borderRadius !== "inherit") glCanvas.style.borderRadius = "inherit";
         if (glCanvas.style.cornerShape !== "inherit") glCanvas.style.cornerShape = "inherit";
       }
@@ -3691,12 +4390,14 @@ void main() {
         if (cap.hasLiveShader) ensureGlassLiveTick();
       }
       lastTint = resolveHostTint(geom);
-      renderGlassWebGL(glCanvas, backdropCanvas, geom, pad, glGlassFx, lastTint, lastZoom, cursorState.dirFor(el), cursorState.mix, lastMaskImg);
+      renderGlassWebGL(glCanvas, backdropCanvas, geom, pad, glGlassFx, lastTint, lastZoom, cursorState.dirFor(el), cursorState.mix);
     }
 
     function refresh(force = false, fromResize = false) {
       if (!el.isConnected) return;
-      const active = (curEffects || []).filter((e) => e && !e.disabled);
+      // Glass in the shape of words or a drawing needs WebGL2: without it they're drawn as they are.
+      const shaped = (e) => e.type === "glass" && e.target !== "layer" && (wantsLetters(e) || onlySvgOf(el));
+      const active = (curEffects || []).filter((e) => e && !e.disabled && (!shaped(e) || ensureGlassGL()?.isGL2));
       if (!active.length) {
         if (behindId) (removeFilterNode(behindId), (behindId = null));
         if (layerId) (removeFilterNode(layerId), (layerId = null));
@@ -3708,9 +4409,9 @@ void main() {
         applyCss();
         return;
       }
-      const geom = !fromResize && !force && lastGeom && curOpts.styleHint && curOpts.styleHint === lastStyleHint ? lastGeom : readGeom(el);
+      const geom = !fromResize && !force && lastGeom && curOpts.styleHint && curOpts.styleHint === lastStyleHint && !active.some(wantsLetters) ? lastGeom : sameShape(readGeom(el, active.find(wantsLetters)));
       lastGeom = geom;
-      const geomKey = `${Math.round(geom.W)}x${Math.round(geom.H)}:${Math.round(geom.rTL)},${Math.round(geom.rTR)},${Math.round(geom.rBR)},${Math.round(geom.rBL)}:${Math.round((geom.cornerPow || 2) * 100)}`;
+      const geomKey = `${Math.round(geom.boxW)}x${Math.round(geom.boxH)}:${Math.round(geom.rTL)},${Math.round(geom.rTR)},${Math.round(geom.rBR)},${Math.round(geom.rBL)}:${Math.round((geom.cornerPow || 2) * 100)}`;
       const behind = active.filter((e) => e.target === "behind" || (e.type === "glass" && e.target !== "layer"));
       const layer = active.filter((e) => !behind.includes(e));
 
@@ -3735,9 +4436,9 @@ void main() {
           if (interactiveGlassCount > 0) ensureCursorLightHook();
         }
         glGlassFx = pureGlass;
-        const glKey = `${geomKey}:${JSON.stringify(pureGlass)}:${curOpts.tokenKey || ""}:${curOpts.posHint || ""}`;
+        const glKey = `${geomKey}:${JSON.stringify(pureGlass)}:${curOpts.tokenKey || ""}:${curOpts.posHint || ""}:${geom.outline?.key || ""}`;
         if (force || fromResize) backdropDirty = true;
-        if (force || fromResize || glKey !== lastGlKey) {
+        if (force || fromResize || glKey !== lastGlKey || (glCanvas && !glCanvas.isConnected)) {
           lastGlKey = glKey;
           renderGlass(false, geom);
         }
@@ -3809,11 +4510,11 @@ void main() {
       relightGlass,
       getDragInfo() {
         if (!glActive || !glGlassFx || !el.isConnected) return null;
-        const geom = lastGeom || readGeom(el);
+        const geom = lastGeom || readGeom(el, glGlassFx);
         const pad = lastPad || clamp(Math.round(Math.min(geom.W, geom.H) * 0.42), 28, 104);
         const tint = lastTint || resolveHostTint(geom);
         if (!glCanvas || !glCanvas.isConnected) renderGlass(false);
-        return glCanvas ? { el, geom, pad, fx: glGlassFx, tint, glCanvas, maskImg: lastMaskImg } : null;
+        return glCanvas ? { el, geom, pad, fx: glGlassFx, tint, glCanvas } : null;
       },
       refresh: () => refresh(false, true),
       update(nextEffects, nextOpts) {
@@ -3889,6 +4590,7 @@ void main() {
     scan(document);
     try {
       if (document.fonts && document.fonts.ready) await document.fonts.ready;
+      fontsLoaded++;
     } catch {}
     // First pass triggers any lazy SVG / background-image loads, then await them & paint back-to-front!
     flushGlassBatch(true);

@@ -1209,7 +1209,7 @@ export function outlineTextOps(board: Board, id: string, o: TextOutline): Op[] {
     ...(n.hidden ? { hidden: true } : {}),
     ...(n.locked ? { locked: true } : {}),
     ...(n.mask ? { mask: n.mask } : {}),
-    ...(n.effects ? { effects: cleanEffects(n.effects) } : {}),
+    ...(n.effects ? { effects: cleanEffects(n.effects, "svg") } : {}),
     ...(n.interactions ? { interactions: cloneInteractions(n.interactions) } : {}),
   };
   const page = n.parent ? undefined : board.pages.find((p) => p.children.includes(id));
@@ -1688,7 +1688,7 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
             if (typeof g === "string") continue;
             const k = convert(g, id, column);
             if (k) {
-              const fx = effectsFromAttrs(g.attrs, warnings);
+              const fx = effectsFromAttrs(g.attrs, warnings, nodes[k]);
               if (fx) nodes[k].effects = fx;
               const ix = interactionsFromAttrs(g.attrs, warnings);
               if (ix) nodes[k].interactions = ix;
@@ -1702,7 +1702,7 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
       }
       const k = convert(c, id, column);
       if (k) {
-        const fx = effectsFromAttrs(c.attrs, warnings);
+        const fx = effectsFromAttrs(c.attrs, warnings, nodes[k]);
         if (fx) nodes[k].effects = fx;
         const ix = interactionsFromAttrs(c.attrs, warnings);
         if (ix) nodes[k].interactions = ix;
@@ -1755,7 +1755,7 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
     const id = convert(c, null, false);
     // (A mask written as a top-level element is one when the HTML goes into a frame.)
     if (id) {
-      const fx = effectsFromAttrs(c.attrs, warnings);
+      const fx = effectsFromAttrs(c.attrs, warnings, nodes[id]);
       if (fx) nodes[id].effects = fx;
       const ix = interactionsFromAttrs(c.attrs, warnings);
       if (ix) nodes[id].interactions = ix;
@@ -3015,7 +3015,7 @@ function applyOpsOnBoard(board: Board, ops: Op[], copyAncestors: boolean): { boa
           (back as Record<string, unknown>)[k] =
             prevVal === undefined ? null : k === "interactions" ? (cloneInteractions(prevVal as Interaction[]) ?? null) : Array.isArray(prevVal) ? prevVal.slice() : k === "variantProps" ? { ...(prevVal as Record<string, string>) } : prevVal;
           if (k === "effects") {
-            const cleaned = op.effects ? cleanEffects(op.effects) : undefined;
+            const cleaned = op.effects ? cleanEffects(op.effects, n.type) : undefined;
             if (!cleaned) delete n.effects;
             else n.effects = cleaned;
           } else if (k === "interactions") {

@@ -6278,6 +6278,179 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
     return "ok";
   },
+  async "on a board, Liquid Glass takes the shape of words and vectors: live text stays text, the same once converted, while dragged and resized, in Preview and in exports"(page) {
+    const bands = ["#ff5a36", "#ffd23f", "#2fbf71", "#2d7ff9", "#8e4dff", "#ff4fa3"].map((c, i) => `${c} ${i * 60}px ${(i + 1) * 60}px`).join(",");
+    const t = await openMaskBoard(
+      page,
+      `<div data-name="Poster" style="position:relative;width:720px;height:460px;background:repeating-linear-gradient(90deg,${bands})">
+        <h1 data-name="Clock" style="position:absolute;left:40px;top:20px;white-space:nowrap;font:800 200px/1 Inter;letter-spacing:-0.04em;color:#fff">10:09</h1>
+        <svg data-name="Star" style="position:absolute;left:60px;top:260px;width:160px;height:160px" viewBox="0 0 24 24"><path fill="#fff" d="M12 1.500l3.200 6.900 7.300.9-5.400 5.100 1.400 7.400L12 18.100 5.500 21.800l1.400-7.400L1.500 9.300l7.300-.9z"/></svg>
+        <p data-name="Pill" style="position:absolute;left:300px;top:300px;padding:12px 22px;border-radius:999px;background:rgba(255,255,255,.2);font:600 22px Inter;color:#111">A button</p>
+        <p data-name="Old" data-effects='[{"type":"glass"}]' style="position:absolute;left:500px;top:300px;width:160px;padding:12px;font:600 22px Inter;color:#111">Boxed before</p>
+      </div>`,
+    );
+    const [poster, clock, star, pill, old] = ["Poster", "Clock", "Star", "Pill", "Old"].map(t.byName);
+    const now = () => boards.getBoard(t.id);
+    const glassOf = (id: string) => now().nodes[id].effects?.find((e) => e.type === "glass");
+    const pick = async (ids: string[]) => {
+      await S(page, async (x: string[]) => (await import("/ui/board-state.js" as string)).select(x), ids);
+      await page.waitForTimeout(150);
+    };
+    const addGlass = async (id: string) => {
+      await pick([id]);
+      await page.click("[data-effect-add]");
+      await page.click('[data-effect-pick="glass"]');
+      await page.waitForTimeout(700);
+    };
+    // A layer's corner of the screen without its outline, and how much of two of them is clearly different.
+    const shot = async (id = poster) => {
+      await pick([]);
+      await page.mouse.move(5, 500);
+      await page.waitForTimeout(450);
+      return decodePng(await page.locator(`.bd-world [data-bid="${id}"]`).screenshot());
+    };
+    const off = (a: ReturnType<typeof decodePng>, b: ReturnType<typeof decodePng>, by = 60) => {
+      if (a.width !== b.width || a.height !== b.height) return 1;
+      let n = 0;
+      for (let i = 0; i < a.rgba.length; i += 4) if (Math.max(...[0, 1, 2].map((k) => Math.abs(a.rgba[i + k] - b.rgba[i + k]))) > by) n++;
+      return n / (a.width * a.height);
+    };
+    const pct = (n: number) => `${(n * 100).toFixed(2)}%`;
+    const bare = await shot();
+
+    // Added to words, the words are the glass. They're still text, and the hole in the 0 is still a hole.
+    await addGlass(clock);
+    if (glassOf(clock)?.shape !== "letters") return `glass on text is ${JSON.stringify(glassOf(clock))}`;
+    const shape = page.locator('[data-fx-param="shape"] button.on, [data-fx-param="shape"] button[aria-pressed="true"], [data-fx-param="shape"] button[aria-selected="true"]');
+    await picture(page, "glass-1-panel");
+    if (!/Letters/.test((await shape.allTextContents()).join())) return `the panel's Shape shows ${await shape.allTextContents()}`;
+    await page.keyboard.press("Escape");
+    const words = await shot();
+    await picture(page, "glass-2-words");
+    const k = words.width / 720;
+    const at = (f: ReturnType<typeof decodePng>, x: number, y: number) => pixelAt(f, Math.round(x * k), Math.round(y * k)).slice(0, 3) as number[];
+    const apart = (a: number[], b: number[]) => Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+    const spots = await S(page, (id: string) => {
+      const el = document.querySelector(`.bd-world [data-bid="${id}"]`)!;
+      const r = document.createRange();
+      const x = [...el.childNodes].find((n) => n.nodeType === 3)!;
+      r.setStart(x, 1);
+      r.setEnd(x, 2);
+      const box = r.getBoundingClientRect();
+      const up = el.parentElement!.getBoundingClientRect();
+      const z = up.width / 720;
+      return { x: (box.left - up.left) / z, y: (box.top - up.top) / z, w: box.width / z, h: box.height / z, text: el.textContent, ink: getComputedStyle(el).webkitTextFillColor };
+    }, clock);
+    const hole = [spots.x + spots.w / 2, spots.y + spots.h / 2];
+    const stroke = [spots.x + spots.w * 0.17, spots.y + spots.h / 2];
+    const below = [spots.x + spots.w / 2, spots.y + spots.h * 0.97];
+    if (spots.text !== "10:09" || !/, 0\)/.test(spots.ink)) return `the layer holds “${spots.text}”, drawn in ${spots.ink}`;
+    if (apart(at(words, hole[0], hole[1]), at(bare, hole[0], hole[1])) > 70) return `the hole of the 0 is ${at(words, hole[0], hole[1])}, not ${at(bare, hole[0], hole[1])}`;
+    if (apart(at(words, below[0], below[1]), at(bare, below[0], below[1])) > 70) return "the box under the words has glass in it";
+    const in0 = at(words, stroke[0], stroke[1]);
+    if (Math.min(...in0) > 235 || apart(in0, at(bare, stroke[0], stroke[1])) < 8) return `the stroke of the 0 is ${in0}`;
+
+    // Typed into, the glass is the new words.
+    await S(page, async (id: string) => (await import("/ui/board.js" as string)).editText?.(id), clock);
+    await S(page, async (a: { id: string }) => (await import("/ui/board-state.js" as string)).commit([{ op: "set", id: a.id, text: "9:41" }], { label: "Typing" }), { id: clock });
+    await page.waitForTimeout(500);
+    const typed = await shot();
+    await picture(page, "glass-3-typed");
+    if (off(words, typed, 24) < 0.03) return "the glass still has the old words' shape";
+    await commitOps(page, [{ op: "set", id: clock, text: "10:09" }]);
+    const again = off(words, await shot());
+    if (again > 0.002) return `${pct(again)} is different with the same words again`;
+
+    // A button's words keep their glass button; text that had a box of glass before keeps it.
+    await addGlass(pill);
+    if (glassOf(pill)?.shape !== undefined) return "a button's glass took the shape of its words";
+    await page.keyboard.press("Escape");
+    if (glassOf(old)?.shape !== undefined || (await page.locator(`.bd-world [data-bid="${old}"][data-glass-text]`).count())) return "glass from before changed its shape";
+    await pick([old]);
+    await page.click('[data-effect-row="glass"]');
+    await page.waitForTimeout(250);
+    await page.locator('[data-fx-param="shape"] button', { hasText: "Letters" }).click();
+    await page.waitForTimeout(400);
+    if (glassOf(old)?.shape !== "letters" || !(await page.locator(`.bd-world [data-bid="${old}"][data-glass-text]`).count())) return "Letters doesn't make the words glass";
+    await page.locator('[data-fx-param="shape"] button', { hasText: "Box" }).click();
+    await page.waitForTimeout(400);
+    if (glassOf(old)?.shape !== undefined || (await page.locator(`.bd-world [data-bid="${old}"][data-glass-text]`).count())) return "Box doesn't give the box back";
+    await page.keyboard.press("Escape");
+
+    // A vector: its own outline. Dragged, its glass goes along, and settles as if it had been drawn there.
+    await addGlass(star);
+    await page.keyboard.press("Escape");
+    const starred = await shot();
+    await picture(page, "glass-4-star");
+    const s0 = at(starred, 66, 266);
+    if (apart(s0, at(bare, 66, 266)) > 60) return `the corner of the star's box is ${s0}`;
+    if (apart(at(starred, 140, 350), at(bare, 140, 350)) < 8) return "the star has no glass in it";
+    await pick([star]);
+    const from = await boxOf(page, star);
+    const z = from.width / 160;
+    await page.mouse.move(from.x + 80 * z, from.y + 90 * z);
+    await page.mouse.down();
+    for (let i = 1; i <= 12; i++) await page.mouse.move(from.x + 80 * z + i * 5 * z, from.y + 90 * z - i * z, { steps: 2 });
+    await page.waitForTimeout(150);
+    await picture(page, "glass-5-dragging");
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+    const dragged = await shot();
+    const left = now().nodes[star].style.left;
+    if (left === "60px") return "the star didn't move";
+    await S(page, async () => (await import("/ui/board-state.js" as string)).B && globalThis.BoardEffects.refreshGlass());
+    const settled = off(dragged, await shot());
+    if (settled > 0.002) return `${pct(settled)} changes when the star is drawn afresh after a drag`;
+
+    // Its part's fill tints it at once (only the part changes, not the layer the glass is on), and undo clears it.
+    const fill = now().nodes[star].children![0];
+    const clear = await shot();
+    await commitOps(page, [{ op: "set", id: fill, attrs: { fill: "#ff2d95" } }]);
+    if (off(clear, await shot(), 30) < 0.005) return "a new fill doesn't tint the star's glass";
+    await commitOps(page, [{ op: "set", id: fill, attrs: { fill: "#fff" } }]);
+    if (off(clear, await shot()) > 0.002) return "the star's glass isn't clear again in white";
+
+    // Made bigger, it's as sharp and as full as one made that size.
+    await commitOps(page, [{ op: "set", id: star, style: { left: "60px", top: "230px", width: "210px", height: "210px" } }]);
+    await page.waitForTimeout(700);
+    const grown = await page.evaluate((id) => {
+      const el = document.querySelector(`.bd-world [data-bid="${id}"]`)!;
+      const c = el.querySelector("canvas[data-glass-gl]")!.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      return Math.round(Math.max(Math.abs(c.width - r.width), Math.abs(c.left - r.left)));
+    }, star);
+    if (grown > 14) return `the glass is ${grown}px away from its star after a resize`;
+
+    // Converted, the letters look the same and are a vector with the same glass.
+    const live = await shot();
+    await pick([clock]);
+    await page.keyboard.press("Meta+Alt+KeyO");
+    for (const end = Date.now() + 15000; Date.now() < end && now().nodes[clock]?.type !== "svg"; ) await page.waitForTimeout(80);
+    if (now().nodes[clock]?.type !== "svg" || !glassOf(clock) || glassOf(clock)?.shape !== undefined) return `converted, it's ${now().nodes[clock]?.type} with ${JSON.stringify(glassOf(clock))}`;
+    await page.waitForTimeout(900);
+    await S(page, async () => (await import("/ui/store.js" as string)).set({ toasts: [] }));
+    const shapes = await shot();
+    await picture(page, "glass-6-converted");
+    const same = off(live, shapes);
+    if (same > 0.006) return `${pct(same)} of the poster changed when the words were converted`;
+
+    // An export and Preview draw what the canvas shows.
+    const { drawArtboard } = await import("../src/board/render.js");
+    const out = decodePng((await drawArtboard(now(), poster, [poster], { scale: shapes.width / 720 })).images[poster]);
+    const exported = off(shapes, out);
+    if (exported > 0.012) return `${pct(exported)} of the export isn't what the canvas shows`;
+    await commitOps(page, [{ op: "set", id: old, effects: [{ type: "glass", shape: "letters" }] }]);
+    const mixed = await shot();
+    const view = await page.context().browser()!.newPage({ viewport: { width: 720, height: 460 } });
+    await view.goto(`${BASE}board/preview?board=${t.id}&node=${poster}&w=720`);
+    await view.waitForTimeout(1200);
+    const seen = decodePng(await view.screenshot());
+    if (process.env.UI_SHOTS) await view.screenshot({ path: path.join(process.env.UI_SHOTS, "chromium-glass-7-preview.png") });
+    await view.close();
+    const previewed = off(mixed, seen);
+    if (previewed > 0.012) return `${pct(previewed)} of Preview isn't what the canvas shows`;
+    return "ok";
+  },
 };
 
 const engines = { chromium, webkit } as const;

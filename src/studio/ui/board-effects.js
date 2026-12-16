@@ -3,7 +3,7 @@
 // Bokeh blur, Gradient map, Color adjust, CRT screen, Outlines and Chromatic metal).
 import "./board-effects-runtime.js";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { EFFECT_CATEGORIES, EFFECT_DEFS, GLASS_PRESETS, cleanEffects, defaultEffect, effectDefOf, round } from "./board-core.js";
+import { EFFECT_CATEGORIES, EFFECT_DEFS, GLASS_PRESETS, cleanEffects, defaultEffect, effectDefOf, glassForText, round } from "./board-core.js";
 import { B, CANVAS_ONLY, currentPage, node, onBoard, useBoard } from "./board-state.js";
 import { elOf } from "./board-canvas.js";
 import { Dropdown, Num, Popover, Section, Seg, Slider, html, perFrame } from "./controls.js";
@@ -63,34 +63,33 @@ function pageHasRootGlass(board) {
   return found;
 }
 
-function rootOnlyMovedOrGlassFx(prev, cur, rid) {
-  if (!prev) return false;
-  const a = prev[rid];
-  const b = cur[rid];
-  if (!a || !b) return false;
-  if (a === b) return true;
-  if (a.text !== b.text || a.children !== b.children || a.hidden !== b.hidden || a.shader !== b.shader || a.src !== b.src || a.svg !== b.svg || a.shape !== b.shape || a.vector !== b.vector) {
+const isGlass = (n) => n.effects?.some((e) => e.type === "glass");
+/** What a layer's glass, or glass over it, doesn't look at. */
+const UNSEEN_KEYS = new Set(["name", "locked", "interactions"]);
+
+/** A layer's change that no other glass has to be drawn again for: an artboard moved, or glass whose own settings changed. */
+function nothingToRedraw(a, b, isRoot) {
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (a[k] === b[k] || UNSEEN_KEYS.has(k)) continue;
+    if (k === "effects" && isGlass(b)) continue;
+    if (k === "style" && isRoot && styleOnlyMoved(a.style, b.style)) continue;
     return false;
   }
-  // If direct children changed references, something inside the root changed.
-  const kids = b.children;
-  if (kids) {
-    for (let i = 0; i < kids.length; i++) {
-      const cid = kids[i];
-      const pa = prev[cid];
-      const pb = cur[cid];
-      if (pa !== pb) {
-        // Only a glass node's own effects params changed?
-        if (pa && pb && pb.effects?.some((e) => e.type === "glass") && pa.style === pb.style && pa.children === pb.children && pa.text === pb.text && pa.hidden === pb.hidden) {
-          continue;
-        }
-        return false;
-      }
-    }
+  return true;
+}
+
+function rootOnlyMovedOrGlassFx(prev, cur, rid) {
+  if (!prev) return false;
+  const todo = [rid];
+  while (todo.length) {
+    const id = todo.pop();
+    const a = prev[id];
+    const b = cur[id];
+    if (!a || !b) return false;
+    if (a !== b && !nothingToRedraw(a, b, id === rid)) return false;
+    if (b.children) for (let i = 0; i < b.children.length; i++) todo.push(b.children[i]);
   }
-  if (b.effects?.some((e) => e.type === "glass") && a.style === b.style) return true;
-  if (a.effects === b.effects && styleOnlyMoved(a.style, b.style)) return true;
-  return false;
+  return true;
 }
 
 onBoard(() => {
@@ -255,7 +254,8 @@ function EffectPopover({ id, index, fx, list, anchor, Color, commit, onClose }) 
   const patch = (changes, key) => putAll(curList.map((e, j) => (j === index ? { ...e, ...changes } : e)), key);
   const switchType = (nextType) => putAll(curList.map((e, j) => (j === index ? defaultEffect(nextType) : e)), null, "Change effect");
 
-  const otherParams = def.type === "glass" ? def.params.filter((p) => p.key !== "style" && p.key !== "lightAngle" && p.key !== "lightIntensity") : def.params;
+  const onText = node(id)?.type === "text";
+  const otherParams = def.params.filter((p) => (onText || !p.textOnly) && (def.type !== "glass" || !["style", "shape", "lightAngle", "lightIntensity"].includes(p.key)));
   const applyGlassStyle = (nextStyle) => {
     // Switch material style while preserving the user's custom depth, refraction, light, splay, dispersion, and elevation.
     const changes = { style: nextStyle };
@@ -275,6 +275,7 @@ function EffectPopover({ id, index, fx, list, anchor, Color, commit, onClose }) 
       html`<div class="row"><label>Apply to</label><${Seg} value=${fx.target ?? def.defaultTarget} options=${[{ value: "behind", label: "Behind" }, { value: "layer", label: "Layer" }]} onChange=${(t) => patch({ target: t }, null)} /></div>`}
       ${def.type === "glass" &&
       html`<div class="row" data-fx-param="style"><label>Style</label><${Seg} value=${fx.style ?? "clear"} options=${[{ value: "clear", label: "Clear" }, { value: "frosted", label: "Frosted" }, { value: "tinted", label: "Tinted" }]} onChange=${applyGlassStyle} /></div>
+        ${onText && html`<div class="row" data-fx-param="shape"><label>Shape</label><${Seg} value=${fx.shape ?? "box"} options=${[{ value: "letters", label: "Letters" }, { value: "box", label: "Box" }]} onChange=${(shape) => patch({ shape }, null)} /></div>`}
         <${LightPad} angle=${fx.lightAngle ?? -55} intensity=${fx.lightIntensity ?? 85} onChange=${(c, key) => patch(c, key)} />`}
       ${otherParams.map((p) => {
         const val = fx[p.key] ?? p.default;
@@ -296,7 +297,13 @@ function EffectPopover({ id, index, fx, list, anchor, Color, commit, onClose }) 
           <${Slider} value=${Number(val)} min=${p.min} max=${p.max} step=${p.step ?? 1} reset=${p.default} format=${fmt} onChange=${(v) => patch({ [p.key]: v ?? p.default }, p.key)} />
         </div>`;
       })}
-      ${def.type === "glass" && html`<p class="bd-note">Works on frames, rectangles, ellipses, shapes, and loose layers over artboards. Switch Clear, Frosted, or Tinted above.</p>`}
+      ${def.type === "glass" && html`<p class="bd-note">${
+        onText
+          ? "Letters turns the words into glass, and you can still edit them. Their colour tints it; black and white are clear."
+          : node(id)?.type === "svg"
+            ? "The glass follows the shape's outline. Its fill tints it; black and white are clear."
+            : "Works on frames, shapes, vectors and text, over anything on the artboard."
+      }</p>`}
       ${def.type === "gooey-merge" && html`<p class="bd-note">Place shapes or text inside this frame to melt them together where they meet.</p>`}
     </div>
   <//>`;
@@ -368,6 +375,17 @@ function parseStaticColor(raw) {
   return null;
 }
 
+/** The colour a vector's first filled (or drawn) part has on the canvas. */
+function shapeColor(el) {
+  for (const part of el?.querySelectorAll("svg path, svg ellipse, svg circle, svg rect, svg polygon, svg polyline, svg line") ?? []) {
+    if (part.closest("defs, mask, clipPath")) continue;
+    const cs = getComputedStyle(part);
+    const c = cs.fill !== "none" ? cs.fill : cs.stroke;
+    if (c && c !== "none") return c;
+  }
+  return "";
+}
+
 function autoGlassPrepOps(ids, baseEffects, addFx) {
   const ops = [];
   for (const x of ids) {
@@ -404,15 +422,16 @@ function autoGlassPrepOps(ids, baseEffects, addFx) {
           };
         }
       }
-    } else if (nd?.type === "svg" && nd.children?.length) {
-      const firstPath = node(nd.children[0]);
-      const col = parseStaticColor(firstPath?.attrs?.fill || "");
-      if (col && Math.max(col.r, col.g, col.b) - Math.min(col.r, col.g, col.b) >= 24) {
-        fxToAdd = defaultEffect("glass", GLASS_PRESETS.tinted);
-      }
+    } else if (nd?.type === "svg" || nd?.type === "text") {
+      // A coloured shape (or coloured words) starts out as glass tinted with that colour.
+      const el = elOf(x);
+      const shown = nd.type === "text" ? el && getComputedStyle(el).color : shapeColor(el);
+      const col = parseStaticColor(shown || "");
+      if (col && Math.max(col.r, col.g, col.b) - Math.min(col.r, col.g, col.b) >= 24) fxToAdd = defaultEffect("glass", GLASS_PRESETS.tinted);
+      if (nd.type === "text") fxToAdd = glassForText(nd.effects?.some((e) => e.type === "glass") ? { ...fxToAdd, shape: "box" } : fxToAdd, nd.style || {});
     }
     const existing = x === ids[0] ? baseEffects : (nd?.effects ?? []);
-    const cleaned = cleanEffects([...existing, fxToAdd]);
+    const cleaned = cleanEffects([...existing, fxToAdd], nd?.type);
     ops.push({ op: "set", id: x, effects: cleaned ?? null, ...(stylePatch ? { style: stylePatch } : {}) });
   }
   return ops;
