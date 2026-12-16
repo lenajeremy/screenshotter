@@ -6,6 +6,9 @@
  * cursors (`t: "presence"`), and live comment updates (`t: "comments"`), while `t: "ops"` is
  * rejected for read-only viewers.
  *
+ * Agents that reach a board over MCP (/mcp: ChatGPT, Claude) take a seat here too, without a
+ * connection of their own (`seat`): their changes go the same way, and people see them at work.
+ *
  * Connect to /live?board=ID[&since=REV] with an Authorization: Bearer header (desktop engine),
  * or with ?ticket= from POST /api/live/ticket (browser).
  */
@@ -63,7 +66,8 @@ export interface Change {
 }
 
 interface Client {
-  ws: WebSocket;
+  /** None for an agent seated by the server itself (see `seat`). */
+  ws?: WebSocket;
   peer: Peer;
   canEdit: boolean;
   presence?: Presence;
@@ -101,6 +105,22 @@ const MAX_SEEN_BATCHES = 500;
 const MAX_CLOCK_ENTRIES = 50_000;
 const SNAPSHOT_EVERY_MS = 2000;
 const CLOSE_AFTER_MS = 30_000;
+/** How long an agent on the server keeps its seat after its last step, so people don't see it come and go. */
+const SEAT_IDLE_MS = 120_000;
+
+/** An agent's place on a live board, held by the server for it (mcp/). */
+export interface Seat {
+  readonly boardId: string;
+  readonly canEdit: boolean;
+  /** The board as it is now. */
+  board(): Board;
+  /** Put steps already worked out against `board()` on the board, and send them to everyone. */
+  change(ops: Op[]): Board;
+  /** Where its cursor is and what it has selected, for the people watching. */
+  point(p: Presence): void;
+  /** Once every change so far is kept. Throws when one couldn't be. */
+  kept(): Promise<void>;
+}
 
 export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
@@ -109,10 +129,10 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   /** One-use tickets for browsers: ticket → who, which board, until when. */
   const tickets = new Map<string, { user: Session["user"]; board: string; canEdit: boolean; until: number }>();
 
-  const send = (c: Client, m: Down) => c.ws.readyState === WebSocket.OPEN && c.ws.send(JSON.stringify(m));
+  const send = (c: Client, m: Down) => c.ws?.readyState === WebSocket.OPEN && c.ws.send(JSON.stringify(m));
   const others = (room: Room, from: Client | null, m: Down) => {
     const data = JSON.stringify(m);
-    for (const c of room.clients) if (c !== from && c.ws.readyState === WebSocket.OPEN) c.ws.send(data);
+    for (const c of room.clients) if (c !== from && c.ws?.readyState === WebSocket.OPEN) c.ws.send(data);
   };
 
   const load = (id: string) => traced("live board open", { "board.id": id }, (span) => loadRoom(id, span));
@@ -218,7 +238,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     rooms.delete(room.id);
     settledRooms.delete(room.id);
     for (const c of room.clients) send(c, { t: "resync", reason: why });
-    for (const c of room.clients) c.ws.close(1012, "resync");
+    for (const c of room.clients) c.ws?.close(1012, "resync");
   }
 
   function rememberBatch(room: Room, id: string, info: { rev: number; rebased?: boolean; ops?: Op[] }) {
@@ -276,21 +296,30 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       rememberBatch(room, id, { rev: room.rev, rebased: true, ops: [] });
       return send(c, { t: "ack", id, rev: room.rev, rebased: true, ops: [] });
     }
+    // Only echo rebased ops back when the server actually altered/dropped/reordered ops, never for
+    // clean pipelined batches whose ops the sender already applied locally.
+    const back = { ...(result.rebased ? { rebased: true, ops: result.applied } : {}) };
+    const { rev, kept } = commit(room, c, result, m.agent);
+    rememberBatch(room, id, { rev, ...back });
+    void kept.then((ok) => ok && send(c, { t: "ack", id, rev, ...back }));
+  }
+
+  /**
+   * Make a change that was worked out against `room.doc` the board's next revision: everyone else
+   * gets it at once, and it's kept in order behind the others. `kept` says whether it was.
+   */
+  function commit(room: Room, c: Client, result: { board: Board; applied: Op[] }, by: string | undefined): { rev: number; kept: Promise<boolean> } {
     room.rev += 1;
     const rev = room.rev;
     room.doc = { ...result.board, rev, updatedAt: new Date().toISOString() };
-    const agent = (m.agent ?? c.peer.agent)?.slice(0, 80) || undefined;
+    const agent = (by ?? c.peer.agent)?.slice(0, 80) || undefined;
     measure.liveChanges.add(1, { who: agent ? "agent" : "person" });
-    // Only echo rebased ops back when the server actually altered/dropped/reordered ops, never for
-    // clean pipelined batches whose ops the sender already applied locally.
-    const ackOps = result.rebased ? result.applied : undefined;
-    rememberBatch(room, id, { rev, ...(result.rebased ? { rebased: true } : {}), ...(ackOps ? { ops: ackOps } : {}) });
     // Relay validated delta immediately to connected peers (sub-ms server hop; DB insert persists asynchronously).
     others(room, c, { t: "ops", rev, ops: result.applied, by: c.peer.id, ...(agent ? { agent } : {}) });
     later(room);
-    room.changeQueue = room.changeQueue
+    const kept = room.changeQueue
       .then(async () => {
-        if (room.broken) return;
+        if (room.broken) return false;
         try {
           await traced("live board change", { "board.id": room.id, "board.rev": rev, "change.operations": result.applied.length, "change.who": agent ? "agent" : "person" }, () =>
             pool.query(`insert into board_changes (board_id, rev, ops, by_user, by_agent) values ($1, $2, $3, $4, $5)`, [
@@ -302,15 +331,82 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
             ]),
           );
         } catch (e) {
-          if ((e as { code?: string }).code === "23505") return broken(room, "This board changed on another server: open it again.", "conflict");
+          if ((e as { code?: string }).code === "23505") {
+            broken(room, "This board changed on another server: open it again.", "conflict");
+            return false;
+          }
           throw e;
         }
-        send(c, { t: "ack", id, rev, ...(result.rebased ? { rebased: true } : {}), ...(ackOps ? { ops: ackOps } : {}) });
+        return true;
       })
       .catch((e) => {
         console.error("[live] change", e);
         broken(room, "The server couldn't keep a change: open the board again.", "failed");
+        return false;
       });
+    room.changeQueue = kept.then(() => undefined);
+    return { rev, kept };
+  }
+
+  // Agents' seats, by person, agent and board.
+  const seats = new Map<string, { room: Room; c: Client; timer?: NodeJS.Timeout }>();
+  function leave(key: string) {
+    const s = seats.get(key);
+    if (!s) return;
+    seats.delete(key);
+    clearTimeout(s.timer);
+    if (!s.room.clients.delete(s.c)) return;
+    others(s.room, s.c, { t: "left", peer: s.c.peer.id });
+    scheduleRoomClose(s.room);
+  }
+
+  async function seat(user: Session["user"], boardId: string, agent: string): Promise<Seat> {
+    const { canEdit } = await accessForBoard(pool, user.id, boardId);
+    const room = await open(boardId);
+    const key = `${user.id}\n${agent}\n${boardId}`;
+    let s = seats.get(key);
+    if (s && (s.room !== room || !room.clients.has(s.c))) {
+      leave(key);
+      s = undefined;
+    }
+    if (!s) {
+      if (room.closeTimer) (clearTimeout(room.closeTimer), (room.closeTimer = undefined));
+      const peer: Peer = { id: randomBytes(6).toString("hex"), user, color: colorOf(`${user.id} ${agent}`), canEdit, agent };
+      s = { room, c: { peer, canEdit, alive: true } };
+      seats.set(key, s);
+      room.clients.add(s.c);
+      measure.liveJoins.add(1, { result: "ok", who: "agent" });
+      others(room, s.c, { t: "joined", peer });
+    }
+    const { c } = s;
+    c.canEdit = canEdit;
+    clearTimeout(s.timer);
+    s.timer = setTimeout(() => leave(key), SEAT_IDLE_MS);
+    s.timer.unref();
+    let keeping: Promise<boolean> = Promise.resolve(true);
+    return {
+      boardId,
+      canEdit,
+      board: () => room.doc,
+      change(ops) {
+        if (room.broken || room.replacing) throw new Error("The board is being loaded again after a change elsewhere. Try that once more.");
+        if (!c.canEdit) throw new HttpError(403, "You have view-only access to this board.");
+        if (!ops.length) return room.doc;
+        if (ops.length > MAX_OPS) throw new HttpError(413, `That's too much at once (over ${MAX_OPS} steps). Make it in smaller pieces.`);
+        const result = rebaseAndApplyOps(room.doc, ops, { clocks: room.clocks, stamp: normalizeStamp(undefined, c.peer.id), deletedNodes: room.deletedNodes, concurrent: false });
+        if (!result.applied.length) return room.doc;
+        const { kept } = commit(room, c, result, agent);
+        keeping = keeping.then(async (before) => (await kept) && before);
+        return room.doc;
+      },
+      point(p) {
+        c.presence = cleanPresence(p);
+        others(room, c, { t: "presence", peer: c.peer.id, p: c.presence });
+      },
+      async kept() {
+        if (!(await keeping)) throw new Error("The board changed somewhere else at the same moment, so this change wasn't kept. Read the board again and make it once more.");
+      },
+    };
   }
 
   function scheduleRoomClose(room: Room) {
@@ -443,6 +539,16 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       const room = await p.catch(() => null);
       if (!room || room.broken) continue;
       for (const c of [...room.clients]) {
+        if (!c.ws) {
+          // An agent's seat: there's no connection to check, only whether it's still allowed here.
+          await accessForBoard(pool, c.peer.user.id, room.id).then(
+            (acc) => void (c.canEdit = acc.canEdit),
+            (e) => {
+              if (e instanceof AccessError) for (const [key, s] of seats) if (s.c === c) leave(key);
+            },
+          );
+          continue;
+        }
         if (c.ws.readyState !== WebSocket.OPEN) {
           room.clients.delete(c);
           others(room, c, { t: "left", peer: c.peer.id });
@@ -482,6 +588,8 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
   });
 
   return {
+    /** A place on a live board for an agent the server runs tools for (mcp/): kept for two minutes after its last step. */
+    seat,
     /** A one-use ticket to open a board live from a browser (valid 30 seconds). */
     async ticket(user: Session["user"], board: string) {
       const access = await accessForBoard(pool, user.id, board);
@@ -568,7 +676,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
       }
       for (const c of [...room.clients]) {
         try {
-          c.ws.close(4404, reason);
+          c.ws?.close(4404, reason);
         } catch {}
       }
       room.clients.clear();
@@ -577,12 +685,14 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
     activeUserIds(boardId: string): Set<string> {
       const out = new Set<string>();
       const room = settledRooms.get(boardId);
-      if (room) for (const c of room.clients) out.add(c.peer.user.id);
+      if (room) for (const c of room.clients) if (c.ws) out.add(c.peer.user.id);
       return out;
     },
     /** Keep every open board and close every connection (the server is stopping: clients reconnect). */
     async close() {
       clearInterval(beat);
+      for (const key of [...seats.keys()]) clearTimeout(seats.get(key)!.timer);
+      seats.clear();
       for (const p of rooms.values()) {
         const room = await p.catch(() => null);
         if (!room) continue;
@@ -590,7 +700,7 @@ export function attachLive(server: http.Server, auth: Auth, pool: pg.Pool) {
         if (room.closeTimer) clearTimeout(room.closeTimer);
         await room.changeQueue.catch(() => undefined);
         await runSnapshot(room).catch((e) => console.error("[live] snapshot", e));
-        for (const c of room.clients) c.ws.close(1012, "The server is restarting");
+        for (const c of room.clients) c.ws?.close(1012, "The server is restarting");
       }
       rooms.clear();
       settledRooms.clear();

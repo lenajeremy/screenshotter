@@ -122,6 +122,21 @@ function avatarEl(user, cls = "gl-av") {
   return h("span", { class: `${cls} face`, title: user?.name || "", style: { background: f.tint } }, f.emoji);
 }
 
+/** Who's on the board: a teammate, or someone's app (Claude, ChatGPT) working on it for them. */
+function peerOf(p) {
+  const mine = p.user?.id && p.user.id === state.meta?.viewer?.id;
+  const name = p.user?.name || p.user?.email || "Viewer";
+  return { name: p.agent ? (mine ? p.agent : `${name}'s ${p.agent}`) : name, agent: p.agent || null, image: p.user?.image ?? null, color: p.color || "#ea580c", at: 0 };
+}
+/** An app by its own mark where we have it, else by its person's face. */
+function peerAvatar(p) {
+  const mark = p.agent && boot.marks?.[/^claude\b/i.test(p.agent) ? "claude" : /^chatgpt\b/i.test(p.agent) ? "chatgpt" : ""];
+  if (!mark) return avatarEl({ name: p.name, image: p.image });
+  const el = h("span", { class: "gl-av app", title: p.name });
+  el.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">${mark}</svg>`;
+  return el;
+}
+
 const currentPage = () => state.doc?.pages?.find((p) => p.id === state.pageId) ?? state.doc?.pages?.[0] ?? null;
 const rootOf = (id) => {
   let cur = id;
@@ -617,8 +632,11 @@ function renderOverlay() {
     for (const [, p] of state.peers) {
       if (p.page && p.page !== page.id) continue;
       if (now - p.at > 15_000 || typeof p.x !== "number" || typeof p.y !== "number") continue;
-      const sx = p.x * state.view.z + state.view.x;
-      const sy = p.y * state.view.z + state.view.y;
+      // An app's cursor goes on the layer it changed, measured here: the server has no layout to measure, so
+      // what it sends is the artboard's corner for a layer placed by flex or grid.
+      const on = p.agent && p.layer ? nodeScreenRect(p.layer) : null;
+      const sx = on ? on.x + Math.min(on.w / 2, 36 * state.view.z) : p.x * state.view.z + state.view.x;
+      const sy = on ? on.y + Math.min(on.h / 2, 24 * state.view.z) : p.y * state.view.z + state.view.y;
       const color = p.color || "#ea580c";
       const cur = h("div", { class: "vw-cursor", style: { transform: `translate(${sx}px, ${sy}px)` } });
       cur.innerHTML = `<svg width="14" height="16" viewBox="0 0 16 18" fill="${color}" stroke="#fff" stroke-width="1.3"><path d="M2 1.5L14 9.5L8.5 10.6L6 16L2 1.5Z"/></svg>`;
@@ -995,14 +1013,14 @@ function renderRightPanel() {
   if (state.meta.viewer) avatars.appendChild(avatarEl(state.meta.viewer));
   for (const [, p] of state.peers) {
     if (avatars.children.length >= 4) break;
-    avatars.appendChild(avatarEl({ name: p.name, image: p.image }));
+    avatars.appendChild(peerAvatar(p));
   }
 
   host.appendChild(
     h("div", { class: "vw-right-top" },
       avatars,
       h("span", { style: { flex: 1 } }),
-      currentPage()?.children?.length && h("button", { class: "gl-btn sm vw-play-btn", title: "Play interactive prototype (⇧Space)", onClick: () => void openProtoPlayer() }, ico(ICONS.play, 11), "Play"),
+      currentPage()?.children?.length > 0 && h("button", { class: "gl-btn sm vw-play-btn", title: "Play interactive prototype (⇧Space)", onClick: () => void openProtoPlayer() }, ico(ICONS.play, 11), "Play"),
       state.meta.viewer
         ? h("a", { class: "gl-btn primary sm", href: `glassine://board/${encodeURIComponent(BOARD_ID)}` }, "Open app", ico(ICONS.out, 10))
         : h("a", { class: "gl-btn primary sm", href: `/signin?next=${encodeURIComponent(location.pathname)}` }, "Sign in"),
@@ -1600,6 +1618,7 @@ function applyLiveOps(ops, rev) {
   // When viewing a historical published version, keep liveDoc updated silently without disturbing the canvas.
   if (state.versionId) return;
 
+  const wasEmpty = !currentPage()?.children?.length;
   state.doc = res.doc;
   inPicture = new WeakMap();
   if (!state.doc.pages?.some((p) => p.id === state.pageId)) {
@@ -1662,6 +1681,11 @@ function applyLiveOps(ops, rev) {
     fontsTimer = setTimeout(() => applyBoardFonts(state.doc), 250);
   }
 
+  // The first artboard on an empty page comes into view, and there's something to play.
+  if (wasEmpty && currentPage()?.children?.length) {
+    fitCanvas();
+    renderRightPanel();
+  }
   if (res.leftChanged) renderLeftPanel();
   if (res.nameChanged) renderMobileHeader();
   if (state.selId && (res.rebuildPage || res.patchedNodes.has(state.selId) || res.dirtyArtboards.has(rootOf(state.selId)))) {
@@ -1712,12 +1736,7 @@ async function connectLive() {
       if (msg.t === "welcome") {
         state.peers.clear();
         for (const p of msg.peers ?? []) {
-          state.peers.set(p.id, {
-            name: p.user?.name || p.user?.email || "Viewer",
-            image: p.user?.image ?? null,
-            color: p.color || "#ea580c",
-            at: 0,
-          });
+          state.peers.set(p.id, peerOf(p));
         }
         if (Array.isArray(msg.changes) && msg.changes.length) {
           for (const ch of msg.changes) applyLiveOps(ch.ops, ch.rev);
@@ -1733,12 +1752,7 @@ async function connectLive() {
         renderRightPanel();
       } else if (msg.t === "joined" && msg.peer?.id) {
         const p = msg.peer;
-        state.peers.set(p.id, {
-          name: p.user?.name || p.user?.email || "Viewer",
-          image: p.user?.image ?? null,
-          color: p.color || "#ea580c",
-          at: 0,
-        });
+        state.peers.set(p.id, peerOf(p));
         renderRightPanel();
       } else if (msg.t === "left" && msg.peer) {
         state.peers.delete(msg.peer);
@@ -1752,6 +1766,7 @@ async function connectLive() {
           page: msg.p?.page ?? prev.page,
           x: cur ? cur.x : null,
           y: cur ? cur.y : null,
+          layer: msg.p?.selection?.[0] ?? null,
           at: cur ? Date.now() : 0,
         });
         renderOverlay();

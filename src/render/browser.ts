@@ -106,6 +106,9 @@ export async function closeBrowser(): Promise<void> {
   await b?.close().catch(() => undefined);
 }
 
+/** Fetching what a page being pictured needs (a web font). Glassine's server has its own, which won't reach its own network. */
+export const pageFetch: typeof fetch = (input, init) => fetch(input, init);
+
 let browserLock: Promise<void> = Promise.resolve();
 
 /**

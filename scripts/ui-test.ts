@@ -1649,7 +1649,10 @@ const CHECKS: Record<string, Check> = {
     const thread = talk.getComments(t.id).threads[0];
     if (!thread || thread.anchor.layer !== row) return `the comment is on ${thread?.anchor.layer ? boards.getBoard(t.id).nodes[thread.anchor.layer]?.name : "nothing"}, not Row Two`;
     // Posting opened the thread. This agent can't be woken: it says the comment waits for its next step, and that it's at work on it.
-    const shown = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-sent")?.textContent ?? "", null, { timeout: 8000 }).then((h) => h.jsonValue(), () => "");
+    const sent = () => document.querySelector(".bd-thread .bd-sent")?.textContent ?? "";
+    // It says "Sending to…" until the next poll, then how that went.
+    await page.waitForFunction(() => /^(?!Sending)./.test(document.querySelector(".bd-thread .bd-sent")?.textContent ?? ""), null, { timeout: 8000 }).catch(() => undefined);
+    const shown = await S(page, sent);
     if (!String(shown).startsWith("Queued for Design agent")) return `the thread says "${shown}", not that it's queued for the agent`;
     const working = await page.waitForFunction(() => document.querySelector(".bd-thread .bd-working-on")?.textContent?.includes("Design agent is working on it"), null, { timeout: 5000 }).then(() => true, () => false);
     if (!working) return "the thread didn't show the agent at work";
@@ -1755,6 +1758,28 @@ const CHECKS: Record<string, Check> = {
     await page.waitForTimeout(400);
     const after = await state();
     return after.following ? `still following ${after.following} with the view moved away` : "ok";
+  },
+  async "an agent working from the cloud has its cursor on the layer it changed, and a person's stays where they point"(page) {
+    const t = await openTestBoard(page);
+    const row = t.byName("Row Two");
+    // The server can't measure a flex row, so it sends the artboard's corner, and the layer.
+    await S(page, async (id: string) => {
+      const { B, bset } = (await import("/ui/board-state.js" as string)) as any;
+      const at = { page: B.page, cursor: { x: -300, y: -200 } };
+      bset({ peers: [
+        { id: "cloud", user: { id: "u1", name: "Ann" }, color: "#12a594", agent: "Claude", presence: { ...at, selection: [id] } },
+        { id: "person", user: { id: "u2", name: "Bob" }, color: "#e5484d", presence: { ...at, selection: [id] } },
+      ] });
+    }, row);
+    await page.waitForSelector('.bd-peer-cursor[data-peer="cloud"]', { state: "attached", timeout: 4000 });
+    await page.waitForTimeout(700);
+    const at = (id: string) => S(page, (x: string) => { const c = document.querySelector(`.bd-peer-cursor[data-peer="${x}"] .bd-cursor-in`)!.getBoundingClientRect(); return { x: c.left, y: c.top }; }, id);
+    const r = await boxOf(page, row);
+    const inside = (c: { x: number; y: number }) => c.x >= r.x - 4 && c.x <= r.x + r.width && c.y >= r.y - 4 && c.y <= r.y + r.height;
+    const [cloud, person] = [await at("cloud"), await at("person")];
+    if (!inside(cloud)) return `Claude's cursor is at ${cloud.x},${cloud.y}, not on Row Two`;
+    if (inside(person)) return "the person's cursor was moved onto the layer they selected";
+    return "ok";
   },
   async "the tab bar: an opened board gets a tab, Home keeps it, and closing it lets it go"(page) {
     const b = boards.createBoard("Tabbed board", "studio");

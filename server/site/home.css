@@ -181,6 +181,27 @@ h2 span { color: var(--ink-4); }
 .shot.crop .import { left: -69.9%; top: -53.1%; width: 239.9%; }
 .shot.crop .handoff { left: -82.4%; top: 0; width: 182.4%; }
 
+/* A chat, and the board it changes. The chat is drawn here in the page's own colours; the picture in
+   its answer and the board beside it are captures of a real change made over MCP. */
+.shot.ask { background: radial-gradient(120% 90% at 50% 100%, var(--art) 0%, var(--panel) 60%); }
+.chat { display: flex; flex-direction: column; gap: 22px; max-width: 544px; margin-inline: auto; padding: 32px 32px 0; font-size: 15px; line-height: 1.5; color: var(--ink-2); }
+.chat .said { align-self: flex-end; max-width: 21em; padding: 10px 16px; border-radius: 18px; background: var(--pop); color: var(--ink); box-shadow: 0 0 0 1px rgb(var(--tint) / 0.06); }
+.chat .who { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 14px; font-weight: 600; color: var(--ink); }
+.chat .who img { width: 18px; }
+.shot.ask .chat img { position: static; }
+.shot.ask .answer > picture > img { width: 100%; margin-top: 16px; border-radius: 12px; box-shadow: 0 0 0 1px rgb(var(--tint) / 0.1); }
+.shot.board img { inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.shot.board::after { content: none; }
+
+/* The two ways to connect an agent, under it. */
+.ways { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 48px; }
+.ways article { padding-right: clamp(0px, 4vw, 64px); }
+.ways h3 { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; }
+.ways h3 span { padding: 1px 8px; border-radius: 6px; box-shadow: inset 0 0 0 1px rgb(var(--tint) / 0.14); font-size: 12px; line-height: 18px; font-weight: 500; color: var(--ink-3); }
+.ways article > p { margin-top: 8px; font-size: 15px; line-height: 1.5; color: var(--ink-3); }
+.ways .addr { margin: 16px 0 18px; }
+.ways code { display: inline-block; padding: 6px 10px; border-radius: 8px; background: var(--panel); box-shadow: inset 0 0 0 1px rgb(var(--tint) / 0.08); font: 13px/20px ui-monospace, "SF Mono", Menlo, monospace; color: var(--ink-2); }
+
 /* Three closer looks under the Design chapter's shot: crops of the app at the size they're shown. */
 .features { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 56px; }
 .features .pic { aspect-ratio: 430 / 300; overflow: hidden; border-radius: 16px; background: var(--panel); box-shadow: 0 0 0 1px rgb(var(--tint) / 0.08), inset 0 1px 0 rgb(var(--tint) / 0.08); }
@@ -231,7 +252,8 @@ h2 span { color: var(--ink-4); }
   .pillars { grid-template-columns: minmax(0, 1fr); gap: 48px; }
   .ch-head { grid-template-columns: minmax(0, 1fr); margin-bottom: 36px; }
   .ch-head > p { margin-top: 0; }
-  .pair { grid-template-columns: minmax(0, 1fr); }
+  .pair, .ways { grid-template-columns: minmax(0, 1fr); }
+  .ways { gap: 40px; }
   .features { grid-template-columns: minmax(0, 1fr); gap: 40px; margin-top: 40px; }
   .plans, .plans.three { grid-template-columns: minmax(0, 1fr); }
   .plan + .plan { box-shadow: inset 0 1px 0 rgb(var(--tint) / 0.08); }
@@ -243,6 +265,11 @@ h2 span { color: var(--ink-4); }
   .window img { object-position: 0 0; width: 180%; max-width: none; }
   .shot { aspect-ratio: 4 / 3; border-radius: 12px; }
   .shot img { width: 180%; max-width: none; }
+  /* The answer's picture is the board right under it here, so it's shown once. */
+  .shot.ask { aspect-ratio: auto; }
+  .shot.ask .answer > picture { display: none; }
+  .shot.ask::after { content: none; }
+  .chat { padding: 20px 20px 24px; }
   .works ul { gap: 14px 24px; }
   .works li { font-size: 15px; }
 }

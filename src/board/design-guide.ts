@@ -9,44 +9,21 @@
  * instead of asking the person to choose at each step.
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { DEFAULT_SERVER_URL } from "../cloud/client.js";
-import { cacheDir } from "../util/files.js";
 import { previewBase64 } from "../util/image.js";
+import { capabilitiesHere, fetchLibraryFile, guideDir, guideSession, libraryRef, scriptPlace } from "./design-library.js";
 
 export const GUIDE_SKILLS = ["website-design", "designer", "product-illustration"] as const;
 
 /** The short list of what Glassine can do (Liquid Glass, shaders, vectors, components…), with how to ask for each. */
 const CAPABILITIES = "glassine.md";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-
-/** Where the skills are: dist/skills beside the built engine, or the repo's skills/ when run from source. */
-export function guideDir(): string {
-  const dirs = [process.env.GLASSINE_DESIGN_GUIDE_DIR, path.resolve(here, "../skills"), path.resolve(here, "../../skills")].filter(Boolean) as string[];
-  for (const d of dirs) if (existsSync(path.join(d, "designer", "SKILL.md"))) return d;
-  throw new Error("Glassine's design guide isn't installed with this copy of Glassine.");
-}
-
-/** Where the library is fetched from: Glassine's own server (GLASSINE_DESIGN_ORIGIN for tests). */
-const origin = () => (process.env.GLASSINE_DESIGN_ORIGIN || DEFAULT_SERVER_URL).replace(/\/$/, "");
-
 /** About 15,000 tokens: a long reference comes in parts, so no agent cuts it short unseen. */
 const PART_CHARS = 60_000;
 const PICTURE = /\.(jpe?g|png|webp)$/i;
 const TEXT = /\.(md|json|html|py|txt)$/i;
 
-/** The agent has opened the guide in this session (board_create and board_write_html stop pointing at it). */
-let opened = false;
-/** The agent has been given the list of what Glassine can do. */
-let listed = false;
-export const guideOpened = () => opened;
-/** The skill read last, for a bare "references/…" path, which each of them has. */
-let lastSkill: (typeof GUIDE_SKILLS)[number] | null = null;
-/** The folder of the file read last, for a link to a file beside it ("critic.md"). */
-let lastFolder: string | null = null;
+export const guideOpened = () => guideSession().opened;
 
 /** Every file of the guide with this name, as guide paths. */
 function filesNamed(dir: string, name: string, rel = ""): string[] {
@@ -160,6 +137,7 @@ export type GuidePath =
 
 /** What a path given to board_design_guide names: a file of the skills, a folder of them, or files of the library to try in turn. */
 export function resolveGuidePath(input: string | undefined): GuidePath {
+  const { lastSkill, lastFolder } = guideSession();
   let p = (input ?? "").trim().replace(/^[`'"]+|[`'"]+$/g, "").replace(/\\/g, "/");
   // Paths copied from elsewhere: the person's own skills folder, a relative link in a skill.
   p = p.replace(/^.*?\/skills\/(?=(?:_research|website-design|designer|product-illustration)(?:\/|$))/, "");
@@ -179,7 +157,7 @@ export function resolveGuidePath(input: string | undefined): GuidePath {
   if (direct) return direct;
   // "references/colour.md" as a skill links it: the skill read last, else the one skill that has it.
   if (/^(references|examples|scripts)\//.test(p)) {
-    const order = lastSkill ? [lastSkill, ...GUIDE_SKILLS.filter((s) => s !== lastSkill)] : [...GUIDE_SKILLS];
+    const order: string[] = lastSkill ? [lastSkill, ...GUIDE_SKILLS.filter((s) => s !== lastSkill)] : [...GUIDE_SKILLS];
     for (const s of order) {
       const hit = inGuide(`${s}/${p}`);
       if (hit) return hit;
@@ -209,26 +187,6 @@ export function resolveGuidePath(input: string | undefined): GuidePath {
   return { kind: "library", candidates: [`library/styles/sites/${p}`, `library/mockups/sites/${[pageSlug(first), ...rest].join("/")}`] };
 }
 
-/** A file of the library, from the cache or Glassine's server; null when the library hasn't got it. */
-export async function fetchLibraryFile(rel: string): Promise<string | null> {
-  const file = path.join(process.env.GLASSINE_DESIGN_CACHE || cacheDir("design-library"), ...rel.split("/"));
-  if (existsSync(file)) return file;
-  let res: Response;
-  try {
-    res = await fetch(`${origin()}/design/${rel.split("/").map(encodeURIComponent).join("/")}`, { signal: AbortSignal.timeout(60_000) });
-  } catch (e) {
-    throw new Error(`Couldn't reach Glassine's server for the design library (${(e as Error).message}). The skills themselves work offline; their pictures need the internet the first time.`);
-  }
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Glassine's server couldn't send ${rel} from the design library (${res.status}). Try again in a minute.`);
-  const bytes = Buffer.from(await res.arrayBuffer());
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.part`;
-  await writeFile(tmp, bytes);
-  await rename(tmp, file);
-  return file;
-}
-
 type Part = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 
 /** A long text in parts of about 15,000 tokens, cut at a line break. */
@@ -254,7 +212,7 @@ function describeSkill(name: string): string {
   return /^description:\s*(.+)$/m.exec(raw)?.[1]?.trim() ?? "";
 }
 
-const capabilities = () => readFileSync(path.join(guideDir(), CAPABILITIES), "utf8").trim();
+const capabilities = () => capabilitiesHere(readFileSync(path.join(guideDir(), CAPABILITIES), "utf8")).trim();
 
 function index(): string {
   const skills = GUIDE_SKILLS.map((s) => `- ${s}: ${describeSkill(s)}`).join("\n");
@@ -277,10 +235,11 @@ ${capabilities()}`;
 
 /** What board_design_guide answers. */
 export async function readGuide(a: { path?: string; part?: number; maxEdge?: number }): Promise<Part[]> {
-  opened = true;
+  const session = guideSession();
+  session.opened = true;
   const where = resolveGuidePath(a.path);
   if (where.kind === "index") {
-    listed = true;
+    session.listed = true;
     return [{ type: "text", text: index() }];
   }
   if (where.kind === "folder") {
@@ -297,15 +256,16 @@ export async function readGuide(a: { path?: string; part?: number; maxEdge?: num
   }
   if (where.kind === "file") {
     const skill = where.rel.split("/")[0];
-    if ((GUIDE_SKILLS as readonly string[]).includes(skill)) lastSkill = skill as (typeof GUIDE_SKILLS)[number];
-    lastFolder = where.rel.split("/").slice(0, -1).join("/") || null;
+    if ((GUIDE_SKILLS as readonly string[]).includes(skill)) session.lastSkill = skill;
+    session.lastFolder = where.rel.split("/").slice(0, -1).join("/") || null;
     if (!TEXT.test(where.file)) throw new Error(`${where.rel} isn't a text file of the guide.`);
     // A script is run from where it is: say where that is.
     const body = readFileSync(where.file, "utf8");
-    const out = paged(where.rel, /\.py$/i.test(where.file) ? `(This script is at ${where.file}: run it from there.)\n\n${body}` : body, a.part);
+    const text = where.rel === CAPABILITIES ? capabilitiesHere(body) : body;
+    const out = paged(where.rel, /\.py$/i.test(where.file) ? scriptPlace(where.file) + text : text, a.part);
     // Most agents go straight to a skill: what Glassine can do comes with the first thing they read.
-    if (!listed && where.rel !== CAPABILITIES) out.push({ type: "text", text: `Also from Glassine's design guide ({ path: "glassine" }), so you know what you have to work with:\n\n${capabilities()}` });
-    listed = true;
+    if (!session.listed && where.rel !== CAPABILITIES) out.push({ type: "text", text: `Also from Glassine's design guide ({ path: "glassine" }), so you know what you have to work with:\n\n${capabilities()}` });
+    session.listed = true;
     return out;
   }
   for (const rel of where.candidates) {
@@ -314,7 +274,7 @@ export async function readGuide(a: { path?: string; part?: number; maxEdge?: num
     if (PICTURE.test(rel)) {
       const edge = Math.min(2000, Math.max(200, Math.round(a.maxEdge ?? 1200)));
       return [
-        { type: "text", text: `${rel} (shown at most ${edge}px on its long edge; the file is at ${file}, for a mood board's <img src>).` },
+        { type: "text", text: `${rel} (shown at most ${edge}px on its long edge; the file is at ${libraryRef(rel, file)}, for a mood board's <img src>).` },
         { type: "image", data: await previewBase64(file, edge), mimeType: "image/jpeg" },
       ];
     }

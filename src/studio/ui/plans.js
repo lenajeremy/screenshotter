@@ -39,6 +39,7 @@ const BENEFITS = {
     ["wand", "Hosted AI image generation (GPT Image & Gemini)"],
     ["users", "Co-edit personal boards with other Pro users"],
     ["pointer", "Live cursors & synced boards in any browser"],
+    ["globe", "Work on your boards from Claude & ChatGPT"],
   ],
   team: [
     ["users", "Shared team workspaces, roles & admin controls"],
@@ -46,6 +47,7 @@ const BENEFITS = {
     ["comment", "Synced team & client comments"],
     ["history", "Unlimited version history & published milestones"],
     ["wand", "Hosted AI image generation for every seat"],
+    ["globe", "Work from Claude & ChatGPT, for every seat"],
   ],
 };
 

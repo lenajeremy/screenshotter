@@ -5,7 +5,12 @@
 // Shared pages (src/web) draw boards with that code too, in the browser: board-html.js is the part of
 // core.ts that turns layers into HTML, made into one module, and the two board-*-runtime.js are the
 // app's own, which play shaders and layer effects.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+//
+// And the board tools themselves, for ChatGPT and Claude to call over /mcp (src/mcp): the app's
+// files that don't touch the computer are copied as they are, in the app's own folders, so their
+// imports find the server's versions of the ones that do (src/mcp/context.ts says how). Their
+// design guide (skills/) and built-in pictures come too.
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,13 +20,14 @@ const from = path.resolve(here, "../../src/board");
 const to = path.resolve(here, "../src/shared");
 const files = ["core.ts", "shaders.ts", "effects.ts", "interactions.ts", "crdt.ts"];
 const check = process.argv.includes("--check");
-mkdirSync(to, { recursive: true });
 let stale = [];
 /** Keep `body` as `file`, or note that it's behind. */
 const keep = (file, body) => {
-  if (existsSync(file) && readFileSync(file, "utf8") === body) return;
-  if (check) stale.push(path.basename(file));
-  else writeFileSync(file, body);
+  const bytes = Buffer.from(body);
+  if (existsSync(file) && readFileSync(file).equals(bytes)) return;
+  if (check) return void stale.push(path.basename(file));
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, bytes);
 };
 for (const f of files) {
   const src = path.join(from, f);
@@ -51,6 +57,51 @@ if (existsSync(path.join(from, "core.ts"))) {
   });
   keep(path.join(web, "board-html.js"), `// Made from src/board/core.ts by server/scripts/shared.mjs: change it there.\n${r.outputFiles[0].text}`);
 }
+const app = path.resolve(here, "../..");
+const mcp = path.resolve(here, "../src/mcp");
+if (existsSync(path.join(app, "src/board/mcp.ts"))) {
+  const asTheyAre = [
+    "board/mcp.ts",
+    "board/boolean.ts",
+    "board/change.ts",
+    "board/comment-threads.ts",
+    "board/components.ts",
+    "board/design-guide.ts",
+    "board/pathkit.ts",
+    "board/pdf-paths.ts",
+    "board/photos.ts",
+    "board/render.ts",
+    "board/shader-check.ts",
+    "board/summary.ts",
+    "board/text-outline.ts",
+    "board/vector-path.ts",
+    "render/images.ts",
+    "render/shapes.ts",
+    "util/image.ts",
+    "util/imageops.ts",
+    "util/png.ts",
+  ];
+  // These two write and read files an agent names: on the server those are in memory, never on its disk.
+  const inMemory = ["board/mcp.ts", "board/photos.ts"];
+  for (const f of asTheyAre) {
+    let body = readFileSync(path.join(app, "src", f), "utf8");
+    if (inMemory.includes(f)) {
+      body = body.replace(/ from "node:fs";/, ' from "../memory-fs.js";');
+      if (!body.includes('from "../memory-fs.js"') || /["'](node:)?fs(\/promises)?["']/.test(body)) throw new Error(`src/${f} uses the disk in a way the server's copy can't: see scripts/shared.mjs.`);
+    }
+    keep(path.join(mcp, f), `// Copied from src/${f} by server/scripts/shared.mjs: change it there.\n${body}`);
+  }
+  /** A folder, kept the same as the app's: its files, and no others. */
+  const keepFolder = (from, to) => {
+    const list = (dir) => (existsSync(dir) ? readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !e.name.startsWith(".")).map((e) => path.relative(dir, path.join(e.parentPath, e.name))) : []);
+    const files = list(from);
+    for (const f of files) keep(path.join(to, f), readFileSync(path.join(from, f)));
+    for (const f of list(to)) if (!files.includes(f)) check ? stale.push(f) : rmSync(path.join(to, f));
+  };
+  for (const f of ["stickers", "art"]) keepFolder(path.join(app, "src/studio/ui", f), path.join(mcp, "studio/ui", f));
+  keepFolder(path.join(app, "skills"), path.resolve(here, "../skills"));
+}
+
 if (stale.length) {
   console.error(`The server's copies are behind the app's board code (${stale.join(", ")}): run node scripts/shared.mjs`);
   process.exit(1);

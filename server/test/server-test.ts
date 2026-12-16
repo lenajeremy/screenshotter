@@ -5,14 +5,11 @@
 // browser's ticket in, and board files moving from Postgres into a bucket (a fake R2).
 //
 //   npm test                      (DATABASE_URL=… uses that database instead: it must be empty)
-import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import os from "node:os";
-import path from "node:path";
 import WebSocket from "ws";
+import { freePort, ownPostgres } from "./postgres.js";
 
 process.env.QUIET_MAIL = "1";
 process.env.COMMENT_DIGEST_MS = "60";
@@ -27,37 +24,8 @@ const check = (ok: unknown, what: string) => {
   console.log(`${ok ? "PASS" : "FAIL"} ${what}`);
   if (!ok) failed++;
 };
-const freePort = () =>
-  new Promise<number>((ok) => {
-    const s = net.createServer().listen(0, "127.0.0.1", () => {
-      const p = (s.address() as net.AddressInfo).port;
-      s.close(() => ok(p));
-    });
-  });
-
 // A Postgres of its own.
-let dbUrl = process.env.DATABASE_URL ?? "";
-let stopDb = () => undefined as void;
-if (!dbUrl) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "glassine-pg-"));
-  const port = await freePort();
-  execFileSync("initdb", ["-D", path.join(dir, "data"), "-U", "test", "--auth=trust", "-E", "UTF8"], { stdio: "ignore" });
-  const pg = spawn("postgres", ["-D", path.join(dir, "data"), "-p", String(port), "-k", dir, "-c", "listen_addresses=127.0.0.1"], { stdio: "ignore" });
-  for (let i = 0; i < 100; i++) {
-    try {
-      execFileSync("pg_isready", ["-h", "127.0.0.1", "-p", String(port)], { stdio: "ignore" });
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  }
-  execFileSync("createdb", ["-h", "127.0.0.1", "-p", String(port), "-U", "test", "glassine"]);
-  dbUrl = `postgres://test@127.0.0.1:${port}/glassine`;
-  stopDb = () => {
-    pg.kill("SIGINT");
-    setTimeout(() => rmSync(dir, { recursive: true, force: true }), 500);
-  };
-}
+const { url: dbUrl, stop: stopDb } = await ownPostgres();
 
 // Local mock upstream for OpenAI GPT Image and Google Gemini Nano Banana.
 const PNG_OPENAI = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2S8AAAAASUVORK5CYII=", "base64");

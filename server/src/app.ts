@@ -1,7 +1,8 @@
 /**
  * The server: sign-in and teams (Better Auth, under /api/auth), online-first Personal & Team
  * boards (/api), synced comments (/api/boards/:id/comments), AI image generation (/api/images),
- * live WebSocket sync (/live), and browser pages (/signin, /device, /invite).
+ * live WebSocket sync (/live), the boards over MCP for ChatGPT and Claude (/mcp), and browser
+ * pages (/signin, /consent, /device, /invite).
  */
 import { configurePlans, markPreviewTeams } from "./entitlements.js";
 import type http from "node:http";
@@ -10,12 +11,14 @@ import { Hono } from "hono";
 import { makeAuth } from "./auth.js";
 import { boardRoutes, sessionOf } from "./boards.js";
 import { commentRoutes } from "./comments.js";
+import { connectionRoutes } from "./connections.js";
 import { libraryRoutes } from "./libraries.js";
 import type { Config } from "./config.js";
 import { makePool, migrate } from "./db.js";
 import { Bucket, Files } from "./files.js";
 import { imageRoutes } from "./images.js";
 import { attachLive } from "./live.js";
+import { mcpRoutes } from "./mcp/index.js";
 import { pageRoutes } from "./pages.js";
 import { siteRoutes } from "./site.js";
 import { nameRoute, untraced, watchTotals } from "./telemetry.js";
@@ -55,6 +58,8 @@ export async function startServer(config: Config) {
   const live: { now?: ReturnType<typeof attachLive> } = {};
   app.get("/health", (c) => c.json({ ok: true }));
   app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
+  // Where ChatGPT and Claude read how to sign in (OAuth's discovery documents), before the website.
+  app.on(["GET", "HEAD", "OPTIONS"], ["/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/*", "/.well-known/openid-configuration", "/.well-known/openid-configuration/*", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/*"], (c) => auth.handler(c.req.raw));
   // A browser's way into a live board (it can't send an Authorization header with a WebSocket).
   app.post("/api/live/ticket", async (c) => {
     const s = await sessionOf(auth, c.req.raw.headers);
@@ -70,7 +75,10 @@ export async function startServer(config: Config) {
   app.route("/api/images", imageRoutes(auth, pool, config));
   app.route("/api/boards", comments.app);
   app.route("/api", libraryRoutes(auth, pool));
+  app.route("/api", connectionRoutes(auth, pool, config.mcpCallsPerMonth));
   app.route("/api", boardRoutes(auth, pool, files, live));
+  const mcp = mcpRoutes({ auth, pool, config, files, live, fetch: (req) => app.fetch(req) });
+  app.route("/", mcp.app);
   app.route("/", pageRoutes(auth, pool, config));
   // The website (landing page, Downloads): whatever the routes above don't answer.
   app.route("/", siteRoutes(config, bucket));
@@ -94,6 +102,7 @@ export async function startServer(config: Config) {
       stopTotals();
       await moving;
       await comments.close();
+      await mcp.close();
       await live.now?.close();
       await new Promise<void>((ok) => server.close(() => ok()));
       server.closeAllConnections?.();

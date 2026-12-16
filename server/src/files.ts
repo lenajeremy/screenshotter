@@ -144,12 +144,27 @@ export class Files {
     return r.rowCount ?? 0;
   }
 
+  /** Count a file's age from now: one kept earlier is wanted again (the same picture exported twice). */
+  async renew(scope: string, hash: string): Promise<void> {
+    await this.pool.query(`update assets set created_at = now() where team_id = $1 and hash = $2`, [scope, hash]);
+  }
+
+  /** Forget files kept longer than `ms` in scopes that start with `prefix` (pictures exported over MCP). */
+  async forgetOlder(prefix: string, ms: number): Promise<number> {
+    const r = await this.pool.query<{ team_id: string; hash: string }>(`delete from assets where starts_with(team_id, $1) and created_at < now() - $2 * interval '1 millisecond' returning team_id, hash`, [prefix, ms]);
+    if (this.bucket) for (const { team_id, hash } of r.rows) await this.bucket.delete(assetKey(team_id, hash)).catch((e) => console.error("[files]", (e as Error).message));
+    return r.rowCount ?? 0;
+  }
+
   /** A file as the response to a request for it, or null when there's no such file. */
   async send(scope: string, hash: string, range?: string): Promise<Response | null> {
     const r = await this.pool.query<{ mime: string; bytes: Buffer | null }>(`select mime, bytes from assets where team_id = $1 and hash = $2`, [scope, hash]);
     const row = r.rows[0];
     if (!row) return null;
-    const headers = new Headers({ "Content-Type": row.mime, "Cache-Control": "private, max-age=31536000, immutable" });
+    const headers = new Headers({ "Content-Type": row.mime, "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" });
+    // Opened by its own address, an SVG is a page on this site: without this its scripts would run as
+    // whoever opened it. As a picture on a board it's drawn the same.
+    if (!/^(image\/(?!svg)|video\/|font\/)/.test(row.mime)) headers.set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:");
     if (row.bytes) {
       measure.filesServed.add(1, { from: "postgres", status: 200 });
       return new Response(new Uint8Array(row.bytes), { headers });

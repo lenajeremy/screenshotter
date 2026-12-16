@@ -17,7 +17,8 @@ import { LibrariesModal } from "./board-libraries.js";
 import { ImportWebsite, looksLikeUrl, openImportWebsite } from "./web-import.js";
 import { GenerateImage, openGenerateImage } from "./image-gen.js";
 import { ConnectAgent, FigmaMark, ImportFigma, importFigFile, isFigFile, isFigmaClipboard, looksLikeFigma, openImportFigma, pasteFigma, saveFigmaToken } from "./imports.js";
-import { CreateTeamModal, MoveToTeamModal, SharedBoardsGrid, SignInModal, TeamBoardsGrid, TeamMembersModal, newTeamBoard, refreshAccount, refreshTeamBoards, signOutAccount } from "./cloud.js";
+import { AgentLogo } from "./agent-logos.js";
+import { CreateTeamModal, MoveToTeamModal, SharedBoardsGrid, SignInModal, TeamBoardsGrid, TeamMembersModal, newTeamBoard, openExternal, refreshAccount, refreshTeamBoards, signOutAccount } from "./cloud.js";
 import { S, answerConfirm, answerPrompt, api, dismiss, fail, native, pauseToast, restore, resumeToast, set, setTheme, themeNow, toast, touch, useStore } from "./store.js";
 import { openThread } from "./board-comments.js";
 import { THIS_COMPUTER, YOUR_COMPUTER, watchShortcutNames } from "./platform.js";
@@ -366,6 +367,9 @@ function Settings() {
           html`<section class="card set-sec"><h4>From your own terminal</h4>
               <div class="note">Agents on ${THIS_COMPUTER} chat with you on every board. To use ${s.opts?.appName ?? "Glassine"} from an agent you run yourself, add it to that agent once:</div>
               <${ConnectAgent} />
+            </section>
+            <section class="card set-sec"><h4>From your phone or the web</h4>
+              <${SetRow} label="Claude and ChatGPT" hint=${`Use your online boards, even when ${THIS_COMPUTER} is off`}>${planId === "free" && html`<span class="set-tag">Pro</span>`}<button class="btn sm" onClick=${() => openExternal(`${s.cloud?.serverUrl || "https://glassine.thesunset.live"}/connect`)}><${AgentLogo} id="claude" s=${13} /><${AgentLogo} id="codex" s=${13} />Connect…</button><//>
             </section>`}
           ${tab === "keys" &&
           html`<section class="card set-sec"><h4>Figma</h4>

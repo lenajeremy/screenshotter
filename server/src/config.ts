@@ -33,6 +33,8 @@ export interface Config {
    * once enforced, teams started during the preview keep Team until then.
    */
   plans: { mode: "preview" | "enforce"; graceUntil?: Date };
+  /** Tool calls a month each person's connected apps may make (MCP_CALLS_PER_MONTH; mcp/allowance.ts). */
+  mcpCallsPerMonth: number;
   /**
    * Where board files keep their bytes: the project's bucket on Pier (STORAGE_BUCKET, _ENDPOINT,
    * _ACCESS_KEY_ID, _SECRET_ACCESS_KEY, _REGION, which Pier sets). Without it, Postgres.
@@ -63,6 +65,8 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (mode !== "preview" && mode !== "enforce") throw new Error(`PLANS must be "preview" or "enforce", not "${env.PLANS}".`);
   const grace = env.PLANS_GRACE_UNTIL?.trim() ? new Date(env.PLANS_GRACE_UNTIL.trim()) : undefined;
   if (grace && Number.isNaN(grace.getTime())) throw new Error(`PLANS_GRACE_UNTIL isn't a date: "${env.PLANS_GRACE_UNTIL}".`);
+  const mcpCallsPerMonth = Number(env.MCP_CALLS_PER_MONTH?.trim() || 100_000);
+  if (!Number.isInteger(mcpCallsPerMonth) || mcpCallsPerMonth < 1) throw new Error(`MCP_CALLS_PER_MONTH must be a whole number above 0, not "${env.MCP_CALLS_PER_MONTH}".`);
   const bucketName = env.STORAGE_BUCKET?.trim();
   let bucket: BucketConfig | undefined;
   if (bucketName) {
@@ -77,6 +81,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   return {
     ...(bucket ? { bucket } : {}),
     plans: { mode, ...(grace ? { graceUntil: grace } : {}) },
+    mcpCallsPerMonth,
     port,
     baseUrl,
     databaseUrl,

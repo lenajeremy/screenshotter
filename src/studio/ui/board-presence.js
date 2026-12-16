@@ -151,9 +151,19 @@ function bringPeerIntoView(p) {
     requestAnimationFrame(() => requestAnimationFrame(() => bringPeerIntoView(p)));
     return;
   }
-  if (pr.cursor) return centerOn(pr.cursor);
+  const tip = peerTip(p);
+  if (tip) return centerOn(tip);
   const firstSel = (pr.selection ?? []).map(worldBox).find(Boolean);
   if (firstSel) frameBox(firstSel, { zoom: followZoom });
+}
+
+/**
+ * Where a teammate's cursor is. An agent working from the cloud (Claude, ChatGPT) has no layout to
+ * measure there, so its cursor goes on the layer it changed, as a local agent's does.
+ */
+function peerTip(p) {
+  const on = p.agent && (p.presence?.selection ?? []).map(worldBox).find(Boolean);
+  return on ? tipOf(on) : p.presence?.cursor;
 }
 
 export function follow(key) {
@@ -247,7 +257,7 @@ export function Presence() {
     ${visiblePeers.map((p) => {
       const c = p.color || colourOf(p.user?.id || p.id);
       const selBoxes = (p.presence?.selection ?? []).map((id) => [id, worldBox(id)]).filter(([, r]) => r);
-      const cur = p.presence?.cursor;
+      const cur = p.presence?.cursor && peerTip(p);
       const label = peerName(p);
       return html`<div key=${`peer-${p.id}`} class="bd-peer-mark" style=${{ "--c": c, "--inv": 1 / z }}>
         ${selBoxes.map(([id, r], i) => html`<div key=${id} class="bd-peer-sel" style=${{ left: r.x + "px", top: r.y + "px", width: r.width + "px", height: r.height + "px" }}>

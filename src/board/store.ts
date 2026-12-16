@@ -9,9 +9,14 @@ import path from "node:path";
 import { ensureDir, resolveUserPath } from "../util/files.js";
 import { LOCAL_REF, fromFileRef, portablePath as portable } from "../util/platform.js";
 import { libraryFolder } from "../util/files.js";
-import { applyOps, emptyBoard, expandOps, followersIndexOf, mapCssUrls, mapSvgImages, newId, pxValue, reconcileOps, sizeWord, svgImageAttrs, upgradeBoard, type Board, type BoardNode, type Op } from "./core.js";
-import { attachAnchors, rebaseAndApplyOps, type HlcStamp } from "./crdt.js";
+import { applyOps, emptyBoard, expandOps, followersIndexOf, mapCssUrls, mapSvgImages, newId, reconcileOps, svgImageAttrs, upgradeBoard, type Board, type BoardNode, type Op } from "./core.js";
+import { resolveChange, shallowForApply } from "./change.js";
+import { rebaseAndApplyOps, type HlcStamp } from "./crdt.js";
+import { boardFacts, type BoardSummary } from "./summary.js";
 import { deleteBoardHistory } from "./versions.js";
+
+export { WORKING_MS, workingNow } from "./summary.js";
+export type { BoardSummary } from "./summary.js";
 
 const dir = () => ensureDir(path.join(libraryFolder(), ".studio", "boards"));
 export const boardFile = (id: string) => path.join(dir(), `${id}.json`);
@@ -210,13 +215,6 @@ function readSlice(file: string, offset: number, length: number): Buffer {
   }
 }
 
-function shallowForApply(board: Board): Board {
-  return {
-    ...board,
-    ...(board.fonts ? { fonts: board.fonts.slice() } : {}),
-    ...(board.shaders ? { shaders: board.shaders.slice() } : {}),
-  };
-}
 
 function applyWalBuffer(initial: Board, buf: Buffer): { board: Board; applied: number } {
   if (!buf.length) return { board: initial, applied: 0 };
@@ -617,68 +615,16 @@ export function withFileLock<T>(file: string, fn: () => T): T {
   }
 }
 
-export interface BoardSummary {
-  id: string;
-  name: string;
-  rev: number;
-  createdAt: string;
-  updatedAt: string;
-  by?: "agent" | "studio";
-  pages: Array<{ id: string; name: string; artboards: Array<{ id: string; name: string; width: string; height: string; x: number; y: number }> }>;
-  layers: number;
-  /** Its thumbnail, once rendered, and when it was drawn. */
-  thumb?: string;
-  thumbAt?: number;
-  /** Artboards an agent wrote to in the last minute. */
-  working: string[];
-  /** Its file is there but can't be read: it can be deleted, or the file recovered by hand. */
-  damaged?: boolean;
-  file?: string;
-  /** Set when this board is synced online (personal or team) on the collaboration server. */
-  synced?: boolean;
-  scope?: "personal" | "team";
-  teamId?: string;
-  teamName?: string;
-  /** Set when this board is published as a reusable Design System (library). */
-  isLibrary?: boolean;
-  libraryVersion?: number;
-  libraryDefault?: boolean;
-}
-
-export const WORKING_MS = 60_000;
-
 export function summarizeBoard(b: Board): BoardSummary {
   const thumb = boardThumb(b.id);
-  const now = Date.now();
   const sync = getSyncMeta(b.id);
   return {
-    id: b.id,
-    name: b.name,
-    rev: b.rev,
-    createdAt: b.createdAt,
-    updatedAt: b.updatedAt,
-    by: b.by,
-    pages: b.pages.map((p) => ({
-      id: p.id,
-      name: p.name,
-      artboards: p.children
-        .filter((id) => b.nodes[id])
-        .map((id) => ({ id, name: b.nodes[id].name, width: sizeWord(b, id, "width"), height: sizeWord(b, id, "height"), x: pxValue(b.nodes[id].style.left) ?? 0, y: pxValue(b.nodes[id].style.top) ?? 0 })),
-    })),
-    layers: Object.keys(b.nodes).length,
+    ...boardFacts(b),
     thumb: existsSync(thumb) ? thumb : undefined,
     thumbAt: existsSync(thumb) ? statSync(thumb).mtimeMs : undefined,
-    working: workingNow(b.working, now),
     ...(sync ? { synced: true, scope: sync.teamId ? "team" : "personal", ...(sync.teamId ? { teamId: sync.teamId } : {}), ...(sync.teamName ? { teamName: sync.teamName } : {}) } : {}),
-    ...(b.library ? { isLibrary: true, libraryVersion: b.library.publishedVersion, ...(b.library.isDefault ? { libraryDefault: true } : {}) } : {}),
   };
 }
-
-/** The artboards an agent said it's working on within the last minute. */
-export const workingNow = (working: Board["working"], now = Date.now()): string[] =>
-  Object.entries(working ?? {})
-    .filter(([, at]) => now - Date.parse(at) < WORKING_MS)
-    .map(([id]) => id);
 
 /** The person's scratchpad: one board that's always there for trying things out, a page per try. */
 export const SCRATCHPAD = "scratchpad";
@@ -801,21 +747,7 @@ export function changeBoard(id: string, ops: Op[], by: "agent" | "studio", base?
   const result = withLock(id, () => {
     const current = read(id);
     if (!current) throw new Error("That board doesn't exist (it may have been deleted).");
-    const expanded = expand ? expandOps(current, ops) : ops;
-    const anchored = attachAnchors(current, expanded);
-    let { board, inverse } = applyOps(shallowForApply(current), anchored);
-    // Materialize `place: true` adds with the exact coordinates computed above so synced peers and
-    // the collaboration server never recompute a diverging freeSpot.
-    let applied: Op[] = anchored.map((op) => {
-      if (op.op !== "add" || !op.place || op.parent) return op;
-      const nodes: Record<string, BoardNode> = { ...op.nodes };
-      for (const nid of op.ids) {
-        const placed = board.nodes[nid];
-        if (placed && nodes[nid]) nodes[nid] = { ...nodes[nid], style: { ...placed.style } };
-      }
-      const { place: _drop, ...rest } = op;
-      return { ...rest, nodes };
-    });
+    let { board, inverse, applied } = resolveChange(current, ops, expand);
     // Steps worked out elsewhere (the Studio's, its copies already followed) may predate a copy
     // someone else placed meanwhile: only run reconcile when the base revision is actually stale!
     const stale = base !== undefined && base !== current.rev;

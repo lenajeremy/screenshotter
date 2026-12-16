@@ -44,6 +44,8 @@ export const measure = {
   signups: meter.createCounter("glassine.auth.signups", { description: "New accounts" }),
   signins: meter.createCounter("glassine.auth.signins", { description: "New sessions: sign-ins on the web, the Mac app and with Google" }),
   comments: meter.createCounter("glassine.comments.posted", { description: "Comments posted, by kind (thread, reply) and who (person, agent)" }),
+  mcpCalls: meter.createCounter("glassine.mcp.calls", { description: "Tools used by connected AI apps, by tool, app (chatgpt, claude, agent) and result (ok, failed)" }),
+  mcpDuration: seconds("glassine.mcp.duration", "How long each of those took, by tool", [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 180]),
   siteViews: meter.createCounter("glassine.site.views", { description: "Website pages opened, by page (home, downloads) and visitor (person, bot)" }),
   downloads: meter.createCounter("glassine.downloads", { description: "Installer downloads started, by build (mac: apple_silicon, intel, windows, other) and visitor (person, bot)" }),
   designReads: meter.createCounter("glassine.design.reads", { description: "Files of the design library sent to agents' design guide, by kind (picture, text)" }),
