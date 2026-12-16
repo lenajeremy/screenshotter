@@ -1121,6 +1121,105 @@ export function flattenSvgOps(board: Board, id: string): Op[] {
   ];
 }
 
+/** One shape of a text layer turned into vectors: a letter, a line under the words, a highlight behind them. */
+export interface OutlinePart {
+  name: string;
+  tag: string;
+  attrs: Record<string, string>;
+  /** What stays a character: an emoji, which is a picture in its font and has no outline. */
+  text?: string;
+}
+
+/** A text layer's words as shapes, worked out by the engine's browser (text-outline.ts). */
+export interface TextOutline {
+  /** Inside its borders: the space its shapes are measured in. */
+  width: number;
+  height: number;
+  /** Borders included: the layer's size. */
+  box: { width: number; height: number };
+  parts: OutlinePart[];
+  /** Gradients the letters are filled with, their ids starting with "{id}" (as in the parts). */
+  defs?: string;
+  /** The words showed the layer's background through them: it's the letters' fill now. */
+  painted?: boolean;
+  /** Its text shadow, as a filter. */
+  shadow?: string;
+  /** How far down its row it sat, when it was lined up by its baseline. */
+  top?: number;
+  /** How many characters stay characters. */
+  words?: number;
+  /** A fill a vector can't have became a plain colour. */
+  approximate?: boolean;
+}
+
+/** What only words use, or a box that holds them: a vector has no use for it. */
+const WORDS_ONLY =
+  /^(font|text|letterSpacing|word|line|white|overflow|hyphen|tabSize|direction|writingMode|unicodeBidi|quotes|verticalAlign|webkit(Text|Line|Box|Font|Background)|Webkit(Text|Line|Box|Font|Background)|padding|gap|rowGap|columnGap|column|align(Items|Content)|justify(Content|Items)|place(Items|Content)|flex|display|aspectRatio|boxSizing|width|height|min|max|inlineSize|blockSize)/;
+
+/** Why a text layer can't be turned into shapes, if it can't: it isn't text, or it's inside a component's copy. */
+export function outlineProblem(board: Board, id: string): string | undefined {
+  const n = board.nodes[id];
+  if (!n || n.type !== "text") return `${n ? `“${n.name}”` : `Layer ${id}`} isn't a text layer.`;
+  const root = instanceRootOf(board, id);
+  if (root) return `“${n.name}” is in a copy of “${defNode(board, board.nodes[root].instanceOf ?? "")?.name ?? "a component"}”. Detach the copy first, or convert the text in the component itself.`;
+}
+
+/** Copies of a text layer in a component that say something else: turned into shapes, they all get the component's. */
+export const ownWordsOf = (board: Board, id: string): number => Object.values(board.nodes).filter((n) => n.master === id && n.overrides?.includes("text")).length;
+
+/**
+ * Steps that make a text layer a vector, each of its letters a shape: it looks as the words did, and
+ * they can't be typed in any more. It stays the same layer (its id, place, name and effects), so
+ * comments on it and links to it hold.
+ */
+export function outlineTextOps(board: Board, id: string, o: TextOutline): Op[] {
+  const problem = outlineProblem(board, id);
+  if (problem) throw new OpError(problem);
+  const n = board.nodes[id];
+  const own = newId();
+  const ref = (v: string) => v.replaceAll("{id}", `t${own}-`);
+  const style: Style = {};
+  for (const [k, v] of Object.entries(n.style)) if (!WORDS_ONLY.test(k) && !(o.painted && k.startsWith("background"))) style[k] = v;
+  style.width = `${round(o.box.width, 2)}px`;
+  style.height = `${round(o.box.height, 2)}px`;
+  style.flexShrink = "0";
+  // Letters reach past their box (a tail, an italic's end), unless the layer cut them off.
+  style.overflow = /hidden|clip/.test(n.style.overflow ?? "") ? "hidden" : "visible";
+  if (n.style.display === "none") style.display = "none";
+  if (o.shadow) style.filter = [n.style.filter, o.shadow].filter((v) => v && v !== "none").join(" ");
+  if (o.top !== undefined) {
+    style.alignSelf = "flex-start";
+    style.marginTop = `${round(o.top, 2)}px`;
+  }
+  const nodes: Record<string, BoardNode> = {};
+  const children = o.parts.map((p) => {
+    const c = newId();
+    nodes[c] = { id: c, type: "vector", tag: vectorTag(p.tag), name: p.name.slice(0, 120), parent: id, style: {}, attrs: Object.fromEntries(Object.entries(p.attrs).map(([k, v]) => [k, ref(v)])), ...(p.text === undefined ? {} : { text: escText(p.text) }) };
+    return c;
+  });
+  nodes[id] = {
+    id,
+    type: "svg",
+    name: n.name,
+    parent: n.parent,
+    attrs: { viewBox: `0 0 ${round(o.width, 2)} ${round(o.height, 2)}` },
+    style,
+    children,
+    ...(o.defs ? { defs: ref(o.defs) } : {}),
+    ...(n.hidden ? { hidden: true } : {}),
+    ...(n.locked ? { locked: true } : {}),
+    ...(n.mask ? { mask: n.mask } : {}),
+    ...(n.effects ? { effects: cleanEffects(n.effects) } : {}),
+    ...(n.interactions ? { interactions: cloneInteractions(n.interactions) } : {}),
+  };
+  const page = n.parent ? undefined : board.pages.find((p) => p.children.includes(id));
+  const index = (n.parent ? (board.nodes[n.parent].children ?? []) : (page?.children ?? [])).indexOf(id);
+  return [
+    { op: "delete", ids: [id] },
+    { op: "add", nodes, ids: [id], parent: n.parent, ...(page ? { page: page.id } : {}), index },
+  ];
+}
+
 /** Whether a layer can sit in `parent` (null: on the page): a vector's parts only in a vector (or a group in one), everything else only in frames. */
 export function canHold(parent: BoardNode | null | undefined, child: BoardNode): boolean {
   if (child.type === "vector") return Boolean(parent && ((parent.type === "svg" && !parent.svg) || (parent.type === "vector" && parent.tag === "g")));

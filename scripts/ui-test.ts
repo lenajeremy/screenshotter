@@ -6158,6 +6158,126 @@ void main() { gl_FragColor = vec4(uTint * (0.6 + 0.4 * sin(uTime)), 1.0); }" sty
     boards.deleteBoard(b.id);
     return "ok";
   },
+  async "on a board, Convert to vector turns text into letter shapes that look the same: comments stay, undo brings the words back, ⌥⌘O does several, and a copy says what to do"(page) {
+    const t = await openMaskBoard(
+      page,
+      `<div data-name="Poster" style="width:720px;height:430px;padding:40px;display:flex;flex-direction:column;gap:18px;background:#0f1014;color:#fff;font-family:Inter">
+        <h1 data-name="Title" style="font-size:72px;font-weight:800;letter-spacing:-0.04em;line-height:1">Office <span style="color:#d7ff3f">party</span></h1>
+        <p data-name="Glow" style="font-size:44px;font-weight:700;background-image:linear-gradient(90deg,#4c8dff 0%,#d946ef 100%);background-clip:text;-webkit-background-clip:text;color:transparent">Friday at six</p>
+        <p data-name="Note" style="font-size:20px;line-height:1.5;color:#a6a8b4">Bring a friend 🎉 and stay for the food.</p>
+        <div data-name="Button" data-component style="display:flex;align-self:flex-start;padding:12px 22px;border-radius:999px;background:#d7ff3f;color:#0f1014"><p data-name="Label" style="font-size:16px;font-weight:600">Join us</p></div>
+      </div>`,
+    );
+    const [title, glow, note, label] = ["Title", "Glow", "Note", "Label"].map(t.byName);
+    const now = () => boards.getBoard(t.id);
+    const pick = (ids: string[]) => S(page, async (x: string[]) => (await import("/ui/board-state.js" as string)).select(x), ids);
+    const quiet = () => S(page, async () => (await import("/ui/store.js" as string)).set({ toasts: [] }));
+    const until = async (ok: () => boolean, ms = 15000) => {
+      for (const end = Date.now() + ms; Date.now() < end; await page.waitForTimeout(80)) if (ok()) return true;
+      return false;
+    };
+    const shot = async () => {
+      await pick([]);
+      await page.mouse.move(5, 500);
+      await page.waitForTimeout(300);
+      return decodePng(await page.locator(`.bd-world [data-bid="${t.byName("Poster")}"]`).screenshot());
+    };
+    const off = (a: ReturnType<typeof decodePng>, b: ReturnType<typeof decodePng>) => {
+      let n = 0;
+      for (let i = 0; i < a.rgba.length; i += 4) if (Math.max(...[0, 1, 2].map((k) => Math.abs(a.rgba[i + k] - b.rgba[i + k]))) > 110) n++;
+      return n / (a.width * a.height);
+    };
+    // A comment pinned to the title.
+    await S(page, async (a: { id: string; layer: string }) => {
+      await fetch("/api/board/comment", { method: "POST", headers: { "Content-Type": "application/json", "X-Screenshotter": "studio" }, body: JSON.stringify({ do: "new", id: a.id, anchor: { layer: a.layer, at: { x: 0.5, y: 0.5 } }, text: "Love this" }) });
+      await (await import("/ui/board-state.js" as string)).loadComments();
+    }, { id: t.id, layer: title });
+    await page.waitForTimeout(300);
+    const words = now().nodes[title].text;
+    const before = await shot();
+    await picture(page, "outline-1-text");
+
+    // From the right-click menu.
+    await pick([title]);
+    await page.locator(`.bd-row[data-lid="${title}"]`).click({ button: "right" });
+    await page.locator(".ctx-item", { hasText: "Convert to vector" }).waitFor();
+    await picture(page, "outline-2-menu");
+    await page.locator(".ctx-item", { hasText: "Convert to vector" }).click();
+    if (!(await until(() => now().nodes[title]?.type === "svg"))) return "the title is still text";
+    const n = now().nodes[title];
+    const letters = (n.children ?? []).map((c) => now().nodes[c].name).join("");
+    if (!/^O(ffi|f{1,2}i?)ce?party$/.test(letters) || n.name !== "Title") return `“${n.name}” has the letters ${letters}`;
+    await page.waitForTimeout(400);
+    const after = await S(page, async () => {
+      const { B } = await import("/ui/board-state.js" as string);
+      return { sel: B.sel.join(), toast: document.querySelector(".toast")?.textContent ?? "", colour: [...document.querySelectorAll(".bd-insp .row label")].some((l) => l.textContent === "Colour") };
+    });
+    if (after.sel !== title || !/Converted to a vector/.test(after.toast) || !after.colour) return `after it: ${JSON.stringify(after)}`;
+    await picture(page, "outline-3-vector");
+    const pin = await S(page, async (id: string) => {
+      const r = document.querySelector(`.bd-world [data-bid="${id}"]`)!.getBoundingClientRect();
+      const p = document.querySelector(".bd-pin")?.getBoundingClientRect();
+      return p ? Math.round(Math.abs(p.left - (r.left + r.width / 2))) : -1;
+    }, title);
+    if (pin < 0 || pin > 40) return `the comment's pin is ${pin}px from the middle of the title`;
+
+    // One undo brings the words back, and they can be typed in; redo makes them shapes again.
+    await page.keyboard.press("Meta+z");
+    if (!(await until(() => now().nodes[title]?.type === "text", 4000)) || now().nodes[title].text !== words) return "undo didn't bring the words back";
+    const back = off(before, await shot());
+    if (back > 0.0005) return `${(back * 100).toFixed(2)}% of the poster is different after undo`;
+    await page.keyboard.press("Meta+Shift+z");
+    for (let i = 0; i < 3 && now().nodes[title]?.type !== "svg"; i++) {
+      await page.waitForTimeout(250);
+      if (now().nodes[title]?.type !== "svg") await page.keyboard.press("Meta+Shift+z");
+    }
+    if (!(await until(() => now().nodes[title]?.type === "svg", 4000))) return "redo didn't convert it again";
+
+    // A letter opens in the vector editor.
+    const letter = n.children![0];
+    await pick([letter]);
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(400);
+    const editing = await S(page, async () => Boolean((await import("/ui/board-state.js" as string)).B.vecEdit));
+    await picture(page, "outline-4-letter");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(200);
+    if (!editing) return "Enter on a letter doesn't open the vector editor";
+    await quiet();
+
+    // Two more at once, by the keyboard.
+    await pick([glow, note]);
+    await page.keyboard.press("Meta+Alt+KeyO");
+    if (!(await until(() => now().nodes[glow]?.type === "svg" && now().nodes[note]?.type === "svg"))) return "⌥⌘O converted nothing";
+    await page.waitForTimeout(400);
+    const said = await S(page, () => document.querySelector(".toast")?.textContent ?? "");
+    if (!/2 texts/.test(said) || !/1 emoji/.test(said)) return `it said: ${said}`;
+    await quiet();
+    const changed = off(before, await shot());
+    await picture(page, "outline-5-all");
+    if (changed > 0.002) return `${(changed * 100).toFixed(2)}% of the poster looks different`;
+
+    // In a component every copy follows; inside a copy, it says where to go.
+    await S(page, async (id: string) => (await import("/ui/board.js" as string)).placeCopy(id), t.byName("Button"));
+    await page.waitForTimeout(400);
+    const copied = Object.values(now().nodes).find((x) => x.master === label)!.id;
+    await quiet();
+    await pick([copied]);
+    await page.keyboard.press("Meta+Alt+KeyO");
+    await page.waitForTimeout(300);
+    const told = await S(page, () => document.querySelector(".toast")?.textContent ?? "");
+    if (!/in a copy of “Button”/.test(told) || now().nodes[copied]?.type !== "text") return `in a copy, it said: ${told}`;
+    await quiet();
+    await pick([label]);
+    await page.keyboard.press("Meta+Alt+KeyO");
+    if (!(await until(() => now().nodes[label]?.type === "svg"))) return "the component's label is still text";
+    if (Object.values(now().nodes).find((x) => x.master === label)?.type !== "svg") return "the copy didn't follow its component";
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("light"));
+    await page.waitForTimeout(300);
+    await picture(page, "outline-6-light");
+    await S(page, async () => (await import("/ui/store.js" as string)).setTheme("dark"));
+    return "ok";
+  },
 };
 
 const engines = { chromium, webkit } as const;

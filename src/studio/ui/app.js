@@ -397,6 +397,7 @@ function Settings() {
               ["Duplicate / delete", "⌘D / ⌫"],
               ["Group / frame selection", "⌘G / ⌥⌘G"],
               ["Rename", "⌘R"],
+              ["Convert text to vector", "⌥⌘O"],
               ["Nudge (×10 with ⇧)", "← ↑ → ↓"],
               ["Comment", "C"],
               ["Generate image", "⇧⌘P"],

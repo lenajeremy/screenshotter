@@ -91,6 +91,7 @@ import { attachStudioLiveWs, broadcastLocalBoardEvent, closeStudioLiveWs } from 
 import { deleteThread, getThread, listThreads, send as sendChat, stop as stopChat } from "../agent/chat.js";
 import { VIDEO_EXT, readVideo } from "../board/video.js";
 import { runBooleanOp } from "../board/boolean.js";
+import { outlineText } from "../board/text-outline.js";
 import { createBoardFromSnapshot, deleteVersion, duplicateVersionAsBoard, getVersionSnapshot, listVersions, maybeAutoSnapshot, restoreVersion, saveVersion, scheduleAutoSnapshot, updateVersion } from "../board/versions.js";
 import { maybeCloudAutoSnapshot, saveBoardVersion, versionsInCloud } from "../cloud/board-versions.js";
 import type { Op } from "../board/core.js";
@@ -1178,6 +1179,10 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         })
         .parse(await json(req));
       return send(200, await runBooleanOp(a.op, a.paths));
+    }
+    case "/api/board/outline-text": {
+      const a = z.object({ id: z.string().min(1), nodes: z.array(z.string()).min(1).max(200) }).parse(await json(req));
+      return send(200, { outlines: await outlineText(getBoard(a.id), a.nodes) });
     }
     case "/api/cloud/signin/start": {
       const a = await json<{ serverUrl?: string }>(req);

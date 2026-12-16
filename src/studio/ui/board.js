@@ -4,9 +4,9 @@ import { Component } from "preact";
 import { looksLikeUrl, openImportWebsite } from "./web-import.js";
 import { openGenerateImage } from "./image-gen.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, collectTokensForNodes, collectTokensForStyle, combineAsVariantsOps, componentOps, componentSetOf, copyTree, defNode, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, isLibraryNodeId, mainOf, newId, nodeHtml, parseHtml, plainText, preparePasteTokens, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, tokensStyleTag, uncomponentOps, uncomponentSetOps } from "./board-core.js";
+import { addVariantOps, addVariantPropertyOps, ancestors, applyOps, canHold, cloneTree, collectTokensForNodes, collectTokensForStyle, combineAsVariantsOps, componentOps, componentSetOf, copyTree, defNode, deleteVariantPropertyOps, detachOps, flattenSvgOps, freeSpot, htmlToNodes, inFlow, instanceRootOf, instanceTree, instancesOf, instancesOfSet, isFlex, isGrid, isLibraryNodeId, mainOf, newId, nodeHtml, outlineProblem, outlineTextOps, ownWordsOf, parseHtml, plainText, preparePasteTokens, pxValue, renameVariantPropertyOps, renameVariantValueOps, resetOps, rootOf, setVariantPropsOps, siblingsOf, splitSvgOps, subtree, swapVariantOps, tokensStyleTag, uncomponentOps, uncomponentSetOps } from "./board-core.js";
 import { maskGroupOps, maskOps, maskRuns, parseVariantName } from "./board-core.js";
-import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, onBoard, pulseNudge, redo, select, selectedArtboards, sendLivePresence, setUndoCue, toggleShowLabels, undo, useBoard, useBoardPick } from "./board-state.js";
+import { B, CANVAS_ONLY, LEFT_MAX, LEFT_MIN, bset, closeBoard, commit, currentPage, flashDrop, node, onBoard, pulseNudge, redo, saved, select, selectedArtboards, sendLivePresence, setUndoCue, toggleShowLabels, undo, useBoard, useBoardPick } from "./board-state.js";
 import { BoardCanvas, canvasEl, elOf, finishText, fit, placeNew, placeOf, shiftSteps, toWorld, worldBox, zoomBy, zoomTo } from "./board-canvas.js";
 import { Inspector } from "./board-inspector.js";
 import { AgentDot, AgentPanel, boardOpened } from "./board-agent.js";
@@ -23,7 +23,7 @@ import { gridShortcut, intoGridStyle, setLayout, wrapInGrid } from "./board-grid
 import { VectorDock, canBooleanSelection, convertFrameToPath, enterVectorEdit, isVectorEditable, runBooleanSelection, vecDeleteSelection, vecOnKey } from "./board-vector.js";
 import { VersionHistoryPanel, VersionPreviewBanner, exitVersionPreview, openVersionHistory, toggleVersionHistory } from "./board-versions.js";
 import { PlayOverlay } from "./board-play.js";
-import { S, api, fail, native, set, toast, useStore } from "./store.js";
+import { S, api, dismiss, fail, native, set, toast, useStore } from "./store.js";
 import { FILE_MANAGER, IS_WIN } from "./platform.js";
 
 const mod = navigator.platform.includes("Mac") ? "⌘" : "Ctrl+";
@@ -1307,6 +1307,61 @@ export function splitVector(id) {
     toast({ kind: "info", title: "Couldn't split it", text: e.message, timeout: 4000 });
   }
 }
+let converting = false;
+/**
+ * Text layers made vectors, a shape for each letter: they look the same, and can't be typed in any
+ * more. The engine's browser works out the shapes.
+ */
+export async function convertTextToVector(ids = B.sel) {
+  const texts = ids.filter((id) => node(id)?.type === "text" && !node(id).locked);
+  if (!texts.length || converting) return false;
+  const problem = texts.map((id) => outlineProblem(B.board, id)).find(Boolean);
+  if (problem) {
+    toast({ kind: "info", title: "Couldn't convert it to a vector", text: problem, timeout: 6000 });
+    return false;
+  }
+  if (B.editing) bset({ editing: null });
+  converting = true;
+  // Most take a moment too short to say so.
+  let busy = 0;
+  const slow = setTimeout(() => (busy = toast({ kind: "info", title: "Converting to vector…", timeout: 0 })), 500);
+  const board = B.id;
+  try {
+    await saved();
+    const state = (id) => JSON.stringify([node(id)?.text, node(id)?.style, node(id)?.parent]);
+    const was = new Map(texts.map((id) => [id, state(id)]));
+    const { outlines } = await api("/api/board/outline-text", { id: board, nodes: texts });
+    if (B.id !== board || texts.some((id) => state(id) !== was.get(id))) {
+      toast({ kind: "info", title: "The text changed while it was being converted", text: "Nothing was converted. Try again.", timeout: 5000 });
+      return false;
+    }
+    const own = texts.reduce((n, id) => n + ownWordsOf(B.board, id), 0);
+    const ops = texts.flatMap((id) => outlineTextOps(B.board, id, outlines[id]));
+    if (commit(ops, { label: "Convert to vector" }) === false) return false;
+    select(texts);
+    const kept = texts.reduce((n, id) => n + (outlines[id].words ?? 0), 0);
+    toast({
+      title: texts.length === 1 ? "Converted to a vector" : `Converted ${texts.length} texts to vectors`,
+      text: [
+        "Each letter is a shape now. Undo brings the text back.",
+        kept && `${kept} emoji stayed as ${kept === 1 ? "it was" : "they were"}: an emoji is a picture, with no outline.`,
+        texts.some((id) => outlines[id].approximate) && "A fill that vectors can't have became a plain colour.",
+        own && `${own} cop${own === 1 ? "y" : "ies"} of the component had other words, and now show${own === 1 ? "s" : ""} these.`,
+      ]
+        .filter(Boolean)
+        .join(" "),
+      timeout: 5000,
+    });
+    return true;
+  } catch (e) {
+    fail(e, "Couldn't convert it to a vector");
+    return false;
+  } finally {
+    clearTimeout(slow);
+    if (busy) dismiss(busy);
+    converting = false;
+  }
+}
 export function flattenVector(id) {
   try {
     commit(flattenSvgOps(B.board, id), { label: "Make one piece" });
@@ -2471,6 +2526,7 @@ export function openLayerMenu(x, y, { stack = [] } = {}) {
     one?.type === "svg" && one.svg && { label: "Split into layers", icon: "layers", run: () => splitVector(one.id) },
     one?.type === "svg" && !one.svg && { label: "Make one piece", icon: "vector", run: () => flattenVector(one.id) },
     one && isVectorEditable(one.id) && { label: "Edit vector", icon: "penNib", kbd: "↵", run: () => enterVectorEdit(one.id) },
+    s.some((id) => node(id).type === "text" && !node(id).locked) && { label: "Convert to vector", icon: "vector", kbd: "⌥⌘O", run: () => convertTextToVector(s) },
     frame && !(one.children?.length) && { label: "Convert to path", icon: "vector", run: () => convertFrameToPath(one.id) },
     canBooleanSelection(s) && "-",
     canBooleanSelection(s) && { label: "Union selection", icon: "boolUnion", kbd: "⌥⇧U", run: () => runBooleanSelection("union") },
@@ -2574,6 +2630,7 @@ function onKey(e) {
   if (m && e.altKey && (k === "k" || e.code === "KeyK")) return take(), makeComponent();
   if (m && e.altKey && (k === "b" || e.code === "KeyB")) return take(), B.sel.length === 1 && detachCopy(B.sel[0]);
   if (m && e.altKey && (k === "g" || e.code === "KeyG")) return take(), wrapSelection({ free: true });
+  if (m && e.altKey && !e.shiftKey && (k === "o" || e.code === "KeyO")) return take(), convertTextToVector();
   if (m && e.shiftKey && k === "g") return take(), ungroupSelection();
   if (m && e.shiftKey && k === "h") return take(), toggleAll("hidden");
   if (m && e.shiftKey && k === "l") return take(), toggleAll("locked");

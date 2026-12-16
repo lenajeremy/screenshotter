@@ -37,6 +37,7 @@
     "app:start": "open build/Screenshotter.app",
     "app:test": "swift test --package-path app",
     "test:board": "tsx scripts/board-test.ts",
+    "test:outline": "tsx scripts/outline-test.ts",
     "test:figma": "tsx scripts/figma-test.ts",
     "test:ui": "tsx scripts/ui-test.ts",
     "app:check": "node scripts/app-check.mjs",

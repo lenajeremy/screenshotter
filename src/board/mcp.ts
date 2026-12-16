@@ -21,6 +21,9 @@ import {
   inlineSvgStyles,
   parseHtml,
   serializeSvg,
+  outlineProblem,
+  outlineTextOps,
+  ownWordsOf,
   splitSvgOps,
   svgNodes,
   componentOps,
@@ -97,6 +100,7 @@ import {
   type PartChange,
 } from "./components.js";
 import { auditLayers, drawLayers } from "./render.js";
+import { outlineText } from "./text-outline.js";
 import { builtinSvg, stickerNames, artNames } from "../render/images.js";
 import { NOTE_ATTACH, SHAPE_TYPES, shapeInBox } from "../render/shapes.js";
 import { cacheDir } from "../util/files.js";
@@ -221,7 +225,7 @@ export const BOARD_INSTRUCTIONS = `Boards (live HTML/CSS UI design canvas watche
 - HTML & CSS: inline styles (style="…") or a <style> block with CSS classes and :root tokens (compiled into inline styles & board tokens automatically; no scripts). Flexbox for 1D, CSS Grid for 2D. Block elements become flex columns; text in p/h1–h6/span; <img> for images; inline <svg> for icons.
 - Edit, query, alias & verify: board_edit edits layers in one atomic batch (style, text, rename, move, duplicate, delete, scale, tokens, components/variants/swap/copy/library, vector/path/boolean/transform, mask, shader, effects, interact, shape, checkpoint/restore). Use \`where\` ({ inside, name, type, text, style, component, hidden }) on board_read { what: "find" } or board_edit ops instead of listing every id; use \`as: "card"\` on creating/cloning ops and reference "$card", "$card[0]", or "$card/ChildName" later in the same batch. board_read returns overview, tree (measure: true for real boxes), html (compact SVG placeholders unless fullSvg: true), find, check (fast text-only layout audit for clipped text, overflow, overlap, zero-size), tokens, components, shaders, effects or versions. Run board_read { what: "check" } and board_screenshot after meaningful changes, then call board_done (saves a version named by \`summary\`; checkpoint before big edits).
 - Comments: call board_listen once when starting so comments reach you while idle (handle, reply via board_comment / \`replies\`, then call board_listen again). Never resolve threads — only the user does.
-- Imports, vectors, masks, effects, media & shaders: board_import_website, board_import_figma (.fig or URL). Inline <svg> imports as editable vector parts (vector/split/flatten); path/boolean/transform for Bezier shapes & PathKit booleans. data-mask ("alpha"|"vector"|"luminance") or board_edit mask. 16 optical/layer effects via data-glass / data-effects / board_edit effects. <video src="…" autoplay loop muted>. <img src="unsplash:query"> (or "#2") for free photos; AI images (gpt-image:/nano-banana:/board_generate_image) last choice. Built-in assets: sticker:<name>, art:<name>, board_edit shape (type "note" = signed sticky note). WebGL shaders: data-shader="preset" or board_edit shader (${SHADER_PRESETS.length} presets; custom GLSL with uTime/uRes/uPx and // @param/@color/@choice). Prototypes: data-link / data-interactions or board_edit interact.`;
+- Imports, vectors, masks, effects, media & shaders: board_import_website, board_import_figma (.fig or URL). Inline <svg> imports as editable vector parts (vector/split/flatten); outline: text to paths; path/boolean/transform for Bezier shapes & PathKit booleans. data-mask ("alpha"|"vector"|"luminance") or board_edit mask. 16 optical/layer effects via data-glass / data-effects / board_edit effects. <video src="…" autoplay loop muted>. <img src="unsplash:query"> (or "#2") for free photos; AI images (gpt-image:/nano-banana:/board_generate_image) last choice. Built-in assets: sticker:<name>, art:<name>, board_edit shape (type "note" = signed sticky note). WebGL shaders: data-shader="preset" or board_edit shader (${SHADER_PRESETS.length} presets; custom GLSL with uTime/uRes/uPx and // @param/@color/@choice). Prototypes: data-link / data-interactions or board_edit interact.`;
 
 /** Collapse bulky nested inline <svg> markup (>300 chars) into compact placeholders when reading a frame's HTML. */
 function compactInlineSvgs(html: string): string {
@@ -385,6 +389,11 @@ const ChangeSchema = z.discriminatedUnion("do", [
     attrs: z.record(z.string(), z.union([z.string(), z.number(), z.null()])).describe('SVG attributes as written in SVG: { "fill": "#ff3b30", "stroke-width": 2, "d": "M0 0L10 10", "cx": 40 }. null removes one.'),
   }),
   z.object({ do: z.literal("split"), id: z.string().describe("A vector drawn as one piece (a sticker, a shape, an older vector): a layer for each of its parts.") }),
+  z.object({
+    do: z.literal("outline"),
+    ids: z.array(z.string()).min(1).optional().describe("Text layers to turn into vectors: each letter becomes a path to reshape, in any font, looking the same. The words can't be edited after (undo, or restore a version, brings them back), so do it last, and only where letters need reshaping: live text is better for anything that may be reworded."),
+    where: WhereSchema.optional(),
+  }),
   z.object({ do: z.literal("flatten"), id: z.string().describe("A vector in parts: one layer again, its parts as SVG markup.") }),
   z.object({
     do: z.literal("scale"),
@@ -656,6 +665,7 @@ const CHANGE_DO_VALUES = [
   "text",
   "vector",
   "split",
+  "outline",
   "flatten",
   "scale",
   "rename",
@@ -691,10 +701,10 @@ const CHANGE_DO_VALUES = [
 ] as const;
 
 const ChangeInputSchema = z.object({
-  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "library", "shape", "mask", "shader", "effects", "interact", "path", "boolean", "transform", "checkpoint", or "restore".'),
+  do: z.enum(CHANGE_DO_VALUES).describe('Operation kind: "page", "token", "style", "text", "artboard", "rename", "delete", "duplicate", "move", "visibility", "lock", "image", "scale", "vector", "split", "outline", "flatten", "component", "componentSet", "variant", "variantProps", "variantProperty", "swap", "copy", "detach", "reset", "library", "shape", "mask", "shader", "effects", "interact", "path", "boolean", "transform", "checkpoint", or "restore".'),
   id: z.string().optional().describe('Target layer, page, or component id (or "$alias", "$alias[0]", "$alias/ChildName").'),
   ids: z.array(z.string()).optional().describe('Target layer ids (or "$alias" / "$alias/ChildName", expanding multi-copy aliases).'),
-  where: WhereSchema.optional().describe("Filter layers by inside/name/type/text/style/component/hidden instead of id/ids. Supported on: style, text, rename, delete, duplicate, visibility, lock, scale, image, effects, interact, swap, reset, detach, transform, vector."),
+  where: WhereSchema.optional().describe("Filter layers by inside/name/type/text/style/component/hidden instead of id/ids. Supported on: style, text, rename, delete, duplicate, visibility, lock, scale, image, effects, interact, swap, reset, detach, transform, vector, outline."),
   as: AliasNameSchema,
   name: z.string().optional().describe('Name for page, token ("--brand" or "brand"), artboard, rename, shape, shader, path, or boolean result.'),
   value: z.union([z.string(), z.number(), z.null()]).optional().describe("For token: CSS value string (or null to remove). For rating shape: star value 0–5."),
@@ -1708,7 +1718,7 @@ export function registerBoardTools(server: McpServer) {
     {
       title: "Edit layers, pages, and tokens on a board",
       description:
-        'Change a board in one atomic undoable batch (`changes`). Supports: page, token, style, text, artboard, rename, delete, duplicate (with `items`, `into`, `fromBoard`, `set` for multi-copy / cross-board copy-paste), move, visibility, lock, image, scale, vector, split, flatten, component, componentSet, variant, variantProps, variantProperty, swap, copy, detach, reset, library, shape, mask, shader, effects, interact, path, boolean, transform, checkpoint, and restore. Target layers by id/ids, by `where` filter ({ inside, name, type, text, style, component, hidden }), or by in-batch aliases (`as: "card"` on creating/cloning ops, referenced as "$card", "$card[0]", or "$card/ChildName" later in the same batch). Returns what each change did.',
+        'Change a board in one atomic undoable batch (`changes`). Supports: page, token, style, text, artboard, rename, delete, duplicate (with `items`, `into`, `fromBoard`, `set` for multi-copy / cross-board copy-paste), move, visibility, lock, image, scale, vector, split, outline (text to vector shapes), flatten, component, componentSet, variant, variantProps, variantProperty, swap, copy, detach, reset, library, shape, mask, shader, effects, interact, path, boolean, transform, checkpoint, and restore. Target layers by id/ids, by `where` filter ({ inside, name, type, text, style, component, hidden }), or by in-batch aliases (`as: "card"` on creating/cloning ops, referenced as "$card", "$card[0]", or "$card/ChildName" later in the same batch). Returns what each change did.',
       inputSchema: z.object({ board: BoardRef, changes: z.array(ChangeInputSchema).min(1).max(200) }),
     },
     (a) =>
@@ -1830,6 +1840,32 @@ export function registerBoardTools(server: McpServer) {
               ops.push(...splitSvgOps(b, need(id).id));
               touched.push(id);
               results.push({ split: id });
+              break;
+            }
+            case "outline": {
+              const target = await resolveMany(c.ids, c.where, "outline");
+              for (const id of target.ids) {
+                need(id);
+                const problem = outlineProblem(b, id);
+                if (problem) throw new Error(problem);
+              }
+              if (!target.ids.length) {
+                results.push({ outlined: 0, matched: 0 });
+                break;
+              }
+              const made = await outlineText(b, target.ids);
+              for (const id of new Set(target.ids)) {
+                const o = made[id];
+                const own = ownWordsOf(b, id);
+                const notes = [
+                  o.words && `${o.words} emoji stayed characters: they have no outline.`,
+                  o.approximate && "A vector can't have its kind of fill, so it became a plain colour.",
+                  own && `${own} cop${own === 1 ? "y" : "ies"} of the component had other words, and now show${own === 1 ? "s" : ""} these shapes.`,
+                ].filter(Boolean);
+                ops.push(...outlineTextOps(b, id, o));
+                results.push({ outlined: id, shapes: o.parts.length, ...(notes.length ? { notes } : {}) });
+              }
+              touched.push(...target.ids);
               break;
             }
             case "flatten": {

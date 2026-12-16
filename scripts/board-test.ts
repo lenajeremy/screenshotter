@@ -940,6 +940,12 @@ const edit = await call("board_edit", {
 });
 check(edit.json.results[3].copies.length === 1 && edit.json.results[4].artboard, "edits run together and report new ids");
 await call("board_edit", { board, changes: [{ do: "style", ids: ["nope"], style: { color: "red" } }] }, true);
+const worded = await call("board_write_html", { board, html: `<div data-name="Wordmark" style="width:400px;height:120px;background:#fff"><p data-name="Logo" style="font-family:Inter;font-size:40px;font-weight:800;color:#111">Acme</p></div>` });
+const shapes = await call("board_edit", { board, changes: [{ do: "rename", where: { inside: worded.json.created[0].id, type: "text" }, name: "Acme logo" }, { do: "outline", where: { inside: worded.json.created[0].id, type: "text" } }] });
+const shapesHtml = (await call("board_read", { board, what: "html", node: worded.json.created[0].id, fullSvg: true })).text;
+check(shapes.json.results[1].shapes === 4 && (shapesHtml.match(/<path/g) ?? []).length === 4 && shapesHtml.includes("Acme logo") && !/<p\b/.test(shapesHtml), "board_edit outline turns text into a vector with a shape for each letter");
+await call("board_edit", { board, changes: [{ do: "outline", ids: [worded.json.created[0].id] }] }, true);
+await call("board_edit", { board, changes: [{ do: "delete", ids: [worded.json.created[0].id] }] });
 const toScale = await call("board_write_html", { board, html: `<div data-name="Snippet" style="width:420px;padding:16px 20px;border-radius:var(--radius, 12px);border:1px solid #333;background:#1d1b16;box-shadow:0 2px 8px rgba(0,0,0,.3)"><p style="margin:0;font-size:13px">TodoList.tsx</p><p style="margin:12px 0 0">const <span style="font-size:14px">todos</span></p></div>` });
 const snip = toScale.json.created[0].id;
 await call("board_edit", { board, changes: [{ do: "style", ids: [snip], style: { gap: 10 } }, { do: "scale", ids: [snip], by: 2 }] });
