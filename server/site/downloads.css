@@ -1,4 +1,4 @@
-/* Dedicated Downloads page: shares tokens, typography, and adaptive light/dark theme with home.css. */
+/* Dedicated Downloads page: colours, type, buttons, menu and footer come from home.css. */
 
 .dl-hero {
   width: var(--page);
@@ -21,9 +21,9 @@
 }
 .dl-hero h1 {
   max-width: 14em;
-  font-size: clamp(38px, 4.6vw, 60px);
+  font-size: clamp(44px, 5.6vw, 80px);
   line-height: 1.04;
-  letter-spacing: -0.042em;
+  letter-spacing: -0.05em;
 }
 .dl-hero .lede {
   margin-top: 18px;
@@ -36,9 +36,8 @@
   display: grid;
   grid-template-columns: 1fr 1fr;
   overflow: hidden;
-  border-radius: 16px;
+  border-radius: 20px;
   background: var(--panel);
-  box-shadow: 0 0 0 1px rgb(var(--tint) / 0.08);
 }
 .dl-cards.three {
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -143,7 +142,7 @@
   margin-top: 8px;
   padding: 9px 11px;
   border-radius: 8px;
-  background: rgb(var(--tint) / 0.04);
+  background: rgb(var(--tint) / 0.05);
   border: 1px solid var(--line);
   font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
   color: var(--ink-2);
@@ -154,9 +153,8 @@
   width: var(--page);
   margin: 20px auto 0;
   padding: clamp(22px, 2.5vw, 30px) clamp(28px, 3.2vw, 40px);
-  border-radius: 16px;
+  border-radius: 20px;
   background: var(--panel);
-  box-shadow: 0 0 0 1px rgb(var(--tint) / 0.08);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -218,12 +216,6 @@
 .dl-note strong {
   color: var(--ink-2);
   font-weight: 500;
-}
-
-.nav-acts {
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 
 /* Windows (downloads/windows/): one button, the app itself on Windows, then the details. */

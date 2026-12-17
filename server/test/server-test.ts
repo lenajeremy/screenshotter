@@ -539,16 +539,18 @@ const home = await fetch(`${base}/`);
 const homeHtml = await home.text();
 const signedInHome = await call("/", { token: carol });
 check(
-  home.status === 200 && String(home.headers.get("content-type")).startsWith("text/html") && homeHtml.includes("The design canvas for teams and their agents") && signedInHome.status === 200 && String(signedInHome.json).includes("The design canvas"),
+  home.status === 200 && String(home.headers.get("content-type")).startsWith("text/html") && homeHtml.includes("You and AI,") && signedInHome.status === 200 && String(signedInHome.json).includes("You and AI,"),
   "GET / is the landing page, signed in or not",
 );
 const heroPic = await fetch(`${base}/assets/glassine/hero-1440.webp`);
 const homeCss = await fetch(`${base}/home.css`);
+const homeParts = await Promise.all(["landing.css", "landing.js", "landing-rings.js", "assets/glassine/landing-app-1440.webp"].map(async (f) => (homeHtml.includes(f) ? (await fetch(`${base}/${f}`)).status : 0)));
 const dlPage = await fetch(`${base}/downloads/`);
 const dlBare = await fetch(`${base}/downloads`, { redirect: "manual" });
 check(
   heroPic.status === 200 && heroPic.headers.get("content-type") === "image/webp" && (await heroPic.arrayBuffer()).byteLength > 1000 &&
     String(homeCss.headers.get("content-type")).startsWith("text/css") &&
+    homeParts.every((s) => s === 200) &&
     dlPage.status === 200 && (await dlPage.text()).includes("Download Glassine") &&
     dlBare.status === 301 && dlBare.headers.get("location") === "/downloads/",
   "the landing page's pictures, styles and Downloads page are served beside it",
