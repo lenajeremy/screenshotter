@@ -3,8 +3,8 @@
 // test and deploy; `--check` fails when the copy is behind the app's.
 //
 // Shared pages (src/web) draw boards with that code too, in the browser: board-html.js is the part of
-// core.ts that turns layers into HTML, made into one module, and the two board-*-runtime.js are the
-// app's own, which play shaders and layer effects.
+// core.ts that turns layers into HTML, made into one module, the two board-*-runtime.js are the
+// app's own, which play shaders and layer effects, and code-view.js lays a layer's code out to read.
 //
 // And the board tools themselves, for ChatGPT and Claude to call over /mcp (src/mcp): the app's
 // files that don't touch the computer are copied as they are, in the app's own folders, so their
@@ -42,7 +42,7 @@ for (const f of files) {
 const web = path.resolve(here, "../src/web");
 const ui = path.resolve(here, "../../src/studio/ui");
 if (existsSync(path.join(from, "core.ts"))) {
-  for (const f of ["board-shader-runtime.js", "board-effects-runtime.js", "board-proto-player.js"]) keep(path.join(web, f), `// Copied from src/studio/ui/${f} by server/scripts/shared.mjs: change it there.\n${readFileSync(path.join(ui, f), "utf8")}`);
+  for (const f of ["board-shader-runtime.js", "board-effects-runtime.js", "board-proto-player.js", "code-view.js"]) keep(path.join(web, f), `// Copied from src/studio/ui/${f} by server/scripts/shared.mjs: change it there.\n${readFileSync(path.join(ui, f), "utf8")}`);
   // The app's own esbuild (it comes with tsx): the server has none of its own in production.
   const { buildSync } = createRequire(path.resolve(here, "../../package.json"))("esbuild");
   const r = buildSync({

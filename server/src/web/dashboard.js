@@ -2,7 +2,7 @@
  * Glassine Web Dashboard (`/boards`): the Mac app's Home in a browser, the same layout, classes and
  * words (src/studio/ui/app.js and board-library.js). Recently edited is your boards and the ones
  * shared with you; Shared with you is your teams' boards; a team in the sidebar shows its boards.
- * Connect an AI app (`/connect`) is how to use the boards from Claude and ChatGPT, and what's connected.
+ * Claude and ChatGPT (`/connect`) is how to use the boards from Claude and ChatGPT, and what's connected.
  * Thumbnails are the boards' uploaded snapshots, or the first artboard drawn live.
  */
 import { applyBoardHead, emblemOf, faceOf, playLayers, pxNum, renderNodeTree, when } from "./render.js";
@@ -29,6 +29,7 @@ const state = {
   nav: boot.nav === "connect" ? "connect" : "recents", // "recents" | "connect" | "team:<id>"
   app: remembered("gl:web:connect", ["claude", "chatgpt", "other"], "claude"),
   connections: null, // the apps connected, once they're known
+  connectionsFailed: false, // the server didn't answer the last time they were asked for
   allowance: null, // whether the plan has it, and the month's tool calls: { plan, included, used, limit, resetsAt }
   tab: remembered("gl:web:tab", ["recent", "shared"], "recent"),
   sort: remembered("gl:web:sort", ["edited", "name"], "edited"),
@@ -134,87 +135,104 @@ addEventListener("popstate", () => {
   render();
 });
 
-/** How to add the server's address to each app, in the words on that app's own buttons. */
-const link = (href, words) => h("a", { href, target: "_blank", rel: "noopener" }, words);
+/** How to add the server's address to each app, in the words on that app's own buttons. The first step has the address under it. */
 const APPS = [
   {
     id: "claude",
     label: "Claude",
+    opens: "https://claude.ai/customize/connectors",
     steps: [
-      () => ["Open ", link("https://claude.ai/customize/connectors", "Connectors in Claude"), "."],
+      () => ["Copy the server address, and open Connectors in Claude."],
       () => ["Choose ", h("b", {}, "Add"), ", then ", h("b", {}, "Add custom connector"), "."],
-      () => ["Paste the server address, choose ", h("b", {}, "Continue"), ", then ", h("b", {}, "Add"), "."],
+      () => ["Paste the address, choose ", h("b", {}, "Continue"), ", then ", h("b", {}, "Add"), "."],
       () => ["Choose ", h("b", {}, "Connect"), ", sign in to Glassine and allow it."],
     ],
-    after: "It then works in Claude on the web, on your computer and on your phone. On a Team or Enterprise plan, an owner has to add it for everyone first.",
+    note: "It then works in Claude on the web, on your computer and on your phone. On a Team or Enterprise plan, an owner has to add it for everyone first.",
   },
   {
     id: "chatgpt",
     label: "ChatGPT",
+    opens: "https://chatgpt.com/plugins",
     steps: [
-      () => ["Open ", link("https://chatgpt.com/plugins", "Plugins in ChatGPT"), " on the web."],
+      () => ["Copy the server address, and open Plugins in ChatGPT."],
       () => ["Choose ", h("b", {}, "+"), ", then ", h("b", {}, "Add custom MCP server"), "."],
-      () => ["Name it Glassine, paste the server address as the ", h("b", {}, "Server URL"), " and pick ", h("b", {}, "OAuth"), "."],
+      () => ["Name it Glassine, paste the address as the ", h("b", {}, "Server URL"), " and pick ", h("b", {}, "OAuth"), "."],
       () => ["Choose ", h("b", {}, "I understand and want to continue"), ", then ", h("b", {}, "Create as a plugin"), "."],
       () => ["Install it, sign in to Glassine and allow it. In a chat, type ", h("b", {}, "@"), " and pick Glassine."],
     ],
-    after: "ChatGPT supports servers you add yourself on the web. They may not show up in its phone app.",
+    note: "ChatGPT supports servers you add yourself on the web. They may not show up in its phone app.",
   },
   {
     id: "other",
     label: "Other",
-    steps: [() => ["Add a remote MCP server in your app and paste the server address."], () => ["Sign in to Glassine when it asks, and allow it."]],
-    after: "On a computer with the Glassine app, connect agents like Claude Code from the app instead. They can then use files on that computer too.",
+    steps: [() => ["Copy the server address, and add it to your app as a remote MCP server."], () => ["Sign in to Glassine when it asks, and allow it."]],
+    note: "On a computer with the Glassine app, connect agents like Claude Code from the app instead. They can then use files on that computer too.",
   },
 ];
 
 async function loadConnections() {
-  const r = await fetch("/api/connections", { credentials: "same-origin" }).catch(() => null);
-  if (!r?.ok) return;
   const was = state.allowance?.included;
-  ({ connections: state.connections, allowance: state.allowance } = await r.json());
-  if (state.nav === "connect" && was !== state.allowance.included) render();
+  const r = await fetch("/api/connections", { credentials: "same-origin" }).catch(() => null);
+  if (r?.ok) ({ connections: state.connections, allowance: state.allowance } = await r.json());
+  state.connectionsFailed = !r?.ok;
+  if (state.nav === "connect" && was !== state.allowance?.included) render();
   else renderConnections();
 }
 let asked = false;
 // Someone who went off to connect an app comes back to see it listed.
 addEventListener("focus", () => state.nav === "connect" && loadConnections());
 
+/** The server's address, with one button that copies it and opens the app's page to paste it in. */
+function addressRow(app) {
+  const code = h("code", {}, boot.mcpUrl);
+  const copy = async () => {
+    const ok = await navigator.clipboard.writeText(boot.mcpUrl).then(() => true, () => false);
+    if (!ok) return getSelection().selectAllChildren(code);
+    button.replaceChildren(ico("check", 13, 2));
+    setTimeout(() => button.replaceChildren(ico("copy", 13)), 1600);
+  };
+  const button = h("button", { class: "cn-copy", title: "Copy", "aria-label": "Copy the server address", onClick: copy }, ico("copy", 13));
+  return h("div", { class: "cn-address" },
+    h("div", { class: "cn-url" }, code, button),
+    h("button", { class: "btn primary", onClick: async () => { await copy(); if (app.opens) window.open(app.opens, "_blank", "noopener"); } }, app.opens ? `Copy and open ${app.label}` : "Copy address"),
+  );
+}
+
 function connectView() {
-  if (!state.allowance) return h("div", { class: "home-scroll" });
+  const lead = h("p", { class: "cn-lead" }, "Make and edit your boards from Claude or ChatGPT, wherever you are. Your computer can be off.");
+  if (!state.allowance && !state.connectionsFailed) return h("div", { class: "home-scroll" }, h("div", { class: "cn" }, lead));
   // Part of Pro: someone on Free sees what it is and where the plans are, not steps that end in a no.
-  if (!state.allowance.included) {
+  if (state.allowance && !state.allowance.included) {
     return h("div", { class: "home-scroll" },
       h("div", { class: "cn" },
-        h("p", { class: "cn-lead" }, "Make and edit your boards from Claude or ChatGPT, wherever you are. Your computer can be off."),
+        lead,
         h("div", { class: "cn-pro" },
-          h("span", { class: "cn-marks" }, h("span", { class: "cn-mark" }, appMark("claude", 18)), h("span", { class: "cn-mark" }, appMark("chatgpt", 18))),
-          h("div", {}, h("b", {}, "This is part of Pro"), h("span", {}, `Up to ${state.allowance.limit.toLocaleString("en-US")} tool calls a month`)),
+          h("div", { class: "cn-marks" }, h("span", { class: "cn-mark" }, appMark("claude", 24)), h("span", { class: "cn-mark" }, appMark("chatgpt", 24))),
+          h("b", {}, "Connecting Claude and ChatGPT is part of Pro"),
+          h("p", {}, `You get ${state.allowance.limit.toLocaleString("en-US")} tool calls a month. Agents on your computer, like Claude Code, stay free.`),
           h("a", { class: "btn primary", href: "/#pricing" }, "See Pro"),
+          state.connections?.length > 0 && h("section", { id: "connections" }),
         ),
-        h("p", { class: "cn-after" }, "You're on the Free plan. Agents on your computer, like Claude Code, still work with the Glassine app for free."),
-        h("section", { id: "connections" }),
       ),
     );
   }
   const app = APPS.find((a) => a.id === state.app) ?? APPS[0];
-  const copied = h("button", { class: "btn", onClick: async () => {
-    const ok = await navigator.clipboard.writeText(boot.mcpUrl).then(() => true, () => false);
-    if (!ok) return getSelection().selectAllChildren(document.getElementById("mcp-url"));
-    copied.replaceChildren(ico("check", 13, 2), "Copied");
-    setTimeout(() => copied.replaceChildren(ico("copy", 13), "Copy"), 1600);
-  } }, ico("copy", 13), "Copy");
   return h("div", { class: "home-scroll" },
     h("div", { class: "cn" },
-      h("p", { class: "cn-lead" }, "Make and edit your boards from Claude or ChatGPT, wherever you are. Your computer can be off."),
-      h("h2", {}, "Server address"),
-      h("div", { class: "cn-url" }, h("code", { id: "mcp-url" }, boot.mcpUrl), copied),
-      h("div", { class: "cn-tabs", role: "tablist", "aria-label": "App" },
-        ...APPS.map((a) => h("button", { role: "tab", "aria-selected": String(a === app), class: a === app ? "on" : "", onClick: () => { state.app = a.id; remember("gl:web:connect", a.id); render(); } }, appMark(a.id, 14), a.label)),
+      lead,
+      h("div", { class: "cn-cols" },
+        h("section", {},
+          h("h2", {}, "How to connect"),
+          h("div", { class: "cn-card" },
+            h("div", { class: "cn-tabs", role: "tablist", "aria-label": "App" },
+              ...APPS.map((a) => h("button", { role: "tab", "aria-selected": String(a === app), class: a === app ? "on" : "", onClick: () => { state.app = a.id; remember("gl:web:connect", a.id); render(); } }, appMark(a.id, 14), a.label)),
+            ),
+            h("ol", { class: "cn-steps" }, ...app.steps.map((s, i) => h("li", {}, h("div", {}, ...s(), i === 0 && addressRow(app))))),
+            h("p", { class: "cn-note" }, app.note),
+          ),
+        ),
+        h("div", { class: "cn-side", id: "connections" }),
       ),
-      h("ol", { class: "cn-steps" }, ...app.steps.map((s) => h("li", {}, h("span", {}, ...s())))),
-      h("p", { class: "cn-after" }, app.after),
-      h("section", { id: "connections" }),
     ),
   );
 }
@@ -222,34 +240,38 @@ function connectView() {
 function renderConnections() {
   const host = document.getElementById("connections");
   if (!host) return;
-  const list = state.connections;
-  host.replaceChildren();
   const a = state.allowance;
-  if (a?.included) {
-    const n = (x) => x.toLocaleString("en-US");
-    const resets = new Date(a.resetsAt).toLocaleDateString("en-US", { day: "numeric", month: "long", timeZone: "UTC" });
-    host.append(
+  const list = state.connections;
+  const row = (mark, name, words, button) => h("div", { class: "cn-row" }, mark, h("div", {}, h("b", {}, name), h("span", {}, words)), button);
+  const rows = !list
+    ? [row(null, "Couldn't load your apps", "Glassine's server didn't answer.", h("button", { class: "btn", onClick: loadConnections }, "Try again"))]
+    : !list.length
+      ? [row(h("span", { class: "cn-mark none" }, ico("plug", 17, 1.6)), "No apps yet", "An app shows up here as soon as you allow it.")]
+      : list.map((c) => row(
+          h("span", { class: "cn-mark" }, appMark(c.mark, 18)),
+          c.name,
+          [c.known ? null : c.host, c.lastUsed ? `Last used ${when(c.lastUsed)}` : `Connected ${when(c.since)}`].filter(Boolean).join(" · "),
+          h("button", { class: "btn", "aria-label": `Disconnect ${c.name}`, onClick: async (e) => {
+            e.currentTarget.disabled = true;
+            await fetch(`/api/connections/${encodeURIComponent(c.id)}`, { method: "DELETE", credentials: "same-origin" }).catch(() => undefined);
+            loadConnections();
+          } }, "Disconnect"),
+        ));
+  const connected = [h("h2", {}, "Connected"), h("div", { class: "cn-card" }, ...rows)];
+  // On Free only the apps connected before are listed, under the plan.
+  if (a && !a.included) return list?.length ? host.replaceChildren(...connected) : host.remove();
+  host.replaceChildren(h("section", {}, ...connected));
+  if (!a) return;
+  const n = (x) => x.toLocaleString("en-US");
+  const resets = new Date(a.resetsAt).toLocaleDateString("en-US", { day: "numeric", month: "long", timeZone: "UTC" });
+  host.append(
+    h("section", {},
       h("h2", {}, "This month"),
-      h("div", { class: "cn-use" },
+      h("div", { class: "cn-card cn-use" },
         h("div", { class: "cn-use-top" }, h("b", {}, `${n(a.used)} of ${n(a.limit)} tool calls`), h("span", {}, a.used < a.limit ? `Starts again on ${resets}` : `All used. Starts again on ${resets}`)),
         h("div", { class: "cn-bar", role: "meter", "aria-label": "Tool calls used this month", "aria-valuemin": "0", "aria-valuemax": a.limit, "aria-valuenow": String(a.used) }, h("i", { style: { width: `${Math.min(100, (a.used / a.limit) * 100)}%` } })),
+        h("p", {}, "Each time an app reads, changes or draws a board counts as one."),
       ),
-      h("p", { class: "cn-after" }, "Each time an app reads, changes or draws a board counts as one."),
-    );
-  }
-  if (!list?.length) return;
-  host.append(
-    h("h2", {}, "Connected"),
-    h("div", { class: "cn-list" },
-      ...list.map((a) => h("div", { class: "cn-row" },
-        h("span", { class: "cn-mark" }, appMark(a.mark, 18)),
-        h("div", {}, h("b", {}, a.name), h("span", {}, [a.known ? null : a.host, a.lastUsed ? `Last used ${when(a.lastUsed)}` : `Connected ${when(a.since)}`].filter(Boolean).join(" · "))),
-        h("button", { class: "btn", "aria-label": `Disconnect ${a.name}`, onClick: async (e) => {
-          e.currentTarget.disabled = true;
-          await fetch(`/api/connections/${encodeURIComponent(a.id)}`, { method: "DELETE", credentials: "same-origin" }).catch(() => undefined);
-          loadConnections();
-        } }, "Disconnect"),
-      )),
     ),
   );
 }
@@ -280,7 +302,7 @@ function render() {
     ),
     h("nav", { class: "home-nav" },
       h("button", { class: state.nav === "recents" ? "on" : "", onClick: () => go("recents") }, ico("history", 15), "Recents"),
-      boot.mcpUrl && h("button", { class: state.nav === "connect" ? "on" : "", onClick: () => go("connect") }, ico("plug", 15), "Connect an AI app"),
+      boot.mcpUrl && h("button", { class: state.nav === "connect" ? "on" : "", onClick: () => go("connect") }, ico("plug", 15), "Claude and ChatGPT"),
     ),
     teams.length > 0 && h("div", { class: "home-rule" }),
     teams.length > 0 && h("div", { class: "home-sec-row" }, h("p", { class: "home-sec" }, "Teams")),
@@ -291,11 +313,11 @@ function render() {
 
   const connecting = state.nav === "connect";
   const main = h("main", { class: "home-main" },
-    h("header", { class: "home-head" },
-      h("h1", {}, connecting ? "Connect an AI app" : activeTeam ? activeTeam.name : state.q.trim() ? "Search" : "Recents"),
+    h("header", { class: connecting ? "home-head with-lead" : "home-head" },
+      h("h1", {}, connecting ? "Claude and ChatGPT" : activeTeam ? activeTeam.name : state.q.trim() ? "Search" : "Recents"),
       h("span", { class: "spacer" }),
       h("a", { class: "btn", href: "/downloads/" }, "Get Mac app"),
-      h("a", { class: "btn primary", href: "glassine://open" }, "Open in Glassine", ico("out", 12, 2)),
+      h("a", { class: connecting ? "btn" : "btn primary", href: "glassine://open" }, "Open in Glassine", ico("out", 12, 2)),
     ),
     connecting && connectView(),
     !connecting && h("div", { class: "home-filters" },

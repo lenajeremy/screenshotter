@@ -33,6 +33,16 @@ const CARD = `<div style="display:flex;flex-direction:column;gap:12px;padding:24
   check(p.type === "text" && p.text === 'Three projects shipped, <b style="font-weight:700">two</b> in review.', "inline tags stay inside the words");
   check(row.type === "frame" && row.children?.length === 2 && row.children.every((c) => got.nodes[c].type === "text"), "the buttons are text layers in a row");
   check(row.style.display === "flex" && !row.style.flexDirection, "a flex row stays a row");
+  // Spaces and line breaks stay where the HTML's white-space keeps them, and run together elsewhere.
+  const wordsOf = (h: string) => Object.values(htmlToNodes(h).nodes).filter((n) => n.type === "text").map((n) => n.text).join("|");
+  check(
+    wordsOf("<pre>\n  a {\n    b\n  }</pre>") === "  a {\n    b\n  }" &&
+      wordsOf(`<p style="white-space:pre-wrap">a  b\n c</p>`) === "a  b\n c" &&
+      wordsOf(`<div style="white-space:pre;display:flex"><p>a</p><p>  b</p><p style="white-space:normal">  c  d </p></div>`) === "a|  b|c d" &&
+      wordsOf(`<p style="white-space:pre-line">  a   b \n  c</p>`) === "a b\nc" &&
+      wordsOf("<p>\n  a   b\n</p>") === "a b",
+    "a code block keeps its spaces and line breaks; other words run together as the browser shows them",
+  );
   const block = htmlToNodes(`<div><div style="height:10px"></div><p>Hi</p></div>`);
   check(block.nodes[block.roots[0]].style.display === "flex" && block.nodes[block.roots[0]].style.flexDirection === "column", "a block becomes a flex column");
   {

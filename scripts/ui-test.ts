@@ -1879,6 +1879,78 @@ const CHECKS: Record<string, Check> = {
     const ok = dock?.low && dock.mid && beside && comments && closed && /<div[^>]*style=/.test(code);
     return ok ? "ok" : `dock: ${JSON.stringify(dock)}, chat beside Design: ${beside}, comments there: ${comments}, closes: ${closed}, code: ${code.slice(0, 60)}`;
   },
+  async "on a board: the Code tab lays a layer's HTML out to read, in colour; Copy gives the same text, and it follows the layer as it changes"(page) {
+    const b = boards.createBoard("Code board", "studio");
+    const made = boardCore.addHtmlOps(
+      `<div data-name="Card" style="width:320px;padding:20px;display:flex;flex-direction:column;gap:12px;background:#16181c;font-family:&quot;Geist Mono&quot;,monospace"><div data-name="Words" style="font-size:24px;font-weight:600;line-height:28px;letter-spacing:-0.02em;color:#f5f5f2">Two <b>words</b> &lt;img src=x onerror=window.__ran=1&gt;</div><div data-name="Typed" style="white-space:pre-wrap;font-size:14px;line-height:20px;color:#a1a1aa">a  b</div><svg data-name="Icon" width="16" height="16" viewBox="0 0 16 16"><path d="M2 2h12" stroke="#d7ff3f"/></svg></div>`,
+      null,
+      { page: b.pages[0].id },
+    );
+    boards.changeBoard(b.id, made.ops, "studio");
+    const layer = (name: string) => Object.values(boards.getBoard(b.id).nodes).find((n) => n.name === name)!.id;
+    const card = layer("Card");
+    boards.changeBoard(b.id, [{ op: "set", id: layer("Typed"), text: "a  b" }], "studio");
+    await page.evaluate("globalThis.__name = (f) => f");
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]).catch(() => {});
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).openBoard(id), b.id);
+    await page.waitForSelector(".bd-world [data-bid]");
+    await page.waitForTimeout(600);
+    await S(page, async (id: string) => (await import("/ui/board-state.js" as string)).select([id]), card);
+    await page.click('.bd-design-tabs [data-tab="code"]');
+    await page.waitForSelector(".cv-line");
+    const read = () =>
+      S(page, () => {
+        const lines = [...document.querySelectorAll<HTMLElement>(".bd-codeview-text .cv-line")];
+        const colour = (q: string) => getComputedStyle(document.querySelector(`.bd-codeview-text ${q}`)!).color;
+        return { text: lines.map((l) => l.textContent).join("\n"), colours: new Set([".cv-t", ".cv-a", ".cv-v", ".cv-p"].map(colour)).size, dots: document.querySelectorAll(".bd-codeview-text .cv-dot").length, ran: Boolean((window as any).__ran), wide: document.querySelector(".bd-codeview-text")!.scrollWidth <= document.querySelector(".bd-codeview-text")!.clientWidth };
+      });
+    const was = await read();
+    await page.click(".bd-codeview-head .btn");
+    const copied = await S(page, () => navigator.clipboard.readText().catch(() => null));
+    // The tidied HTML is the same design: every box where it was.
+    const same = await S(
+      page,
+      async (id: string) => {
+        const { pageHtml } = await import("/ui/board-shaders.js" as string);
+        const { B } = await import("/ui/board-state.js" as string);
+        const { codeText, tidyHtml } = await import("/ui/code-view.js" as string);
+        const boxes = (h: string) => {
+          const el = document.createElement("div");
+          el.style.cssText = "position:fixed;left:0;top:0;visibility:hidden";
+          el.innerHTML = h;
+          document.body.append(el);
+          const out = [...el.querySelectorAll("*")].map((e) => (({ x, y, width, height }) => [x, y, width, height])(e.getBoundingClientRect()));
+          el.remove();
+          return JSON.stringify(out);
+        };
+        const html = pageHtml(B.board, [id]);
+        return boxes(html) === boxes(codeText(tidyHtml(html)));
+      },
+      card,
+    );
+    boards.changeBoard(b.id, [{ op: "set", id: card, style: { gap: "31px" } }], "studio");
+    await page.waitForFunction(() => document.querySelector(".bd-codeview-text")?.textContent?.includes("gap: 31px;"), null, { timeout: 4000 }).catch(() => {});
+    const now = await read();
+    await page.click('.bd-design-tabs [data-tab="design"]');
+    // Going into those words and out again leaves their spaces alone.
+    await S(
+      page,
+      async (id: string) => {
+        const state = await import("/ui/board-state.js" as string);
+        const canvas = await import("/ui/board-canvas.js" as string);
+        state.select([id]);
+        state.bset({ editing: id });
+        await new Promise((r) => setTimeout(r, 200));
+        canvas.finishText(id, canvas.elOf(id));
+        await new Promise((r) => setTimeout(r, 400));
+      },
+      layer("Typed"),
+    );
+    const typed = boards.getBoard(b.id).nodes[layer("Typed")].text;
+    const laidOut = /^<div style="\n  width: 320px;\n/.test(was.text) && was.text.includes("\n  font-family: 'Geist Mono', monospace;\n") && was.text.includes('\n  ">\n    Two <b') && was.text.includes('">a  b</div>') && was.text.includes("&lt;img src=x onerror=window.__ran=1&gt;");
+    const ok = laidOut && was.colours === 4 && was.dots >= 4 && !was.ran && was.wide && (copied === null || copied === was.text) && same && now.text.includes("\n  gap: 31px;\n") && typed === "a  b";
+    return ok ? "ok" : `words after typing: ${JSON.stringify(typed)}, laid out: ${laidOut}, colours: ${was.colours}, dots: ${was.dots}, ran: ${was.ran}, fits: ${was.wide}, copy is the same: ${copied === was.text}, draws the same: ${same}, follows: ${now.text.includes("gap: 31px")}\n${was.text}`;
+  },
   async "on a board: menus in the chat open by their buttons, the two right panels share one header rule, fields are 24px, and a selected frame lights what's inside it"(page) {
     const t = await openTestBoard(page);
     await page.click(".bd-agent-toggle");
@@ -1936,6 +2008,84 @@ const CHECKS: Record<string, Check> = {
     });
     const ok = (menu === "none" || (menu && menu.near && menu.inside)) && (rule === 0 || (rule === null && menu === "none")) && rule2 === 0 && look.on === 1 && look.under >= 3 && look.caps && look.row === 24 && look.field === 24 && look.type === "11px";
     return ok ? "ok" : `the agent menu: ${JSON.stringify(menu)}, chat rule off by ${rule}px, comments rule off by ${rule2}px, layers: ${JSON.stringify(look)}`;
+  },
+  async "Claude and ChatGPT: from Settings and the sidebar, the steps for each app, what's connected, disconnecting, the Free plan, and no internet"(page) {
+    await S(page, async () => (await import("/ui/board-state.js" as string)).closeBoard());
+    const claude = { id: "c1", name: "Claude", mark: "claude", host: "claude.ai", known: true, since: "2026-12-01T09:00:00Z", lastUsed: new Date(Date.now() - 240_000).toISOString() };
+    const other = { id: "c2", name: "Notetaker", host: "notetaker.example", known: false, since: new Date(Date.now() - 600_000).toISOString(), lastUsed: null };
+    let list = [claude, other];
+    let included = true;
+    let down = false;
+    const gone: string[] = [];
+    await page.route("**/api/cloud/connections", (r) => (down ? r.fulfill({ status: 502, headers: { "x-test-refusal": "1" }, json: { error: "Couldn't reach the server" } }) : r.fulfill({ json: { connections: list, allowance: { plan: included ? "pro" : "free", included, used: 12480, limit: 100000, resetsAt: "2027-01-01T00:00:00.000Z" } } })));
+    await page.route("**/api/cloud/connections/disconnect", (r) => {
+      const { id } = r.request().postDataJSON() as { id: string };
+      gone.push(id);
+      list = list.filter((c) => c.id !== id);
+      return r.fulfill({ json: { ok: true } });
+    });
+    const before = await S(page, async () => {
+      const st = await import("/ui/store.js" as string);
+      const keep = { cloud: st.S.cloud ?? null, homeView: st.S.homeView, aiApps: st.S.aiApps };
+      st.set({ cloud: { loaded: true, signedIn: true, serverUrl: "https://glassine.example", user: { id: "u-test", name: "Ada Okafor", email: "ada@example.com", effectivePlan: "pro" }, teams: [] }, modal: { kind: "settings", tab: "agents" } });
+      return keep;
+    });
+    const text = () => page.evaluate(() => (document.querySelector(".home .cn") as HTMLElement | null)?.innerText ?? "");
+    const wrong: string[] = [];
+    const want = (ok: unknown, what: string) => ok || wrong.push(what);
+    try {
+      await page.click('.set-sec button:has-text("Connect…")');
+      await page.waitForSelector(".cn-row", { timeout: 8000 });
+      want(!(await page.evaluate(() => document.querySelector(".set-sec"))), "Settings stayed open");
+      want((await page.innerText(".home-nav button.on")).trim() === "Claude and ChatGPT", "the sidebar doesn't mark the page");
+      want((await page.innerText(".cn-url code")) === "https://glassine.example/mcp", "the server address is wrong");
+      await page.click('.cn-tabs button:has-text("Claude")');
+      want((await page.$$(".cn-steps li")).length === 4, "Claude's steps");
+      const opened = await S(page, async () => {
+        const was = { open: window.open, write: navigator.clipboard.writeText };
+        const did = { url: "", copied: "" };
+        window.open = ((u: string) => ((did.url = u), null)) as typeof window.open;
+        navigator.clipboard.writeText = async (x: string) => void (did.copied = x);
+        (document.querySelector(".cn-address .btn") as HTMLElement).click();
+        await new Promise((r) => setTimeout(r, 100));
+        window.open = was.open;
+        navigator.clipboard.writeText = was.write;
+        return did;
+      });
+      want(opened.copied === "https://glassine.example/mcp" && opened.url === "https://claude.ai/customize/connectors", `Copy and open Claude did ${JSON.stringify(opened)}`);
+      await page.click('.cn-tabs button:has-text("ChatGPT")');
+      want((await page.$$(".cn-steps li")).length === 5 && /Plugins in ChatGPT/.test(await text()), "ChatGPT's steps");
+      const all = await text();
+      want(/12,480 of 100,000 tool calls/.test(all) && /Claude\nLast used 4 min ago/.test(all), "this month, or when Claude was last used");
+      want(/Notetaker\nnotetaker\.example · Connected 10 min ago/.test(all), "an app we don't know doesn't show its address");
+      await page.click('.cn-row:has-text("Notetaker") .btn');
+      await page.waitForFunction(() => document.querySelectorAll(".cn-row").length === 1, undefined, { timeout: 5000 });
+      want(gone.join() === "c2", `disconnected ${gone.join()}`);
+      down = true;
+      await page.evaluate(() => dispatchEvent(new Event("focus")));
+      await page.waitForTimeout(400);
+      want((await page.$$(".cn-row")).length === 1 && !(await page.$(".cn-failed")), "what was known went away offline");
+      await S(page, async () => (await import("/ui/store.js" as string)).set({ aiApps: null }));
+      await page.evaluate(() => dispatchEvent(new Event("focus")));
+      await page.waitForSelector(".cn-failed", { timeout: 5000 });
+      want(/Copy and open ChatGPT/.test(await text()), "the steps went away offline");
+      down = false;
+      included = false;
+      await page.click(".cn-failed .btn");
+      await page.waitForSelector(".cn-marks", { timeout: 5000 });
+      want(!/How to connect/.test(await text()) && /is part of Pro/.test(await text()), "the Free plan shows steps that can't work");
+      await page.click('.home-nav button:has-text("Recents")');
+      want(await page.waitForSelector(".cn", { state: "detached", timeout: 3000 }).then(() => true, () => false), "Recents didn't leave the page");
+    } finally {
+      await page.unroute("**/api/cloud/connections");
+      await page.unroute("**/api/cloud/connections/disconnect");
+      await S(page, async (keep: Record<string, unknown>) => {
+        localStorage.removeItem("home:connect");
+        (await import("/ui/store.js" as string)).set({ ...keep, modal: null });
+      }, before as Record<string, unknown>);
+      await page.waitForTimeout(200);
+    }
+    return wrong.length ? wrong.join("; ") : "ok";
   },
   async "the sign-in screen: an email gets the code boxes, a wrong code says so, and signing in goes on to the first-run steps"(page) {
     await S(page, async () => (await import("/ui/board-state.js" as string)).closeBoard());

@@ -18,7 +18,8 @@ import { ImportWebsite, looksLikeUrl, openImportWebsite } from "./web-import.js"
 import { GenerateImage, openGenerateImage } from "./image-gen.js";
 import { ConnectAgent, FigmaMark, ImportFigma, importFigFile, isFigFile, isFigmaClipboard, looksLikeFigma, openImportFigma, pasteFigma, saveFigmaToken } from "./imports.js";
 import { AgentLogo } from "./agent-logos.js";
-import { CreateTeamModal, MoveToTeamModal, SharedBoardsGrid, SignInModal, TeamBoardsGrid, TeamMembersModal, newTeamBoard, openExternal, refreshAccount, refreshTeamBoards, signOutAccount } from "./cloud.js";
+import { ConnectAiApp, openConnect } from "./ai-apps.js";
+import { CreateTeamModal, MoveToTeamModal, SharedBoardsGrid, SignInModal, TeamBoardsGrid, TeamMembersModal, newTeamBoard, refreshAccount, refreshTeamBoards, signOutAccount } from "./cloud.js";
 import { S, answerConfirm, answerPrompt, api, dismiss, fail, native, pauseToast, restore, resumeToast, set, setTheme, themeNow, toast, touch, useStore } from "./store.js";
 import { openThread } from "./board-comments.js";
 import { THIS_COMPUTER, YOUR_COMPUTER, watchShortcutNames } from "./platform.js";
@@ -52,7 +53,8 @@ function Home() {
   };
   const cloud = s.cloud ?? {};
   const activeTeam = s.homeView !== "recents" ? (cloud.teams ?? []).find((t) => t.id === s.homeView) : null;
-  const first = !activeTeam && boards !== null && !realBoards(boards).length;
+  const connecting = s.homeView === "connect";
+  const first = !activeTeam && !connecting && boards !== null && !realBoards(boards).length;
   const libCount = activeTeam
     ? (s.teamBoards?.[activeTeam.id] ?? []).filter((b) => b.isLibrary).length
     : tab === "shared"
@@ -68,10 +70,11 @@ function Home() {
             ${cloud.offline ? html`<span class="home-offline">Offline</span>` : html`<${Icon} n="down" s=${11} w=${2} />`}
           </button>`
         : html`<div class="home-brand"><div class="brand-mark"></div><span>${s.opts?.appName ?? "Glassine"}</span></div>`}
-      <label class="home-search"><${Icon} n="search" s=${13} /><input placeholder="Search boards" value=${q} spellcheck=${false} onInput=${(e) => setQ(e.target.value)} onKeyDown=${(e) => e.stopPropagation()} aria-label="Search boards" /></label>
+      <label class="home-search"><${Icon} n="search" s=${13} /><input placeholder="Search boards" value=${q} spellcheck=${false} onInput=${(e) => { setQ(e.target.value); if (connecting && e.target.value.trim()) set({ homeView: "recents" }); }} onKeyDown=${(e) => e.stopPropagation()} aria-label="Search boards" /></label>
       <nav class="home-nav">
-        <button class=${!activeTeam ? "on" : ""} onClick=${() => set({ homeView: "recents" })}><${Icon} n="history" s=${15} />Recents</button>
+        <button class=${!activeTeam && !connecting ? "on" : ""} onClick=${() => set({ homeView: "recents" })}><${Icon} n="history" s=${15} />Recents</button>
         <button onClick=${() => openBoard("scratchpad")}><${Icon} n="pen" s=${15} />Scratchpad</button>
+        ${cloud.signedIn && html`<button class=${connecting ? "on" : ""} onClick=${openConnect}><${Icon} n="plug" s=${15} />Claude and ChatGPT</button>`}
       </nav>
       <div class="home-rule"></div>
       <div class="home-sec-row">
@@ -96,17 +99,19 @@ function Home() {
       </nav>
     </aside>
     <main class="home-main">
-      <header class="home-head" data-drag>
-        <h1>${activeTeam ? activeTeam.name : first ? "Start a board" : q.trim() ? "Search" : "Recents"}</h1>
+      <header class="home-head ${connecting ? "with-lead" : ""}" data-drag>
+        <h1>${connecting ? "Claude and ChatGPT" : activeTeam ? activeTeam.name : first ? "Start a board" : q.trim() ? "Search" : "Recents"}</h1>
         ${activeTeam && html`<span class="cloud-role">${activeTeam.role}</span>`}
         <span class="spacer"></span>
-        ${activeTeam
+        ${connecting
+          ? null
+          : activeTeam
           ? html`<button class="btn sm" onClick=${() => set({ modal: { kind: "teamMembers", teamId: activeTeam.id } })}><${Icon} n="users" s=${13} />Members</button>
               <button class="btn primary sm" onClick=${() => newTeamBoard(activeTeam)}><${Icon} n="plus" s=${13} w=${2.4} />New team board</button>`
           : html`<${ImportButton} />
               <button class="btn primary sm" onClick=${() => newBoard("Untitled board")}><${Icon} n="plus" s=${13} w=${2.4} />New board</button>`}
       </header>
-      ${!first && boards !== null &&
+      ${!first && !connecting && boards !== null &&
       html`<div class="home-filters">
         ${!activeTeam && html`<div class="home-tabs" role="tablist">
           ${[["recent", "Recently edited"], ["shared", "Shared with you"]].map(([id, label]) => html`<button role="tab" data-home-tab=${id} aria-selected=${tab === id} class=${tab === id ? "on" : ""} onClick=${() => setTab(id)}>${label}</button>`)}
@@ -126,8 +131,10 @@ function Home() {
           <button class=${view === "list" ? "on" : ""} title="List" aria-pressed=${view === "list"} onClick=${() => pickView("list")}><${Icon} n="list" s=${14} /></button>
         </div>
       </div>`}
-      <div class="home-scroll ${view === "list" ? "as-list" : ""}">
-        ${activeTeam
+      <div class="home-scroll ${view === "list" && !connecting ? "as-list" : ""}">
+        ${connecting
+          ? html`<${ConnectAiApp} />`
+          : activeTeam
           ? html`<${TeamBoardsGrid} key=${activeTeam.id} team=${activeTeam} q=${q} filter=${libFilter} />`
           : boards === null
             ? html`<div class="sp-empty"><span class="spinner"></span></div>`
@@ -369,7 +376,7 @@ function Settings() {
               <${ConnectAgent} />
             </section>
             <section class="card set-sec"><h4>From your phone or the web</h4>
-              <${SetRow} label="Claude and ChatGPT" hint=${`Use your online boards, even when ${THIS_COMPUTER} is off`}>${planId === "free" && html`<span class="set-tag">Pro</span>`}<button class="btn sm" onClick=${() => openExternal(`${s.cloud?.serverUrl || "https://glassine.thesunset.live"}/connect`)}><${AgentLogo} id="claude" s=${13} /><${AgentLogo} id="codex" s=${13} />Connect…</button><//>
+              <${SetRow} label="Claude and ChatGPT" hint=${`Use your online boards, even when ${THIS_COMPUTER} is off`}>${planId === "free" && html`<span class="set-tag">Pro</span>`}<button class="btn sm" onClick=${openConnect}><${AgentLogo} id="claude" s=${13} /><${AgentLogo} id="codex" s=${13} />Connect…</button><//>
             </section>`}
           ${tab === "keys" &&
           html`<section class="card set-sec"><h4>Figma</h4>

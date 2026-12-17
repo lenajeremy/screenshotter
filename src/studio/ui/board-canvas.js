@@ -3,7 +3,7 @@
 import { Component } from "preact";
 import { Presence, PresenceBar, agentArtboards, colourOf } from "./board-presence.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { addVariantOps, ancestors, applyOps, cleanAttrs, parseVariantName, variantsOf, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, instanceRootOf, instancesOf, instancesOfSet, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
+import { addVariantOps, ancestors, applyOps, cleanAttrs, parseVariantName, variantsOf, copyTree, fontFaceCss, fontFamilies, fontLinks, inFlow, inlineHtml, spacesOf, instanceRootOf, instancesOf, instancesOfSet, isFlex, isGrid, mapCssUrls, newId, parseHtml, pxValue, rootOf, round, scaleOps, sizeWord, vectorFit, vectorTag, vectorTransform, videoSettings } from "./board-core.js";
 import { loadMaskFonts, maskActive, maskCss, maskOf, maskRuns, onMaskFonts, styleText } from "./board-core.js";
 import { mapSvgImages, propertiesToReset, shaderBoxStyle, svgImageAttrs } from "./board-core.js";
 import { CANVAS_ONLY } from "./board-state.js";
@@ -2520,7 +2520,7 @@ export function finishText(id, el) {
   if (B.editing !== id || !el) return;
   // New lines the browser made as <div>s (including <div style="...">) become line breaks.
   const raw = el.innerHTML.replace(/<div\b[^>]*>/gi, "<br>").replace(/<\/div>/gi, "");
-  const text = inlineHtml(parseHtml(raw).children).replace(/^(<br>)+/, "");
+  const text = inlineHtml(parseHtml(raw).children, spacesOf(B.board.nodes, id)).replace(/^(<br>)+/, "");
   B.editing = null;
   if (text !== (node(id)?.text ?? "")) commit([{ op: "set", id, text: text || "Text" }], { label: "Typing" });
   else notify();

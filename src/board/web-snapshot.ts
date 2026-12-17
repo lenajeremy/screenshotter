@@ -621,7 +621,8 @@ export const SNAPSHOT = String.raw`(function (opts) {
   function textNode(t, parentDisplay) {
     var s = t.textContent;
     if (!s) return null;
-    if (!s.trim()) return " ";
+    // The line break between two lines of a code block is a line break, not a space.
+    if (!s.trim()) return t.parentElement && /pre|break-spaces/.test(getComputedStyle(t.parentElement).whiteSpace) ? s : " ";
     return s;
   }
 

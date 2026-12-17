@@ -10,6 +10,7 @@
  *   - Export (PNG 2× / SVG) when owner enabled
  */
 import { applyBoardFonts, applyBoardHead, applyBoardOps, applyMaskFonts, boardOf, cleanTree, faceOf, formatNodeCss, formatNodeHtml, patchNodeElement, playLayers, pxNum, renderNodeTree, rewriteAssetUrl, stopLayers } from "./render.js";
+import { codeMarkup, codeText, tidyCss, tidyHtml } from "./code-view.js";
 
 const root = document.getElementById("app");
 const boot = window.__GLASSINE__ || {};
@@ -1105,7 +1106,13 @@ function renderRightPanel() {
   const wVal = st.width || (domEl ? `${Math.round(domEl.offsetWidth)}px` : "Hug");
   const hVal = st.height || (domEl ? `${Math.round(domEl.offsetHeight)}px` : "Hug");
   const cssText = formatNodeCss(node);
-  const htmlText = formatNodeHtml(state.doc.nodes, node.id, 0, state.doc);
+  const htmlCode = tidyHtml(formatNodeHtml(state.doc, node.id));
+  const htmlText = codeText(htmlCode);
+  const code = (pieces) => {
+    const pre = h("pre", { class: "vw-code cv", tabindex: "0" });
+    pre.innerHTML = codeMarkup(pieces);
+    return pre;
+  };
 
   const copy = async (txt, label) => {
     await navigator.clipboard.writeText(txt).catch(() => {});
@@ -1125,7 +1132,7 @@ function renderRightPanel() {
     body.appendChild(
       h("div", { class: "vw-prop-sec", style: { borderBottom: 0 } },
         h("span", { class: "vw-prop-lbl" }, "HTML"),
-        h("pre", { class: "vw-code" }, htmlText),
+        code(htmlCode),
       ),
     );
   } else {
@@ -1175,7 +1182,7 @@ function renderRightPanel() {
     body.appendChild(
       h("div", { class: "vw-prop-sec", style: { borderBottom: 0 } },
         h("span", { class: "vw-prop-lbl" }, "CSS"),
-        h("pre", { class: "vw-code" }, cssText),
+        code(tidyCss(cssText)),
       ),
     );
   }

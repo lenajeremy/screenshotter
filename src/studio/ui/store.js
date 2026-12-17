@@ -89,8 +89,10 @@ export const S = {
   imageQuality: "fast",
   /** Collaboration account & teams (loaded from /api/cloud/account). */
   cloud: { loaded: false, signedIn: false, serverUrl: "", user: null, teams: [], offline: false },
-  /** Home view: "recents" or a team id. */
+  /** Home view: "recents", "connect" (Claude and ChatGPT) or a team id. */
   homeView: "recents",
+  /** The AI apps using your online boards, and the month's tool calls, once known: { connections, allowance, failed }. */
+  aiApps: null,
   /** Cached team boards by team id, so switching teams is instant. */
   teamBoards: {},
 };

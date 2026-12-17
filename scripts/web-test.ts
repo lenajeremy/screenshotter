@@ -313,6 +313,21 @@ try {
       `zoomed far out, a click finds the layer in an artboard's picture, and its box is drawn round it (${JSON.stringify({ far, ...picked })})`,
     );
 
+    // The Code tab gives a vector as the app does (its size and its parts), laid out and coloured.
+    await page.evaluate((id) => {
+      const row = () => document.querySelector<HTMLElement>(`.vw-layer-row[data-id="${id}"]`);
+      for (let i = 0; i < 400 && !row(); i++) document.querySelector<HTMLElement>(".vw-layer-row button.tw:not(.open)")?.click();
+      row()!.click();
+    }, layer("Badge"));
+    await page.locator(".vw-rtab", { hasText: "Code" }).click();
+    const code = await page.evaluate(() => {
+      const lines = [...document.querySelectorAll<HTMLElement>(".vw-code .cv-line")];
+      return { text: lines.map((l) => l.textContent).join("\n"), colours: new Set([".cv-t", ".cv-a", ".cv-v"].map((q) => getComputedStyle(document.querySelector(`.vw-code ${q}`)!).color)).size };
+    });
+    save("code.png", await page.screenshot());
+    check(/\n  width: 140px;\n/.test(code.text) && code.text.includes("--brand:") && /<circle\b/.test(code.text) && /<path\b/.test(code.text) && code.colours === 3, `the Code tab gives a vector with its size and its parts, laid out and coloured (${code.text.split("\n").length} lines, ${code.colours} colours)`);
+    await page.locator(".vw-rtab", { hasText: "Inspect" }).click();
+
     const ws = new WebSocket(`ws://localhost:${port}/live?board=${boardId}`, { headers: { Authorization: `Bearer ${token}` } });
     const acks: string[] = [];
     let welcome = false;
@@ -384,6 +399,14 @@ try {
   await page.locator(".vw-live-tree").first().waitFor({ state: "attached" });
   await sleep(800);
   const saved = await exported(page, "root", "SVG").catch(() => Buffer.from(""));
+  // Its code is shown as words, never as a part of the page.
+  await page.locator(".vw-rtab", { hasText: "Code" }).click();
+  const shownCode = await page.evaluate(() => {
+    const pre = document.querySelector(".vw-code")!;
+    const odd = [...pre.querySelectorAll("*")].filter((x) => x.localName !== "span" || [...x.attributes].some((a) => !["class", "style"].includes(a.name)) || !/^(--in:\d+|--c:[#\w(),.%\s/]+)?$/.test(x.getAttribute("style") ?? ""));
+    return { lines: pre.children.length, odd: odd.length };
+  });
+  check(shownCode.lines > 3 && !shownCode.odd, `and a hostile board's code shows as words (${JSON.stringify(shownCode)})`);
   const found = await page.evaluate(() => {
     const t = document.querySelector(".vw-live-tree")!;
     const all = [t, ...t.querySelectorAll("*")];

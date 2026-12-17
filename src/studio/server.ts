@@ -41,6 +41,7 @@ import {
   deleteTeam,
   deleteTeamBoard,
   deviceSignInStatus,
+  disconnectApp,
   downloadBoardAsset,
   downloadTeamAsset,
   editCloudCommentMessage,
@@ -52,6 +53,7 @@ import {
   getAccount,
   getBoardCollaborators,
   getCloudVersion,
+  getConnectedApps,
   getImageGenModels,
   getTeamDetails,
   inviteBoardCollaborator,
@@ -667,6 +669,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
     return;
   }
   if (req.method === "GET" && url.pathname === "/api/cloud/account") return send(200, await getAccount());
+  if (req.method === "GET" && url.pathname === "/api/cloud/connections") return send(200, await getConnectedApps());
   if (req.method === "GET" && url.pathname === "/api/cloud/boards") return send(200, await listCloudBoards());
   if (req.method === "GET" && url.pathname === "/api/cloud/boards/collaborators") {
     const id = url.searchParams.get("id") ?? "";
@@ -1266,6 +1269,10 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, port: 
         .parse(await json(req));
       const { id, ...patch } = a;
       return send(200, await updateBoardShare(id, patch));
+    }
+    case "/api/cloud/connections/disconnect": {
+      const a = z.object({ id: z.string().min(1) }).parse(await json(req));
+      return send(200, await disconnectApp(a.id));
     }
     case "/api/cloud/boards/collaborators/invite": {
       const a = z.object({ id: z.string().min(1), email: z.string().trim().email() }).parse(await json(req));

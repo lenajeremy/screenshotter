@@ -30,6 +30,7 @@ const WEB_MIME: Record<string, string> = {
   "board-shader-runtime.js": "text/javascript; charset=utf-8",
   "board-effects-runtime.js": "text/javascript; charset=utf-8",
   "board-proto-player.js": "text/javascript; charset=utf-8",
+  "code-view.js": "text/javascript; charset=utf-8",
   "dashboard.js": "text/javascript; charset=utf-8",
   "viewer.js": "text/javascript; charset=utf-8",
 };
@@ -180,7 +181,7 @@ export function pageRoutes(auth: Auth, pool: pg.Pool, config: Config) {
   // Connecting ChatGPT, Claude and other apps, and the ones connected: a page of the dashboard.
   app.get("/connect", async (c) => {
     if (!(await signedIn(c.req.raw.headers))) return c.redirect(back("/connect"));
-    return c.html(appShell("Connect an AI app", "app", "dashboard.js", { appName: APP_NAME, baseUrl: config.baseUrl, mcpUrl: mcpUrl(config), marks: MARKS, nav: "connect" }));
+    return c.html(appShell("Claude and ChatGPT", "app", "dashboard.js", { appName: APP_NAME, baseUrl: config.baseUrl, mcpUrl: mcpUrl(config), marks: MARKS, nav: "connect" }));
   });
 
   // Web Board Viewer (`/b/:id` — desktop + mobile, anonymous view-only or signed-in full capabilities).

@@ -16,6 +16,7 @@ import { AssetsPanel } from "./board-assets.js";
 import { CommentsPanel, closeThread, openCount } from "./board-comments.js";
 import { Popover, Seg, html } from "./controls.js";
 import { pageHtml } from "./board-shaders.js";
+import { codeMarkup, codeText, tidyHtml } from "./code-view.js";
 import { Icon } from "./icons.js";
 import { Avatar, TeamMark } from "./avatars.js";
 import { openMenu } from "./menu.js";
@@ -542,36 +543,46 @@ function RightHead() {
   </div>`;
 }
 
-let codePanelCache = { nodes: null, tokens: null, shaders: null, key: "", text: "" };
+let codeShown = { key: "", nodes: null, tokens: null, shaders: null, markup: "" };
+const codeIsOld = () => codeShown.nodes !== B.board.nodes || codeShown.tokens !== B.board.tokens || codeShown.shaders !== B.board.shaders;
+
+/** The layers as HTML with their styles inline, laid out to read. */
+function codeOf(ids) {
+  try {
+    return tidyHtml(pageHtml(B.board, ids));
+  } catch {
+    return [];
+  }
+}
+
+function drawCode(key, ids) {
+  codeShown = { key, nodes: B.board.nodes, tokens: B.board.tokens, shaders: B.board.shaders, markup: codeMarkup(codeOf(ids)) };
+}
 
 /** The selection as HTML with its styles inline: what a developer, or an agent, would be handed. */
 function CodePanel() {
   const b = useBoard(CANVAS_ONLY);
   const [copied, setCopied] = useState(false);
+  const [, redraw] = useState(0);
   const ids = b.sel.filter((id) => node(id));
+  const key = `${b.id} ${ids.join(" ")}`;
+  // Another layer shows at once. The same layer changing (it's being dragged, say) waits for a pause.
+  if (ids.length && codeShown.key !== key) drawCode(key, ids);
+  const old = ids.length > 0 && codeIsOld();
+  useEffect(() => {
+    if (!old) return;
+    const t = setTimeout(() => {
+      drawCode(key, ids);
+      redraw((n) => n + 1);
+    }, 120);
+    return () => clearTimeout(t);
+  }, [old, key, B.board.nodes, B.board.tokens, B.board.shaders]);
   if (!ids.length)
     return html`<div class="bd-code-empty"><${Icon} n="code" s=${20} /><b>Select a layer</b><span>Its HTML and CSS show here, ready to copy.</span></div>`;
-  const key = ids.join("\0");
-  let text;
-  if (
-    codePanelCache.nodes === B.board.nodes &&
-    codePanelCache.tokens === B.board.tokens &&
-    codePanelCache.shaders === B.board.shaders &&
-    codePanelCache.key === key
-  ) {
-    text = codePanelCache.text;
-  } else {
-    try {
-      text = pageHtml(B.board, ids);
-    } catch {
-      text = "";
-    }
-    codePanelCache = { nodes: B.board.nodes, tokens: B.board.tokens, shaders: B.board.shaders, key, text };
-  }
-  const copy = () => navigator.clipboard.writeText(text).then(() => (setCopied(true), setTimeout(() => setCopied(false), 1400))).catch((e) => fail(e, "Couldn't copy"));
+  const copy = () => navigator.clipboard.writeText(codeText(codeOf(ids))).then(() => (setCopied(true), setTimeout(() => setCopied(false), 1400))).catch((e) => fail(e, "Couldn't copy"));
   return html`<div class="bd-codeview">
     <div class="bd-codeview-head"><span>${ids.length === 1 ? node(ids[0]).name : `${ids.length} layers`}</span><button class="btn sm" onClick=${copy}><${Icon} n=${copied ? "check" : "copy"} s=${13} />${copied ? "Copied" : "Copy"}</button></div>
-    <pre class="bd-codeview-text" tabindex="0">${text.length > 60000 ? `${text.slice(0, 60000)}\n…` : text}</pre>
+    <pre class="bd-codeview-text cv" key=${key} tabindex="0" dangerouslySetInnerHTML=${{ __html: codeShown.markup }}></pre>
   </div>`;
 }
 
@@ -1850,7 +1861,7 @@ function previewFrame(id = previewTarget()) {
 
 function copyHtml(ids) {
   // A page of its own: with shaders, the script that plays them goes first.
-  const text = pageHtml(B.board, ids);
+  const text = codeText(codeOf(ids));
   navigator.clipboard
     .writeText(text)
     .then(() => toast({ kind: "ok", icon: "code", title: "Copied as HTML", text: `${ids.length} layer${ids.length === 1 ? "" : "s"}, styles inline`, timeout: 2600 }))

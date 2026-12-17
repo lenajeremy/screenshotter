@@ -503,31 +503,10 @@ export function formatNodeCss(node) {
   return lines.join("\n") || "/* No styles */";
 }
 
-const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-
-/** Format clean, copy-ready HTML + inline CSS for a node subtree (including :root variables it uses). */
-export function formatNodeHtml(nodes, id, depth = 0, doc = null) {
-  const n = nodes?.[id];
-  if (!n || n.hidden) return "";
-  const pad = "  ".repeat(depth);
-  const stylePairs = Object.entries(n.style ?? {})
-    .filter(([, v]) => v != null && v !== "")
-    .map(([k, v]) => `${kebab(k)}:${v}`)
-    .join(";");
-  const stAttr = stylePairs ? ` style="${escHtml(stylePairs)}"` : "";
-  let body;
-  if (n.type === "text") body = `${pad}<p${stAttr}>${n.text ?? ""}</p>`;
-  else if (n.type === "image") body = `${pad}<img src="${escHtml(n.src || "")}" alt="${escHtml(n.name || "")}"${stAttr} />`;
-  else if (n.type === "svg" && n.svg) body = `${pad}${n.svg.trim()}`;
-  else {
-    const kids = (n.children ?? []).map((c) => formatNodeHtml(nodes, c, depth + 1)).filter(Boolean);
-    body = !kids.length ? `${pad}<div${stAttr}></div>` : `${pad}<div${stAttr}>\n${kids.join("\n")}\n${pad}</div>`;
-  }
-  if (depth === 0 && doc) {
-    const tokStyle = tokensStyleTag(collectTokensForNodes(doc, [id]));
-    if (tokStyle) return `${tokStyle}\n${body}`;
-  }
-  return body;
+/** A layer's HTML with its CSS in it, as the app's Code tab gives it (with the tokens it uses first). */
+export function formatNodeHtml(doc, id) {
+  const board = boardOf(doc);
+  return [tokensStyleTag(collectTokensForNodes(board, [id])), nodeHtml(board, id)].filter(Boolean).join("\n");
 }
 
 // ---------------------------------------------------------------------------------------------

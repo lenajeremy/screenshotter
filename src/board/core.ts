@@ -950,9 +950,31 @@ export function inlineHtmlStyles(doc: HEl, warnings: string[] = []): { definedCl
   return { definedClasses, handledStyles };
 }
 
+/** What words do with their spaces and line breaks: run them together, keep the line breaks, or keep them all. */
+export type Spaces = "merge" | "lines" | "keep";
+
+/** What a style's white-space says about that, if it says anything. */
+export function spacesIn(style: Style | undefined): Spaces | undefined {
+  const v = style?.whiteSpace ?? style?.whiteSpaceCollapse;
+  if (!v || /^(inherit|unset|revert)/.test(v)) return undefined;
+  if (/pre-line|preserve-breaks/.test(v)) return "lines";
+  return /pre|break-spaces/.test(v) ? "keep" : "merge";
+}
+
+/** The same for a layer on a board: its own white-space, or the nearest layer's above it that has one. */
+export function spacesOf(nodes: Record<string, BoardNode>, id: string | null | undefined): Spaces {
+  for (let n = id ? nodes[id] : undefined, guard = 0; n && guard < 1000; n = n.parent ? nodes[n.parent] : undefined, guard++) {
+    const s = spacesIn(n.style);
+    if (s) return s;
+  }
+  return "merge";
+}
+
 /** A text layer's inline HTML: styled runs and line breaks only, whitespace as the browser shows it. */
-export function inlineHtml(nodes: HNode[]): string {
+export function inlineHtml(nodes: HNode[], spaces: Spaces = "merge"): string {
   const out = nodes.map(inlineOf).join("");
+  if (spaces === "keep") return out.replace(/\r\n?/g, "\n");
+  if (spaces === "lines") return out.replace(/\r\n?/g, "\n").replace(/[ \t]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/^ | $/g, "");
   return out.replace(/[ \t\r\n]+/g, " ").replace(/^ | $/g, "").replace(/ ?<br> ?/g, "<br>");
 }
 
@@ -1453,10 +1475,17 @@ const TAG_TEXT: Record<string, Style> = {
   del: { textDecoration: "line-through" },
   code: { fontFamily: "ui-monospace, Menlo, monospace" },
   kbd: { fontFamily: "ui-monospace, Menlo, monospace" },
+  pre: { fontFamily: "ui-monospace, Menlo, monospace", whiteSpace: "pre" },
   small: { fontSize: "0.83em" },
   mark: { backgroundColor: "#fff3a3" },
   sub: { verticalAlign: "sub", fontSize: "0.75em" },
   sup: { verticalAlign: "super", fontSize: "0.75em" },
+};
+
+/** What's in an element; in a <pre>, without the line break right after its tag, which HTML leaves out. */
+const afterPre = (el: HEl): HNode[] => {
+  const first = el.children[0];
+  return el.tag === "pre" && typeof first === "string" ? [first.replace(/^\r?\n/, ""), ...el.children.slice(1)] : el.children;
 };
 
 const SKIP = new Set(["script", "style", "head", "meta", "link", "title", "template", "noscript", "base"]);
@@ -1629,8 +1658,9 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
     const laysOut = /^(inline-)?(flex|grid)$/.test(own.display ?? "");
     const isComponentEl = el.attrs["data-component"] !== undefined || el.attrs["data-component-set"] !== undefined;
     if (!laysOut && !shader && !isComponentEl && isInlineOnly(el) && hasWords(el)) {
-      const text = inlineHtml(el.children);
-      return add({ type: "text", name: nameFor(el, "Text", plainText(text)), parent, style: { ...TAG_TEXT[el.tag], ...style }, text });
+      const styled = { ...TAG_TEXT[el.tag], ...style };
+      const text = inlineHtml(afterPre(el), spacesIn(styled) ?? spacesOf(nodes, parent));
+      return add({ type: "text", name: nameFor(el, "Text", plainText(text)), parent, style: styled, text });
     }
     // A frame. Block flow becomes a column, so its children stack as they did.
     if (FLOWING.has(style.display ?? "")) {
@@ -1660,7 +1690,7 @@ export function htmlToNodes(html: string, opts: { wholeSvg?: boolean; component?
     let run: HNode[] = [];
     const flush = () => {
       if (run.some((c) => (typeof c === "string" ? c.trim() : hasWords(c)))) {
-        const text = inlineHtml(run);
+        const text = inlineHtml(run, spacesOf(nodes, id));
         kids.push(add({ type: "text", name: nameFor({ tag: "span", raw: "span", attrs: {}, children: [] }, "Text", plainText(text)), parent: id, style: {}, text }));
       }
       run = [];

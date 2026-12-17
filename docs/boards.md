@@ -161,7 +161,7 @@ A board's versions live where its history panel reads them: on the server for a 
 
 ## Boards from Claude and ChatGPT: remote MCP (16 December 2026)
 
-Claude (web, desktop, phone) and ChatGPT use people's online boards over MCP at `https://glassine.thesunset.live/mcp`, with nothing running on their computer. `/connect` in the web dashboard has the steps and the apps connected.
+Claude (web, desktop, phone) and ChatGPT use people's online boards over MCP at `https://glassine.thesunset.live/mcp`, with nothing running on their computer. The **Claude and ChatGPT** page has the steps, this month's tool calls and the apps connected: `/connect` in the web dashboard, and the same page in the app's Home (`src/studio/ui/ai-apps.js`, also opened from Settings › Agents). Change both together: the words and the `.cn` styles are the same.
 
 - **Signing in** (`server/src/auth.ts`, `pages.ts`, `connections.ts`): OAuth from Better Auth's MCP plugin. An app finds out how from the 401, registers itself, and sends its person to `/signin` and `/consent`. An app is named by the address it goes back to (`identify`), because anyone can register as "Claude"; one we don't know gets a warning. Its tokens work at `/mcp` only. Every request checks that it's still connected, so **Disconnect** stops it at once.
 - **The tools are the app's own.** `server/scripts/shared.mjs` copies `src/board/mcp.ts` and what it needs into `server/src/mcp/`, unchanged. What touches a computer (files, the Studio, the browser, the library) has a server version under the same name there, and who's asking is in `context.ts` (AsyncLocalStorage). After changing a shared file run `node server/scripts/shared.mjs`; `npm run deploy` refuses if it's behind.
@@ -172,6 +172,16 @@ Claude (web, desktop, phone) and ChatGPT use people's online boards over MCP at 
 - **Memory:** Pier's default is 1 GB, which fits two drawings at once of up to 24 million pixels, big ones in turn (measured 16 December: 250 to 400 MB used). The limits grow with the container's, up to 3 GB: Pier › the project's Settings › Memory limit.
 - **Photos** (`unsplash:`) need `UNSPLASH_ACCESS_KEY` on the server. Without it agents are told it isn't set up.
 - **Tests:** `cd server && npm run test:mcp`, with MCP's own client, from signing in to disconnecting.
+
+## Code laid out to read (17 December 2026)
+
+The **Code** tab, its Copy button, **Copy as HTML** and the Code tab on shared pages all give the same text, made by `src/studio/ui/code-view.js` (copied to the server by `server/scripts/shared.mjs`).
+
+- **Layout:** one element a line, indented; each CSS declaration on its own line when a style is longer than 48 characters; one attribute a line when they come to more than 72; the style last. Colours get a dot.
+- **It never changes the design.** A line is only broken where the browser ignores the space: between a flex or grid frame's children, between blocks, inside a drawing. Words, and anything under `white-space: pre`, stay as written. HTML whose tags don't match up is left alone. Checked on 462 real artboards (106,716 elements): every box in the same place.
+- **What's shown is escaped text**, coloured with spans. A long script shows as its size, a very long value as its first four lines, and the first 1,500 lines of a big selection; Copy has all of it. While a layer is changing, the tab waits for a pause.
+- **Shared pages** used to write their own HTML, which lost a vector's parts and an SVG's size. They use `nodeHtml` now, as the app does.
+- **Spaces in what comes in:** HTML added to a board (by an agent, a paste, a website) keeps its spaces and line breaks where `white-space` or `<pre>` says to (`spacesIn`, `spacesOf`, `inlineHtml` in `core.ts`). They used to run together, so a code block became one line.
 
 ## Next, in rough order
 

@@ -28,7 +28,7 @@ export async function refreshAccount() {
       error: info.error ?? null,
     };
     const homeView =
-      S.homeView !== "recents" && (!cloud.signedIn || !cloud.teams.some((t) => t.id === S.homeView))
+      S.homeView !== "recents" && (!cloud.signedIn || (S.homeView !== "connect" && !cloud.teams.some((t) => t.id === S.homeView)))
         ? "recents"
         : S.homeView;
     set({ cloud, homeView });
@@ -60,6 +60,7 @@ export async function signOutAccount() {
       cloud: { loaded: true, signedIn: false, serverUrl: S.cloud.serverUrl, user: null, teams: [], offline: false },
       homeView: "recents",
       teamBoards: {},
+      aiApps: null,
     });
     toast({ kind: "ok", title: "Signed out" });
   } catch (e) {

@@ -19,6 +19,7 @@ import {
   canHold,
   flattenSvgOps,
   inlineHtml,
+  spacesOf,
   inlineSvgStyles,
   parseHtml,
   serializeSvg,
@@ -1813,7 +1814,7 @@ export function registerBoardTools(server: McpServer) {
                 const svgText = n.type === "vector" && n.tag === "text";
                 if (n.type !== "text" && !svgText) throw new Error(`${n.name} isn't a text layer.`);
                 // Only words and inline tags (or, in SVG, tspans) are kept: nothing that runs.
-                const words = svgText ? parseHtml(c.text).children.map(serializeSvg).join("") : inlineHtml(parseHtml(c.text).children);
+                const words = svgText ? parseHtml(c.text).children.map(serializeSvg).join("") : inlineHtml(parseHtml(c.text).children, spacesOf(b.nodes, id));
                 ops.push({ op: "set", id, text: words });
               }
               touched.push(...target.ids);

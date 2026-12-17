@@ -603,6 +603,30 @@ function withLocalThumb<T extends { id: string }>(b: T): T & { thumb?: string; t
   };
 }
 
+/** An app using this person's online boards over MCP (Claude, ChatGPT...), as the server lists it. */
+export interface ConnectedApp {
+  id: string;
+  name: string;
+  mark?: "claude" | "chatgpt";
+  host: string;
+  known: boolean;
+  since: string;
+  lastUsed: string | null;
+}
+export interface ConnectedApps {
+  connections: ConnectedApp[];
+  /** Whether their plan has it, and this month's tool calls. */
+  allowance: { plan: "free" | "pro" | "team"; included: boolean; used: number; limit: number; resetsAt: string };
+}
+
+export async function getConnectedApps(): Promise<ConnectedApps> {
+  return cloudFetch("/api/connections");
+}
+
+export async function disconnectApp(id: string): Promise<{ ok: true }> {
+  return cloudFetch(`/api/connections/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
 /** Every board you have online. `previews: false` skips the server drawing previews (it reads board documents for them). */
 export async function listCloudBoards(opts: { previews?: boolean } = {}): Promise<{ personal: CloudBoardSummary[]; sharedWithMe: CloudBoardSummary[]; teamBoards: CloudBoardSummary[] }> {
   const res = await cloudFetch<{ personal: CloudBoardSummary[]; sharedWithMe: CloudBoardSummary[]; teamBoards: CloudBoardSummary[] }>(`/api/boards${opts.previews === false ? "?previews=0" : ""}`);

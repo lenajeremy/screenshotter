@@ -15,6 +15,7 @@ import {
   formatVariantName,
   gridLonghands,
   inlineHtml,
+  spacesIn,
   instanceTree,
   instancesOf,
   instancesOfSet,
@@ -260,7 +261,7 @@ export function partChanges(board: Board, root: string, set: Array<[string, unkn
 }
 
 /** A text layer's words from HTML: inline tags only (or, in SVG, tspans): nothing that runs. */
-const wordsFor = (n: BoardNode, kids: HNode[]) => (n.type === "vector" ? kids.map(serializeSvg).join("") : inlineHtml(kids));
+const wordsFor = (n: BoardNode, kids: HNode[]) => (n.type === "vector" ? kids.map(serializeSvg).join("") : inlineHtml(kids, spacesIn(n.style)));
 
 // ---------------------------------------------------------------------------------------------
 // Copies placed from HTML
