@@ -440,43 +440,136 @@
   const [wordsIn, wordsOut] = $$(".big", strip).map((el) => ({ el, lines: $$("[data-wave]", el) }));
   let travel = 0;
 
-  const ground = $("#ground");
-  let groundUsed = false;
+  // The drawing as it was at each step of the scene before this one. Each is painted once, at its size.
+  const STAGES = {
+    shape({ c }) {
+      trace(c, ringAt(PLAIN, 0.5 / PLAIN.length).p);
+      c.fillStyle = "rgb(255 120 50 / 0.16)";
+      c.fill();
+      c.strokeStyle = "#ffa156";
+      c.lineWidth = 5;
+      c.stroke();
+    },
+    plain: ({ c }) => rings(c, { n: PLAIN.length, flow: 0.5, ring: (u) => ringAt(PLAIN, u), green: () => 0 }),
+    twist: ({ c }) => rings(c, { flow: 0.5, green: () => 0 }),
+    green: ({ c }) => rings(c, { flow: 0.5 }),
+  };
+  function paintDrawings() {
+    for (const canvas of $$("[data-draw]", strip)) {
+      const s = sheet(canvas);
+      frameOn(s, s.w / 2, s.h / 2, s.w / 640);
+      STAGES[canvas.dataset.draw](s);
+    }
+  }
+
+  // The photo, sharpening from 5 blocks across to 80 and then itself as `q` goes from 0 to 1.
+  const photo = { img: $(".picture .view > img", strip), canvas: $(".picture .view > canvas", strip), blocks: [] };
+  function sharpen(q) {
+    const { img, canvas, blocks } = photo;
+    canvas.style.visibility = q < 1 && img.naturalWidth ? "" : "hidden";
+    if (q >= 1 || !img.naturalWidth) return;
+    const { c, w, h } = sheet(canvas, 1);
+    // The part of the photo that shows, as object-fit: cover crops it.
+    const k = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+    const [sw, sh] = [w / k, h / k];
+    const sx = (img.naturalWidth - sw) * (phone ? 0.47 : 0.5);
+    const at = q * 5;
+    c.imageSmoothingEnabled = false;
+    for (const i of [Math.floor(at), Math.floor(at) + 1]) {
+      const alpha = i > at ? at % 1 : 1;
+      if (alpha <= 0) continue;
+      c.globalAlpha = alpha;
+      if (i >= 5) {
+        c.imageSmoothingEnabled = true;
+        c.drawImage(img, sx, img.naturalHeight - sh, sw, sh, 0, 0, w, h);
+        continue;
+      }
+      const across = 5 * 2 ** i;
+      const down = Math.round((across * h) / w);
+      const small = (blocks[i] ??= document.createElement("canvas"));
+      if (small.width !== across || small.height !== down) {
+        Object.assign(small, { width: across, height: down });
+        const sc = small.getContext("2d");
+        sc.imageSmoothingQuality = "high";
+        sc.drawImage(img, sx, img.naturalHeight - sh, sw, sh, 0, 0, across, down);
+      }
+      c.drawImage(small, 0, 0, w, h);
+    }
+    c.globalAlpha = 1;
+  }
+  photo.img.addEventListener("load", () => ((pictures[1].at = -1), run()));
+
+  // How far in each picture is: 0 as it arrives on the right, 1 once it's in the middle.
+  const pictures = $$("figure", strip).map((el) => ({ el, at: -1, left: 0, width: 0 }));
+  const said = $(".said", strip);
+  const SAID = said.textContent;
+
+  // Point at a version (or tap it, or tab to it) and it opens; leave, and it's the current one again.
+  const versions = $$(".ver", strip);
+  const openVersion = (k) =>
+    versions.forEach((v, i) => {
+      v.setAttribute("aria-pressed", String(i === k));
+      v.classList.toggle("after", i > k);
+    });
+  versions.forEach((v, i) => {
+    // Only when the pointer itself moves: cards sliding under a resting one don't count.
+    v.addEventListener("pointermove", (e) => e.pointerType === "mouse" && (e.movementX || e.movementY) && openVersion(i));
+    v.addEventListener("click", () => openVersion(i));
+    v.addEventListener("focus", () => v.matches(":focus-visible") && openVersion(i));
+  });
+  const row = versions[0].parentElement;
+  row.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && openVersion(versions.length - 1));
+  row.addEventListener("focusout", (e) => row.contains(e.relatedTarget) || openVersion(versions.length - 1));
+
+  // Drag the cut, anywhere on the picture with a mouse and by its handle with a finger, or use the arrow keys.
+  const cutView = $(".source .view", strip);
+  const cut = $(".cut", cutView);
+  const cutTo = (at) => {
+    const v = clamp(at, 0.04, 0.96);
+    cutView.parentElement.style.setProperty("--at", `${(v * 100).toFixed(2)}%`);
+    cut.setAttribute("aria-valuenow", String(Math.round(v * 100)));
+  };
+  let grip = null;
+  const dragged = (e) => {
+    const r = cutView.getBoundingClientRect();
+    return phone ? (e.clientY - r.top) / r.height : (e.clientX - r.left) / r.width;
+  };
+  cutView.addEventListener("pointerdown", (e) => {
+    const held = cut.contains(e.target);
+    if (e.button || (e.pointerType !== "mouse" && !held)) return;
+    e.preventDefault();
+    // Taking hold of the handle doesn't move it; pressing anywhere else brings it there.
+    grip = held ? cut.getAttribute("aria-valuenow") / 100 - dragged(e) : 0;
+    cutView.setPointerCapture(e.pointerId);
+    cutTo(dragged(e) + grip);
+  });
+  cutView.addEventListener("pointermove", (e) => grip !== null && cutTo(dragged(e) + grip));
+  for (const end of ["pointerup", "pointercancel"]) cutView.addEventListener(end, () => (grip = null));
+  cut.addEventListener("keydown", (e) => {
+    const by = { ArrowLeft: -0.05, ArrowUp: -0.05, ArrowRight: 0.05, ArrowDown: 0.05, Home: -1, End: 1 }[e.key];
+    if (!by) return;
+    e.preventDefault();
+    cutTo(cut.getAttribute("aria-valuenow") / 100 + by);
+  });
 
   function sideways() {
-    const r = strip.getBoundingClientRect();
-    const here = r.top < vh && r.bottom > 0;
-    if (!here && !groundUsed) return;
-    groundUsed = here;
-    const { c, w, h, d } = sheet(ground, 1.5);
-    if (!here) return;
+    if (!onScreen(strip)) return;
     const x = still ? 0 : seg(clamp(through(strip)), 0.03, 0.97) * travel;
     if (!still) track.style.transform = `translateX(${(-x).toFixed(2)}px)`;
+    for (const f of pictures) {
+      const p = still ? 1 : sine(seg(vw + x - f.left, vw * 0.12, vw * 0.5 + f.width * 0.46));
+      if (Math.abs(p - f.at) < 0.0005) continue;
+      f.at = p;
+      f.el.style.setProperty("--p", p.toFixed(4));
+      if (f.el.contains(said)) {
+        say(said, SAID.slice(0, Math.round(seg(p, 0.02, 0.6) * SAID.length)));
+        sharpen(seg(p, 0.08, 0.92));
+      }
+    }
     const e = entered(strip, 0.8, 0.1);
     wordsIn.lines.forEach((l, i) => wave(l, seg(e, i * 0.2, 0.8 + i * 0.2)));
     const left = wordsOut.el.getBoundingClientRect().left;
     wordsOut.lines.forEach((l, i) => wave(l, still ? 1 : seg(vw * (1.02 - i * 0.06) - left, 0, vw * 0.5)));
-    // The rings, run out straight: a faint texture behind the words at each end, and nothing at all while
-    // the cards go by. They move only with the scroll, and slower than it.
-    const ends = still ? 1 : Math.max(1 - seg(x, 0, vw * 0.45), seg(x, travel - vw * 0.45, travel - vw * 0.05));
-    const a = ends * clamp((vh * 0.95 - r.top) / (vh * 0.5)) * clamp(r.bottom / (vh * 0.6));
-    if (a <= 0) return;
-    const z = phone ? 0.56 : 1;
-    const apart = phone ? 18 : 30;
-    const slid = x * 0.12;
-    const middleY = h * (phone ? 0.47 : 0.475) + (Math.max(0, r.top) + Math.min(0, r.bottom - vh)) * (still ? 1 : 0.4);
-    c.setTransform(d, 0, 0, d, 0, 0);
-    c.lineWidth = 1;
-    c.strokeStyle = rgb(LINES[1]);
-    c.globalAlpha = a * 0.2;
-    for (let i = -10; i < Math.ceil(w / apart) + 10; i++) {
-      const X = i * apart - (slid % apart);
-      const along = (X + slid) * 0.0042 / z;
-      const ry = z * lerp(165, 225, 0.5 + 0.5 * Math.sin(along * 1.7 + 1));
-      trace(c, ellipse(X, middleY + Math.sin(along) * 50 * z, ry * 0.42, ry, 0.32 + 0.28 * Math.cos(along)));
-      c.stroke();
-    }
-    c.globalAlpha = 1;
   }
 
   // ------------------------------------------------------------------ 4. the agents, pricing
@@ -690,9 +783,11 @@
     still = plain;
     // The sideways scene is as tall as its cards are wide. A phone's bars coming and going change only
     // the height, and that mustn't move the page.
+    if (turned) paintDrawings();
     if (still) strip.style.height = "";
     else if (turned || !strip.style.height) {
       travel = track.scrollWidth - vw;
+      for (const f of pictures) Object.assign(f, { left: f.el.offsetLeft, width: f.el.offsetWidth, at: -1 });
       strip.style.height = `${Math.round(travel * 1.05 + held(strip).offsetHeight * 1.15)}px`;
     }
   }

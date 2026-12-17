@@ -34,7 +34,6 @@
 </script>
 </head>
 <body id="top">
-<canvas id="ground" aria-hidden="true"></canvas>
 <canvas id="lines" aria-hidden="true"></canvas>
 
 <header class="bar">
@@ -94,27 +93,92 @@
     <div class="pin" aria-hidden="true">1</div>
   </div></section>
 
-  <!-- Scrolling down moves this one sideways. -->
+  <!-- Scrolling down moves this one sideways: one page, from coming in to going out as code. -->
   <section class="scene" id="strip"><div class="stage"><div class="track">
       <h2 class="big"><span data-wave>Bring your</span><span data-wave>work in.</span></h2>
-      <figure>
-        <div><img src="assets/glassine/landing-import-phone.webp" width="1024" height="1000" fetchpriority="low" decoding="async" alt="Importing a website by its address."></div>
+      <figure class="layers">
+        <div class="view" role="img" aria-label="This page coming apart into its layers: menu, headline, words, button and drawing.">
+          <div class="tilt">
+            <div class="sheet"></div>
+            <div class="part nav-p"><b>Menu</b><span class="p-brand"><img src="assets/icon.svg" alt="">Glassine</span><span class="p-links"><span>How it works</span><span>AI agents</span><span>Pricing</span></span><span class="p-dl">Download</span></div>
+            <div class="part art-p"><b>Drawing</b><canvas data-draw="green"></canvas></div>
+            <div class="part head-p"><b>Headline</b><span>You and AI,<br>one canvas.</span></div>
+            <div class="part text-p"><b>Words</b><span>The design app where Claude and Codex work on the board with you.</span></div>
+            <div class="part btn-p"><b>Button</b><span>Download Glassine</span></div>
+          </div>
+        </div>
         <figcaption><b>Bring in a website or Figma file</b>It arrives as layers you can change.</figcaption>
       </figure>
-      <figure>
-        <div><img src="assets/glassine/landing-images.webp" width="1024" height="1000" fetchpriority="low" decoding="async" alt="Making a picture of houseplants from a written prompt."></div>
+      <figure class="picture">
+        <div class="view" role="img" aria-label="A picture of houseplants, made from a written prompt.">
+          <img src="assets/glassine/landing-plants.webp" width="1264" height="780" alt=""><canvas></canvas>
+          <div class="prompt"><img src="assets/glassine/openai.svg" alt=""><p><span class="said">A row of houseplants on a deep oak window ledge, in the evening.</span><i></i></p></div>
+        </div>
         <figcaption><b>Make the pictures</b>GPT Image or Nano Banana, right on the board.</figcaption>
       </figure>
-      <figure>
-        <div><img src="assets/glassine/landing-share.webp" width="1024" height="1000" fetchpriority="low" decoding="async" alt="Sharing a board with one other person, and with anyone who has the link."></div>
+      <figure class="team">
+        <div class="view" role="img" aria-label="Two people changing the same headline at once, in a browser.">
+          <div class="url"><span><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>glassine.thesunset.live/b/kqmzwhtrnevb</span></div>
+          <div class="board">
+            <i class="guide"></i>
+            <div class="line one"><span>You and AI,</span><i></i><i></i><i></i><i></i><div class="who theo"><svg viewBox="0 0 18 20"><path d="M1.5 1.5l13.6 7.1-6 1.4-2.9 5.8z"/></svg><b>Theo</b></div></div>
+            <div class="line two"><span>one canvas.</span><i></i><i></i><i></i><i></i><div class="who maya"><svg viewBox="0 0 18 20"><path d="M1.5 1.5l13.6 7.1-6 1.4-2.9 5.8z"/></svg><b>Maya</b></div></div>
+          </div>
+        </div>
         <figcaption><b>Share a link</b>Your team edits with you, live, in any browser.</figcaption>
       </figure>
-      <figure>
-        <div><img src="assets/glassine/landing-history.webp" width="1024" height="1000" fetchpriority="low" decoding="async" alt="A board’s version history, with the versions Claude and Codex saved."></div>
+      <figure class="past">
+        <div class="view" role="group" aria-label="Four versions of the drawing on this page">
+          <div class="row">
+            <button class="ver" type="button" style="--i:0" aria-pressed="false"><canvas data-draw="shape"></canvas><span><b>First shape</b>You · 9:58 AM</span></button>
+            <button class="ver" type="button" style="--i:1" aria-pressed="false"><canvas data-draw="plain"></canvas><span><b>62 rings</b>Codex · 10:12 AM</span></button>
+            <button class="ver" type="button" style="--i:2" aria-pressed="false"><canvas data-draw="twist"></canvas><span><b>Twisted</b>Codex · 10:31 AM</span></button>
+            <button class="ver" type="button" style="--i:3" aria-pressed="true"><canvas data-draw="green"></canvas><span><b>Made green</b>Codex · 10:45 AM</span></button>
+          </div>
+        </div>
         <figcaption><b>Go back to any version</b>Agents save one before they change anything.</figcaption>
       </figure>
-      <figure>
-        <div><img src="assets/glassine/landing-code.webp" width="1024" height="1000" fetchpriority="low" decoding="async" alt="The HTML and CSS of a layer, ready to copy."></div>
+      <figure class="source">
+        <div class="view" role="group" aria-label="This page, half as it looks and half as its HTML and CSS">
+          <pre aria-hidden="true"><code><s>&lt;<i>h1</i> style=<u>"font-size:108px; letter-spacing:-0.05em; color:#f5f5f2"</u>&gt;
+<b>  You and AI,</b>
+<b>  one canvas.</b>
+&lt;/<i>h1</i>&gt;
+&lt;<i>a</i> style=<u>"background:#d7ff3f; border-radius:13px; color:#16190a"</u>&gt;
+<b>  Download Glassine</b>
+&lt;/<i>a</i>&gt;
+</s>&lt;<i>svg</i> viewBox=<u>"0 0 640 640"</u> fill=<u>"none"</u>&gt;
+<span style="color:#289a48">  &lt;path d="M376 103C405 117 408 145 387 187S342 243 313 229 280 187 302 144Z" stroke="#289a48"/&gt;</span>
+<span style="color:#14804a">  &lt;path d="M412 103C426 108 425 132 409 174S379 236 365 231 351 202 367 159Z" stroke="#14804a"/&gt;</span>
+<span style="color:#1f8e49">  &lt;path d="M478 105C486 109 475 134 448 182S403 250 396 246 399 216 427 169Z" stroke="#1f8e49"/&gt;</span>
+<span style="color:#62c242">  &lt;path d="M571 150C578 164 553 187 493 222S401 267 393 254 411 218 471 183Z" stroke="#62c242"/&gt;</span>
+<span style="color:#cbf268">  &lt;path d="M626 268C621 300 579 308 500 295S385 259 391 228 438 187 517 200Z" stroke="#cbf268"/&gt;</span>
+<span style="color:#edfeac">  &lt;path d="M594 387C559 422 514 410 456 351S389 247 424 213 505 190 562 249Z" stroke="#edfeac"/&gt;</span>
+<span style="color:#e1fa94">  &lt;path d="M534 446C483 469 443 448 413 382S394 271 445 248 536 246 566 312Z" stroke="#e1fa94"/&gt;</span>
+<span style="color:#a5e33a">  &lt;path d="M499 464C454 484 420 467 397 414S384 324 429 304 508 301 531 355Z" stroke="#a5e33a"/&gt;</span>
+<span style="color:#33a647">  &lt;path d="M480 477C453 495 427 484 401 445S376 377 402 360 455 352 481 392Z" stroke="#33a647"/&gt;</span>
+<span style="color:#1c8b49">  &lt;path d="M462 508C450 518 430 505 401 470S364 413 375 403 407 406 436 441Z" stroke="#1c8b49"/&gt;</span>
+<span style="color:#259548">  &lt;path d="M427 565C420 569 403 547 376 500S340 427 346 423 370 440 397 488Z" stroke="#259548"/&gt;</span>
+<span style="color:#69c541">  &lt;path d="M341 622C326 622 319 588 318 519S325 416 340 416 363 450 364 519Z" stroke="#69c541"/&gt;</span>
+<span style="color:#cbf266">  &lt;path d="M212 612C187 591 200 550 252 489S340 407 365 427 376 488 325 550Z" stroke="#cbf266"/&gt;</span>
+<span style="color:#e8fda2">  &lt;path d="M124 524C112 476 145 443 225 422S349 416 361 464 340 545 261 565Z" stroke="#e8fda2"/&gt;</span>
+<span style="color:#d8f780">  &lt;path d="M104 443C110 387 148 363 220 370S325 408 320 464 276 544 204 537Z" stroke="#d8f780"/&gt;</span>
+<span style="color:#8ad53d">  &lt;path d="M106 403C111 354 143 333 201 340S284 374 279 422 242 492 184 486Z" stroke="#8ad53d"/&gt;</span>
+<span style="color:#289948">  &lt;path d="M104 380C102 348 124 331 171 328S243 340 245 372 224 421 177 424Z" stroke="#289948"/&gt;</span>
+<span style="color:#107c4a">  &lt;path d="M86 349C83 334 104 323 149 315S218 311 220 326 202 352 157 360Z" stroke="#107c4a"/&gt;</span>
+<span style="color:#198649">  &lt;path d="M55 290C55 282 82 278 136 279S218 284 218 292 191 303 136 303Z" stroke="#198649"/&gt;</span>
+<span style="color:#46b445">  &lt;path d="M48 188C55 174 88 185 148 219S234 276 226 290 186 292 126 258Z" stroke="#46b445"/&gt;</span>
+<span style="color:#bced48">  &lt;path d="M122 81C152 70 180 101 208 176S235 294 205 305 146 285 118 210Z" stroke="#bced48"/&gt;</span>
+<span style="color:#dcf889">  &lt;path d="M241 49C289 62 301 108 279 186S222 297 175 283 115 225 138 146Z" stroke="#dcf889"/&gt;</span></code></pre>
+          <div class="design">
+            <span class="p-brand"><img src="assets/icon.svg" alt="">Glassine</span><span class="p-links"><span>How it works</span><span>AI agents</span><span>Pricing</span></span><span class="p-dl">Download</span>
+            <p class="d-head">You and AI,<br>one canvas.</p>
+            <p class="d-text">The design app where Claude and Codex work on the board with you.</p>
+            <span class="d-btn">Download Glassine</span>
+            <canvas data-draw="green"></canvas>
+          </div>
+          <div class="cut" role="slider" tabindex="0" aria-label="How much is design, how much is code" aria-valuemin="0" aria-valuemax="100" aria-valuenow="68"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5"/></svg></div>
+        </div>
         <figcaption><b>Copy the code</b>Any layer, as HTML and CSS.</figcaption>
       </figure>
       <h2 class="big last"><span data-wave>Take the</span><span data-wave>code out.</span></h2>

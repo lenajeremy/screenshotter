@@ -122,18 +122,111 @@ h2 { font-size: clamp(42px, 4.17vw, 60px); line-height: 1.06; }
 .pin { position: absolute; left: 0; top: 0; z-index: 4; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 19px 19px 19px 5px; background: #fff; color: #171818; font-size: 16px; font-weight: 650; transform-origin: 0 100%; }
 
 /* ------------------------------------------------------------------ 3. sideways */
-#ground, #lines { position: fixed; z-index: 0; left: 0; top: 0; width: 100%; height: 100vh; height: 100lvh; pointer-events: none; }
+#lines { position: fixed; z-index: 0; left: 0; top: 0; width: 100%; height: 100vh; height: 100lvh; pointer-events: none; }
 #strip .stage { display: flex; align-items: center; overflow-x: auto; padding: 120px 0 80px; }
-.track { display: flex; align-items: center; gap: 56px; width: max-content; padding: 0 var(--pad); }
+.track { display: flex; align-items: center; gap: 150px; width: max-content; padding: 0 var(--pad); }
 .big { flex: none; width: 5.4em; font-size: clamp(96px, 10.3vw, 148px); line-height: 0.98; letter-spacing: -0.055em; }
-.big.last { width: 5.15em; margin-left: 80px; }
-figure { --h: clamp(340px, 57vh, 512px); flex: none; width: calc(var(--h) * 1.348); }
-figure > div { height: var(--h); overflow: hidden; border-radius: 20px; }
-/* Every card is the same: one green, and one panel of the app in the exact middle, all the same size. */
-figure > div { display: grid; grid-template: 100% / 100%; place-items: center; background: #173a26; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.07); }
-figure img { width: auto; height: 84%; filter: drop-shadow(0 16px 32px rgb(3 14 8 / 0.4)); }
-figcaption { margin-top: 20px; font-size: 17px; color: var(--soft); }
-figcaption b { display: block; font-size: 24px; line-height: 1.35; font-weight: 540; letter-spacing: -0.03em; color: var(--ink); }
+.big.last { width: 5.15em; margin-left: 10px; }
+/* Five pictures of one page, all the same size. Everything in one is measured in em, and an em is a
+   94th of its width, so they scale as pictures do. --p is how far in it has come: 0 at the right edge
+   of the window, 1 once it's in the middle (landing.js). */
+figure { --h: clamp(330px, 62vh, 700px); --w: calc(var(--h) * 1.62); --p: 1; flex: none; width: var(--w); }
+.view { position: relative; height: var(--h); font-size: calc(var(--w) / 94); letter-spacing: -0.015em; }
+.view canvas { position: absolute; }
+figcaption { margin-top: 26px; font-size: 18px; color: var(--soft); }
+figcaption b { display: block; font-size: 27px; line-height: 1.35; font-weight: 540; letter-spacing: -0.035em; color: var(--ink); }
+.picture .view, .team .view, .source .view { overflow: hidden; border-radius: 18px; background: #0c0d0e; }
+:is(.picture, .team, .source) .view::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12); pointer-events: none; }
+/* The page's own menu, as it's drawn in the pictures. */
+.p-brand { display: inline-flex; align-items: center; gap: 0.5em; font-size: 2em; font-weight: 620; letter-spacing: -0.045em; }
+.p-brand img { width: 1.25em; height: 1.25em; border-radius: 0.32em; }
+.p-links { display: flex; gap: 2.2em; font-size: 1.35em; font-weight: 500; color: #cdcdcf; }
+.p-dl { display: grid; place-items: center; height: 2.7em; padding: 0 1.2em; border-radius: 0.7em; background: var(--ink); color: #171818; font-size: 1.3em; font-weight: 560; }
+
+/* 1. The page comes apart into its layers. */
+.layers .view { perspective: 230em; }
+.tilt { position: absolute; inset: 0; transform-style: preserve-3d; transform: translate(calc(var(--p) * 0.6em), calc(var(--p) * -1.4em)) scale(calc(1 - var(--p) * 0.14)) rotateX(calc(var(--p) * -9deg)) rotateY(calc(var(--p) * 38deg)); }
+.tilt > * { position: absolute; transform: translateZ(calc(var(--p) * var(--z) * 1em)); }
+.sheet { --z: -24; inset: 0; border-radius: 1.8em; background: #151619; box-shadow: inset 0 0 0 1.5px rgb(255 255 255 / 0.16); }
+.part { border-radius: 0.6em; }
+.part::before { content: ""; position: absolute; inset: 0; border: 1.5px solid var(--lime); border-radius: inherit; background: rgb(215 255 63 / 0.03); opacity: calc(var(--p) * 0.85); }
+.part > b { position: absolute; left: 0; top: -1.5em; font-size: 1.8em; line-height: 1.2; font-weight: 500; letter-spacing: -0.01em; color: var(--lime); opacity: calc(var(--p) * 2 - 1); }
+.nav-p { --z: -9; left: 3em; right: 3em; top: 3.4em; height: 6.4em; display: flex; align-items: center; justify-content: space-between; padding: 0 2.6em; }
+.art-p { --z: 25; left: 51em; top: 12.5em; width: 39em; height: 39em; }
+.art-p canvas { inset: 0; width: 100%; height: 100%; }
+.head-p { --z: 4; left: 4.6em; top: 15.4em; width: 43.4em; height: 18em; padding: 0.8em 1em; }
+.head-p > span { display: block; font-size: 8.2em; }
+.head-p > span, .d-head { font-weight: 530; letter-spacing: -0.05em; line-height: 1; white-space: nowrap; }
+.text-p { --z: 4; left: 4.6em; top: 37em; width: 39em; height: 7em; padding: 0.8em 1em; }
+.text-p > span { display: block; font-size: 1.85em; line-height: 1.4; color: var(--soft); }
+.btn-p { --z: 17; left: 4.6em; top: 46.6em; }
+.btn-p span, .d-btn { display: grid; place-items: center; height: 3em; padding: 0 1.4em; border-radius: 0.75em; background: var(--lime); color: var(--lime-ink); font-size: 1.75em; font-weight: 560; white-space: nowrap; }
+.btn-p::before { display: none; }
+
+/* 2. Big blocks of colour sharpen into the picture as its words are typed. */
+.picture .view > :is(img, canvas) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.prompt { position: absolute; left: 3em; top: 3em; right: 3em; display: flex; align-items: flex-start; gap: 1.6em; }
+.prompt img { width: 3.2em; height: 3.2em; margin-top: 0.25em; }
+.prompt p { max-width: 22em; font-size: 2.9em; line-height: 1.25; font-weight: 500; letter-spacing: -0.035em; }
+.prompt i { display: inline-block; width: 2px; height: 1em; margin: 0 0 -0.15em 0.12em; background: var(--lime); }
+
+/* 3. Two people on one board: Maya brings the second line under the first. */
+.url { position: relative; z-index: 2; display: grid; place-items: center; height: 6.4em; background: #17181b; border-bottom: 1px solid rgb(255 255 255 / 0.08); }
+.url span { display: flex; align-items: center; justify-content: center; gap: 0.55em; width: 27em; height: 2.2em; border-radius: 0.7em; background: #0c0d0e; font-size: 1.75em; color: #dcdcd9; }
+.url svg { width: 0.95em; height: 0.95em; fill: none; stroke: var(--dim); stroke-width: 2; stroke-linecap: round; }
+.board { position: absolute; inset: 6.4em 0 0; background: #101113; }
+.line { --c: #7fe3a6; position: absolute; left: 10.5em; border: 1.5px solid var(--c); }
+.line span { display: block; padding-right: 0.05em; font-size: 14.6em; line-height: 1; font-weight: 530; letter-spacing: -0.055em; white-space: nowrap; }
+.line i { position: absolute; left: -0.55em; top: -0.55em; width: 1em; height: 1em; border: 1.5px solid var(--c); background: #fff; }
+.line i:nth-of-type(even) { left: auto; right: -0.55em; }
+.line i:nth-of-type(n + 3) { top: auto; bottom: -0.55em; }
+.one { top: 9.4em; }
+.two { --c: var(--lime); top: 25.4em; transform: translate(calc((1 - var(--p)) * 16em), calc((1 - var(--p)) * 7em)); }
+.guide { position: absolute; left: 10.5em; top: 0; bottom: 0; border-left: 1.5px dashed var(--lime); opacity: clamp(0, (var(--p) - 0.96) * 25, 1); }
+.who { position: absolute; }
+.who svg { width: 2.5em; height: 2.8em; overflow: visible; fill: var(--c); stroke: #101113; stroke-width: 1.4; stroke-linejoin: round; }
+.who b { position: absolute; left: 1.15em; top: 1.5em; padding: 0.25em 0.75em 0.32em; border-radius: 0.25em 0.85em 0.85em 0.85em; background: var(--c); color: var(--lime-ink); font-size: 1.6em; line-height: 1.3; font-weight: 600; }
+.who { left: 100%; bottom: 0; margin: 0 0 -1.6em -0.2em; }
+.one .who { bottom: 42%; margin-left: 1.6em; }
+
+/* 4. Four versions, oldest first. They start as one pile and open out; the one you point at slides open,
+   and the ones after it make room. --after is 1 for those, and moves there on its own time, so the
+   opening can still follow the scroll. */
+@property --after { syntax: "<number>"; inherits: false; initial-value: 0; }
+.ver { --after: 0; position: absolute; left: 0; top: 0; width: calc(43em - var(--after) * max(0em, var(--i) * 17em - 25em)); height: 100%; overflow: hidden; border-radius: 1.8em; background: #141518; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.14), -1.6em 0 4em rgb(0 0 0 / 0.45); font-size: 1em; text-align: left; letter-spacing: inherit; transform: translateX(calc(var(--p) * (var(--i) * 17em + var(--after) * 26em))); transition: --after 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
+.ver.after { --after: 1; }
+.ver canvas { left: 2em; top: 5.5em; width: 39em; height: 39em; transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
+/* The first is one small shape, so its card opens closer in on it. */
+.ver:first-child canvas { left: -20.6em; top: 4.9em; width: 78em; height: 78em; transform-origin: 0 0; }
+.ver:first-child[aria-pressed="false"] canvas { transform: translate(9.16em, 0.6em) scale(0.5); }
+.ver span { position: absolute; left: 1.8em; bottom: 1.5em; font-size: 1.55em; line-height: 1.4; color: var(--dim); white-space: nowrap; }
+.ver b { display: block; font-size: 1.15em; font-weight: 560; letter-spacing: -0.025em; color: var(--ink); }
+.ver:focus-visible { outline-offset: -3px; border-radius: 1.8em; }
+
+/* 5. The same page, cut: how it looks, and what it's written in. --at is where you've dragged the cut. */
+.source { --at: 68%; --cut: calc(100% - var(--p) * (100% - var(--at))); }
+.source .view { cursor: ew-resize; -webkit-user-select: none; user-select: none; }
+.design { position: absolute; inset: 0; background: #101113; clip-path: inset(0 calc(100% - var(--cut)) 0 0); }
+.design > * { position: absolute; }
+.design .p-brand { left: 2.8em; top: 2em; }
+.design .p-links { left: 25.5em; top: 3.35em; }
+.design .p-dl { right: 4em; top: 2.6em; }
+.d-head { left: 0.72em; top: 2.25em; font-size: 7.4em; }
+.d-text { left: 3.2em; top: 21.5em; width: 20em; font-size: 1.75em; line-height: 1.45; color: var(--soft); }
+.design .d-btn { left: 3.2em; top: 25.6em; }
+.design canvas { left: 44em; top: 11em; width: 40em; height: 40em; }
+/* The code keeps to the cut's right, so there's more of each line to read the further you open it. */
+.source pre { position: absolute; inset: 0 0 0 var(--cut); overflow: hidden; padding: 2.4em 0 0 2.4em; -webkit-mask: linear-gradient(270deg, transparent 0.6em, #000 9em); mask: linear-gradient(270deg, transparent 0.6em, #000 9em); }
+.source code { display: block; font: 400 1.36em/1.86em "JetBrains Mono", ui-monospace, Menlo, monospace; letter-spacing: 0; color: #8f948a; }
+.source code i { color: #7fe3a6; }
+.source code u { color: var(--lime); }
+.source code b { font-weight: 400; color: var(--ink); }
+.cut { position: absolute; z-index: 2; top: 0; bottom: 0; left: var(--cut); width: 2px; margin-left: -1px; background: var(--lime); outline: 0; }
+.cut::before { content: ""; position: absolute; inset: 0 -14px; }
+.cut svg { position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px; padding: 11px; border-radius: 50%; background: var(--lime); fill: none; stroke: var(--lime-ink); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; opacity: calc(var(--p) * 4 - 3); transition: box-shadow 0.15s; }
+.source .view:hover .cut svg { box-shadow: 0 0 0 6px rgb(215 255 63 / 0.16); }
+.cut:focus-visible svg { box-shadow: 0 0 0 3px #101113, 0 0 0 5px var(--lime); }
+@media (prefers-reduced-motion: reduce) { .ver, .ver canvas { transition: none; } }
 
 /* ------------------------------------------------------------------ 4. the agents */
 /* One line of names that keeps moving: four copies of the list (landing.js adds three), and by the time
@@ -353,15 +446,67 @@ html:not(.ready) :is(.cur, .pin, .sel) { display: none; }
   .thread p { font-size: 15px; }
   .pin { width: 32px; height: 32px; font-size: 14px; }
 
-  .track { gap: 24px; }
+  /* The same five pictures, upright: 54 of its ems wide instead of 94. */
+  figure { --w: min(350px, 100vw - 48px, 49vh); --h: calc(var(--w) * 1.28); }
+  .view { font-size: calc(var(--w) / 54); }
+  .picture .view, .team .view, .source .view { border-radius: 16px; }
+  figcaption { margin-top: 18px; font-size: 15px; }
+  figcaption b { font-size: 21px; }
+  .track { gap: 56px; }
   .big { width: 4.6em; font-size: 76px; }
-  .big.last { width: 4.4em; margin-left: 24px; }
-  figure { width: 318px; }
-  figure { --h: min(340px, 48vh); }
-  figure > div { border-radius: 18px; }
-  figure img { width: 86%; height: auto; }
-  figcaption { margin-top: 16px; font-size: 15px; }
-  figcaption b { font-size: 20px; }
+  .big.last { width: 4.4em; margin-left: 0; }
+  .layers .view { perspective: 170em; }
+  .tilt { transform: translate(calc(var(--p) * 0.5em), calc(var(--p) * -1em)) scale(calc(1 - var(--p) * 0.16)) rotateX(calc(var(--p) * -9deg)) rotateY(calc(var(--p) * 34deg)); }
+  .part > b { font-size: 2.3em; }
+  .sheet { --z: -15; }
+  .nav-p { --z: -5; left: 2em; right: 2em; height: 7em; padding: 0 1.6em; }
+  .nav-p .p-links, .text-p { display: none; }
+  .p-brand { font-size: 2.7em; }
+  .p-dl { font-size: 1.9em; }
+  .head-p { --z: 4; left: 2em; top: 15.5em; width: 41em; height: 18em; }
+  .head-p > span { font-size: 8em; }
+  .art-p { --z: 17; left: 18.6em; top: 37em; width: 31em; height: 31em; }
+  .btn-p { --z: 11; left: 2em; top: 55.5em; }
+  .btn-p span { font-size: 2.1em; }
+  .art-p > b { left: auto; right: 0; }
+  .picture .view > img { object-position: 47% 100%; }
+  .prompt { left: 3.2em; top: 3.2em; right: 3em; gap: 1.4em; }
+  .prompt img { width: 4.2em; height: 4.2em; }
+  .prompt p { font-size: 3.5em; }
+  .url { height: 8em; }
+  .url span { width: 21em; font-size: 2.3em; }
+  .board { top: 8em; }
+  .line { left: 3.4em; }
+  .line span { font-size: 8.9em; }
+  .line i { width: 1.4em; height: 1.4em; left: -0.75em; top: -0.75em; }
+  .line i:nth-of-type(even) { right: -0.75em; }
+  .line i:nth-of-type(n + 3) { bottom: -0.75em; }
+  .one { top: 17em; }
+  .two { top: 27.6em; transform: translate(calc((1 - var(--p)) * 10em), calc((1 - var(--p)) * 9em)); }
+  .guide { left: 3.4em; }
+  .who svg { width: 3.4em; height: 3.8em; }
+  .who b { font-size: 2.3em; }
+  .who { margin: 0 0 -3.4em -7em; }
+  .one .who { bottom: 100%; margin: 0 0 2.8em -6em; }
+  /* The versions go down instead of across, and a tap opens one. */
+  .ver { width: 100%; height: calc(39em - var(--after) * (var(--i) * 10em - 1em)); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.14); transform: translateY(calc(var(--p) * (var(--i) * 10em + var(--after) * 29em))); }
+  .ver canvas { left: 11.5em; top: 6.6em; width: 31em; height: 31em; transform-origin: 0 0; }
+  .ver[aria-pressed="false"] canvas { transform: translate(32.9em, -5.5em) scale(0.25); }
+  .ver:first-child canvas { left: -3.2em; top: 9.3em; width: 56em; height: 56em; }
+  .ver:first-child[aria-pressed="false"] canvas { transform: translate(39.4em, -9.5em) scale(0.38); }
+  .ver span { left: 1em; top: 0.95em; bottom: auto; font-size: 2.2em; line-height: 1.35; }
+  /* Cut across instead: the drawing above, its code below. */
+  .source { --at: 48%; }
+  .source .view { cursor: ns-resize; }
+  .design { clip-path: inset(0 0 calc(100% - var(--cut)) 0); }
+  .design > :not(canvas) { display: none; }
+  .design canvas { left: 3.5em; top: 11em; width: 47em; height: 47em; }
+  .source pre { inset: var(--cut) 0 0 0; padding: 3.6em 0 0 3.4em; }
+  .source code { font-size: 1.95em; line-height: 1.56em; }
+  .source code s { display: none; }
+  .cut { top: var(--cut); left: 0; right: 0; bottom: auto; width: auto; height: 2px; margin: -1px 0 0; }
+  .cut::before { inset: -14px 0; }
+  .cut svg { transform: rotate(90deg); touch-action: none; }
   .motion #strip .stage { padding-top: 40px; }
   html:not(.motion) .big { font-size: 54px; }
 
